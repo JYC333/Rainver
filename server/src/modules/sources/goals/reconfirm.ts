@@ -6,7 +6,6 @@ import {HttpError,type Queryable,type SpaceUserIdentity} from '../../routeUtils/
 import {isOperationTransaction} from '../../../db/operationTransaction.js';
 import {activeGoalIntent,goalSourceRow,goalSourceFingerprint,goalSourceScope,requireGoal,type GoalRow,type GoalSourceScope} from './access.js';
 import {canRestoreGoalChannel,confirmChannelRestorationState} from './channelRestoration.js';
-import {assertLegacySourceOwner} from './compatibility.js';
 import {preflightGoalSource} from './preflight.js';
 import {sourceGoalError} from './dispatchError.js';
 
@@ -136,7 +135,6 @@ export async function confirmBindingSource(db:Queryable,config:ServerConfig,iden
   if(now!==input.authority)throw sourceGoalError(409,'source_scope_changed');
   if(input.restore_channel){
    if(!canRestoreGoalChannel(g,b,c))throw sourceGoalError(409,'source_scope_changed');
-   await assertLegacySourceOwner(tx,identity.spaceId,b.spec_json.source_channel_id,g.id);
    await tx.query("UPDATE source_channels SET status='active' WHERE id=$1 AND space_id=$2",[b.spec_json.source_channel_id,identity.spaceId]);
    await confirmChannelRestorationState(tx,g,b.spec_json.source_channel_id);
    c=await preflightGoalSource(tx,config,identity,await activeGoalIntent(tx,g),b.spec_json);

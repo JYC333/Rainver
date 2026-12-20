@@ -233,6 +233,7 @@ export function noteOut(row: WithAccessLevel<NoteRow>, viewerUserId: string): Re
     created_by_user_id: row.created_by_user_id,
     current_user_can_classify: row.owner_user_id === null || row.owner_user_id === viewerUserId,
     archived_at: dateIso(row.archived_at),
+    restore_status: row.status_before_trash === "archived" ? "archived" : "active",
   };
 }
 

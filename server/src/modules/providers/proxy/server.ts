@@ -1,8 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { connect, type AddressInfo, type Socket } from "node:net";
-import { Duplex, Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { Duplex } from "node:stream";
 import type { ServerConfig } from "../../../config.js";
 import {
   ProviderCommandValidationError,
@@ -18,8 +17,10 @@ import {
   type ProviderProxyLeaseRegistry,
   type ProviderProxyRoute,
 } from "./lease.js";
+import { miniMaxOfficialOrigin } from "../miniMaxEndpoints.js";
 import { subscriptionEgressLeases } from "./subscriptionEgress.js";
 import { modelOnlyRequestRefusal, parseRequestJson } from "./modelOnlyPolicy.js";
+import { generationShape, observeGeneration } from "./generationEvidence.js";
 import {
   directFetch,
   fetchWithNetworkProfile,
@@ -57,6 +58,32 @@ const DECODED_RESPONSE_HEADERS = new Set([
   "content-encoding",
   "content-length",
 ]);
+// The same-origin API shares Rainver's cookie jar and reverse proxy. Only
+// model-protocol headers cross it. The dedicated listener is unchanged.
+const SAME_ORIGIN_REQUEST_HEADERS = new Set([
+  "accept",
+  "content-type",
+  "user-agent",
+  "anthropic-version",
+  "anthropic-beta",
+  "openai-beta",
+  "openai-organization",
+  "openai-project",
+]);
+
+function sameOriginResponseHeader(name: string): boolean {
+  const normalized = name.toLowerCase();
+  if (
+    normalized === "content-type" ||
+    normalized === "retry-after" ||
+    normalized === "request-id" ||
+    normalized === "x-request-id" ||
+    normalized === "anthropic-request-id" ||
+    normalized === "openai-processing-ms" ||
+    normalized === "openai-version"
+  ) return true;
+  return normalized.startsWith("anthropic-ratelimit-") || normalized.startsWith("x-ratelimit-");
+}
 
 export interface ProviderProxyServerHandle {
   baseUrl: string;
@@ -91,12 +118,7 @@ export async function startProviderProxyServer(
       fetch: deps.fetch,
       networkBinding: deps.networkBinding,
     }).catch(() => {
-      if (response.destroyed) return;
-      if (!response.headersSent) {
-        sendJson(response, 502, { error: "provider_proxy_failed" });
-      } else {
-        response.destroy();
-      }
+      settleProviderProxyFailure(response);
     });
   });
   const clients = new Set<Socket>();
@@ -188,7 +210,19 @@ function connectTarget(value: string | undefined): { host: string; port: number 
   return host && Number.isInteger(port) ? { host, port } : null;
 }
 
-async function handleProviderProxyRequest(
+function mountedProxyUrl(rawUrl: string | undefined, mountPrefix: string | undefined): string {
+  const raw = rawUrl ?? "/";
+  if (!mountPrefix) return raw;
+  const queryAt = raw.indexOf("?");
+  const path = queryAt >= 0 ? raw.slice(0, queryAt) : raw;
+  const search = queryAt >= 0 ? raw.slice(queryAt) : "";
+  if (path === mountPrefix || path.startsWith(`${mountPrefix}/`)) {
+    return `${path.slice(mountPrefix.length) || "/"}${search}`;
+  }
+  return raw;
+}
+
+export async function handleProviderProxyRequest(
   config: ServerConfig,
   request: IncomingMessage,
   response: ServerResponse,
@@ -202,9 +236,15 @@ async function handleProviderProxyRequest(
     ) => Promise<void>;
     fetch?: typeof fetch;
     networkBinding?: NetworkBindingReader;
+    /** Strip this API mount so `/openai/{lease}/...` is what the handler routes. */
+    mountPrefix?: string;
+    /** Body already consumed by the HTTP server. Omit to read `request` itself. */
+    body?: Buffer;
+    /** Rainver's own API origin: whitelist headers and never write upstream cookies back. */
+    isolateSameOrigin?: boolean;
   },
 ): Promise<void> {
-  const parsed = new URL(request.url ?? "/", "http://provider-proxy.local");
+  const parsed = new URL(mountedProxyUrl(request.url, deps.mountPrefix), "http://provider-proxy.local");
   const parts = parsed.pathname.split("/").filter(Boolean);
   const route = providerProxyRoute(parts[0]);
   if (!route || !parts[1]) {
@@ -227,8 +267,16 @@ async function handleProviderProxyRequest(
 
   // The body first: a client may hold it back for as long as it likes, so nothing that authorizes the send is
   // read before it is complete. The send admission below runs after it and after every check of the request.
-  const body = await readBody(request);
+  const body = deps.body ?? await readBody(request);
+  if (body.length > MAX_PROXY_REQUEST_BYTES) throw new Error("provider proxy request body too large");
   const upstreamPath = `/${parts.slice(2).join("/")}`;
+  // A person's trial hears of its generation requests only: a token count or a probe decides nothing about the model.
+  const shape = lease.on_trial_event ? generationShape(route, request.method, upstreamPath) : null;
+  const report = shape ? lease.on_trial_event : null;
+  const refuse = (status: number, error: string, extra: Record<string, unknown> = {}) => {
+    report?.({ kind: "refused", reason: error });
+    sendJson(response, status, { error, ...extra });
+  };
   // Parsed once, only for a lease that judges the body; an ordinary lease forwards it untouched.
   const json = lease.request_policy === "model_only" || lease.pinned_model ? parseRequestJson(body) : null;
   if (lease.request_policy === "model_only") {
@@ -243,7 +291,7 @@ async function handleProviderProxyRequest(
       model: lease.model,
     });
     if (refusal) {
-      sendJson(response, 403, { error: "provider_proxy_request_not_leased", reason: refusal });
+      refuse(403, "provider_proxy_request_not_leased", { reason: refusal });
       return;
     }
   }
@@ -251,7 +299,7 @@ async function handleProviderProxyRequest(
     // A request that names no model would let the local server pick one —
     // possibly a cloud-forwarded one — so the pin needs the model named.
     if (stringValue(recordValue(json?.value).model) !== lease.pinned_model) {
-      sendJson(response, 403, { error: "provider_proxy_model_not_leased" });
+      refuse(403, "provider_proxy_model_not_leased");
       return;
     }
   }
@@ -280,6 +328,12 @@ async function handleProviderProxyRequest(
   try {
     const commandStore = deps.commandStore ?? resolveProviderCommandStore(config);
     apiKey = await commandStore.resolveProviderApiKey(lease.space_id, lease.provider_id, {
+      // A person's trial has no Run to hold, only the Space setting it is judged on below.
+      ...(launchId === null && lease.person_user_id !== null && {
+        beforeProvider: async tx => {
+          await tx.query("SELECT pg_advisory_xact_lock_shared(hashtext($1))", [`runtime-egress-settings:${lease.space_id}`]);
+        },
+      }),
       ...(launchId !== null && {
         beforeProvider: async tx => {
           // Use Delivery's lock order so the Space settings writer and this
@@ -315,6 +369,8 @@ async function handleProviderProxyRequest(
           if (attempt?.launch_id !== launchId || attempt.status !== "running" || attempt.cancel_requested_at !== null) {
             throw new ProviderProxyLaunchInactiveError();
           }
+        }
+        if (launchId !== null || lease.person_user_id !== null) {
           // leaseSendTransport already proved a local lease still takes its
           // bound direct route. An external lease lacks the local model and
           // redirect guarantees even if its current profile sends directly.
@@ -327,33 +383,33 @@ async function handleProviderProxyRequest(
     });
   } catch (error) {
     if (error instanceof CredentialSpendDeniedError) {
-      sendJson(response, 403, { error: "provider_proxy_automation_grant_missing" });
+      refuse(403, "provider_proxy_automation_grant_missing");
       return;
     }
     if (error instanceof ProviderProxyLaunchInactiveError) {
-      sendJson(response, 403, { error: "provider_proxy_launch_inactive" });
+      refuse(403, "provider_proxy_launch_inactive");
       return;
     }
     if (error instanceof SpaceExternalEgressDenied) {
-      sendJson(response, 403, { error: "provider_proxy_external_egress_disabled" });
+      refuse(403, "provider_proxy_external_egress_disabled");
       return;
     }
     if (error instanceof ProviderSendRouteChangedError) {
-      sendJson(response, 403, { error: "provider_proxy_route_changed" });
+      refuse(403, "provider_proxy_route_changed");
       return;
     }
     if (error instanceof ProviderSendBindingChangedError) {
-      sendJson(response, 403, { error: "provider_proxy_binding_changed" });
+      refuse(403, "provider_proxy_binding_changed");
       return;
     }
     const status = error instanceof ProviderCommandValidationError ? 400 : 404;
-    sendJson(response, status, { error: "provider_proxy_credential_unavailable" });
+    refuse(status, "provider_proxy_credential_unavailable");
     return;
   }
   // No route was admitted with the credential (a store that did not run the admission): nothing is sent.
   const admitted = transport as typeof fetch | null;
   if (!admitted) {
-    sendJson(response, 403, { error: "provider_proxy_binding_changed" });
+    refuse(403, "provider_proxy_binding_changed");
     return;
   }
   const fetchImpl = deps.fetch ?? admitted;
@@ -370,14 +426,19 @@ async function handleProviderProxyRequest(
       sendJson(response, 401, { error: "provider_proxy_token_invalid" });
       return;
     }
+    report?.({ kind: "sent" });
     const upstream = await fetchImpl(upstreamUrl, {
       signal: client.signal,
       method: request.method ?? "GET",
-      headers: upstreamHeaders(route, request, apiKey),
+      headers: upstreamHeaders(route, request, apiKey, deps.isolateSameOrigin === true),
       body: methodMayHaveBody(request.method) ? body : undefined,
       // A local destination is the upstream it names: a redirect elsewhere is not followed, nor passed on.
       ...(lease.local_destination ? { redirect: "manual" as const } : {}),
+    }).catch((error: unknown) => {
+      report?.({ kind: "answered", status: null });
+      throw error;
     });
+    report?.({ kind: "answered", status: upstream.status });
     if (lease.local_destination && (upstream.type === "opaqueredirect" || (upstream.status >= 300 && upstream.status < 400))) {
       await upstream.body?.cancel().catch(() => undefined);
       sendJson(response, 502, { error: "provider_proxy_redirect_refused" });
@@ -387,11 +448,12 @@ async function handleProviderProxyRequest(
     await forwardUpstreamResponse(
       config,
       response,
-      upstream,
+      shape && report && upstream.ok ? observeGeneration(upstream, shape, report) : upstream,
       lease,
       usageSequence,
       attribution,
       deps.recordUsageObservation,
+      deps.isolateSameOrigin === true,
     );
   } finally {
     response.off("close", onClose);
@@ -451,14 +513,25 @@ async function forwardUpstreamResponse(
     observation: UsageObservation,
     attribution: UsageAttribution,
   ) => Promise<void>,
+  isolateSameOrigin = false,
 ): Promise<void> {
   response.statusCode = upstream.status;
+  response.setHeader("x-accel-buffering", "no");
   upstream.headers.forEach((value, key) => {
     const normalized = key.toLowerCase();
+    if (isolateSameOrigin) {
+      if (sameOriginResponseHeader(normalized)) response.setHeader(key, value);
+      return;
+    }
     if (!HOP_BY_HOP_HEADERS.has(normalized) && !DECODED_RESPONSE_HEADERS.has(normalized)) {
       response.setHeader(key, value);
     }
   });
+  if (isolateSameOrigin) {
+    // Streaming stays unbuffered, and the shared origin does not cache a provider body.
+    response.setHeader("cache-control", "no-store");
+    response.setHeader("x-accel-buffering", "no");
+  }
 
   if (!upstream.body) {
     await recordProviderProxyUsage(config, lease, usageSequence, upstream, null, attribution, recordUsageObservation);
@@ -488,10 +561,23 @@ async function forwardUpstreamResponse(
   }
 
   await recordProviderProxyUsage(config, lease, usageSequence, upstream, null, attribution, recordUsageObservation);
-  // Awaited, so a stream the provider breaks mid-generation rejects this
-  // request instead of raising an unhandled 'error' that ends the process;
-  // a client that disconnects cancels the upstream body the same way.
-  await pipeline(Readable.fromWeb(upstream.body), response);
+  // A client that disconnects cancels the upstream body. A provider that
+  // breaks the stream closes this response without copying the exception.
+  const reader = upstream.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        if (!response.writableEnded && !response.destroyed) response.end();
+        return;
+      }
+      if (!(await writeResponseChunk(response, Buffer.from(value)))) return;
+    }
+  } catch {
+    settleProviderProxyFailure(response);
+  } finally {
+    if (!response.writableEnded) await reader.cancel().catch(() => undefined);
+  }
 }
 
 function shouldInspectJsonUsage(upstream: Response): boolean {
@@ -621,19 +707,28 @@ function providerProxyUsageObservation(
     event_type: "llm.generation",
     source_type: "provider_proxy",
     execution_channel: "provider_proxy",
-    meter_subject_type: "run",
-    meter_subject_id: lease.run_id,
-    run_id: lease.run_id,
-    source_resource_type: "run",
-    source_resource_id: lease.run_id,
-    space_system_task: true,
-    root_run_id: lease.root_run_id,
-    parent_run_id: lease.parent_run_id,
-    run_group_id: lease.run_group_id,
-    session_id: lease.session_id,
-    agent_id: lease.agent_id,
-    project_id: lease.project_id,
-    project_folder_id: lease.project_folder_id,
+    // A person's trial is nobody's Run: it is metered to that person, privately. Attribution falls back to the
+    // Agent named here (`usage/attribution.ts`), so nothing but the person may be.
+    ...(lease.person_user_id !== null ? {
+      meter_subject_type: "user",
+      meter_subject_id: lease.person_user_id,
+      subject_user_id: lease.person_user_id,
+      task: "runtime_trial",
+    } : {
+      meter_subject_type: "run",
+      meter_subject_id: lease.run_id,
+      run_id: lease.run_id,
+      source_resource_type: "run",
+      source_resource_id: lease.run_id,
+      space_system_task: true,
+      root_run_id: lease.root_run_id,
+      parent_run_id: lease.parent_run_id,
+      run_group_id: lease.run_group_id,
+      session_id: lease.session_id,
+      agent_id: lease.agent_id,
+      project_id: lease.project_id,
+      project_folder_id: lease.project_folder_id,
+    }),
     trigger_origin: lease.trigger_origin,
     runtime_key: lease.runtime_key,
     provider_id: lease.provider_id,
@@ -754,11 +849,14 @@ function upstreamHeaders(
   route: ProviderProxyRoute,
   request: IncomingMessage,
   apiKey: string,
+  isolateSameOrigin = false,
 ): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const [key, value] of Object.entries(request.headers)) {
     const normalized = key.toLowerCase();
-    if (
+    if (isolateSameOrigin) {
+      if (!SAME_ORIGIN_REQUEST_HEADERS.has(normalized)) continue;
+    } else if (
       HOP_BY_HOP_HEADERS.has(normalized) ||
       normalized === "host" ||
       normalized === "content-length" ||
@@ -782,8 +880,23 @@ function upstreamHeaders(
 }
 
 function upstreamRequestUrl(baseUrl: string, path: string, search: string): string {
-  const suffix = path === "/" ? "" : path;
-  return `${baseUrl.replace(/\/+$/, "")}${suffix}${search}`;
+  const base = baseUrl.replace(/\/+$/, "");
+  // MiniMax documents both an SDK root and a versioned OpenCode base.
+  // Keep the leased URL intact for admission, and include v1 once on the wire.
+  if (base.endsWith("/anthropic/v1") && path.startsWith("/v1/") && miniMaxOfficialOrigin(base)) {
+    return base + path.slice(3) + search;
+  }
+  return base + (path === "/" ? "" : path) + search;
+}
+
+/** A fetch that fails before headers gets a detail-free 502. A broken stream is closed. */
+export function settleProviderProxyFailure(response: ServerResponse): void {
+  if (response.destroyed) return;
+  if (!response.headersSent) {
+    sendJson(response, 502, { error: "provider_proxy_failed" });
+  } else {
+    response.destroy();
+  }
 }
 
 function sendJson(
@@ -791,6 +904,10 @@ function sendJson(
   statusCode: number,
   body: Record<string, unknown>,
 ): void {
-  response.writeHead(statusCode, { "content-type": "application/json" });
+  response.writeHead(statusCode, {
+    "content-type": "application/json",
+    "cache-control": "no-store",
+    "x-accel-buffering": "no",
+  });
   response.end(JSON.stringify(body));
 }

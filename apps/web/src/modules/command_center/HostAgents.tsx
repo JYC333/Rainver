@@ -1,4 +1,4 @@
-import { repositoryAcpAdapter, isRepositoryAcpRegistryId } from "@rainver/protocol"
+import { repositoryAcpAdapter, isRepositoryAcpRegistryId, supportsGuidedLogin } from "@rainver/protocol"
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { useAppTranslation } from '../../i18n'
@@ -12,11 +12,15 @@ import { errMsg } from '../../lib/utils'
 import type { Host, HostRuntimeDefinitionOption, HostRuntimeUsage, RuntimeInstallation } from '../../types/api'
 import HostAgentRow, { type HostAgentLoginTarget } from './HostAgentRow'
 import RuntimeLoginTerminal from './RuntimeLoginTerminal'
+import GuidedLoginPanel from './GuidedLoginPanel'
 import { useHostToolOperations } from './useHostToolOperations'
 import { SpaceLink } from '../../core/spaceNav'
 
 /** How long a finished, successful login stays on screen before the panel closes itself. */
 const LOGIN_PANEL_AUTO_CLOSE_MS = 3_000
+
+/** Registry id kept only for Hosts that still have it; `opencode` is the entry to install. */
+const COMPATIBILITY_REGISTRY_ID = 'opencode-v2'
 
 /** An open catalog can outlive the runtime definitions refresh. Keep the newer release. */
 function newerRelease(definition: string | null | undefined, catalog: string | undefined) {
@@ -86,7 +90,12 @@ export default function HostAgents({
     runtimeKey: string
     installation: string
     target: HostAgentLoginTarget
+    /** The person asked for the terminal instead of the guided login. */
+    terminal?: boolean
   } | null>(null)
+  const guidable = loginOpen?.target.kind === 'configured' && supportsGuidedLogin(loginOpen.runtimeKey)
+  const guided = guidable && !loginOpen.terminal && host.capabilities_json?.guided_login === 1
+  const loginRuntimeName = loginOpen && (adapters.find(adapter => adapter.runtime_key === loginOpen.runtimeKey)?.display_name ?? loginOpen.runtimeKey)
   const [adding, setAdding] = useState(false)
   const [registry, setRegistry] = useState<AcpRegistryEntry[] | null>(null)
   const [enabledRegistryAgents, setEnabledRegistryAgents] = useState<AcpAgentOut[] | null>(null)
@@ -147,6 +156,7 @@ export default function HostAgents({
           enabled: enabledRegistryById.has(entry.id) || Boolean(adapter),
         }
       })
+      .filter(row => row.entry.id !== COMPATIBILITY_REGISTRY_ID || row.installed)
       .filter(row => !needle || row.entry.name.toLowerCase().includes(needle) || row.entry.id.toLowerCase().includes(needle))
       .sort((a,b) => Number(b.installed)-Number(a.installed) || a.entry.name.localeCompare(b.entry.name))
   }, [registry, registryQuery, isInstanceAdmin, enabledRegistryById, builtinAdaptersByRegistryId, host, adapters, installedRegistryVersions])
@@ -294,6 +304,19 @@ export default function HostAgents({
       if (!result.ok) throw new Error(result.error ?? 'rollback failed')
     })
 
+  const loginDone = (loggedIn: boolean | null) => {
+    setUsageReload(previous => previous + 1)
+    void onChanged()
+    clearLoginCloseTimer()
+    // The guided panel ends on what to do next, so it stays until the person leaves it.
+    if (loggedIn === true && !guided) {
+      loginCloseTimer.current = setTimeout(() => {
+        loginCloseTimer.current = null
+        setLoginOpen(null)
+      }, LOGIN_PANEL_AUTO_CLOSE_MS)
+    }
+  }
+
   const runtimeRow = (adapter: HostRuntimeDefinitionOption) => {
     const copies = installationsOn(host, adapter)
     const registryId = adapter.registry_id ?? enabledRegistryAgents?.find(agent => agent.runtime_key === adapter.runtime_key)?.id
@@ -389,9 +412,20 @@ export default function HostAgents({
         <Dialog open onOpenChange={open => { if (!open) { clearLoginCloseTimer(); setLoginOpen(null) } }}>
           <DialogContent className="max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto">
             <DialogHeader>
-              <DialogTitle>{loginOpen.target.kind === 'logout' ? 'Logout' : 'Login'} · {adapters.find(adapter => adapter.runtime_key === loginOpen.runtimeKey)?.display_name ?? loginOpen.runtimeKey}</DialogTitle>
-              <DialogDescription>{host.name} · {loginOpen.installation}</DialogDescription>
+              <DialogTitle>{guided ? t('guided_login.title', { runtime: loginRuntimeName }) : `${loginOpen.target.kind === 'logout' ? 'Logout' : 'Login'} · ${loginRuntimeName}`}</DialogTitle>
+              <DialogDescription>{guided ? t('guided_login.description', { host: host.name, installation: loginOpen.installation }) : `${host.name} · ${loginOpen.installation}`}</DialogDescription>
             </DialogHeader>
+          {guided ? (
+            <GuidedLoginPanel
+              key={`guided:${loginOpen.attempt}`}
+              hostId={host.id} hostName={host.name} runtimeKey={loginOpen.runtimeKey} runtimeName={loginRuntimeName ?? loginOpen.runtimeKey}
+              installation={loginOpen.installation}
+              onDone={loginDone}
+              onUseTerminal={() => { clearLoginCloseTimer(); setLoginOpen(current => current && { ...current, terminal: true, attempt: current.attempt + 1 }) }}
+            />
+          ) : (
+          <>
+          {guidable && host.capabilities_json?.guided_login !== 1 && <p className="text-sm text-muted-foreground">{t('guided_login.host_update_hint', { host: host.name })}</p>}
           <RuntimeLoginTerminal
             key={`${loginOpen.attempt}:${loginOpen.runtimeKey}:${loginOpen.installation}:${loginOpen.target.kind === 'acp' ? loginOpen.target.method.id : loginOpen.target.kind}`}
             hostId={host.id}
@@ -403,18 +437,10 @@ export default function HostAgents({
               : loginOpen.target.kind === 'logout' ? { kind: 'logout' } : null}
             interactive={loginOpen.target.kind !== 'acp' || loginOpen.target.method.type !== 'agent'}
             onRestart={() => { clearLoginCloseTimer(); setLoginOpen(current => current ? { ...current, attempt: current.attempt + 1 } : null) }}
-            onDone={loggedIn => {
-              setUsageReload(previous => previous + 1)
-              void onChanged()
-              clearLoginCloseTimer()
-              if (loggedIn === true) {
-                loginCloseTimer.current = setTimeout(() => {
-                  loginCloseTimer.current = null
-                  setLoginOpen(null)
-                }, LOGIN_PANEL_AUTO_CLOSE_MS)
-              }
-            }}
+            onDone={loginDone}
           />
+          </>
+          )}
           </DialogContent>
         </Dialog>
       )}

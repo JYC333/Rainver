@@ -174,7 +174,8 @@ Proposals are the product review and application boundary for durable mutations.
   `proposal_revision_changed`) once the Proposal changed. Appliers see `revisionConfirmed`; a card whose
   choice is made on it (Gmail application updates, ADR 0034 §3) refuses an accept without one; such a Proposal carries
   `chosen_on_card` (`proposals/cardChoice.ts`), and entries that cannot show the choice (the list, Today) link to its
-  detail instead of offering Accept. The detail offers the choice only to the DTO's `owner_user_id`, which is the row's
+  detail instead of offering Accept. What is chosen depends on the type (`apps/web/src/modules/memory/cardChoice.ts`):
+  a Gmail monitor card's mailbox (`GmailMonitorMailboxChoice`), otherwise an application-update card's Agent and model. The detail offers the choice only to the DTO's `owner_user_id`, which is the row's
   canonical owner (`proposals.owner_user_id`; a payload `owner_user_id` is only the fallback for rows without one), so
   strict Gmail payloads, which carry no owner field, still name theirs.
 - Expiry is derived (`pending` past `expires_at`), not a stored status, and the

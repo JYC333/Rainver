@@ -17,8 +17,8 @@ export default function CommandCenterPage() {
   const browsingSpaceName = activeSpaceName ?? spaces.find(s => s.id === browsingSpaceId)?.name ?? null
 
   return (
-    <div className="p-6 space-y-6">
-      <div className="flex items-center gap-4 pb-4 border-b border-border">
+    <div className="p-4 sm:p-6 space-y-5">
+      <div className="flex items-center gap-3 pb-4 border-b border-border/60">
         <div
           className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
           style={{

@@ -294,6 +294,8 @@ describe('Source detail', () => {
     await userEvent.click(screen.getAllByRole('button', {name:/Scan now/})[0]!);
     await waitFor(()=>expect(toast.success).toHaveBeenCalledWith('Monitor scan queued'));
     expect(toast.success).not.toHaveBeenCalledWith('Monitor scan completed');
+    expect(screen.getByTestId('source-dispatch-notice')).toHaveTextContent('Last scan shows when it finished');
+    expect(screen.getByTestId('source-dispatch-notice').querySelector('a')).toBeNull();
   });
 
 })

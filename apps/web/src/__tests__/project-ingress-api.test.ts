@@ -21,12 +21,12 @@ it('writes Corpus changes with the caller key and returns only the reference whi
 it('keeps monitoring event keys and reads current settings in the receipt Space',async()=>{
  const receipt={status:'succeeded',data:{id:'v2',project_id:'project/1',space_id:'receipt-space'}};
  vi.mocked(fetch).mockResolvedValueOnce(response(receipt)).mockResolvedValueOnce(response({active:{id:'current',config:{language:'Current'}}}));
- expect(await projectMonitoringApi.details('project/1',{expected_version_id:'v1',recommendation_count:1,language:'Input'},'details-event')).toEqual({id:'current',config:{language:'Current'}});
+ expect(await projectMonitoringApi.details('project/1',{expected_version_id:'v1',recommendation_count:1,language:'Input'},null,'details-event')).toEqual({id:'current',config:{language:'Current'}});
  const calls=vi.mocked(fetch).mock.calls;expect(String(calls[0]![0])).toBe('/api/v1/actions/project.monitoring.details.update');expect(new Headers(calls[0]![1]!.headers).get('Idempotency-Key')).toBe('details-event');expect(String(calls[1]![0])).toBe('/api/v1/projects/project%2F1/information-monitoring');expect(new Headers(calls[1]![1]!.headers).get('X-Rainver-Space-Id')).toBe('receipt-space');
 });
 it('does not repeat an uncertain monitoring pause write',async()=>{
  vi.mocked(fetch).mockRejectedValueOnce(new Error('Connection closed'));
- await expect(projectMonitoringApi.paused('project','v1',true,'pause-event')).rejects.toThrow('Connection closed');expect(fetch).toHaveBeenCalledTimes(1);expect(new Headers(vi.mocked(fetch).mock.calls[0]![1]!.headers).get('Idempotency-Key')).toBe('pause-event');
+ await expect(projectMonitoringApi.paused('project','v1',true,null,'pause-event')).rejects.toThrow('Connection closed');expect(fetch).toHaveBeenCalledTimes(1);expect(new Headers(vi.mocked(fetch).mock.calls[0]![1]!.headers).get('Idempotency-Key')).toBe('pause-event');
 });
 it('submits a public summary draft once, reads its Run until settled, and returns the draft that Run wrote',async()=>{
  const receipt={status:'succeeded',data:{id:'run',run_id:'run',job_id:'job',project_id:'project',space_id:'receipt-space'}};
@@ -40,5 +40,5 @@ it('submits a public summary draft once, reads its Run until settled, and return
 });
 it('surfaces an active monitoring coordinator after a committed reconcile without retrying it',async()=>{
  vi.mocked(fetch).mockResolvedValueOnce(response({status:'succeeded',data:{id:'project',project_id:'project',space_id:'s',coordinator_active:true}}));
- await expect(projectMonitoringApi.reconcile('project','reconcile-event')).rejects.toThrow('still active');expect(fetch).toHaveBeenCalledTimes(1);
+ await expect(projectMonitoringApi.reconcile('project',null,'reconcile-event')).rejects.toThrow('still active');expect(fetch).toHaveBeenCalledTimes(1);
 });

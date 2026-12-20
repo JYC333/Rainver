@@ -39,6 +39,10 @@ including the absence of a duplicate write. APIs are synthetic. The Server's rea
 suite separately exercises the gateway, cookies, concurrent session operations
 and stale-account rejection. See COMMANDS for the sign-out and two-build cases.
 
+For presentation changes, use the [UI 2.0 visual acceptance checklist](UI_STYLE_GUIDE.md#5-visual-acceptance-is-not-just-overflow-detection)
+alongside the affected automated checks. Report which parent entries, destinations
+and interaction states were actually viewed.
+
 Web layout has a separate `pnpm run test:layout` Chromium check against the
 built app (`src/__tests__/conversation-layout.browser.mjs`, and
 `src/__tests__/reader-layout.browser.mjs` for the shared Reader's typography,
@@ -204,6 +208,7 @@ before writing setup.
 | `routeFakes` | Fake auth repository, retrieval settings row for route tests |
 | `sourceRetrievalTestSql` | SQL router shared by the fake-db source tests |
 | `retrievalEval`, `usageAttribution` | Domain fixtures for retrieval evaluation and usage attribution |
+| `contextTraceRoom`, `contextBenchmarkCases` | Fresh Room with an in-process ACP host and authorized trace reads, plus synthetic Note evidence cases for the [Context benchmark](../modules/runtime-context.md#automatic-note-benchmark) |
 | `mockUpstream`, `piAiHttp` | Provider HTTP fakes (proxy upstream, Pi SSE wire) |
 | `sourceFiles` | `listTsFiles` for meta-tests that scan the source tree |
 | `sqlCapture` | Records executed SQL when `SQL_CAPTURE_DIR` is set (see COMMANDS.md) |
@@ -217,6 +222,7 @@ before writing setup.
 | `builtinSkillFixture` | The sample built-in Skill package (test data only) |
 | `lockWait` | Waits until a backend in the file's own database is blocked on a lock; `startRacing` starts the racing call with its rejection handled at once; `rollBackAndRelease` ends a holder, destroying it if `ROLLBACK` fails. For race tests |
 | `webDist` | `await requireCurrentWebDist()` — first line of a browser case that serves `apps/web/dist` through `vite preview`; refuses a missing build, or one whose `dist/build-inputs.json` (content hashes the web build records, `apps/web/buildInputs.ts`) no longer matches the checkout, before a browser starts (build web first; it never builds; never compares mtimes) |
+| `signInProxy` | `startSignInProxy(upstreamPort, port)` — a local sign-in proxy that requires its cookie on every path, with 302 or 403 refusals, session expiry and network loss |
 | `modernIteration` | `ModernIterationService` — Inquiry iteration service sending the complete current command |
 | `monitoringFixture` | Real-Postgres Project monitoring world (`ProjectMonitoringService` over an arXiv source chain) |
 | `outboundGuard` | Outbound guard settings that admit loopback/`.test` upstreams in tests |

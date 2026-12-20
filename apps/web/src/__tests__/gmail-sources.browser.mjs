@@ -3,9 +3,11 @@ import { mkdirSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
-import { phdPluginId, phdFrontendEntries } from './phd-plugin-fixture.mjs'
+import { phdPluginId, phdDescriptor } from './phd-plugin-fixture.mjs'
 import { gmailUiEn } from '../i18n/gmailUi.en.ts'
 import { gmailUiZhCN } from '../i18n/gmailUi.zh-CN.ts'
+import { activityUiEn } from '../i18n/activityUi.en.ts'
+import { activityUiZhCN } from '../i18n/activityUi.zh-CN.ts'
 import { shellUiEn } from '../i18n/shellUi.en.ts'
 import { shellUiZhCN } from '../i18n/shellUi.zh-CN.ts'
 
@@ -23,7 +25,6 @@ const now = '2026-11-16T09:00:00.000Z'
 const space = { id: 'space-mail', name: 'Family Space', type: 'team', role: 'member' }
 const project = { id: 'project-mail', space_id: space.id, owner_user_id: 'user-other', name: 'House renovation', description: null, status: 'active', current_focus: null,
   settings_json: null, active_brief_version_id: null, created_at: now, updated_at: now, archived_at: null, current_user_can_read: true, current_user_can_write: true }
-const applicationsDescriptor = { id: phdPluginId, version: '1.0.0', frontend_entries: phdFrontendEntries }
 const other = { ...project, id: 'project-other', name: 'Holiday plans' }
 const agent = { id: 'agent-manager', space_id: space.id, name: 'Mail Assistant', status: 'active', agent_kind: 'system_assistant' }
 const room = { id: 'room-mail', space_id: space.id, project_id: project.id, title: 'House renovation', status: 'active', is_mainline: true }
@@ -42,6 +43,9 @@ const monitorRow = (id, purpose, status = 'active') => ({ id, connection_id: 'co
   match_count: 4, last_matched_at: now, created_at: now, updated_at: now })
 const draftRow = { id: 'prop-1', created_at: now, title: 'Gmail new-mail monitor', payload_json: { proposal_type: 'gmail_monitor_create', action_id: 'source.gmail.monitor.propose',
   connection_id: 'conn-active', purpose: 'Tell me when the builder sends a revised kitchen quote or the city confirms the inspection — an unusually long purpose to check wrapping', criteria, target_project_id: project.id } }
+const health = (id, over = {}) => ({ connection_id: id, state: 'ok', mode: 'realtime', push: 'confirmed', last_push_at: '2026-11-16T08:58:40.000Z', push_expires_at: '2026-11-23T08:30:00.000Z',
+  last_success_at: now, last_attempt_at: now, next_check_at: '2026-11-16T09:05:00.000Z', check_interval_seconds: 300, quota_paced: false, cooling_down: false, failure_count: 0,
+  recovery_partial: false, last_error_code: null, push_error_code: null, application_updates_need_new_card: 0, ...over })
 const message = (id, from, text, extra = {}) => ({ google_message_id: id, internal_date: now, subject: 'Kitchen quote', from, to: 'Avery <avery@example.test>', cc: null,
   date_header: null, text, text_format: 'plain', text_truncated: false, attachment_count: 0, omitted: null, gmail_url: link(id), ...extra })
 const readPage = (messages, next) => ({ selection_id: 'sel-1', project_id: project.id, connection_id: 'conn-active', google_thread_id: '18c1a', gmail_url: link('18c1a'),
@@ -51,7 +55,8 @@ async function mockApi(page) {
   const fixture = { configured: true, connections: [conn('conn-active', 'avery@example.test', 'active'), conn('conn-expired', 'avery.work@example.test', 'reauth_required'),
     conn('conn-old', 'old.address@example.test', 'disconnected')], selections: [legacySelection], readFailure: null, external: [], disconnects: [],
     monitors: [monitorRow('mon-1', 'Replies from the city about the permit', 'paused')], drafts: [draftRow], accepted: [], partial: true, agentRead: [],
-    digestTime: '09:00', digestStatus: 'paused', applicationReauth: false, shared: [], audience: ['Avery', 'Morgan'], projectAutomationStatus: 'paused', projectStatusCalls: [] }
+    digestTime: '09:00', digestStatus: 'paused', applicationReauth: false, shared: [], audience: ['Avery', 'Morgan'], projectAutomationStatus: 'paused', projectStatusCalls: [],
+    health: {}, sharedMode: 'realtime', sharedInterval: 300, alerts: [], application: {}, ended: [], faults: {}, needNewCard: {} }
   await page.route('**/*', async route => {
     const url = new URL(route.request().url())
     if (!['127.0.0.1', 'localhost'].includes(url.hostname)) { fixture.external.push(url.href); return route.abort() }
@@ -63,13 +68,13 @@ async function mockApi(page) {
     if (path === '/me') return ok({ id: 'user-mail', name: 'Avery', email: 'avery@example.test', default_space_id: space.id, instance_role: 'member' })
     if (path === '/me/spaces') return ok([space])
     if (path === '/me/connectors/wechat') return ok({ status: 'disconnected' })
-    if (path === '/me/connectors/browser') return ok({ paired: false, pairing: false, tab_origin: null })
+    if (path === '/me/connectors/browser') return ok({ hosts: [], agents: [], runs: [], grants: [] })
     if (path === '/me/agent-attention' || path === '/me/agent-attention/snapshot') return ok({ type: 'attention.snapshot', seq: 1, version: 'f', unread_count: 0, notices: [], page: { items: [], total: 0, limit: 50, offset: 0 }, items: [], total: 0, limit: 50, offset: 0 })
     if (path === '/me/agent-attention/stream') return route.fulfill({ contentType: 'text/event-stream', body: '' })
     if (path === '/plugins/effective') return ok({ plugins: {} })
-    if (path === '/plugins') return ok({ items: [{ descriptor: applicationsDescriptor, effective: { enabled: true } }] })
+    if (path === '/plugins') return ok({ items: [{ descriptor: phdDescriptor, effective: { enabled: true } }] })
     if (path === '/queries/official_plugin.project_binding.list') return receipt({ project_id: project.id, can_manage: false, items: [{
-      plugin_id: 'phd_application', name: 'PhD Application', version: '1.0.0', status: 'bound', plugin_enabled: true, effective: true, bound_at: now, unbound_at: null,
+      plugin_id: phdPluginId, name: 'PhD Application', version: phdDescriptor.version, status: 'bound', plugin_enabled: true, effective: true, bound_at: now, unbound_at: null,
     }] })
     if (path.startsWith('/queries/plugin.phd_application.')) return receipt({ items: [] })
 
@@ -116,8 +121,10 @@ async function mockApi(page) {
       digest_id: 'shared-browser', owner_user_id: 'user-morgan', owner_name: 'Morgan', mine: false, status: fixture.projectAutomationStatus,
       effects: ['interview'], agent_name: 'Mail Assistant', model_label: 'Original model', covered_until: now, last_delivered_at: now,
       last_run: { status: 'delivered', finished_at: now, error_code: null }, last_error_code: null, retry_at: null, failure_count: 0,
+      monitoring: { mode: fixture.projectAutomationStatus === 'paused' ? 'paused' : fixture.sharedMode, check_interval_seconds: fixture.sharedInterval, action: fixture.sharedMode === 'delayed' ? 'owner' : 'none',
+        ...(fixture.sharedDaily ? { daily_check: fixture.sharedDaily } : {}), ...(fixture.sharedScheduled ? { scheduled_check: fixture.sharedScheduled } : {}) },
       can_pause: fixture.projectAutomationStatus === 'active', can_resume: fixture.projectAutomationStatus === 'paused',
-    }] })
+    }], ended: fixture.ended })
     if (path === '/actions/source.gmail.application_updates.project_set_status') {
       const body = route.request().postDataJSON()
       fixture.projectStatusCalls.push(body)
@@ -128,9 +135,16 @@ async function mockApi(page) {
       fixture.digestStatus = route.request().postDataJSON().status
       return receipt({ digest_id: 'digest-browser', space_id: space.id, status: fixture.digestStatus })
     }
-    if (path === '/sources/gmail/digests') return ok({ digests: [{
+    if (path === '/sources/gmail/digests') return ok({ digests: [...(fixture.siblingDaily ? [{
+      // ADR 0039 §3: an identical second summary of the same mailbox and Project, set up earlier.
+      id: 'digest-browser-2', connection_id: 'conn-active', project_id: project.id, project_name: project.name,
+      session_id: privateSession, agent_id: agent.id, kind: 'daily', local_time: '08:00', time_zone: 'Europe/London',
+      status: 'active', covered_until: now, next_run_at: '2026-11-17T08:00:00.000Z', retry_at: null, last_delivered_at: null,
+      failure_count: 0, last_error_code: null, last_delivery: null, created_at: '2026-11-02T08:00:00.000Z',
+    }] : []), {
       id: 'digest-browser', connection_id: 'conn-active', project_id: project.id, project_name: project.name,
-      session_id: privateSession, agent_id: agent.id, kind: 'daily', local_time: fixture.digestTime, time_zone: 'Europe/London',
+      session_id: privateSession, agent_id: agent.id, kind: 'daily', local_time: fixture.digestRule ? null : fixture.digestTime, time_zone: 'Europe/London',
+      ...(fixture.digestRule ? { delivery_schedule: fixture.digestRule } : {}),
       status: fixture.digestStatus, covered_until: now,
       next_run_at: fixture.digestStatus === 'active' ? '2026-11-17T10:30:00.000Z' : null, retry_at: null, last_delivered_at: null,
       failure_count: fixture.digestStatus === 'active' ? 0 : 1,
@@ -142,18 +156,21 @@ async function mockApi(page) {
       session_id: privateSession, agent_id: agent.id, kind: 'application', local_time: null, time_zone: null,
       status: fixture.applicationReauth ? 'ended' : 'active', covered_until: now, next_run_at: null, retry_at: null, last_delivered_at: now,
       failure_count: 0, last_error_code: fixture.applicationReauth ? 'gmail_reauth_required' : null, last_delivery: null, created_at: now,
+      // As the server marks a rule a Google refusal ended (GMAIL_REAUTH_ENDED_SQL): it needs a new card, before and after a reconnect.
+      ...(fixture.applicationReauth ? { attention: 'new_card' } : {}),
       runtime: { agent_name: 'Mail Assistant', model_label: 'Original model' }, mail_items: { pending: 2, review: 1, failed: 0 },
-      ...(fixture.applicationReauth ? {} : { mail_recovery: 'partial' }),
+      ...(fixture.applicationReauth ? {} : { mail_recovery: 'partial', monitoring: health('conn-active', fixture.health) }),
       ...(!fixture.applicationReauth && url.searchParams.get('application_review_project_id') === project.id ? {
         review_items: [{ message_id: 'abc321', received_at: now, reason: 'no_matching_application', gmail_url: 'https://mail.google.com/mail/u/0/#all/abc321' }],
       } : {}),
+      ...fixture.application,
     }] })
     if (path === '/me/connectors/gmail') return ok({
       owner_user_id: 'user-mail',
       configured: fixture.configured,
       projects: [project, other].map(item => ({ id: item.id, space_id: space.id, name: item.name, space_name: space.name })),
       mailboxes: fixture.connections.map(connection => ({
-        connection, project_ids: connection.agent_read_grants.map(grant => grant.project_id),
+        connection: { ...connection, faults: fixture.faults[connection.id] ?? [], application_updates_need_new_card: fixture.needNewCard[connection.id] ?? 0 }, project_ids: connection.agent_read_grants.map(grant => grant.project_id),
         owner_only_project_ids: connection.id === 'conn-active' && !fixture.projectAccess ? [project.id] : [],
       })),
     })
@@ -188,12 +205,14 @@ async function mockApi(page) {
       return ok({ selections: fixture.selections.filter(s => s.project_id === projectId && s.connection_id === url.searchParams.get('connection_id')) })
     }
     if (path === '/sources/gmail/monitors' && method === 'GET') return ok({ push_configured: true, monitors: fixture.monitors,
-      sync: [{ connection_id: 'conn-active', state: 'ok', push: 'active', last_success_at: now, next_check_at: '2026-11-16T15:00:00.000Z', recovery_partial: fixture.partial, last_error_code: null }],
-      recent_matches: fixture.monitors.length ? [{ monitor_id: 'mon-1', google_message_id: '18c2f', gmail_url: link('18c2f'), matched_at: now }] : [] })
-    if (path === '/proposals' && method === 'GET') {
-      const items = url.searchParams.get('type') === 'gmail_monitor_create' && url.searchParams.get('status') === 'pending' ? fixture.drafts : []
-      return ok({ items, total: items.length, limit: 50, offset: 0 })
-    }
+      sync: [health('conn-active', { recovery_partial: fixture.partial, ...fixture.health }),
+        health('conn-expired', { mode: 'stopped', push: 'starting', next_check_at: null, last_error_code: 'gmail_reauth_required', last_success_at: '2026-11-12T22:10:00.000Z' })],
+      recent_matches: fixture.monitors.length ? [{ monitor_id: 'mon-1', google_message_id: '18c2f', gmail_url: link('18c2f'), matched_at: now }] : [],
+      // Pending cards come with the monitor list: the generic Proposal list carries no payload.
+      drafts: fixture.drafts.map(d => ({ id: d.id, created_at: d.created_at, connection_id: d.payload_json.connection_id, purpose: d.payload_json.purpose,
+        criteria: d.payload_json.criteria, chooses_mailbox: Array.isArray(d.payload_json.mailbox_choices) })) })
+    if (path === '/activity' && method === 'GET') return ok(fixture.alerts)
+    if (path === '/proposals' && method === 'GET') return ok({ items: [], total: 0, limit: 50, offset: 0 })
     if (path === '/proposals/prop-1/accept' && method === 'POST') {
       fixture.accepted.push('prop-1'); fixture.drafts = []
       fixture.monitors = [monitorRow('mon-2', draftRow.payload_json.purpose), ...fixture.monitors]
@@ -357,7 +376,29 @@ for (const locale of ['en', 'zh-CN']) {
           await page.getByText(new RegExp(nextRunLabel)).waitFor()
           await page.getByText(new RegExp(L.digests.failed_window.split('{{start}}')[0])).waitFor()
           await shot('access-digest-resumed')
-          await page.getByRole('link', { name: L.private_read.open }).click()
+          // A summary moved to a time rule in conversation: the rule in words, no single-time editor.
+          fixture.digestRule = { kind: 'calendar', times: ['08:00', '18:30'], weekdays: [1, 2, 3, 4, 5], timezone: 'Europe/London' }
+          await page.reload()
+          const ruleText = page.getByTestId('gmail-digest-rule')
+          await ruleText.waitFor()
+          assert.match(await ruleText.textContent(), locale === 'zh-CN' ? /08:00.*18:30/ : /Weekdays at 08:00, 18:30 \(Europe\/London\)/)
+          assert.equal(await page.getByRole('button', { name: L.digests.change_time }).count(), 0)
+          await ruleText.evaluate(node => node.scrollIntoView({ block: 'center' }))
+          await shot('access-digest-rule')
+          fixture.digestRule = null
+          // ADR 0039 §3: two identical summaries of one mailbox and Project, each told apart by when it was set up.
+          fixture.siblingDaily = true
+          await page.reload()
+          const setUp = page.getByText(new RegExp(`^${L.digests.set_up_at.split('{{date}}')[0]}`))
+          await setUp.first().waitFor()
+          assert.equal(await setUp.count(), 2)
+          await setUp.first().evaluate(node => node.scrollIntoView({ block: 'center' }))
+          await shot('access-digest-siblings')
+          fixture.siblingDaily = false
+          await page.reload()
+          await page.getByLabel(L.connector.rules).waitFor()
+          // The rules list's own link: the attention list above also links the conversation of a rule that needs a new card.
+          await page.getByLabel(L.connector.rules).getByRole('link', { name: L.private_read.open }).click()
           await page.getByText(summary, { exact: true }).waitFor()
           await shot('private-digest-conversation')
           await page.getByRole('button', { name: L.share.open }).click()
@@ -393,7 +434,9 @@ for (const locale of ['en', 'zh-CN']) {
           // 2b. New-mail monitoring beside the connections: a draft to decide, a paused monitor, partial-recovery note.
           const monitoring = page.locator('[aria-labelledby="gmail-monitors-title"]')
           await monitoring.getByText(L.monitors.drafts).waitFor()
-          await monitoring.getByText(L.monitors.sync.partial).waitFor()
+          await monitoring.getByText(L.monitoring.partial).waitFor()
+          await monitoring.getByText(L.monitoring.mode.realtime, { exact: true }).waitFor()
+          await monitoring.getByText(L.monitoring.why.stopped_reauth, { exact: true }).waitFor()
           await monitoring.scrollIntoViewIfNeeded()
           await shot('access-monitoring-draft')
           await monitoring.getByRole('button', { name: L.monitors.accept, exact: true }).click()
@@ -485,6 +528,262 @@ for (const locale of ['en', 'zh-CN']) {
           assert.deepEqual(fixture.external, [], 'no request leaves the fixture origin')
         } catch (error) {
           await page.screenshot({ path: `${shots}/failure-${locale}-${theme}-${width}.png` }).catch(() => {})
+          console.log('failure body:', (await page.innerText('body').catch(() => '')).slice(0, 1500))
+          throw error
+        } finally {
+          await page.close()
+        }
+      }
+    })
+  }
+}
+
+// Every state a person can meet, in the connector (where a mailbox with application updates alone is listed too), on the
+// Project's applications and in the Inbox.
+const minutes = (text, n = 5) => text.replace('{{minutes}}', String(n))
+for (const locale of ['en', 'zh-CN']) {
+  const L = (locale === 'en' ? gmailUiEn : gmailUiZhCN).gmail_ui
+  for (const theme of ['dark', 'light']) {
+    test(`Gmail monitoring status (${locale}, ${theme})`, async () => {
+      for (const width of [390, 900, 1280]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' })
+        const shot = async name => { await page.evaluate(() => document.fonts.ready); await noOverflow(page, `${name} ${width}`); await page.screenshot({ path: `${shots}/${name}-${locale}-${theme}-${width}.png`, animations: 'disabled' }) }
+        try {
+          await page.addInitScript(([nextLocale, nextTheme]) => {
+            localStorage.setItem('rainver:locale', nextLocale)
+            if (nextTheme === 'light') localStorage.setItem('rainver:theme', 'light')
+          }, [locale, theme])
+          const fixture = await mockApi(page)
+          Object.assign(fixture, { monitors: [], drafts: [], partial: false, projectAutomationStatus: 'active' })
+          const card = page.locator('[aria-labelledby="gmail-monitors-title"]')
+          for (const [name, state, badge, why, n] of [
+            ['realtime', {}, 'realtime', 'realtime', 5],
+            ['no-push', { mode: 'scheduled', push: 'not_configured', last_push_at: null, push_expires_at: null, check_interval_seconds: 180 }, 'scheduled', 'push_not_configured', 3],
+            ['silent-push', { mode: 'scheduled', push: 'unconfirmed', check_interval_seconds: 180 }, 'scheduled', 'push_unconfirmed', 3],
+            ['delayed', { mode: 'delayed', failure_count: 5, last_error_code: 'gmail_unavailable', check_interval_seconds: null }, 'delayed', 'delayed', 5],
+            // Limited or failing checks promise no interval, however push stands.
+            ['paced', { mode: 'scheduled', quota_paced: true, check_interval_seconds: null }, 'scheduled', 'paced', 5],
+            ['wait-over', { mode: 'scheduled', check_interval_seconds: null }, 'scheduled', 'wait_over', 5],
+            ['start-waiting', { mode: 'starting', cooling_down: true, last_success_at: null, check_interval_seconds: null }, 'starting', 'cooling_down', 5],
+            ['cooling-down', { mode: 'scheduled', push: 'renewal_failed', cooling_down: true, check_interval_seconds: null }, 'scheduled', 'cooling_down', 5],
+            ['retrying', { mode: 'scheduled', push: 'not_configured', last_push_at: null, push_expires_at: null, failure_count: 1, last_error_code: 'gmail_unavailable', check_interval_seconds: null }, 'scheduled', 'retrying', 5],
+            ['catching-up', { mode: 'catching_up' }, 'catching_up', 'catching_up', 5],
+            // ADR 0034 §1a: only daily catch-up checks want this mailbox, so no interval is promised; push brings new mail.
+            ['daily-only', { daily_only: true, check_interval_seconds: null, next_check_at: '2026-11-17T09:00:00.000Z' }, 'realtime', 'daily_realtime', 5],
+            ['daily-only-no-push', { mode: 'scheduled', push: 'unconfirmed', daily_only: true, check_interval_seconds: null }, 'scheduled', 'daily_scheduled', 5],
+            // Push not set up on this server: nothing is retried, so no hourly retry is promised.
+            ['daily-only-push-off', { mode: 'scheduled', push: 'not_configured', last_push_at: null, push_expires_at: null, daily_only: true, check_interval_seconds: null }, 'scheduled', 'daily_no_push', 5],
+          ]) {
+            fixture.health = state
+            if (name === 'realtime') await page.goto(`${baseUrl}/connectors?gmailSpace=${space.id}#gmail`)
+            else await page.reload()
+            await card.getByText('avery@example.test', { exact: true }).waitFor()
+            await card.getByText(L.monitoring.mode[badge], { exact: true }).waitFor()
+            await card.getByText(minutes(L.monitoring.why[why], n), { exact: true }).waitFor()
+            if (badge !== 'realtime') assert.equal(await card.getByText(L.monitoring.mode.realtime, { exact: true }).count(), 0)
+            await card.getByText(L.monitors.empty_rules, { exact: true }).waitFor()
+            await card.scrollIntoViewIfNeeded()
+            await shot(`monitoring-${name}`)
+          }
+          // An open page reads the status again by itself when it is returned to.
+          fixture.health = {}
+          await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+          await card.getByText(L.monitoring.mode.realtime, { exact: true }).waitFor()
+
+          const updates = page.locator('#gmail-application-updates')
+          await page.goto(`${baseUrl}/spaces/${space.id}/projects/${project.id}/plugins/phd_application/board`)
+          await updates.getByText(L.monitoring.mode.realtime, { exact: true }).waitFor({ timeout: 15_000 })
+          await updates.getByText(L.digests.application_waiting, { exact: true }).waitFor()
+          await updates.getByText(minutes(L.monitoring.shared.realtime), { exact: true }).waitFor()
+          await updates.scrollIntoViewIfNeeded()
+          await shot('applications-monitoring-realtime')
+          fixture.health = { mode: 'delayed', failure_count: 5, last_error_code: 'gmail_unavailable' }; fixture.sharedMode = 'delayed'
+          await page.reload()
+          await updates.getByText(L.monitoring.mode.delayed, { exact: true }).waitFor()
+          await updates.getByText(L.monitoring.shared.stopped, { exact: true }).waitFor()
+          assert.equal(await updates.getByText('avery@example.test').count(), 0, 'the Project page names no mailbox')
+          await shot('applications-monitoring-delayed')
+          fixture.health = { mode: 'scheduled', quota_paced: true, check_interval_seconds: null }; fixture.sharedMode = 'scheduled'; fixture.sharedInterval = null
+          await page.reload()
+          await updates.getByText(L.monitoring.why.paced, { exact: true }).waitFor()
+          await updates.getByText(L.monitoring.shared.limited, { exact: true }).waitFor()
+          await shot('applications-monitoring-limited')
+          // ADR 0034 §1a: the owner's daily catch-up line beside the shared one's daily check, both without a promised interval.
+          fixture.health = { daily_only: true, check_interval_seconds: null }; fixture.sharedMode = 'realtime'; fixture.sharedInterval = null
+          fixture.sharedDaily = { local_time: '08:00', time_zone: 'Europe/Berlin' }
+          fixture.application = { local_time: '21:30', time_zone: 'Asia/Shanghai', mail_recovery: undefined, catch_up: { local_time: '21:30', time_zone: 'Asia/Shanghai',
+            next_at: '2026-11-16T13:30:00.000Z', last_at: '2026-11-15T13:30:00.000Z', last_found: 2, running: false, partial: true } }
+          await page.reload()
+          const catchUp = updates.getByTestId('gmail-application-catch-up')
+          await catchUp.getByText(L.monitoring.catch_up.setting.replace('{{time}}', '21:30').replace('{{zone}}', 'Asia/Shanghai'), { exact: true }).waitFor()
+          await catchUp.getByText(L.monitoring.catch_up.partial.replace('{{limit}}', '500').replace('{{days}}', '7'), { exact: true }).waitFor()
+          await updates.getByText(L.monitoring.why.daily_realtime, { exact: true }).waitFor()
+          await updates.getByText(L.monitoring.shared.realtime_daily.replace('{{time}}', '08:00').replace('{{zone}}', 'Europe/Berlin'), { exact: true }).waitFor()
+          assert.equal(await updates.getByText(minutes(L.monitoring.shared.realtime), { exact: true }).count(), 0, 'no interval is promised')
+          await catchUp.scrollIntoViewIfNeeded()
+          await shot('applications-daily-catch-up')
+          // Others' view while checks of the mailbox are limited: no interval, and no cause named (it may be another rule's
+          // limited checks as well as push).
+          fixture.health = { mode: 'scheduled', cooling_down: true, check_interval_seconds: null }; fixture.sharedMode = 'scheduled'; fixture.sharedInterval = null
+          await page.reload()
+          await updates.getByText(L.monitoring.shared.daily_only.replace('{{time}}', '08:00').replace('{{zone}}', 'Europe/Berlin'), { exact: true }).waitFor()
+          await updates.getByText(L.monitoring.why.cooling_down, { exact: true }).waitFor()
+          await updates.scrollIntoViewIfNeeded()
+          await shot('applications-daily-limited')
+          // Any recurring rule for the missed-mail check, in the reader's language (rendered from the rule, not server text).
+          const zh = locale === 'zh-CN'
+          const sharedRule = { kind: 'calendar', times: ['08:00', '18:30'], weekdays: [1, 2, 3, 4, 5], timezone: 'Europe/Berlin' }
+          const ownRule = { kind: 'calendar', times: ['07:30', '12:00', '19:45'], weekdays: [1, 3, 5], timezone: 'Asia/Shanghai' }
+          fixture.health = { daily_only: true, check_interval_seconds: null }; fixture.sharedMode = 'realtime'; fixture.sharedInterval = null
+          fixture.sharedDaily = null; fixture.sharedScheduled = sharedRule
+          fixture.application = { local_time: null, time_zone: null, catch_up_schedule: ownRule, mail_recovery: undefined, catch_up: { schedule: ownRule,
+            next_at: '2026-11-16T04:00:00.000Z', last_at: '2026-11-13T11:45:00.000Z', last_found: 1, running: false, partial: false } }
+          await page.reload()
+          const ruled = updates.getByTestId('gmail-application-catch-up')
+          await ruled.getByText(L.monitoring.catch_up.setting_rule.replace('{{rule}}', zh ? '周一、周三、周五 07:30、12:00、19:45（Asia/Shanghai）' : 'Mon, Wed, Fri at 07:30, 12:00, 19:45 (Asia/Shanghai)'), { exact: true }).waitFor()
+          await updates.getByText(L.monitoring.shared.realtime_rule.replace('{{rule}}', zh ? '工作日 08:00、18:30（Europe/Berlin）' : 'Weekdays at 08:00, 18:30 (Europe/Berlin)'), { exact: true }).waitFor()
+          await ruled.scrollIntoViewIfNeeded()
+          await shot('applications-rule-catch-up')
+          // A one-time check after it ran: nothing further, and the frequent checks do not come back by themselves.
+          const onceRule = { kind: 'once', at: '2026-11-13T11:45:00.000Z', timezone: 'Asia/Shanghai' }
+          fixture.application = { local_time: null, time_zone: null, catch_up_schedule: onceRule, mail_recovery: undefined, catch_up: { schedule: onceRule,
+            next_at: null, last_at: '2026-11-13T11:45:00.000Z', last_found: 0, running: false, partial: false } }
+          await page.reload()
+          await updates.getByTestId('gmail-application-catch-up').getByText(L.monitoring.catch_up.no_further_rule, { exact: true }).waitFor()
+          await updates.getByTestId('gmail-application-catch-up').scrollIntoViewIfNeeded()
+          await shot('applications-once-catch-up-done')
+          fixture.sharedScheduled = null
+          fixture.application = {}; fixture.sharedDaily = null
+          fixture.health = {}; fixture.sharedMode = 'realtime'; fixture.sharedInterval = 300
+
+          const notice = (id, problem, state, extra = {}) => ({ id, space_id: space.id, user_id: 'user-mail', project_folder_id: null, agent_id: null, source_type: 'operational_alert',
+            title: 'server title', content: 'server text', source_run_id: null, source_task_id: null, source_session_id: null, source_url: null, status: 'raw',
+            metadata_json: { pointer_type: 'gmail_monitoring_health', alert_kind: 'gmail_monitoring_health', problem, state, ...extra }, aggregate_key: `operational_alert:gmail_monitoring:${id}`,
+            visibility: 'private', access_level: 'full', owner_user_id: 'user-mail', created_at: now, updated_at: now })
+          fixture.alerts = [notice('n1', 'gmail_monitoring_delayed', 'problem'), notice('n2', 'gmail_application_updates_paused', 'problem', { digest_id: 'application-browser', error_code: 'gmail_digest_run_failed' }), notice('n3', 'gmail_reauth_required', 'recovered', { new_card_needed: true })]
+          await page.goto(`${baseUrl}/spaces/${space.id}/activity`)
+          const alert = L.monitoring.alert
+          const queue = (locale === 'en' ? activityUiEn : activityUiZhCN).activity_ui.queue
+          await page.getByText(alert.application_updates_paused.problem_title, { exact: true }).waitFor()
+          await page.getByText(alert.reauth_required.recovered_title, { exact: true }).waitFor()
+          await shot('inbox-monitoring-alerts')
+          await page.getByRole('link', { name: alert.monitoring_delayed.problem_title, exact: true }).click()
+          await card.getByText(L.monitoring.mode.realtime, { exact: true }).waitFor()
+
+          // The rule's own notice: from the Inbox to the rule that stopped, its reason and its next step, while the mailbox is
+          // not checked at all (it had no other rule), then while it is checked in real time for another one.
+          const reason = L.attention.reason.replace('{{reason}}', L.attention.rounds_failed)
+          const stopped = page.locator('#gmail-application-rules')
+          fixture.application = { status: 'paused', attention: 'paused', last_error_code: 'gmail_digest_run_failed', failure_count: 3, mail_recovery: undefined, monitoring: undefined }
+          for (const [name, state, checks] of [['off', { mode: 'off', next_check_at: null }, 'mailbox_off'], ['on', {}, 'mailbox_on'],
+            ['limited', { mode: 'scheduled', cooling_down: true, check_interval_seconds: null }, 'mailbox_limited']]) {
+            fixture.health = state
+            await page.goto(`${baseUrl}/spaces/${space.id}/activity`)
+            await page.getByText(alert.reason.replace('{{reason}}', L.attention.rounds_failed).trim(), { exact: false }).waitFor()
+            await page.getByRole('link', { name: queue.open_gmail_rules, exact: true }).click()
+            await stopped.getByText(L.attention.state.paused, { exact: true }).waitFor()
+            for (const text of [reason, L.attention.next.paused, L.attention[checks]]) await stopped.getByText(text, { exact: true }).waitFor()
+            assert.equal(await card.getByText('avery@example.test', { exact: true }).count(), name === 'off' ? 0 : 1)
+            if (name === 'limited') {
+              await card.getByText(L.monitoring.why.cooling_down, { exact: true }).waitFor()
+              assert.equal(await stopped.getByText(L.attention.mailbox_on, { exact: true }).count(), 0, 'a waiting mailbox is not "still being checked"')
+            }
+            assert.equal(await card.getByText(L.monitors.empty, { exact: true }).count(), 0, 'an interrupted rule is not "no monitoring"')
+            // Once everything above it has loaded too, the rule is what the link leads to.
+            await page.waitForLoadState('networkidle')
+            await page.waitForTimeout(300)
+            await page.waitForFunction(() => { const box = document.getElementById('gmail-application-rules')?.getBoundingClientRect(); return box && box.top >= 0 && box.bottom <= innerHeight })
+            await shot(`application-rule-stopped-mailbox-${name}`)
+          }
+          // Its conversation, and the Project's applications, say the same.
+          const conversation = await stopped.getByRole('link', { name: L.private_read.open, exact: true }).getAttribute('href')
+          assert.ok(conversation.endsWith(`/projects/${project.id}/agents/${agent.id}/chat?session=${privateSession}`), conversation)
+          fixture.application = { attention: 'stuck', mail_recovery: undefined }
+          await page.goto(`${baseUrl}/spaces/${space.id}/projects/${project.id}/plugins/phd_application/board`)
+          await updates.getByText(L.attention.next.stuck, { exact: true }).waitFor()
+          await updates.getByText(L.attention.state.stuck, { exact: true }).waitFor()
+          assert.equal(await updates.getByText(L.digests.application_waiting, { exact: true }).count(), 0)
+          await shot('applications-stuck')
+          assert.deepEqual(fixture.external, [], 'no request leaves the fixture origin')
+        } catch (error) {
+          await page.screenshot({ path: `${shots}/failure-status-${locale}-${theme}-${width}.png` }).catch(() => {})
+          console.log('failure body:', (await page.innerText('body').catch(() => '')).slice(0, 1500))
+          throw error
+        } finally {
+          await page.close()
+        }
+      }
+    })
+  }
+}
+
+// The mailbox's own fault history (kept after it recovered and was reconnected) and the "connected again, but application
+// updates did not resume" notice on the connector; on the Project, other members' shared rules that ended, with what their
+// owner must do and nothing from the mailbox.
+for (const locale of ['en', 'zh-CN']) {
+  const L = (locale === 'en' ? gmailUiEn : gmailUiZhCN).gmail_ui
+  for (const theme of ['dark', 'light']) {
+    test(`Gmail fault history and ended shared rules (${locale}, ${theme})`, async () => {
+      for (const width of [390, 1280]) {
+        const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' })
+        const shot = async name => { await page.evaluate(() => document.fonts.ready); await noOverflow(page, `${name} ${width}`); await page.screenshot({ path: `${shots}/${name}-${locale}-${theme}-${width}.png`, animations: 'disabled' }) }
+        try {
+          await page.addInitScript(([nextLocale, nextTheme]) => {
+            localStorage.setItem('rainver:locale', nextLocale)
+            if (nextTheme === 'light') localStorage.setItem('rainver:theme', 'light')
+          }, [locale, theme])
+          const fixture = await mockApi(page)
+          const impact = (over = {}) => ({ credential_removed: true, active_monitors: 0, application_updates_ended: 0, digests_ended: 0, read_consents_ended: 0, ...over })
+          Object.assign(fixture, { monitors: [], drafts: [], partial: false, projectAutomationStatus: 'active',
+            needNewCard: { 'conn-active': 1 },
+            faults: {
+              'conn-active': [
+                { fault_class: 'authorization_revoked', code: 'gmail_invalid_grant', source: 'token_refresh', first_at: '2026-11-12T07:40:00.000Z', last_at: '2026-11-12T07:40:00.000Z', occurrences: 1,
+                  impact: impact({ application_updates_ended: 1, read_consents_ended: 1 }), resolved_at: '2026-11-14T09:10:00.000Z', resolution: 'reconnected', next_step: 'new_card' },
+                { fault_class: 'configuration_unavailable', code: 'gmail_credential_unreadable', source: 'token_refresh', first_at: '2026-11-11T03:00:00.000Z', last_at: '2026-11-11T05:30:00.000Z', occurrences: 6,
+                  impact: impact({ credential_removed: false, active_monitors: 1 }), resolved_at: '2026-11-11T06:00:00.000Z', resolution: 'automatic', next_step: 'none' },
+                { fault_class: 'transient', code: 'gmail_google_unavailable', source: 'token_refresh', first_at: '2026-11-10T02:00:00.000Z', last_at: '2026-11-10T02:04:00.000Z', occurrences: 3,
+                  impact: impact({ credential_removed: false }), resolved_at: '2026-11-10T02:10:00.000Z', resolution: 'automatic', next_step: 'none' },
+              ],
+              'conn-expired': [
+                { fault_class: 'scope_changed', code: 'gmail_scope_missing', source: 'token_refresh', first_at: '2026-11-15T10:00:00.000Z', last_at: '2026-11-15T10:00:00.000Z', occurrences: 1,
+                  impact: impact({ active_monitors: 2 }), resolved_at: null, resolution: null, next_step: 'reconnect' },
+              ],
+            },
+            ended: [
+              { digest_id: 'ended-new-card', owner_user_id: 'user-jamie', owner_name: 'Jamie', mine: false, status: 'ended', reason: 'gmail_reauth_required', action: 'owner_new_card' },
+              { digest_id: 'ended-reconnect', owner_user_id: 'user-riley', owner_name: 'Riley', mine: false, status: 'ended', reason: 'gmail_reauth_required', action: 'owner_reconnect' },
+              // Its owner turned Agent reads off after the refusal: nothing is owed, so it reads as neutral, not as attention.
+              { digest_id: 'ended-stopped', owner_user_id: 'user-sam', owner_name: 'Sam', mine: false, status: 'ended', reason: 'gmail_reauth_required', action: 'stopped' },
+            ] })
+          const account = page.locator('[aria-labelledby="gmail-connections-title"]')
+          await page.goto(`${baseUrl}/connectors?gmailSpace=${space.id}#gmail`)
+          await account.getByText(L.health.new_card.replace('{{count}}', '1'), { exact: true }).waitFor({ timeout: 15_000 })
+          await account.getByRole('link', { name: L.health.new_card_open, exact: true }).waitFor()
+          await account.getByText(L.health.title.replace('{{count}}', '3'), { exact: true }).waitFor()
+          // An ongoing fault is open by default; a history that ended is folded until opened.
+          await account.getByText(L.health.next.reconnect, { exact: true }).waitFor()
+          await account.getByText(L.health.title.replace('{{count}}', '3'), { exact: true }).click()
+          for (const text of [L.health.class.authorization_revoked, L.health.class.configuration_unavailable, L.health.class.transient, L.health.resolution.reconnected, L.health.next.new_card])
+            await account.getByText(text, { exact: true }).first().waitFor()
+          assert.equal(await page.locator('[aria-labelledby="gmail-rules-title"]').getByText(L.health.title.replace('{{count}}', '3'), { exact: true }).count(), 0, 'the history is shown once, on the account card')
+          await account.getByText(L.health.title.replace('{{count}}', '3'), { exact: true }).scrollIntoViewIfNeeded()
+          await shot('connection-history')
+
+          const updates = page.locator('#gmail-application-updates')
+          await page.goto(`${baseUrl}/spaces/${space.id}/projects/${project.id}/plugins/phd_application/board`)
+          await updates.getByText(L.digests.project.ended_owner_new_card, { exact: true }).waitFor({ timeout: 15_000 })
+          await updates.getByText(L.digests.project.ended_owner_reconnect, { exact: true }).waitFor()
+          await updates.getByText(L.digests.project.ended_stopped, { exact: true }).waitFor()
+          await updates.getByText(L.digests.project.owner.replace('{{owner}}', 'Jamie'), { exact: true }).waitFor()
+          assert.equal(await updates.getByText('avery@example.test').count(), 0, 'the Project page names no mailbox')
+          await updates.getByText(L.digests.project.ended_owner_new_card, { exact: true }).scrollIntoViewIfNeeded()
+          await shot('applications-ended-shared')
+          await updates.getByText(L.digests.project.ended_stopped, { exact: true }).scrollIntoViewIfNeeded()
+          await shot('applications-ended-stopped')
+          assert.deepEqual(fixture.external, [], 'no request leaves the fixture origin')
+        } catch (error) {
+          await page.screenshot({ path: `${shots}/failure-health-${locale}-${theme}-${width}.png` }).catch(() => {})
           console.log('failure body:', (await page.innerText('body').catch(() => '')).slice(0, 1500))
           throw error
         } finally {

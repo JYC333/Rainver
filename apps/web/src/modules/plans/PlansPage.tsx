@@ -28,7 +28,7 @@ function PlanCard({ plan }: { plan: PlanSummary }) {
         <StatusBadge status={plan.status} />
       </div>
       <div className="mt-3 flex flex-wrap gap-1.5">
-        <Link to={`/tasks/${plan.source_task_id}`}><Badge variant="outline">Source task {plan.source_task_id.slice(0, 8)}…</Badge></Link>
+        <Link to={`/tasks/${plan.source_task_id}`}><Badge variant="outline">Source task</Badge></Link>
         {plan.current_version && <Badge variant="outline">v{plan.current_version.version ?? '—'}</Badge>}
         {plan.current_version && <Badge variant="secondary">{plan.current_version.node_count ?? 0} nodes</Badge>}
         {plan.current_version && <Badge variant="muted">{plan.current_version.status ?? 'unknown'}</Badge>}

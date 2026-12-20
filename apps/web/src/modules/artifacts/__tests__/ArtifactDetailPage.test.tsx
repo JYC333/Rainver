@@ -29,11 +29,11 @@ describe('ArtifactDetailPage', () => {
     })
   })
 
-  it('shows only audit, permission, run, and export information for a system archive', async () => {
+  it('shows only source, permission and export information for a system archive', async () => {
     render(<MemoryRouter initialEntries={['/artifacts/archive-1']}><Routes><Route path="/artifacts/:artifactId" element={<ArtifactDetailPage/>}/></Routes></MemoryRouter>)
     expect(await screen.findByText('Research report archive')).toBeInTheDocument()
-    expect(screen.getByText('system archive')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Open run' })).toHaveAttribute('href', '/runs/run-1')
+    expect(screen.getByRole('link', { name: 'View source work' })).toHaveAttribute('href', '/runs/run-1')
+    expect(document.body.textContent).not.toMatch(/archive-1|run-1|system.archive|\bRun\b/)
     expect(screen.getByRole('button', { name: 'Permissions' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Export' })).toBeInTheDocument()
     expect(screen.queryByText('This must not be rendered')).not.toBeInTheDocument()

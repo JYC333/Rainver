@@ -375,7 +375,7 @@ describe('LibraryPage', () => {
     it('pages through source briefings without reloading the displayed edition', async () => {
       vi.mocked(sourcesApi.briefings).mockResolvedValue({ items: [], total: 20, limit: 10, offset: 0 })
       await opened()
-      const history = screen.getByText('Source run briefings').closest('details')!
+      const history = screen.getByText('Source briefings').closest('details')!
       fireEvent.click(history.querySelector('summary')!)
       fireEvent.click(within(history).getByRole('button', { name: 'Next page' }))
       await waitFor(() => expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 10 }))
@@ -386,7 +386,7 @@ describe('LibraryPage', () => {
     it('retries the failed briefing page without returning to the first page', async () => {
       vi.mocked(sourcesApi.briefings).mockResolvedValue({ items: [], total: 20, limit: 10, offset: 0 })
       await opened()
-      const history = screen.getByText('Source run briefings').closest('details')!
+      const history = screen.getByText('Source briefings').closest('details')!
       fireEvent.click(history.querySelector('summary')!)
       vi.mocked(sourcesApi.briefings).mockRejectedValueOnce(new Error('Briefings unavailable'))
       fireEvent.click(within(history).getByRole('button', { name: 'Next page' }))
@@ -628,7 +628,7 @@ describe('LibraryPage', () => {
 
     expect(await screen.findByText('arXiv: 3dgs')).toBeInTheDocument()
     if (filtered) {
-      expect(screen.getByRole('heading', { name: 'Source run briefings for 2026-07-07' })).toBeVisible()
+      expect(screen.getByRole('heading', { name: 'Source briefings for 2026-07-07' })).toBeVisible()
       expect(sourcesApi.briefings).toHaveBeenCalledExactlyOnceWith({ limit: 10, offset: 0, date: '2026-07-07' })
       expect(informationDigestsApi.personal).not.toHaveBeenCalled()
       expect(screen.getByRole('link', { name: 'Show all dates' })).toHaveAttribute('href', '/library/digests')
@@ -643,7 +643,7 @@ describe('LibraryPage', () => {
 
   it('shows an empty source history without a personal backfill action', async () => {
     renderLibrary('/library/digests?briefing_date=2020-01-01')
-    expect(await screen.findByText('No source run briefings for this day')).toBeVisible()
+    expect(await screen.findByText('No source briefings for this day')).toBeVisible()
     expect(sourcesApi.briefings).toHaveBeenCalledExactlyOnceWith({ limit: 10, offset: 0, date: '2020-01-01' })
     expect(informationDigestsApi.personal).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: /generate/i })).not.toBeInTheDocument()

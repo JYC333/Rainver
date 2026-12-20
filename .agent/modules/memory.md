@@ -11,19 +11,26 @@ a vendor CLI's own auto-memory.
 
 - `server/src/modules/memory/` owns Memory read/proposal/apply behavior and its
   Retrieval domain adapter.
-- The Memory applier is the only writer of active `memory_entries`, by three
-  routes ([ADR 0003](../decisions/0003-memory-proposal-flow.md)): a
-  proposal a person approved, an Agent's own bounded write
-  (`applyDirect`) that stays private and normal-sensitivity and within its
-  scope's bounds — about the person in the turn for a user-scope entry, about
-  the Agent itself for an agent-scope one. A person importing a published
-  user-memory snapshot also goes through the same repository
-  (`applyPublicationImport`): private, normal-sensitivity, attributed to the
-  importer, with user-confirmation provenance. The owner changing who may read
-  their own entry is the same applier too (`applyOwnerAccessChange`, reached
-  from the content-access API): a new version with the same content and
-  provenance under the new reach, grants moved with it. No adapter, job or
-  route inserts around it.
+- The Memory applier alone writes active `memory_entries`. No adapter, job
+  or route may bypass it. The [main write flows](#main-write-flows) cover
+  the public Memory API and Agent writes. [ADR 0003](../decisions/0003-memory-proposal-flow.md)
+  defines the bounds on Agent writes.
+  - **Approved proposals.** The applier rechecks placement, audience and
+    provenance when applying an approved create or update.
+  - **Bounded Agent writes.** `applyDirect` creates a private, normal-sensitivity
+    version with the Agent, Run, rationale and session (when present) recorded.
+    The Agent may revise only its own work within the scope's bounds.
+    `requires_proposal` rules out direct writes. Persona creation and
+    revision also follow ADR 0003 §5 and retained-Project isolation.
+  - **Human snapshot imports.** `applyPublicationImport` copies a published
+    user Memory into the importer's private `user` scope at normal sensitivity.
+    Provenance records who imported it and preserves the snapshot's source
+    trust without treating the import as confirmation of the content.
+  - **Owner actions.** Even owners propose content edits through the Memory
+    API. They can change access directly through the content-access API.
+    `applyOwnerAccessChange` creates a new version, preserving content and
+    provenance and transferring grants. Direct archive, restore and revert
+    change the status of existing versions without a proposal.
 - Grants follow the active head, and the applier re-checks the audience at
   accept time: only the owner widens a person's entry (moving it into a
   Project or to another owner included), a revision never moves an entry into
@@ -85,18 +92,32 @@ are not Memory responsibilities. Do not reintroduce them here.
 ## Main write flows
 
 **A person, through the public API.** `POST /memory` and `PATCH /memory/{id}`
-create a pending create/update proposal; proposal review verifies placement,
-source trust, provenance and policy; the applier writes the canonical version
-and its provenance links. `DELETE /memory/{id}` archives the caller's **own**
-entry outright and answers 200 with it (ADR 0003 §3 — a proposal there was
-the person filing a request with themselves); someone else's still creates an
-archive proposal and answers 202. `POST /memory/{id}/restore` is the reverse,
-owner-only, and also restores the version a revision replaced once no newer
-version is active. Revert locks both versions in ID order before the chain
-lock. An active Agent persona can only be archived as part of a revert that
-restores its previous persona in the same transaction. Search matches body
-text only at full access. History releases a rationale, Session ID and Run ID
-only when the viewer has full access to both the memory and the producing Run.
+create pending proposals even for the owner. Review checks placement, source
+trust, provenance and policy before the applier writes an approved change
+and its provenance links.
+
+`DELETE /memory/{id}` returns HTTP 200 on either successful outcome. The
+receipt's `data` contains `space_id`, `id` and `outcome`. The outcome determines
+what `id` refers to.
+
+- For `archived`, `id` names the active entry the owner archived directly.
+  A standalone owner request to archive an Agent persona returns 409.
+- For `proposed`, `id` names a `memory_archive` proposal for a visible active
+  entry with a different owner or no owner. A repeat request reuses the
+  caller's pending proposal for that entry.
+
+A visible inactive target returns 409. The persona restriction above belongs
+to the direct owner path. Approved archive proposals use `applyArchive`.
+
+Only the owner can use `POST /memory/{id}/restore` to reactivate an `archived`
+or `superseded` version when the chain has no active version.
+`POST /memory/{id}/revert` locks the owner's active version and its immediate
+predecessor in ID order before the chain lock. It archives the head and
+reactivates that predecessor in one transaction or changes neither.
+
+Search matches body text only at full access. History releases a rationale,
+Session ID and Run ID only when the viewer has full access to both the memory
+and the producing Run.
 Archive and restore lock the entry row and serialize on the version chain
 (a transaction advisory lock on its root), and the write is refused if the
 status moved since it was read: two restores on one chain cannot both pass
@@ -141,15 +162,26 @@ is projected from the proposal authority for that owner and is never stored in
 the shared Room message, so the instructing member receives nothing. An
 unattended origin applies directly when the person responsible for that work is
 the Agent's owner, and otherwise leaves the owner the same proposal — unattended
-is not unowned, and a persona reaches every Room whoever scheduled the Run. A **revision** made that way is
-recorded where the write happened — `agent.persona_revised` in the Project's
-updates when the Run had a Project, carrying what it replaced and a one-step
-`restore_memory`; outside a Project, a private content-free Activity Inbox
-pointer takes the owner to the Memory page, where the same reversal is
-`POST /memory/:id/revert`. A first persona is an ordinary `memory.remembered`:
-it replaced nothing, so there is nothing to put back and archiving is the
-reversal. There is no shared or content-bearing Space-wide feed; the pointer is
-private and contains identifiers only. At most one persona **write** per Run —
+is not unowned, and a persona reaches every Room whoever scheduled the Run.
+
+When the Run has a Project, direct persona writes produce two kinds of events
+in Updates.
+
+- A **first persona** produces `memory.remembered`. Updates may offer
+  `archive_memory` while the entry is active, but undo calls `setOwnStatus`,
+  which refuses standalone owner archive of a persona. There is no previous
+  version to revert to.
+- A **revision** produces `agent.persona_revised` with the previous summary
+  and version ID. Its `restore_memory` action calls `revertToPreviousVersion`
+  with that ID. The head must still be active and the recorded predecessor
+  must still match and be restorable by the owner.
+
+Outside a Project, a private, content-free Activity Inbox pointer takes the
+owner to the Memory page. For a revision, `POST /memory/{id}/revert` uses
+the same paired status change. There is no shared or content-bearing
+Space-wide feed.
+
+At most one persona **write** per Run —
 a create counts — and at most one active persona per Agent.
 
 The Memory list accepts `agent_id`, and the page offers a named Agent selector;
@@ -237,19 +269,21 @@ URLs: `memory.propose_create` (POST `/memory`), `memory.propose_update` (PATCH),
   person's Personal Space. The transport refuses client attribution —
   `actor_user_id`, `provenance_entries`, owner, Agent, Room and visibility — and
   provenance is derived by the writer from the authenticated person.
-- Archive, restore and undo of the person's **own** entry apply directly through
-  the applier as new versions, with the entry row and chain locked by
-  `authorizeOwnVersion` / `setOwnStatus`. Another person's or an ownerless entry
-  is a `memory_archive` proposal (`outcome: proposed`).
+- Direct owner archive and restore use `setOwnStatus` on one existing version.
+  Revert uses `revertToPreviousVersion` on two. Both paths lock the affected
+  rows and the version chain. Only the paired revert can archive an active
+  persona through these owner commands.
 - The domain's contextual `proposal.create` policy check (scope, visibility,
   sensitivity) still runs and its decision record joins the operation
   transaction, so a failed audit leaves no proposal or success receipt.
-- Receipts carry ids only; the web re-reads the entry or proposal.
+- Receipts carry IDs and, for DELETE, the archive outcome. The web re-reads
+  the entry or proposal.
 
 `memory.retrieval.feedback/reindex` share the retrieval factory with Knowledge;
-feedback also records the owner's read statistic. Search, retrieval search/brief and create-safety now use the asynchronous request
-commands below. Maintenance scan/jobs and consolidation remain retained REST
-entries (Plan 5).
+feedback also records the owner's read statistic. Search, retrieval search/brief
+and create-safety use the asynchronous request commands below. The browser and
+personal Assistant share `memory.list`, `memory.get` and `memory.versions`
+through `memory/personReads.ts`.
 
 
 ## Asynchronous retrieval requests (P5 continuation, partial block)
@@ -274,24 +308,47 @@ The web client submits once and polls only this reader in the receipt's Space.
 These requests neither write active Memory nor change ADR 0003/B10.
 
 
-## Report and consolidation request continuation
+## Maintenance and consolidation commands
 
-The maintenance scan, maintenance Job create/page run and consolidation retained
-POST URLs now submit keyed, one-attempt content request Jobs. Their core receipt
-contains identity/status only; `/memory/retrieval/requests/:jobId` rechecks current
-Context Ops authority and every nested Memory/Activity/Artifact/Proposal reference
-before releasing a result. Generic Jobs suppress report bodies. A page run uses
-only its owner's Memory authority; shared Job readability is not impersonation.
-The canonical maintenance services still persist private reports and pending
-review packets. Consolidation retains short per-activity transactions and creates
-pending proposals through the original provenance path. Both success and failure
-writes retain active person, object read/owner and Job-claim fencing. No active
-Memory content writer or ADR0003/B10 exception is introduced. Typed web clients
-submit once and poll the receipt's Space. Reader12 remains outside this slice.
+The operation core registers four human commands through
+`retrieval/contentRequests.ts`. Each is available at `POST /api/v1/actions/:id`
+and through its retained REST adapter.
+
+| Command | Retained POST path under `/api/v1` |
+| --- | --- |
+| `memory.maintenance.scan` | `/memory/maintenance/scan` |
+| `memory.maintenance.job.create` | `/memory/maintenance/jobs` |
+| `memory.maintenance.job.run` | `/memory/maintenance/jobs/:jobId/run` |
+| `memory.consolidation.run` | `/memory/consolidation/run` |
+
+Each keyed POST returns a 202 receipt with identity and status for a
+single-attempt `content_retrieval_request` Job. The requester polls the shared
+Memory request reader, `GET /api/v1/memory/retrieval/requests/:jobId`, in the
+receipt's Space. Release rechecks current authority, full access to nested
+Memory, Activity, Artifact and Proposal references, and canonical Source
+lineage. A refused reference withholds the entire result, including counts.
+Generic Jobs suppress the result body.
+
+The retained `GET /api/v1/memory/maintenance/jobs/:jobId` reads a durable
+maintenance job by its own ID, including existing jobs and their stored cursor.
+It returns metadata to the owner or an authorized reviewer of a `space_ops`
+job. A manual page run requires the job owner and current Context Ops scan
+authority, plus review authority for `space_ops`. The [maintenance guide](../architecture/MEMORY_MAINTENANCE.md)
+describes report visibility and release of stored reports.
+
+Batch consolidation uses the caller's own readable, raw Activity records and
+keeps short per-Activity transactions with current person, Source, object
+read/ownership and Job-claim checks on success and failure. It creates pending
+Memory proposals with typed Activity provenance through the existing writer.
+A Project Activity stays raw until the Project audience can read it. The
+separate `activity.consolidate` command handles a single record through
+`POST /api/v1/activity/:activityId/consolidate`. The canonical Memory applier
+remains the active Memory writer under ADR 0003 / B10.
+
+## Persona revision provenance
 
 Persona revision admission checks the target version's canonical Run provenance
 before loading its body for the Agent. The canonical direct and proposal appliers
 repeat that check: a quarantined persona cannot become a deliverable version by
 direct revision dropping old provenance. Direct versions retain their own write
 rationale rather than copying prior provenance; proposal versions copy provenance.
-Archive and a fresh permissible persona remain the existing recovery lifecycle.

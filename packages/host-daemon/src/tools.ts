@@ -1,3 +1,4 @@
+import { hasPathBoundLogin } from "./pathBoundLogin.js";
 import { isOwnCliUpdateRuntimeKey, type HostEgressTransport, type HostServerFrameOf, type RuntimeDistribution, type RuntimeLoginSpec, type RuntimeStateBoundary, type RuntimeAccount } from "@rainver/protocol";
 import { helperProcessEnv } from "./providerBinding.js";
 import { spawn } from "node:child_process";
@@ -43,7 +44,7 @@ export interface ToolManifest {
   /** How to launch: the command, resolved to an absolute path where one exists. */
   command: string;
   args: string[];
-  /** Args required to enter the installed CLI, before protocol/login args. */
+  /** Prefix already present in args. Use alone for native subcommands such as login. */
   entry_args?: string[];
   env: Record<string, string>;
   /** Stable managed HOME for this runtime, separate from binaries and the machine's own CLI. */
@@ -177,6 +178,7 @@ export function managedNativeCommand(manifest: ToolManifest, command: string[] |
 /** Passive login status for the selected runtime's credential store. */
 export async function loggedIn(runtimeKey: string, home: string, state: ToolStateBoundary | null | undefined): Promise<boolean | null> {
   if (!state) return null;
+  if (state.path_bound_login) return hasPathBoundLogin(runtimeKey, home, state.path_bound_login);
   const claudeStorage = runtimeKey === "claude_code" ? claudeLoginStorage(home, state) : null;
   if (claudeStorage) return claudeLoginStatus(claudeStorage);
   return existsSync(join(home, state.home_subdir, state.credential_file));
@@ -307,7 +309,7 @@ export async function installTool(
     if (frame.health_check_protocol === "acp") {
       const healthy = await probeAcpHealth(
         launch.command,
-        [...(launch.entry_args ?? []), ...launch.args],
+        launch.args,
         { ...launch.env, ...managedHomeEnvironment(home) },
         stagingDir,
       );
@@ -374,7 +376,7 @@ export async function confirmedManagedInstall(frame: InstallToolFrame, commandId
   if (!current || current.version !== frame.version || current.install_command_id !== commandId
     || current.health_check_protocol !== "acp") return false;
   const healthy = await probeAcpHealth(
-    current.command, [...(current.entry_args ?? []), ...current.args],
+    current.command, current.args,
     { ...current.env, ...managedHomeEnvironment(current.home) },
     toolDir(frame.runtime_key, frame.version),
   );

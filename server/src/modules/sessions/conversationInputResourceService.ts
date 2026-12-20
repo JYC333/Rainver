@@ -1,3 +1,4 @@
+import { scopedRunHasNotes, scopedToolRelease } from "../agents/scopedNoteContext.js";
 import type {
   InputResourceReadInput,
   InputResourceReadOutput,
@@ -19,7 +20,7 @@ import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import type { RunRecord } from "../runs/repository.js";
 import type { SystemActionExecutor } from "../systemActions/gateway.js";
-import type { Queryable } from "../routeUtils/common.js";
+import { withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { contentAccessLevelSql, contentReadSql, projectReadAccessSql, roomConversationAudienceSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { bodyWithheld, type ContentAccessLevel } from "../access/contentAccessTypes.js";
@@ -59,7 +60,7 @@ interface ResourceRow {
  * looks up a live Folder or accepts a Host path.
  */
 export class ConversationInputResourceService {
-  constructor(private readonly db: Queryable) {}
+  constructor(private readonly db: Queryable, private readonly config?: ServerConfig) {}
 
   async read(input: {
     spaceId: string;
@@ -227,16 +228,19 @@ export class ConversationInputResourceService {
   private async loadConversationRunChange(
     input: { spaceId: string; runId: string },
     artifactId: string,
+    releaseInTransaction = false,
   ): Promise<ResourceRow | null> {
     const reader = "run_row.instructed_by_user_id";
     const result = await this.db.query<{
       id: string;
+      source_run_id: string;
+      session_id: string;
       content: string | null;
       viewer_user_id: string;
       agent_id: string | null;
       effective_access_level: ContentAccessLevel;
     }>(
-      `SELECT artifact.id, artifact.content, run_row.instructed_by_user_id AS viewer_user_id,
+      `SELECT artifact.id, artifact.content, source_run.id AS source_run_id, run_row.session_id, run_row.instructed_by_user_id AS viewer_user_id,
               run_row.agent_id,
               ${contentAccessLevelSql({ definition: ARTIFACT_ACCESS, alias: "artifact", userExpr: reader, includeOversight: false })} AS effective_access_level
          FROM artifacts artifact
@@ -259,6 +263,13 @@ export class ConversationInputResourceService {
     );
     const row = result.rows[0];
     if (!row || bodyWithheld(row.effective_access_level)) return null;
+    if (await scopedRunHasNotes(this.db,input.spaceId,row.source_run_id)) {
+      if (!releaseInTransaction) return withQueryableTransaction(this.db,tx=>
+        new ConversationInputResourceService(tx,this.config).loadConversationRunChange(input,artifactId,true));
+      const run = {id:input.runId,space_id:input.spaceId,session_id:row.session_id};
+      const proof = await scopedToolRelease(this.db,run,[row.source_run_id],this.config,{record:true});
+      if (!proof) return null;
+    }
     if (typeof row.content !== "string") return { id: row.id, sha256: "", content: null };
     await new ContentAccessAuditService(this.db).recordReads({
       spaceId: input.spaceId,
@@ -313,7 +324,7 @@ export function registerConversationInputResourceExecutors(
   messageId: string,
 ): void {
   if (!config.databaseUrl || !messageId) return;
-  const service = new ConversationInputResourceService(getDbPool(config.databaseUrl));
+  const service = new ConversationInputResourceService(getDbPool(config.databaseUrl),config);
   executors.set("input_resource.read", async (input) => {
     const output = await service.read({
       spaceId: run.space_id,

@@ -13,9 +13,10 @@ report generation. `POST /api/v1/daily-capture-report/run` is the strict keyed
 `daily_capture.run` command; it returns a 202 intent (`job_id`, `run_id`,
 `user_id`, current `status`); completed intents also return their original
 business result. Active intent flags/snapshot changes refuse with 409. The typed settings page
-links to that Run; report history remains the existing authorized GET. Schedule
-inputs are disabled while settings are saving and available again when the
-request settles.
+links to that Run. **Recent reports** uses the existing authorized
+[report history GET](../../docs/DAILY_CAPTURE_REPORT.md#api) and links each
+entry to its Artifact. Schedule inputs are disabled while settings are saving
+and available again when the request settles.
 
 The request and scheduler reuse the same queued ProviderTask Run and one-attempt
 `daily_capture_report` Job. The frozen capture/settings versions and complete

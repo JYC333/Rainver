@@ -1,44 +1,101 @@
-# UI visual style and component conventions
+# Rainver UI 2.0 design and review guide
 
 ## Authority and scope
 
-This is the visual implementation and review guide for new or changed product UI.
-Read it with the owning module guide and
-[Frontend Information Architecture](FRONTEND_INFORMATION_ARCHITECTURE.md).
-[Frontend Layout](../modules/frontend-layout.md) owns Shell and scrolling layout;
-[Testing Strategy](TESTING_STRATEGY.md) owns test selection. This guide does not
-change navigation, permissions, data visibility or approval contracts.
+Use this guide for Web and PWA presentation, including public pages, nested
+routes, dialogs and bundled plugin views. Apply it to the surface being changed.
+An older screen, mockup or acceptance screenshot may illustrate a workflow.
+It does not define defaults for new UI.
 
-The source of current visual values is [index.css](../../apps/web/src/index.css),
-and reusable controls live in [components/ui](../../apps/web/src/components/ui).
-Use those sources; do not create a second palette or component system. Existing
-exceptions are not templates for new code. Updating a touched surface does not
-authorize restyling unrelated pages.
+- [index.css](../../apps/web/src/index.css) defines the theme values, type scale
+  and shared CSS. [Shared controls](../../apps/web/src/components/ui) own their
+  variants, sizes, interaction and focus behaviour. Change a shared default at
+  its source and check its consumers. Keep feature-specific styling local.
+- [Frontend Layout](../modules/frontend-layout.md) owns workspace geometry,
+  breakpoints, scrolling and safe areas. The [Shell](../modules/product-shell.md)
+  and [information architecture](FRONTEND_INFORMATION_ARCHITECTURE.md) own
+  navigation and scope. Preserve entry points, order, independent collapse,
+  permissions, data visibility and approval flows during visual changes.
+- Read the owning module guide for local behaviour. Link here for shared
+  rules. When a convention changes, replace its old guidance in the same
+  change and check the linked examples.
 
 ## 1. Theme, surfaces and typography
 
-- Keep the existing dark and light-purple themes. Use semantic tokens:
-  `bg-background`, `bg-card`, `bg-input`, `text-foreground`,
-  `text-muted-foreground`, `border-border`, `ring-ring`, and the existing
-  primary, destructive, success and warning roles. Do not hardcode white/black,
-  a new brand colour or independent light/dark values for ordinary controls.
-- Every ordinary border must name its theme colour (`border border-border`),
-  or a semantic state colour for a genuine warning/error. A bare `border` can
-  inherit foreground colour and produce bright outlines, especially in dark
-  mode. Reuse `Card` for card surfaces rather than recreating its appearance.
-- Use the configured Inter sans-serif and monospace tokens. Ordinary prose is
-  sans-serif; code, hashes and other technical values may use monospace. Do not
-  render explanations as code solely for convenient whitespace handling.
-- Match neighbouring surfaces: page title `text-xl font-semibold`, ordinary
-  body/forms `text-sm`, compact card actions `size="sm"` on the shared Button,
-  auxiliary metadata `text-xs text-muted-foreground`. Shared `CardTitle` has
-  its own compact heading treatment. A new operation is not a second headline.
-- Use existing rounded and spacing utilities; control radii come from the
-  shared control. Prefer consistent `gap-2`/`gap-3`/`gap-4` and card `p-3`/`p-4`
-  according to the adjacent component density. Avoid one-off pixel dimensions,
-  shadows or inline styles for ordinary typography, spacing and control size.
-  Runtime measurements, editor positioning and progress values are legitimate
-  dynamic styles, not a way to bypass shared control appearance.
+### Colour and hierarchy
+
+Use a neutral grey canvas with one raised workspace. Light mode uses a white
+workspace and dark mode uses charcoal. Reserve purple for emphasis. Let
+spacing, alignment and type distinguish sections before adding a new panel.
+
+| Role | Use | Avoid |
+| --- | --- | --- |
+| Shell, rail, scene sidebar, authentication and standalone plugin backdrops | `bg-canvas` around the working area | Tinting the whole application purple or framing each navigation column |
+| Main workspace and content | `bg-background text-foreground` on the workspace, `bg-card text-card-foreground` on distinct cards | A second workspace frame or a bordered card around every section |
+| Secondary groups, fields and overlays | `bg-muted` for grouped metrics and Board lanes, `bg-input` for fields, `bg-popover text-popover-foreground` for menus and dialogs | Reusing the parent background for a hover state that becomes invisible |
+| Primary action and selection | `bg-primary text-primary-foreground` for solid primary actions, `bg-accent text-accent-foreground` for selected navigation | Solid primary fills on every selected row or secondary action |
+| Messages and links | `bg-accent text-foreground` for user prose, ordinary foreground for assistant prose, accent text for links | Using primary foreground on a pale bubble or treating imported messages differently |
+| Status and focus | Semantic success, warning, destructive and info roles with a label or symbol (info is the calendar blue: a date or meeting, never an error or an action), `ring-ring` or the shared focus outline for keyboard focus | Fixed utility colours, colour-only status or a focus ring clipped by a container |
+
+Use `border border-border` for an ordinary visible boundary and a semantic
+border colour for state. The base layer supplies a border-colour fallback.
+Keep separators subtle and reserve elevation for the workspace, floating
+controls and overlays. Check text on its actual surface, including selected
+rows and muted backgrounds. Keep secondary information legible.
+
+### Theme implementation
+
+The default dark values live on `:root`. Light mode overrides them on
+`html.theme-light`. Use the same semantic classes in both modes, including
+plugins. Tailwind's `dark:` variant expects a `.dark` ancestor that the app
+theme switch does not add. Avoid component palettes, fixed white/black
+surfaces and per-page theme branches. Where an integration needs CSS values,
+use the corresponding `var(--…)` tokens. Terminal canvases, annotations,
+charts, brand artwork and modal scrims have distinct colour semantics.
+Preserve the Reader's document appearance settings.
+
+When changing the canvas, check the default browser chrome in
+[index.html](../../apps/web/index.html), the PWA manifest colours in
+[vite.config.ts](../../apps/web/vite.config.ts), the saved light preference
+before first paint in [theme.js](../../apps/web/public/theme.js) and both
+runtime values in [ThemeContext](../../apps/web/src/contexts/ThemeContext.tsx).
+Verify a reload and a live theme switch.
+
+### Density and type
+
+Use Inter with the configured system fallbacks for prose. Reserve monospace
+for code, hashes and technical values. The root is 14px and Tailwind's
+`text-sm` and `text-xs` are customised. Use the named styles below instead
+of assuming Tailwind's stock pixel sizes.
+
+| Surface | Pattern and reference |
+| --- | --- |
+| [Home](../../apps/web/src/modules/home/HomePage.tsx) and [Space Today](../../apps/web/src/modules/today/TodayPage.tsx) | Open sections, `text-lg font-semibold` headings, `text-base` content and muted groups for related metrics. Home's greeting uses `text-3xl sm:text-4xl`. Keep the decorative landscape hidden from assistive technology and pointer events. Fade the ridges inside the SVG and leave room for wrapping descriptions. |
+| [Notes](../../apps/web/src/modules/knowledge/NoteEditor.tsx), Reader and [conversation](../../apps/web/src/components/ai-elements/message.tsx) | Prioritise readable line lengths, generous line height and quiet toolbars. Preserve the editor's responsive title and body styles and the Reader's own typography. Conversation prose uses `text-base leading-relaxed`. |
+| Management pages, forms and tables | Use `text-xl font-semibold` for ordinary page titles, `text-sm` for controls and compact rows, `text-xs text-muted-foreground` for metadata. Keep compact uppercase labels in their owning components such as `CardTitle` and table headers. Do not copy them to dashboard headings. |
+| [Project overview](../../apps/web/src/modules/projects/ProjectPulse.tsx) and the PhD desk | One bordered list per section, not a card per item: `WorkSection`, `WorkList` (`limit` folds the rest behind "N more") and `WorkRow` from [WorkList](../../apps/web/src/modules/projects/overview/WorkList.tsx). A row has a left colour bar, an icon with its state or time in words, a short title, one basis line and its action at the right. Red is urgent, orange a decision, blue a date, green done; only the first action on the page is filled purple. An action sits beside the text only while the text keeps a readable column; a wider one, such as a paused state with its Resume or an error, takes the line below instead of squeezing it. `ScheduleRow` is one line of date, title and detail whose time drops under its date rather than running over the title, and `WorkDisclosure` folds what is rarely needed. On a phone a row's action is 44px high (`rowTouch`); write `44px`, because the root font is 14px and `min-h-11` is only 38.5px. Plugins receive these, and the shared Dialog parts, through the Slot host port. |
+| [Project Board](../../apps/web/src/modules/projects/board/BoardColumnLane.tsx) and [file status](../../apps/web/src/modules/project_files/ProjectFilesParts.tsx) | Keep lanes compact and cards distinct. Preserve independent list scrolling, reachable end columns and file status letters alongside semantic colours. |
+
+Use `rounded-sm`, `rounded-md`, `rounded-lg` and `rounded-xl` (8, 10, 12 and
+16px) for the shared scale. Let controls choose their size. For example,
+[Button](../../apps/web/src/components/ui/button.tsx) uses `rounded-md` and
+[Card](../../apps/web/src/components/ui/card.tsx) uses `rounded-xl p-5`.
+Use `gap-2`, `gap-3` or `gap-4` for related groups. Denser repeated items can
+use `p-3` or `p-4`. Avoid one-off shadows, dimensions and inline styles for
+ordinary controls. Runtime measurements, editor positioning and progress
+values can require dynamic styles.
+
+### Icons and motion
+
+Use Lucide line icons at the size of neighbouring controls. The
+[global rail](../../apps/web/src/components/shell/GlobalRail.tsx) uses 18px
+icons in both expanded and collapsed states. Keep the target larger than
+the glyph. Use the existing active background, spacing and attention badges
+to help people scan a busy rail. Keep the accessible name when labels fold.
+
+Use short colour changes for hover and focus without moving adjacent content.
+Respect reduced motion. Keep the destination visible when suppressing a flash
+or fade, as in the Reader and [note jump marker](../../apps/web/src/modules/knowledge/notes.css).
 
 For fine pointers, shared horizontal and vertical scrollbars use thin thumbs
 that expand on hover or drag where supported. The track size stays fixed so
@@ -59,15 +116,19 @@ scrollbars.
 | Docked panel divider | `components/ui/panel-resize-handle.tsx` | One focusable `role="separator"` with its value and bounds: pointer drag, Arrow keys (16px), Home/End, and Enter for an optional collapse. The owner clamps the width to its container and remembers it; Reader panels and the Agent Work list use it |
 | Interactive floating detail | `components/ui/popover.tsx` | Use the theme-token Radix surface for source/context cards; keep collision handling and dismissal with Radix. Tooltips remain for noninteractive hints |
 
-Plain underlined links remain suitable inside prose and citations. Project subpage
+Use [projectNavClass](../../apps/web/src/modules/plugins/ProjectPluginNavigation.tsx)
+for both Project and plugin entries. Its hover uses a translucent foreground
+so it works on muted and card surfaces. Preserve keyboard navigation, focus
+traps, portal placement, scroll ownership and focus return in shared controls.
+
+Plain underlined links belong in prose and citations. Inside an action group
+use a link with the shared Button treatment. Project subpage
 headers use an icon-only left-arrow back link with a translated accessible name
 and tooltip. Reuse the shared ghost icon Button with link semantics and an explicit
 parent destination so the control also works on a direct link.
-They are not substitutes for a compact card action beside styled buttons. Native
-form elements are appropriate inside their canonical wrappers, not as page-level
-visual shortcuts. A required variant missing from shared controls should be added
-at the owning component only when the need is demonstrated; do not build a parallel
-control in a feature page.
+Keep native form elements inside their canonical wrappers. When a shared
+control needs a variant, add it to the owning component once the need is
+demonstrated. Avoid parallel implementations in feature pages.
 
 ## 3. Action hierarchy and Reading cards
 
@@ -110,6 +171,13 @@ control in a feature page.
   locales must have the same keys and placeholders. Format dates/numbers using
   the shared formatting helpers.
 - Maintain visible keyboard focus, selected and disabled states in both themes.
+  Keep disabled styling local to controls so read-only content stays legible.
+  Do not fade an entire information row or apply opacity twice. Check that
+  inline styles do not leave a pointer cursor on a disabled action. A muted
+  fill and dashed border distinguish disabled [ledger actions](../../plugins/official/finance_ledger/web/src/FinancePage.tsx)
+  without fading their labels.
+  Switch tracks use muted foreground when off and primary when on, with a
+  visible focus indicator on the track for visually hidden checkboxes.
   Do not express errors or selection by colour alone. Decorative icons must not
   replace an accessible action name; icon-only actions need names and tooltips
   when their meaning is not obvious.
@@ -120,27 +188,39 @@ control in a feature page.
 
 ## 5. Visual acceptance is not just overflow detection
 
+Start with the changed surface and its consumers. For shared themes, Shell
+or component changes, trace [registered modules](../../apps/web/src/modules/registry.ts),
+nested routes, public pages and [bundled plugins](../../plugins/official).
+Check for local overrides, inline colours, fixed palette classes and custom
+controls that bypass the shared treatment. Sample both a reading or writing
+surface and a dense management view when both are affected. Include detail
+pages and overlays in the sample. A Home screenshot alone cannot show
+whether a shared change reached these consumers.
+
 For changed controls/pages, the implementer and visual reviewer must inspect:
 
 1. The actual entry in its parent card/list/header and its destination, alongside
    neighbouring actions. For a context link, test the click and return path.
-2. Dark and light-purple themes, English and Simplified Chinese, at a phone
-   width (390px) and desktop width (1280px) or the relevant existing breakpoints.
+2. Both dark and light modes in English and Simplified Chinese at phone
+   (390px) and desktop (1280px) widths. Include an intermediate width
+   (e.g. 900px) for responsive layouts and check affected breakpoints.
 3. Hierarchy, control consistency, label wrapping, alignment, surface/border
    contrast, spacing, focus, disabled/loading and relevant error states.
 4. Keyboard access and usable touch targets without disruptive desktop sizing.
-5. No horizontal overflow, clipped text or obstructed controls. These checks
-   supplement the visual inspection; they do not by themselves prove good
-   design, accessibility conformance or usability.
+5. No unintended page overflow, clipping or obstructed controls. For intentional
+   horizontal scrolling, reach the final column or tab. Check floating actions,
+   safe areas and the composer with a shortened viewport when affected.
 
-Use the existing built-app Chromium fixtures with synthetic APIs. Save screenshots
-outside the repository (normally `/tmp`), identify which states were actually
-inspected, and distinguish direct checks from reused evidence. At least one
-screenshot must show the changed entry together with its neighbouring primary
-control; a destination-only screenshot is not entry acceptance. Select screenshots
-for inspection across the themes/locales, rather than declaring success from file
-existence. Reviewers must describe a concrete mismatch and its correction, not
-approve solely because an element exists or the test suite is green.
+Use the existing built-app Chromium fixtures with synthetic APIs. Include
+populated data so error or empty states cannot hide the actual layout. Save
+screenshots outside the repository (normally `/tmp`). Show the changed entry
+alongside its neighbouring primary control in at least one screenshot.
+Inspect representative images across themes and locales.
+
+Report the views, states and widths inspected, any mismatches and their
+corrections, and remaining gaps. Distinguish source inventory, automated
+checks, direct visual inspection and reused evidence. Simulated safe areas
+cannot establish native keyboard behaviour.
 
 Presentation changes need affected consumer tests where behaviour could regress,
 type/build checks and suitable browser evidence; avoid unit tests that merely

@@ -26,11 +26,12 @@ snapshot whose backend mode is neither mode is refused
 `session_conversation_backends` carries the Profile's backend-mode and binding
 CHECKs on the columns it freezes.
 
-Who may dispatch follows the Host's trust mode (ADR 0016 section 3): the strict
-Server Host serves the instance, while a paired Host serves only its registered
-owner, so a Profile on someone else's paired Host is rejected
-`execution_host_not_permitted` rather than silently dropped from the candidate
-set.
+[Project Task admission](../modules/hosts.md#who-may-dispatch) checks the
+caller. For candidate Host permission, [`routeRun`](../../server/src/modules/routing/repository.ts)
+passes `run.owner_user_id ?? null` to `listCandidates`. `candidateFromRow` sets
+`host_dispatch_permitted` for the built-in Server Host or a non-null Host
+owner matching that value. A pinned Conversation keeps this flag even when
+its Provider check falls back to `run.instructed_by_user_id`.
 
 The candidate's `runtime_key` must resolve to an implemented ACP runtime. The
 selected Profile determines the runtime, backend mode, Provider/model (when
@@ -38,153 +39,204 @@ selected Profile determines the runtime, backend mode, Provider/model (when
 capabilities and risk constraints only; it is not a fallback for missing
 Profile fields. Capability declarations are read from the Agent's current
 `AgentVersion` — a Runtime Profile is deployment authority and never restates
-what the Agent may be asked to do. Credential eligibility is checked before
-scoring, and an ineligible Provider does not fall through to another user's
-credential.
+what the Agent may be asked to do. Routing checks credential eligibility
+before scoring. [Provider policy](../modules/provider-policy.md) requires a
+separate [spend decision](EXECUTION_MODEL.md#runtime-policy-gates) by
+`authorizeCredentialSpend` before issuing a Provider proxy lease.
 
-The Profile's backend mode decides which credential that check asks about,
-because it decides what the Run will spend:
-
-| Backend mode | `credential_available` |
+| Backend mode | `credential_available` at selection |
 |---|---|
-| `model_provider` | the Provider is enabled, granted to the Space, and holds a usable credential for the responsible user |
-| `runtime_native` | the Profile names a Host, workspace mode and installation (B46); a runtime whose `credential_mode` is `none` needs nothing, and a local CLI that names no Host is refused |
+| `model_provider` | The bound Provider and its grant for the Run's Space must both be enabled. The Provider must support chat and pass the [credential check](../../server/src/modules/providers/eligibility.ts) below. |
+| `runtime_native` | True because `routeRun` first filters both modes to `host_bound` candidates (Host, workspace mode and installation, [B46](../BOUNDARIES.md#cli-credential-boundaries)). This flag does not verify a [native login](../modules/runtime-adapters.md#credentials-and-backend-modes). |
 
-A `model_provider` Profile is always Host-bound, so answering with the Host
-alone would skip Provider eligibility entirely: a disabled Provider or a
-withdrawn Space grant would pass routing and surface only at launch, after
-dispatch, as `model_provider_not_found`. The gate instead persists a
-`credential_unavailable` rejection, which is the same answer the pinned
-Conversation path gives as `conversation_model_provider_unavailable`.
+A primary `subscription_oauth` qualifies if the user id matches the Provider
+owner. A missing or mismatched id disqualifies that Provider outright.
+A pooled API key must be enabled and outside cooldown regardless of `healthy`.
+A primary API key qualifies independently only until enrolled in that pool.
+Any eligible API key in the pool satisfies the credential check even while
+the primary API key is cooling down. This cannot bypass the OAuth owner check.
+[Chat vendors](../../server/src/modules/providers/vendors.ts) with
+`apiKeyRequired` and `subscriptionOnly` both false (`ollama` and
+`openai_compatible`) need no credential for routing.
+
+Ordinary Profiles use `run.owner_user_id ?? null`. A pinned Conversation's
+Provider check uses `run.owner_user_id ?? run.instructed_by_user_id ?? null`.
+If the snapshot names an ineligible Provider, `routeRun` raises
+`conversation_model_provider_unavailable` before selection, without writing
+a new [decision](#durable-decision-and-failure-behavior). The selector adds
+`credential_unavailable` to the rejection reasons for each candidate with
+`credential_available: false`.
 
 ## Admission, scoring and retry
 
-Hard filters reject disabled candidates, runtimes that are not implemented ACP
-definitions, installations the execution Host has not reported healthy, Hosts
-the responsible user may not dispatch to, unavailable credentials, explicit
-runtime/profile mismatches, retry exclusions, missing required capabilities or
-tools, unsupported execution mode, insufficient isolation, missing required
-workspace/file access, and trust below the effective minimum. A critical local
-CLI candidate additionally needs `supports_one_shot_docker`. That flag admits
-the candidate; it does not start a container. Risk and
-hints can increase sandbox and trust requirements; hints cannot weaken the
-Run's requirements. File/code execution shapes require a runtime that declares
-file access. Low/medium-risk CLI work may use an ephemeral run directory where
-no persistent workspace is required; high-risk work requires a persistent
-workspace.
+[Hard filters](../../server/src/modules/routing/router.ts) check Host dispatch
+permission, credentials, runtime and explicit Profile selection, retry exclusions
+and fallback membership, required capabilities and tools, execution mode,
+isolation and trust. Hints can raise but cannot lower sandbox and trust requirements.
+`agentic_files` and `code_execution` require `requires_file_access`. For a
+`critical` local CLI the sandbox check uses `one_shot_docker` and requires
+`supports_one_shot_docker` regardless of sandbox rank. It starts no container.
 
-Profile state, runtime implementation and installation readiness stay three
-separate rejection reasons — `candidate_disabled`, `runtime_not_runnable` and
-`runtime_installation_not_ready` — because they need different repairs and an
-asynchronous Server install must not read as a configuration error. Automation
-preflight answers installation readiness with the same predicate
-(`isRuntimeInstallationReady`), so it cannot admit a fire that routing will
-then refuse.
+[`routeRun`](../../server/src/modules/routing/repository.ts) passes one
+`workspace_available` flag for the entire candidate set. It is true if
+`run.project_folder_id` is set or any candidate is Host-bound.
+Only Host-bound candidates reach selection, so every nonempty set passes
+this check without proving a persistent checkout exists. With a false flag,
+`requiresPersistentWorkspace` rejects a candidate
+(`workspace_or_file_access_unavailable`) only if it declares
+`requires_workspace_for_execution`, the combined Run and hint sandbox is
+`worktree`, or risk is exactly `high` and its `minimum_sandbox_level` differs
+from `none`.
+
+A disabled Profile (`candidate_disabled`), an unimplemented or non-ACP runtime
+(`runtime_not_runnable`) and an unready installation
+(`runtime_installation_not_ready`) have distinct remedies.
+`isRuntimeInstallationReady` returns true for non-Server targets. On the Server
+it rejects missing or `managed:pending` ids and requires a matching copy under
+the runtime key in normalized Host capabilities. Only a listed `own` copy is
+exempt from `health_check_protocol === "acp"`.
+[Automation preflight](../../server/src/modules/automations/service.ts)
+uses the same installation check when the runtime key and Profile id are
+present. Passing preflight does not guarantee routing success.
 
 ### Effective trust
 
-Effective trust is a property of the execution target the Profile is bound to,
-not of the runtime registry. The CLI governs native subagent availability,
-and runtime capability declarations do not raise a candidate’s trust.
+`effectiveTrustLevel` starts from `baseline_trust_level` in the
+[runtime spec](../../server/src/modules/runtimeAdapters/specs.ts). All current
+baselines are `low`. The function preserves a `high` baseline on any target.
+Capability declarations do not raise trust. Pinned Conversations use the
+same `host_dispatch_permitted` flag to compute the Host floor.
 
 | Execution target | Effective trust |
 |---|---|
-| Built-in strict Server Host (`hosts.kind = 'server'`) | at least `medium` |
-| Paired trusted Host (`hosts.kind = 'remote'`), responsible user is the Host's `owner_user_id` | at least `medium` |
-| Paired trusted Host (`hosts.kind = 'remote'`), any other responsible user | the runtime's baseline (`low`) |
-| No execution Host | the runtime's baseline (`low`) |
+| Built-in strict Server Host (`server`) | At least `medium` |
+| Paired Host (`remote`) with `host_dispatch_permitted` | At least `medium` |
+| Paired Host with missing or mismatched ownership | Runtime baseline |
+| No Host | Runtime baseline (excluded by `routeRun` before selection) |
 
-The two `medium`s rest on different things. The Server Host's is an enforced
-control: its daemon wraps every Run in a fresh rootless bubblewrap namespace
-built from an empty root and an explicit bind allowlist (B62,
-[ADR 0016](../decisions/0016-control-plane-execution-hosts.md) section 2). A
-paired Host's is ownership: it is the responsible user's own machine, and they
-extend to it the same trust they extend to a Run they start there themselves
-([ADR 0016](../decisions/0016-control-plane-execution-hosts.md) section 3). That is a statement about who bears the
-risk, not about containment — a paired Host still spawns natively with no
-namespace, and no isolation claim follows from this level. A Run on that Host
-by anyone else is not the owner's own and keeps the baseline; it is already
-refused as `execution_host_not_permitted` before trust is reached. Routing
-derives both from the one ownership fact `host_dispatch_permitted` records, on
-the pinned Conversation path as well as the unpinned one.
+The Server Host's floor rests on a fresh rootless bubblewrap namespace per
+Run. The paired Host's floor reflects the owner's trust in their machine
+([ADR 0016 §§2–3](../decisions/0016-control-plane-execution-hosts.md)).
+It implies no containment. Both native launches and
+[personal namespaces](../modules/hosts.md#personal-namespaces) remain owner-only.
 
-Risk requires trust: `low` risk needs `low`, `medium` needs `medium`, and
-`high`/`critical` need `high`. The product-default AgentVersion risk is
-`medium`, so an ordinary Agent routes on the Server Host, and the same Profile
-on a paired Host routes for that Host's owner and for no one else. No current
-runtime or Host reaches `high`, so `high`- and `critical`-risk Agent Runs have
-no eligible candidate on either Host.
+The [selector](../../server/src/modules/routing/router.ts) requires the
+stricter of the Run contract's risk minimum and `hints.minimum_trust_level`.
+Risk alone requires `low` for `low`, `medium` for `medium` and `high` for
+`high` or `critical`. Either Host floor meets the default AgentVersion's
+`medium` risk minimum. No current candidate meets `high`, whether required
+by risk or a hint.
+
+Only candidates within the Run's Host, workspace and backend scope reach
+the selector. It collects all applicable rejection reasons per candidate.
+For example, a paired Host without an owner match fails with
+`execution_host_not_permitted` even at low risk. With today's baseline and a
+`medium` minimum it also fails with `trust_level_too_low`. Only candidates
+that pass every hard filter compete on score.
 
 ### Scoring and retry
 
-Every surviving Profile receives a deterministic additive score. The current
-terms are:
+An `explicit` request pins the Profile. Other Profile preferences are soft.
+A pinned Host thread still requires the requested Profile. Without a Profile
+hint, `routeRun` uses `run.runtime_profile_id` as the preference alongside
+the request (`requested_runtime_profile_id`). Execution shape only gates admission.
 
-| Term | Weight / range | Current behavior |
-|---|---:|---|
-| `profile_preference` | 0 or 25 | Requested or hinted Profile match |
-| `preference` | 0 or 20 | Requested or hinted runtime-key preference |
-| `verification_pass_rate` | 0–20 | Historical rate, with 0.5 neutral default |
-| `cost`, `latency` | −10..+5 each | Estimated values when available; otherwise 0 |
-| `latency_budget`, `cost_budget` | 0 or 4 each | Candidate fits a supplied budget |
-| `default_profile` | 0 or 3 | Profile is marked default |
+The [selector](../../server/src/modules/routing/router.ts) sums these terms
+for each survivor. Matching both request and hint earns each bonus only once.
 
-Ties resolve by verification pass rate, then Profile id. This is an additive
-heuristic, not a learned classifier. Execution shape is an admission input, not
-a scoring term: file and code shapes are filtered on declared capabilities and
-file access, and no term rewards a Profile for a shape. Being the Agent's
-default is worth `default_profile` and nothing more, so it cannot outrank the
-Profile a caller explicitly preferred.
+| Term | Points |
+|---|---|
+| `profile_preference` | +25 for the requested or hinted Profile |
+| `preference` | +20 for a requested or hinted runtime key. Nonempty request `runtime_keys` also restrict eligibility. `routeRun` omits them. |
+| `default_profile` | +3 for a default Profile. For `system_assistant`, either the Profile or its Space Provider grant can mark it default. |
+| `verification_pass_rate` | `20 × pass rate`, using 0.5 below three Runs |
+| `cost`, `latency` | `max(-10, 5 − USD)` and `max(-10, 5 − ms / 1000)` respectively, 0 for a missing estimate |
+| `cost_budget`, `latency_budget` | +4 each when both values exist and the estimate ≤ its hint budget |
 
-An explicitly selected Profile is a hard pin. A preferred Profile is only a
-score; non-explicit dispatch may select another eligible Profile. On retry,
-the persisted fallback chain constrains which untried Profiles can be selected.
-Routing records a decision per physical attempt; the Supervisor, not the
-router, decides whether a failed Run should be retried.
-For a Supervisor `execution_controller_lost` recovery, routing constrains the
-next attempt to the previous eligible Profile and preserves its fallback chain.
-A Server restart is not evidence that the runtime failed. Actual runtime
-failures continue to advance through untried eligible Profiles as before.
+[History](../../server/src/modules/routing/repository.ts) groups Runs by runtime
+key within the same Space and Agent. It includes only `succeeded`, `degraded`
+or `failed` Runs created in the last 90 days with verification results. A Run
+passes if all results passed. Estimates average non-null per-Run estimated cost
+sums from `token_usage_events` and `runtime_seconds × 1000` independently,
+without the three-Run minimum.
+
+A default Profile can outscore a soft preference on total points, even though
+its +3 alone cannot outweigh +25. The fallback chain lists all survivors,
+winner first, by descending total, descending pass rate, then ascending
+Profile id (`localeCompare`). For an existing decision on the same attempt,
+`routeRun` reuses the persisted selection only if still eligible. Otherwise
+it fails closed.
+
+For ordinary retries, `routeRun` subtracts every previously selected Profile
+of this Run from the latest prior chain. A nonempty remainder limits membership
+and undergoes fresh filtering and scoring. With no remainder, neither retry
+exclusions nor chain membership restrict selection. The previous Profile is
+not guaranteed and all other hard constraints still apply.
+
+One retry rule preserves the latest prior chain and permits only its selected
+Profile, which must still qualify. It requires that selection to exist and the
+[Supervisor](RUNS_AND_OUTPUTS.md#attempts-cancellation-and-supervision) to specify
+`retry_same_route` with reason `execution_controller_lost` for this attempt.
+The label alone, including on quota recovery, gives no such guarantee.
 
 ## Tool and capability channels
 
-`required_capabilities` checks the candidate's capability declarations, which
-come from the Agent's current `AgentVersion` and only from there. Registered
-System Action ids are filtered out of runtime requirements because those
-actions execute through the server-owned `SystemActionGateway`; their authority
-comes from the Run's immutable permission snapshot and call-time policy checks.
+Candidates inherit capabilities from the Agent's current `AgentVersion`,
+even for a pinned Conversation. To build requirements, `routeRun` filters only
+`run.capabilities_json`, removing registered System Action ids and ids matching
+`plugin.<package>.<entity>.<operation>` (exactly four nonempty segments).
+The selector combines the remainder with `required_capabilities` from the
+contract's merged `route_hints_json`. Even a filtered id must match if a hint
+requires it (`required_capability_missing`). System Action authorization
+still depends on the Run's permission snapshot and call-time policy.
 
-The `required_tools` request/hint channel reads candidate declarations from
-`runtime_config_json.tools`, falling back to `tool_ids`, including the pinned
-Profile snapshot path. A Profile with no declarations has an empty list, so
-a nonempty requirement can reject all otherwise eligible Profiles. This is
-configuration metadata, not a verified tool inventory or Run tool grant; do not
-use it as an authorization mechanism. The inventory/producer contract remains
+`routeRun` passes `required_tools: []` directly. A candidate missing any tool
+required by the merged hints fails with `required_tool_missing`. Both current
+Profiles and pinned Conversation snapshots supply `tools ?? tool_ids` from
+`runtime_config_json`. Fallback applies only when `tools` is absent or null.
+An empty array or malformed value such as a string declares no tools. These
+declarations grant no permissions and provide no verified inventory. The
+inventory and producer contract remains
 in [backlog C3.2](../plans/backlog.md#c32--routing-cannot-express-a-provider-or-model-requirement).
 
 ## Durable decision and failure behavior
 
-`route_decisions` stores the selected runtime Profile/key, Provider reference,
-score trace, rejected reasons, hint provenance and fallback chain. The Run
-records the requested Profile separately from the selected Profile and receives
-the selected runtime key and Profile snapshot before execution.
+For a new decision, `routeRun` writes `selected` or `no_route` to
+`route_decisions.status`. With no eligible candidate it stores the selector's
+summary in `reason` and individual rejections in `rejected_json` (empty if no
+candidates reached the selector), then throws `route_no_candidate` before
+dispatch. Earlier failures such as an invalid pinned Conversation mode can
+leave no decision.
 
-`runs.runtime_profile_snapshot_json` is written through the one projection in
-`sessions/runtimeProfileSnapshot.ts`, the same shape a Conversation binding
-freezes, extended with the selected execution target. It therefore always
-carries `backend_mode`: the provider-lease resolver, the execution-control
-egress gate and Runtime Context planning all branch on that field, and a Run
-missing it silently executes on the Host's native login instead of the
-server-issued lease. A route with
-no eligible candidate fails closed; no adapter is invoked. The public Run
-failure may be more general than the detailed `no_route` reason persisted in
-the route-decision row.
+On the default pool-backed dispatch path, `routeRun` inserts or reuses a
+`selected` decision before the final pinned Host thread check. A mismatch
+here raises `task_runtime_profile_changed` for a Task thread
+(`taskThreadRun`) or `conversation_runtime_profile_changed` otherwise.
+The decision can remain even though this attempt neither updates the Run's
+route nor dispatches the Run. Only after the check does `routeRun` write
+the decision id, selected Profile id, runtime key and
+`runtime_profile_snapshot_json` to the Run, preserving `requested_runtime_profile_id`.
+The [Run projection](../../server/src/modules/sessions/runtimeProfileSnapshot.ts)
+extends the Conversation snapshot with the execution target.
 
-`GET /api/v1/runs/:runId/route-decision` (`routing/personReads.ts`) serves the
-Run's latest decision behind the Run's own read gate (`getVisibleRun`); the
-personal Assistant shares the same read (`runs.route_decision`), its model
-receiving only the selected route, status, attempt and time — never the
-reason, hints, candidates, rejections or score traces.
+Before checking the dispatch contract, [orchestration](../../server/src/modules/runs/orchestrationService.ts)
+requires `execution_kind = agent`, Run fields `agent_id`, `agent_version_id`,
+`runtime_profile_id` and `runtime_key`, and a matching snapshot runtime key.
+Snapshot `backend_mode` must be `runtime_native` or `model_provider`. The latter
+also requires nonblank strings for `model_provider_id` and `model_name`.
+Failure blocks Agent dispatch with `run_runtime_profile_snapshot_missing`.
+For a missing mode, the [binding resolver](../../server/src/modules/runs/remoteProviderBinding.ts)
+alone would return `null`. The earlier check prevents fallback to Host login
+on this path.
+
+`GET /api/v1/runs/:runId/route-decision` and the personal Assistant's
+`runs.route_decision` [share a read](../../server/src/modules/routing/personReads.ts).
+After `getVisibleRun`, it takes the first row by `attempt_number DESC, created_at DESC`.
+An invisible or absent Run and a missing decision each yield HTTP 404.
+The page receives the full row, including reason, hints, candidates, rejections,
+fallback chain and score traces. The model receives only `id`, `run_id`,
+`attempt_number`, `status`, `selected_runtime_profile_id`, `selected_runtime_key`,
+`selected_model_provider_id` and `created_at`.
 
 Provider id and model name are attributes of the selected Profile, not
 independent dimensions in the scoring function. A caller that requires a

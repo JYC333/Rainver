@@ -123,3 +123,25 @@ describe('inline note links', () => {
     },
   )
 })
+
+it('inserts a versioned pointer without persisting the source label or any nested preview', async () => {
+  const ref = createRef<RichTextEditorHandle>()
+  const search = vi.fn().mockResolvedValue([{ id: 'target', label: 'Secret journal', spaceId: 'team', version: 4 }])
+  const { container } = render(<TiptapEditorAdapter ref={ref}
+    initialContent={{ type: 'doc', content: [{ type: 'paragraph' }] }}
+    inlineNoteLinks={{ scope: 'personal', search, loadBlocks: vi.fn() }} />)
+  const body = container.querySelector<HTMLElement>('.tiptap')!
+  await userEvent.click(body)
+  await act(async () => {
+    const editor = (body as HTMLElement & { editor: Editor }).editor
+    editor.chain().insertContent('Before [[journal').run()
+  })
+  await userEvent.click(await screen.findByRole('button', { name: 'Live' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Secret journal' }))
+  const doc = ref.current!.getSnapshot().content_json
+  expect(doc).toMatchObject({ content: [{ content: [{ text: 'Before ' }, {
+    type: 'notePointer', attrs: { spaceId: 'team', noteId: 'target', sourceBlockId: null, version: 4 },
+  }] }] })
+  expect(JSON.stringify(doc)).not.toContain('Secret journal')
+  expect(inlineBlockChoices(doc)).toEqual([])
+})

@@ -51,7 +51,7 @@ describe('ordinary send into an active Run', () => {
     render(<RoomLiveInputChoice unavailable disabled={false} onChoose={vi.fn()} onOrdinary={vi.fn()} onDismiss={vi.fn()} candidates={[
       { run_id: 'run-b', agent_id: 'agent', agent_name: 'Codex', status: 'waiting_for_dependency', delivery: 'with_results', delegated: false, started_at: null },
     ]} />)
-    expect(screen.getByRole('group')).toHaveTextContent('The run you chose can no longer take this message. Nothing was sent. Choose again, or send it as a new message.')
+    expect(screen.getByRole('group')).toHaveTextContent('The work you chose can no longer take this message. Nothing was sent. Choose again, or send it as a new message.')
     expect(screen.getByRole('button', { name: 'Codex · waiting for results' })).toBeEnabled()
   })
 

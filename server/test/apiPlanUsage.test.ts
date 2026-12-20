@@ -3,6 +3,23 @@ import { collectPlanUsage, parseMiniMaxPlanUsage, planUsageSource } from "../src
 
 const source = planUsageSource("https://api.minimaxi.com/anthropic")!;
 describe("MiniMax API plan meters", () => {
+  it("reads used percentage strings on the official domestic plan endpoint", async () => {
+    const cn = planUsageSource("https://api.minimax.cn/anthropic")!;
+    expect(cn.url).toBe("https://api.minimax.cn/backend/account/token_plan/remains_percent");
+    expect(planUsageSource("https://api.minimax.cn/anthropic/v1/")).toEqual(cn);
+    expect(planUsageSource("https://api.minimax.cn.evil.test/anthropic")).toBeNull();
+    expect(planUsageSource("https://api.minimax.cn/custom")).toBeNull();
+    const fetcher = vi.fn(async () => Response.json({ base_resp: { status_code: 0 }, model_remains: [
+      { model_name: "general", current_interval_used_percent: "8%", current_weekly_used_percent: "19%" },
+    ] }));
+    expect(await collectPlanUsage(cn, "fixture", fetcher)).toEqual([
+      { id: "session-0", label: "5h", used_pct: 8, resets_at: null },
+      { id: "week-0", label: "7d", used_pct: 19, resets_at: null },
+    ]);
+    expect(parseMiniMaxPlanUsage({ model_remains: [
+      { model_name: "general", current_interval_used_percent: "101%", current_weekly_used_percent: "0%" },
+    ] })).toEqual([{ id: "week-0", label: "7d", used_pct: 0, resets_at: null }]);
+  });
   it("prefers shared general percentages over zero legacy counters and model aliases", () => {
     const windows = parseMiniMaxPlanUsage({ base_resp: { status_code: 0 }, model_remains: [
       { model_name: "MiniMax-M3", current_interval_remaining_percent: 90 },

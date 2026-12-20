@@ -35,6 +35,11 @@ artifact's production context remains unchanged.
     A detail request with content, a body release or an export loads the body. Run I/O and `/runs/{id}/artifacts` use the same list.)
   - `GET /api/v1/artifacts/{artifact_id}`
   - `GET /api/v1/artifacts/{artifact_id}/export`
+- When the latest request for the ordinary browser list fails, the page shows
+  an error toast, clears the displayed items, resets the total to zero, and
+  shows `No artifacts.` once loading ends. The toolbar's **Refresh** button
+  retries the list request. With no active Space, the page skips the request
+  and shows `Select an operational space to browse artifacts.`
 - Artifact reads are scoped by space identity and artifact visibility.
   `access_level=summary` returns metadata without inline content; export
   requires effective `full` and 404s otherwise.
@@ -48,15 +53,19 @@ artifact's production context remains unchanged.
   are readable through linked Projects where the user is the project owner or
   an active project member. Project Folders with no readable linked Project
   fail closed for non-owner reads.
-- Export returns inline artifact content when present, or a file download from
-  managed artifact storage when `storage_path` is present.
+- Ordinary export downloads nonempty inline content when available. Otherwise
+  it downloads the file at `storage_path` if it resolves to an allowed file in
+  managed artifact storage. If neither body is available, export returns 404.
 - Artifact Detail exposes identity, scope, permissions, producing Run, storage
-  provenance, and export. It does not act as a domain report renderer.
+  provenance, and export. The list's title links and the detail page's
+  **Artifacts** link carry the current `project_folder_id` filter when present.
+  Ordinary Artifact Detail shows metadata, and report bodies open in the
+  owning domain's Reader.
 - Browser export keeps the response status for access-refusal handling and
   checks the requesting session before accepting the response and again before
   saving the file. Logout or cancellation prevents a late response from
   triggering a download.
-- Export controls follow `exportable`. List, Run detail, and Artifact detail
+- Export controls follow `exportable`. List and Artifact detail
   reread the affected artifact metadata after an export 404. Summary-only
   artifacts remain visible with Export disabled. Artifact detail distinguishes
   a temporary read error from an artifact that is missing or inaccessible.
@@ -97,8 +106,8 @@ plugin_output`, `surface_role = user_output`) inside its command, through the
 shared `insertArtifactRow` writer. The person must write the active Project
 (the Task writer's gate); an Agent may only target its Run's Project from a
 person's own turn, the row records that Run as producer, and the
-`artifact.plugin_create` policy action applies the sensitive-read egress
-invariant. The Artifact commits or rolls back with the plugin command
+`artifact.plugin_create` policy action is decided in the same transaction. The
+Artifact commits or rolls back with the plugin command
 ([ADR 0030](../decisions/0030-plugin-agent-data-access.md)).
 
 ## Sources

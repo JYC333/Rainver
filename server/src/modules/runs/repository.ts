@@ -1,3 +1,6 @@
+import { hasPendingRoomPrompt } from "../hosts/threadDispatchInputs.js";
+import { prepareQueuedRoomResume, checkDelegatedStandingContext } from "./roomResume.js";
+import { withResumeCheck } from "./resumeCheck.js";
 import { roomAgentUseSql, conversationAgentParticipatesSql, lockRoomExecutionAuthority, runExecutionPlacement } from "../rooms/agentUsageSql.js";
 import {OperationError} from '../systemActions/operations/errors.js';
 import {recordPreparedRunCreation,assertPreparedFreshRunUnlinked,preparedRunTerminalOwner,lockRunProposalTransitions} from '../systemActions/operations/proposalTransitions.js';
@@ -964,11 +967,11 @@ export class PgRunRepository {
     // into this Run's context: inherit the read taint (merge-only), and — for a plugin's sensitive data —
     // stay owner-only and launch isolated or not at all. The two are decided separately (ADR 0033 §6):
     // a Project-bound core read (Gmail) is inherited as taint by every later Run of the conversation, so
-    // its mail-derived history keeps the Project's source constraint (outward writes refused, nothing
-    // materialized, no Memory), but it is not carried as `sensitive_conversation`: that conversation
+    // its mail-derived history keeps the Project's source constraint (private outputs, no
+    // Memory), but it is not carried as `sensitive_conversation`: that conversation
     // keeps its own selected runtime, whatever Host it runs on.
     // Each read keeps its real owner (never this Run's instructing person); a conversation whose reads cannot
-    // all be determined is inherited with an unknown-owner Gmail read, so outward writes stay refused. The
+    // all be determined is inherited with an unknown-owner Gmail read. The
     // owners of other private content earlier Runs held are inherited beside the reads, never as reads.
     const inherited = input.session_id ? await conversationInheritance(this.db, input.space_id, input.session_id) : NO_CONVERSATION_INHERITANCE;
     const isolatingReads = isolatingSensitiveReads(inherited.reads);
@@ -2068,9 +2071,11 @@ export class PgRunRepository {
     run_id: string;
     space_id: string;
     started_at: string;
+    pendingRoomPrompt?: boolean;
     required_sandbox_level?: string | null;
   }): Promise<RunExecutionClaim<AgentRunRecord & { attempt_number: number }>> {
-    return withQueryableTransaction(this.db,async db=>{
+    const transaction = input.pendingRoomPrompt ? withResumeCheck : withQueryableTransaction;
+    return transaction(this.db,async db=>{
       // Why a claim did not start the Run, read after its locks (the UPDATE's
       // row lock, or the explicit one below) so the reason is current.
       const unclaimed=async():Promise<RunExecutionClaim<AgentRunRecord & { attempt_number: number }>>=>{
@@ -2146,6 +2151,11 @@ export class PgRunRepository {
       const authorization = await new PgRunRepository(db, this.config).checkRunExecutionAuthorization(candidate);
       if (!authorization.allowed) return refused(authorization);
     }
+    const preparing = candidate?.status === "queued" && hasPendingRoomPrompt(candidate);
+    if (preparing && !await prepareQueuedRoomResume(db, candidate, placement?.room_id ?? null, this.config)) {
+      return unclaimed();
+    }
+    if (candidate?.delegation_id && candidate.status === "queued") await checkDelegatedStandingContext(db, candidate);
     const attemptId = randomUUID();
     const result = await db.query<AgentRunRecord & { attempt_number: number }>(
       `WITH updated AS (
@@ -2223,6 +2233,7 @@ export class PgRunRepository {
       ],
     );
     const started = result.rows[0];
+    if (preparing && !started) throw new Error("Room resume lost its execution claim");
     return started ? { outcome: "started", run: started } : unclaimed();
     });
   }
@@ -2683,10 +2694,11 @@ export class PgRunRepository {
     guard: LaunchResumeGuard<R>,
   ): Promise<{ bound: boolean; refusal: R | null }> {
     const stoppedInBind = Symbol("stopped");
+    const transaction = guard.refusal ? withResumeCheck : withQueryableTransaction;
     const judgements = independentPoolOrNull(this.db) ? BIND_JUDGEMENTS : 1;
     for (let judgement = 1; ; judgement++) {
       try {
-        return await withQueryableTransaction(this.db, async (tx) => {
+        return await transaction(this.db, async (tx) => {
           await guard.prelock?.(tx);
           if (guard.thread_id) await tx.query("SELECT 1 FROM host_threads WHERE id = $1 FOR SHARE", [guard.thread_id]);
           const refusal = guard.refusal ? await guard.refusal(tx) : null;
@@ -2996,6 +3008,27 @@ export class PgRunRepository {
     return result.rows[0] ?? null;
   }
 
+  /** Serialize concurrent ready reads after authorization. A failed release
+   * never consumes the result. Explicit run_ids can always retrieve it again. */
+  async claimReadyResults(space: string, receiver: string, ids: string[]): Promise<Set<string>> {
+    if (!ids.length) return new Set();
+    const result = await this.db.query<{claimed: string[]}>(
+      `WITH locked AS (
+         SELECT id, COALESCE(output_json->'waiting_for_results'->'delivered_run_ids','[]'::jsonb) AS seen
+           FROM runs WHERE space_id=$1 AND id=$2 AND status='running' FOR UPDATE
+       ), delivery AS (
+         SELECT id, seen, ARRAY(SELECT i FROM unnest($3::text[]) AS item(i) WHERE NOT seen ? i) AS fresh
+           FROM locked
+       )
+       UPDATE runs r SET output_json=jsonb_set(COALESCE(r.output_json,'{}'::jsonb),'{waiting_for_results}',
+          COALESCE(r.output_json->'waiting_for_results','{}'::jsonb) ||
+          jsonb_build_object('delivered_run_ids',d.seen || to_jsonb(d.fresh))), updated_at=now()
+         FROM delivery d WHERE r.id=d.id AND r.space_id=$1 AND cardinality(d.fresh)>0
+         RETURNING d.fresh AS claimed`, [space, receiver, ids],
+    );
+    return new Set(result.rows[0]?.claimed ?? []);
+  }
+
   async parkRunForDependencyResults(input: {
     run_id: string;
     space_id: string;
@@ -3008,6 +3041,7 @@ export class PgRunRepository {
   }): Promise<{
     status: "waiting" | "ready" | "run_not_running" | "dependencies_changed" | "dependency_cycle";
     dependency_statuses: Array<{ id: string; status: string }>;
+    delivered_run_ids?: string[];
     current_status?: string;
   }> {
     const dependsOnRunIds = [...new Set(input.depends_on_run_ids)];
@@ -3033,8 +3067,8 @@ export class PgRunRepository {
         return { status: "dependencies_changed", dependency_statuses: lockedDependencies.rows };
       }
 
-      const currentRun = await db.query<{ status: string; run_group_id: string | null }>(
-        `SELECT status, run_group_id
+      const currentRun = await db.query<{ status: string; run_group_id: string | null; delivered: string[] | null }>(
+        `SELECT status, run_group_id, output_json#>'{waiting_for_results,delivered_run_ids}' AS delivered
            FROM runs
           WHERE space_id = $1 AND id = $2
           FOR UPDATE`,
@@ -3052,7 +3086,8 @@ export class PgRunRepository {
         };
       }
       if (lockedDependencies.rows.every((dependency) => isHardTerminalRunStatus(dependency.status))) {
-        return { status: "ready", dependency_statuses: lockedDependencies.rows };
+        return { status: "ready", dependency_statuses: lockedDependencies.rows,
+          delivered_run_ids: Array.isArray(current.delivered) ? current.delivered : [] };
       }
       // A dependency already waiting, directly or through others, for this Run
       // would never be woken: each waits for the other to end. A later

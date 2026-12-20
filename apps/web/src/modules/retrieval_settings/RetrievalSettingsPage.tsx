@@ -185,14 +185,15 @@ function Toggle({
         disabled={disabled}
         onClick={() => onChange(!checked)}
         className={[
-          'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50',
-          checked ? 'bg-primary' : 'bg-muted',
+          'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-75',
+          checked ? 'bg-primary' : 'bg-muted-foreground',
         ].join(' ')}
+        aria-label={label}
         aria-pressed={checked}
       >
         <span
           className={[
-            'inline-block size-4 rounded-full bg-white shadow-sm transition-transform',
+            'inline-block size-4 rounded-full bg-background shadow-sm transition-transform',
             checked ? 'translate-x-6' : 'translate-x-1',
           ].join(' ')}
         />
@@ -244,6 +245,8 @@ function TaskPolicyEditor({
         providerFilter={providerFilterFor(kind, vendors)}
         defaultModelForProvider={provider => defaultModelForTask(kind, provider)}
         disabled={readOnly}
+        addMode={kind}
+        ariaLabel={label}
       />
       {kind === 'embedding' && (
         <div className="flex items-start gap-2 rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
@@ -735,9 +738,9 @@ export default function RetrievalSettingsPage() {
               <div className="rounded-md border border-border p-3">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="min-w-0">
-                    <div className="text-sm font-medium text-foreground">Managed-run retrieval policy</div>
+                    <div className="text-sm font-medium text-foreground">Retrieval policy for managed Agent work</div>
                     <div className="text-xs text-muted-foreground">
-                      Controls governed retrieval.search / retrieval.brief access for managed runs under the instructing user's visibility.
+                      Controls governed retrieval.search / retrieval.brief access for managed Agent work under the instructing user's visibility.
                     </div>
                   </div>
                   <Select

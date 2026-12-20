@@ -1201,6 +1201,15 @@ describe("which runs get a runtime profile at all", () => {
     expect(buildUnboundRuntimeProfile("codex_cli", scope).login_link).not.toHaveProperty("shared_credential_env");
   });
 
+  it("tells the Host from which OpenCode version the login can no longer be linked", () => {
+    const scope = { agent_id: "agent-1", container_kind: "conversation" as const, container_id: "conv-1" };
+    expect(buildUnboundRuntimeProfile("opencode", scope).login_link).toEqual({
+      home_subdir: ".local/share/opencode", credential_file: "auth.json", login_embedded_since: "2.0.0",
+    });
+    for (const runtime of ["claude_code", "codex_cli"])
+      expect(buildUnboundRuntimeProfile(runtime, scope).login_link).not.toHaveProperty("login_embedded_since");
+  });
+
   it("fails closed when a runtime cannot isolate its login and state", () => {
     setDynamicRuntimeAdapterSpecs([{
       ...getRuntimeAdapterSpec("claude_code")!,

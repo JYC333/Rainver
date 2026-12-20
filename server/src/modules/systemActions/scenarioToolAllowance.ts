@@ -80,9 +80,10 @@ export const CONVERSATION_TOOL_ALLOWANCE: readonly SystemActionId[] = [
   "conversation.search",
   "conversation.read",
   // Drafting a private Gmail monitor is, like a memory about the speaker, a
-  // property of talking with the mailbox owner, not of a Project. It writes
-  // only a proposal the owner decides and reads no mail; the executor refuses
-  // it unless this is the owner's own turn with an owner-only audience.
+  // property of talking with the mailbox owner. It writes only a proposal the
+  // owner alone sees and decides and reads no mail; the executor admits only the
+  // owner's own turn in a Project conversation whose readers all read the Project
+  // (private, a Room or the mainline) or in their own private chat outside any Project.
   "source.gmail.monitor.propose",
   // Drafting the owner's scheduled Gmail digest (ADR 0033 phase B): a proposal only the owner
   // accepts, only in their own turn of a conversation of a Project (private, a Room or the mainline,
@@ -90,10 +91,36 @@ export const CONVERSATION_TOOL_ALLOWANCE: readonly SystemActionId[] = [
   "source.gmail.digest.propose",
   // The owner's automatic application updates from Gmail (ADR 0034): drafting the one owner-only card,
   // listing (content-free) and pausing or ending it. Each executor admits only the mailbox owner's own
-  // turn in a conversation of a Project that only they read; none reads mail.
+  // turn in a conversation of a Project whose readers all read it (ADR 0035 §1); none reads mail.
   "source.gmail.application_updates.propose",
   "source.gmail.application_updates.list",
   "source.gmail.application_updates.set_status",
+  // Whether Gmail monitoring works and how soon it finds new mail: content-free, reads no mail and needs no Gmail
+  // permission, so it is offered to everyone. The executor answers only the person's own turn and, where others
+  // read the conversation, without anything that follows their mail (gmailMonitoringStatusTool.ts).
+  "source.gmail.monitoring.status",
+  // Every kind of monitoring, schedule and automatic follow-up in one content-free status read (Gmail, Project
+  // monitoring, Automations, Sources, daily report, PhD search and reminders). Offered to everyone; the executor
+  // answers only a person's own turn and, where others read the conversation, only what every Project reader may
+  // already see (monitoringStatus/monitoringStatusTool.ts).
+  "monitoring.status.list",
+  // Changing them, in the person's own direct turn only, each through its owning domain's own write path
+  // (monitoringStatus/scheduleControl.ts). Where others read, only that Project's own items.
+  "schedule.preview",
+  "schedule.update",
+  "schedule.set_status",
+  "schedule.run_now",
+  "schedule.create_automation",
+  // Where others read: the person's own items through a card only they see (monitoringStatus/scheduleRequests.ts).
+  "schedule.request_own",
+  "schedule.request_status",
+  // Project resource grants (ADR 0039 §2, projectResources/): the Project's offered resources (content-free), the owner's
+  // own card offering theirs, and a Project writer's Gmail application updates on an offered mailbox. Each executor admits
+  // only the person's own direct turn in a conversation of that Project; none reads mail or Source content.
+  "project.resource_grant.list",
+  "project.resource_grant.propose",
+  "project.resource_grant.propose_revoke",
+  "source.gmail.application_updates.project_create",
   // On-demand reading and searching of the owner's own mail (ADR 0032, ADR 0033 §6). Listing it here only
   // makes it a candidate: the snapshot admits it in an ordinary conversation of a Project after the owner's
   // opt-in, on the conversation's own runtime; every read needs the owner's own turn, their standing
@@ -224,9 +251,8 @@ export const PROJECT_APPLICATIONS_TOOL_ALLOWANCE: readonly PluginOperationId[] =
   "plugin.phd_application.application.propose_status",
   "plugin.phd_application.funding.link",
   "plugin.phd_application.funding.unlink",
-  "plugin.phd_application.deadline.add",
-  "plugin.phd_application.deadline.update",
-  "plugin.phd_application.deadline.remove",
+  "plugin.phd_application.item.create",
+  "plugin.phd_application.item.update",
   "plugin.phd_application.material.add",
   "plugin.phd_application.material.update",
   "plugin.phd_application.material.remove",
@@ -350,10 +376,23 @@ export function conversationToolGrantInput(scope: {
   delegated?: boolean;
   phdCompanion?: boolean;
   personalAssistant?: boolean;
+  noteAccess?: 'off' | 'read' | 'write';
+  privateParticipant?: boolean;
 }): {
   capabilities_json: ScenarioToolId[];
   scenario_tool_allowance: readonly ScenarioToolId[];
 } {
+  const noteTools: ScenarioToolId[] = [];
+  if (scope.project_id || scope.noteAccess === 'read' || scope.noteAccess === 'write') noteTools.push('conversation.notes.read');
+  if (!scope.project_id && (scope.noteAccess === 'write' || scope.personalAssistant)) {
+    noteTools.push('knowledge.note.create','knowledge.note.update','knowledge.collection.create');
+  }
+  // A guest may look back only in its isolated invitation Session. No
+  // account reads, browser connector, scheduling or further delegation.
+  if (scope.privateParticipant) {
+    const history: ScenarioToolId[] = ["conversation.search", "conversation.read", ...noteTools];
+    return { capabilities_json: [...history], scenario_tool_allowance: history };
+  }
   // A Room is the Project's conversation surface; a direct chat opened in a
   // Project is the same conversation with one audience. Either way the
   // Project write surface belongs to the place, not to the Agent.
@@ -361,12 +400,12 @@ export function conversationToolGrantInput(scope: {
     ? ROOM_CONVERSATION_TOOL_ALLOWANCE
     : CONVERSATION_TOOL_ALLOWANCE;
   const allowed = scope.room_id || scope.delegated ? baseAllowance : [...baseAllowance, "host.subscription_quota.read" as const];
-  const browserConnector = scope.direct_chat || scope.room_id;
+  const browserConnector = scope.direct_chat || scope.room_id || scope.project_id;
   const scopedAllowance: readonly ScenarioToolId[] = scope.delegated
-    ? allowed.filter(id => ![
+    ? [...allowed.filter(id => ![
       "room.defaults.save", "conversation.execution.initialize", "conversation.session_config.save", "calendar.event.create",
       "workspace.development_verification.request", "workspace.development_verification.get",
-    ].includes(id))
+    ].includes(id)), BROWSER_PAGE_ACTION, BROWSER_INTERACTION_ACTION]
     : browserConnector ? [...allowed, BROWSER_PAGE_ACTION, BROWSER_INTERACTION_ACTION] : allowed;
   // Project-bound package tools only where the Run has a Project to reach them in.
   const projectAllowance: readonly ScenarioToolId[] = scope.project_id
@@ -376,10 +415,14 @@ export function conversationToolGrantInput(scope: {
     ? [...projectAllowance, "project.reading.read_public"]
     : projectAllowance;
   const retrievalAllowance: readonly ScenarioToolId[] = scope.personalAssistant
-    ? [...roomAllowance, "personal.account.read", "retrieval.search", "memory.retrieval.search", "project.summary.search", "source.retrieval.search"]
+    ? [...roomAllowance, "personal.account.read", "retrieval.search", "memory.retrieval.search", "project.summary.search", "source.retrieval.search",
+      // Saving a link to the person's private Library and finding it again (sources/libraryLinks/): only the Web
+      // personal Assistant, which also has the Project lookup and body re-read; its executors recheck that Run.
+      // The personal Information Center (informationCenter/assistant*.ts, followProposal.ts): the same turn only.
+      ...(!scope.delegated && !scope.room_id && !scope.project_id ? ["library.link.save", "library.link.status", "information.center.read", "information.follow.propose", "information.topic_relation.manage", "information.alert.manage"] as const : [])]
     : roomAllowance;
-  const allowance = scope.has_input_resources
+  const allowance = [...noteTools, ...(scope.has_input_resources
     ? [...retrievalAllowance, ...INPUT_RESOURCE_TOOL_ALLOWANCE]
-    : retrievalAllowance;
+    : retrievalAllowance)];
   return { capabilities_json: [...allowance], scenario_tool_allowance: allowance };
 }

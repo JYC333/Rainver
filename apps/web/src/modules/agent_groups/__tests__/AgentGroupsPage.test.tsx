@@ -53,7 +53,7 @@ function doneTurn(runId: string, parts: TurnPart[]): RunTurn {
   return { ...workingTurn(runId, parts), state: 'done' }
 }
 
-const mockedSpaceContext = vi.hoisted(() => ({ activeSpaceId: 'space-1', userId: 'user-1' }))
+const mockedSpaceContext = vi.hoisted(() => ({ activeSpaceId: 'space-1', userId: 'user-1', spaces: [{ id: 'space-1', role: 'owner' }] }))
 
 vi.mock('../../../api/client', async () => {
   const { ApiRequestError } = await import('../../../api/transport')
@@ -166,7 +166,7 @@ vi.mock('../RoomMessageComposer', async () => {
   }
 })
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ activeSpaceId: mockedSpaceContext.activeSpaceId, userId: mockedSpaceContext.userId }),
+  useSpace: () => ({ activeSpaceId: mockedSpaceContext.activeSpaceId, userId: mockedSpaceContext.userId, spaces: mockedSpaceContext.spaces }),
 }))
 
 const room: Room = {
@@ -2233,7 +2233,9 @@ describe('Rooms page', () => {
     expect(screen.getByRole('link', { name: 'Conversations in Research Room' })).toHaveAttribute('href', expect.stringContaining('rooms?room=room-1'))
     expect(screen.getByRole('link', { name: 'Members' })).toHaveAttribute('href', expect.stringContaining('view=members'))
     expect(screen.getByText(/In Research Room · With Member · 1 agent/)).toBeInTheDocument()
-    expect(screen.getByText(/Who answers is chosen per message below/)).toBeInTheDocument()
+    expect(screen.queryByText(/Who answers is chosen per message below/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation details and notes' }))
+    expect(await screen.findByText(/Who answers is chosen per message below/)).toBeInTheDocument()
     // The Room list and roster are their own pages now, not this rail.
     expect(screen.queryByRole('button', { name: 'New Room' })).not.toBeInTheDocument()
     expect(screen.queryByText('Manager · locked')).not.toBeInTheDocument()
@@ -2350,6 +2352,39 @@ describe('Rooms page', () => {
     expect(roomsApi.sendMessage).toHaveBeenCalledOnce()
   })
 
+  it.each(['移除登录页多余的按钮', '请移除旧的测试代码', '移除 lodash 依赖。'])('sends ordinary text %s', async text => {
+    render(<MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
+      spaceId="space-1" detail={detailWithReviewer} variant="panel" /></MemoryRouter>)
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: text } })
+    const send = screen.getByRole('button', { name: 'Send' })
+    await waitFor(() => expect(send).toBeEnabled())
+    fireEvent.click(send)
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledOnce())
+    expect(sessionsApi.initializeExecution).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['请让 Critical Reviewer 主持', { chair_agent_id: 'agent-2' }],
+    ['Remove Critical Reviewer from this conversation', { participant_changes: [{ agent_id: 'agent-2', participating: false }] }],
+    ['请邀请 Critical Reviewer 加入本次对话', { participant_changes: [{ agent_id: 'agent-2', participating: true }] }],
+  ])('applies a typed participant instruction directly without dispatching a Run: %s', async (text, change) => {
+    const preflight = await sessionsApi.executionContext('session-1')
+    const summary = { ...preflight.summary, participants_revision: 'v1',
+      participant_agent_ids: text.includes('邀请') ? ['agent-1'] : ['agent-1', 'agent-2'] }
+    vi.mocked(sessionsApi.executionContext).mockResolvedValue({ ...preflight, summary,
+      available_participant_agents: [{ agent_id: 'agent-2', retained_thread: true }] })
+    vi.mocked(sessionsApi.initializeExecution).mockResolvedValue(summary)
+    render(<MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
+      spaceId="space-1" detail={detailWithReviewer} variant="panel" /></MemoryRouter>)
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: text } })
+    const send = screen.getByRole('button', { name: 'Send' })
+    await waitFor(() => expect(send).toBeEnabled())
+    fireEvent.click(send)
+    await waitFor(() => expect(sessionsApi.initializeExecution).toHaveBeenCalledWith('session-1',
+      expect.objectContaining({ participants_revision: 'v1', ...change }), expect.anything()))
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
   it('keeps an accepted Room message when a pre-send poll returns an older page', async () => {
     const message = { id: 'accepted', session_id: 'session-1', role: 'user', content: 'Accepted message' }
     vi.mocked(roomsApi.sendMessage).mockResolvedValueOnce({
@@ -2367,6 +2402,9 @@ describe('Rooms page', () => {
     try {
       act(() => document.dispatchEvent(new Event('visibilitychange')))
       expect(roomsApi.messages).toHaveBeenCalledTimes(calls + 1)
+      // Visibility also schedules a debounced Project invalidation. A fresh
+      // read after acceptance sees the write, unlike the held pre-send poll.
+      vi.mocked(roomsApi.messages).mockResolvedValue({ items: [message], task_group_ids: [], limit: 50, offset: 0 } as never)
       fireEvent.change(composer, { target: { value: message.content } })
       const send = screen.getByRole('button', { name: 'Send' })
       await waitFor(() => expect(send).toBeEnabled())
@@ -2872,15 +2910,17 @@ describe('Rooms page', () => {
     vi.mocked(runsApi.turn).mockResolvedValue({
       ...workingTurn('run-failed', [{
         type: 'diagnostic', index: 0, level: 'error',
-        text: 'No credential profile is available for this runtime.',
-        error_code: 'cli_credential_unavailable',
+        text: 'No eligible runtime profile.',
+        error_code: 'route_no_candidate',
       }]),
       state: 'failed',
     })
 
     renderRooms('/rooms?room=room-1&conversation=session-1')
 
-    expect(await screen.findByText('No credential profile is available for this runtime.')).toBeInTheDocument()
+    // What the person can put right is said; the recorded text is not.
+    expect(await screen.findByText(/could not start with the selected model or options/)).toBeInTheDocument()
+    expect(screen.queryByText(/No eligible runtime profile|route_no_candidate/)).not.toBeInTheDocument()
   })
 
   it.each([true, false])('removes the superseded failure after Retry regardless of Project writer status (%s)', async writable => {
@@ -3099,7 +3139,7 @@ describe('Rooms page', () => {
 
     renderRooms('/rooms?room=room-1&conversation=session-1')
 
-    expect(await screen.findByText('Upstream refused.')).toBeInTheDocument()
+    expect(await screen.findByText(/This request did not finish/)).toBeInTheDocument()
     // Twice: the blip, then the retry. The in-flight mark this asserts is
     // released on failure — held, it would make one blip permanent, and this
     // Run's turn is the only account of why it failed.
@@ -3182,6 +3222,7 @@ describe('Rooms page', () => {
   })
 
   it('keeps saying it is blocked once the pause notice arrives as a reply', async () => {
+    vi.mocked(runsApi.authorizationRequests).mockResolvedValue([{ id: 'authorization-1', run_id: 'run-paused', reason: 'Protected action', status: 'pending', instructed_by_user_id: 'user-1' }] as never)
     // The server writes an assistant row at the pause, not only at the end
     // (`chatTurnFinalizer` posts the waiting-for-review notice under the
     // Agent's name). So a paused Run reaches a steady state where a reply and
@@ -3219,10 +3260,11 @@ describe('Rooms page', () => {
 
     expect(await screen.findByText('Waiting for approval before continuing.')).toBeInTheDocument()
     expect(screen.getByText('approval needed')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Review request' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Approve authorization' })).toBeInTheDocument()
   })
 
-  it('re-watches a paused Run whose stream went away, keeping the approval link', async () => {
+  it('re-watches a paused Run whose stream went away, keeping the approval controls', async () => {
+    vi.mocked(runsApi.authorizationRequests).mockResolvedValue([{ id: 'authorization-1', run_id: 'run-timeout', reason: 'Protected action', status: 'pending', instructed_by_user_id: 'user-1' }] as never)
     // The server keeps a blocked stream open on purpose — the turn resumes
     // when somebody decides — so it waits at human pace and a proxy idle
     // timeout on that connection is the ordinary ending. The Room's own
@@ -3268,7 +3310,7 @@ describe('Rooms page', () => {
       // Watched again rather than abandoned.
       expect(vi.mocked(runsApi.streamTurn).mock.calls.length).toBeGreaterThan(1)
       expect(screen.getByText('approval needed')).toBeInTheDocument()
-      expect(screen.getByRole('link', { name: 'Review request' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Approve authorization' })).toBeInTheDocument()
       // Never handed to the read-once path, which skips a paused Run.
       expect(vi.mocked(runsApi.turn)).not.toHaveBeenCalledWith('run-timeout', expect.any(Object))
     } finally {
@@ -3317,7 +3359,7 @@ describe('Rooms page', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
 
       expect(screen.queryByText('approval needed')).not.toBeInTheDocument()
-      expect(screen.queryByRole('link', { name: 'Review request' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Approve authorization' })).not.toBeInTheDocument()
       expect(runsApi.streamTurn).toHaveBeenCalledTimes(1)
       expect(toastError).not.toHaveBeenCalled()
     } finally {
@@ -3712,7 +3754,7 @@ describe('Rooms page', () => {
       limit: 200,
       offset: 0,
     })
-    vi.mocked(runsApi.get).mockResolvedValue({ id: 'run-broken', status: 'failed' } as unknown as Run)
+    vi.mocked(runsApi.get).mockResolvedValue({ id: 'run-broken', status: 'failed', error_json: { error_code: 'provider_unavailable' } } as unknown as Run)
     vi.mocked(runsApi.turn).mockResolvedValue({
       ...doneTurn('run-broken', [{
         type: 'tool_call', index: 0, call_id: 'c1', name: 'write',
@@ -3726,9 +3768,41 @@ describe('Rooms page', () => {
     expect(await screen.findByText('Could not complete')).toBeInTheDocument()
     // Failed work does not fold: the steps are the explanation.
     expect(await screen.findByText('write')).toBeInTheDocument()
+    expect(await screen.findByText(/This request did not finish/)).toBeInTheDocument()
+    expect(screen.queryByText(/Room task failed|upstream refused|provider_unavailable/)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    { parent: 'running', quiet: true }, { parent: 'succeeded', quiet: true }, { parent: 'failed', quiet: false },
+  ])('treats a delegated failure by what became of its parent ($parent)', async ({ parent, quiet }) => {
+    const row = (id: string, content: string, metadata: Record<string, unknown>) => ({
+      id: `m-${id}`, session_id: 'session-1', space_id: 'space-1', user_id: null, sender_agent_id: 'agent-1', role: 'assistant',
+      content, metadata_json: metadata, run_id: id, created_at: '2026-07-26T00:00:03.000Z',
+    })
+    vi.mocked(roomsApi.messages).mockResolvedValue({ items: [
+      row('child', 'Room task failed (runtime_nonzero_exit): ACP exited: host_disconnected', { status: 'failed', error_code: 'runtime_nonzero_exit' }),
+      row('useful', 'Two sources checked before it stopped.', { status: 'failed', error_code: 'verification_failed' }),
+      row('lead', 'Room task failed (runtime_nonzero_exit): quoted by the lead', { status: 'succeeded' }),
+    ], task_group_ids: ['group-1'], limit: 200, offset: 0 } as never)
+    vi.mocked(runsApi.get).mockImplementation(async id => ({ id, status: id === 'lead' ? parent : 'failed', agent_id: 'agent-1', execution_kind: 'agent',
+      parent_run_id: id === 'lead' ? null : 'lead', delegation_id: id === 'lead' ? null : `d-${id}`,
+      error_json: id === 'lead' ? null : { error_code: id === 'child' ? 'runtime_nonzero_exit' : 'verification_failed' } }) as unknown as Run)
+    vi.mocked(runsApi.turn).mockRejectedValue(new Error('not read'))
+    vi.mocked(runsApi.streamTurn).mockImplementation(() => new Promise(() => {}))
+    renderRooms('/rooms?room=room-1&conversation=session-1')
+
+    const useful = await screen.findByText('Two sources checked before it stopped.')
+    // A real reply is never hidden: while the lead has the work it folds like any delegated result.
+    await waitFor(() => expect(Boolean(useful.closest('details'))).toBe(quiet))
+    if (quiet) expect(screen.queryByText(/lost its connection/)).not.toBeInTheDocument()
+    else expect(screen.getAllByText(/lost its connection/).length).toBeGreaterThan(0)
+    expect(document.body.textContent).not.toContain('ACP exited')
+    // The same words in a finished Agent's own reply are its reply.
+    expect(screen.getByText(/quoted by the lead/)).toBeInTheDocument()
   })
 
   it('shows a human action label instead of the internal review status', async () => {
+    vi.mocked(runsApi.authorizationRequests).mockResolvedValue([{ id: 'authorization-1', run_id: 'run-review', reason: 'Protected action', status: 'pending', instructed_by_user_id: 'user-1' }] as never)
     vi.mocked(roomsApi.messages).mockResolvedValue({
       items: [{
         id: 'message-member',
@@ -3768,7 +3842,7 @@ describe('Rooms page', () => {
     renderRooms('/rooms?room=room-1&conversation=session-1')
 
     expect(await screen.findByText('approval needed')).toBeInTheDocument()
-    expect(screen.getByText('Review request')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Approve authorization' })).toBeInTheDocument()
     expect(screen.queryByText('waiting_for_review')).not.toBeInTheDocument()
     // One stream, not one per render. Treating a blocked turn as finished
     // drops its controller while the stream is still open, and the watch
@@ -4328,7 +4402,7 @@ describe('Rooms page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Manager · running now' }))
     // Refused: said so, nothing sent in its place, the draft kept for the person's next decision.
-    expect(await screen.findByText('The run you chose can no longer take this message. Nothing was sent; send it again to post it as a new message.')).toBeInTheDocument()
+    expect(await screen.findByText('The work you chose can no longer take this message. Nothing was sent; send it again to post it as a new message.')).toBeInTheDocument()
     expect(roomsApi.sendMessage).toHaveBeenCalledTimes(2)
     expect(vi.mocked(roomsApi.sendMessage).mock.calls[1]![2]).toMatchObject({ live_target: { run_id: 'run-live' } })
     expect(screen.getByLabelText('Room message')).toHaveTextContent('Also check the migration')
@@ -4634,6 +4708,54 @@ describe('Rooms page', () => {
     await waitFor(() => expect(roomsApi.attachReferences).toHaveBeenCalledWith('room-1', 'session-2', {
       references: [{ kind: 'messages', id: 'session-1', item_ids: [expect.any(String)] }],
     }, expect.any(Object)))
+  })
+
+  it('offers no selection control on a failure or approval notice', async () => {
+    const raw = 'Room task failed (runtime_auth_required): RPC -32603'
+    const row = (id: string, content: string, metadata: Record<string, unknown> | null, role = 'assistant', runId: string | null = null) => ({
+      id, session_id: 'session-1', space_id: 'space-1', user_id: role === 'user' ? 'user-1' : null, sender_agent_id: role === 'user' ? null : 'agent-1',
+      role, content, metadata_json: metadata, run_id: runId, created_at: '2026-07-26T00:00:03.000Z',
+    })
+    vi.mocked(roomsApi.messages).mockResolvedValue({ items: [
+      row('marked', raw, { status: 'failed', error_code: 'runtime_auth_required', run_notice: 'failed' }),
+      row('legacy', raw, null, 'assistant', 'run-legacy'),
+      row('review', 'Waiting: internal detail', { status: 'waiting_for_review', attention_kind: 'authorization' }),
+      row('reply', 'Two sources checked before it stopped.', { status: 'failed', error_code: 'verification_failed' }),
+      row('quote', raw, { status: 'succeeded' }),
+      row('person', raw, {}, 'user'),
+    ], total: 6, limit: 50, offset: 0 } as never)
+    let settle!: (run: Run) => void
+    vi.mocked(runsApi.get).mockReturnValue(new Promise<Run>(resolve => { settle = resolve }))
+    vi.mocked(runsApi.turn).mockRejectedValue(new Error('not read'))
+    vi.mocked(roomsApi.conversations).mockResolvedValue({
+      items: [initialConversation, { ...initialConversation, id: 'session-2', title: 'Other thread' }], total: 2, limit: 50, offset: 0,
+    } as never)
+    vi.mocked(roomsApi.attachReferences).mockRejectedValueOnce(new ApiRequestError('refused', 404, 'reference_source_unavailable'))
+    renderRooms('/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1')
+    await screen.findByText('Two sources checked before it stopped.')
+    const control = (id: string) => {
+      const message = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)
+      expect(message).not.toBeNull()
+      return within(message!).queryByLabelText('Pick this message')
+    }
+    for (const id of ['marked', 'review']) expect(control(id)).toBeNull()
+    for (const id of ['reply', 'quote', 'person']) expect(control(id)).not.toBeNull()
+
+    // Picked before its Run said what it is: the refusal keeps the whole pick, and the person can take it out.
+    fireEvent.click(control('legacy')!)
+    fireEvent.click(control('reply')!)
+    await act(async () => settle({ id: 'run-legacy', status: 'failed', agent_id: 'agent-1', error_json: { error_code: 'runtime_auth_required' } } as unknown as Run))
+    await waitFor(() => expect(document.querySelector('[data-message-id="legacy"]')!.textContent).not.toContain('RPC -32603'))
+    fireEvent.click(screen.getByLabelText('Attach to a thread'))
+    fireEvent.click(await screen.findByRole('option', { name: 'Other thread' }))
+    await waitFor(() => expect(roomsApi.attachReferences).toHaveBeenCalledWith('room-1', 'session-2', {
+      references: [{ kind: 'messages', id: 'session-1', item_ids: ['legacy', 'reply'] }],
+    }, expect.any(Object)))
+    expect(screen.getByText('2 messages picked')).toBeInTheDocument()
+    await waitFor(() => expect(control('legacy')).toBeEnabled())
+    fireEvent.click(control('legacy')!)
+    expect(control('legacy')).toBeNull()
+    expect(await screen.findByText('1 message picked')).toBeInTheDocument()
   })
 
   it('holds a pick until explicit conversation setup', async () => {
@@ -5107,9 +5229,10 @@ describe('Rooms page', () => {
     })
 
     renderRooms('/rooms?room=room-1&conversation=session-1')
+    // Each activity tag is named by its Agent and full status.
     const activity = await screen.findByRole('status', { name: 'Current activity' })
-    expect(activity).toHaveTextContent('Working')
-    expect(activity).not.toHaveTextContent('Waiting for other Agents')
+    expect(within(activity).getByRole('button', { name: /· Working/ })).toBeInTheDocument()
+    expect(within(activity).queryByRole('button', { name: /Waiting for other Agents/ })).not.toBeInTheDocument()
     const cancelled = screen.getByText('Previous execution was cancelled')
     const current = await screen.findByTestId('turn-latest')
     expect(cancelled.compareDocumentPosition(current) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -5134,11 +5257,11 @@ describe('Rooms page', () => {
     }) as Run)
     vi.mocked(runsApi.streamTurn).mockImplementation(() => new Promise(() => {}))
     renderRooms('/rooms?room=room-1&conversation=session-1')
-    expect(await screen.findByRole('status', { name: 'Current activity' })).toHaveTextContent('Waiting for other Agents')
+    expect(within(await screen.findByRole('status', { name: 'Current activity' })).getByRole('button', { name: /Waiting for other Agents/ })).toBeInTheDocument()
     await waitFor(() => {
       const activity = screen.getByRole('status', { name: 'Current activity' })
-      expect(activity).toHaveTextContent('Working')
-      expect(activity).not.toHaveTextContent('Waiting for other Agents')
+      expect(within(activity).getByRole('button', { name: /· Working/ })).toBeInTheDocument()
+      expect(within(activity).queryByRole('button', { name: /Waiting for other Agents/ })).not.toBeInTheDocument()
       expect(oldReads).toBeGreaterThan(1)
     }, { timeout: 6500 })
   })
@@ -5219,9 +5342,9 @@ describe('Rooms page', () => {
 
   it.each([
     { childStatus: 'succeeded', childState: 'done', awaitingAnswer: false, folded: true },
-    { childStatus: 'failed', childState: 'failed', awaitingAnswer: false, folded: false },
-    { childStatus: 'failed', childState: 'done', awaitingAnswer: false, folded: false },
-    { childStatus: 'cancelled', childState: 'done', awaitingAnswer: false, folded: false },
+    { childStatus: 'failed', childState: 'failed', awaitingAnswer: false, folded: true },
+    { childStatus: 'failed', childState: 'done', awaitingAnswer: false, folded: true },
+    { childStatus: 'cancelled', childState: 'done', awaitingAnswer: false, folded: true },
     { childStatus: 'waiting_for_review', childState: 'blocked', awaitingAnswer: false, folded: false },
     { childStatus: 'running', childState: 'working', awaitingAnswer: false, folded: false },
     { childStatus: 'queued', childState: 'working', awaitingAnswer: false, folded: false },
@@ -5260,7 +5383,21 @@ describe('Rooms page', () => {
     renderRooms('/rooms?room=room-1&conversation=session-1')
 
     const activity = await screen.findByRole('status', { name: 'Current activity' })
-    await waitFor(() => expect(activity).toHaveTextContent('Space Assistant · Working…'))
+    const multiActive = childState !== 'done' && childState !== 'failed'
+    if (multiActive) {
+      // Each active Run is its own tag in the strip; no summary menu has to be opened.
+      await waitFor(() => expect(within(activity).getAllByRole('listitem')).toHaveLength(2))
+      expect(activity).not.toHaveTextContent('2 Agents working')
+      // A tag is named once by its Agent and full status.
+      const tag = (name: string) => within(activity).getByRole('button', { name: new RegExp(`^${name} · `) })
+      expect(tag('Space Assistant')).toHaveAccessibleName('Space Assistant · Working…')
+      if (childState === 'blocked') expect(tag('Critical Reviewer')).toHaveAccessibleName(/approval needed/)
+      if (childStatus === 'queued') expect(tag('Critical Reviewer')).toHaveAccessibleName(/Queued…/)
+      if (childStatus === 'waiting_for_dependency') expect(tag('Critical Reviewer')).toHaveAccessibleName(/Waiting for other Agents…/)
+      if (childStatus === 'cancelling') expect(tag('Critical Reviewer')).toHaveAccessibleName(/Stopping…/)
+    } else {
+      await waitFor(() => expect(within(activity).getByRole('button', { name: 'Space Assistant · Working…' })).toBeInTheDocument())
+    }
     const transcript = screen.getByRole('log', { name: 'Conversation messages' })
     expect(transcript).not.toContainElement(activity)
     expect(transcript.compareDocumentPosition(activity) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -5273,10 +5410,6 @@ describe('Rooms page', () => {
       expect(disclosure.open).toBe(true)
       expect(activity).not.toHaveTextContent('Critical Reviewer')
     }
-    if (childState === 'blocked') expect(activity).toHaveTextContent('Critical Reviewer · approval needed')
-    if (childStatus === 'queued') expect(activity).toHaveTextContent('Critical Reviewer · Queued…')
-    if (childStatus === 'waiting_for_dependency') expect(activity).toHaveTextContent('Critical Reviewer · Waiting for other Agents…')
-    if (childStatus === 'cancelling') expect(activity).toHaveTextContent('Critical Reviewer · Stopping…')
     act(() => updateManager?.(doneTurn('run-manager', [])))
     await waitFor(() => {
       const remaining = screen.queryByRole('status', { name: 'Current activity' })

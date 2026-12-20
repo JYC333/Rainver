@@ -1,4 +1,4 @@
-import type { AgentSystemResources, ProjectAttentionItem } from '@rainver/protocol'
+import type { AgentInitialRuntime, AgentSystemResources, ProjectAttentionItem } from '@rainver/protocol'
 import type { ProjectAccess, CodePatchDecisionReceipt, SourceBackfillStrategy, OperationInput } from "@rainver/protocol"
 export type { CodePatchDecisionReceipt, SourceBackfillStrategy }
 // API response shapes shared with the server HTTP contracts.
@@ -43,6 +43,8 @@ import type {
   ContextReviewCycleResponse,
   ConversationBackendBinding,
   ConversationBackendCatalog,
+  ConversationBackendChange,
+  ConversationBackendIdentity,
   ConversationBackendOption,
   ConversationRetryResponse,
   RuntimeSessionConfigOption,
@@ -234,6 +236,8 @@ export type {
   ContextReviewCycleResponse,
   ConversationBackendBinding,
   ConversationBackendCatalog,
+  ConversationBackendChange,
+  ConversationBackendIdentity,
   ConversationBackendOption,
   RuntimeSessionConfigOption,
   RuntimeSessionConfigSelection,
@@ -1559,6 +1563,7 @@ export interface NotePlacement {
 
 export interface Note extends NoteSummary {
   current_user_can_classify?: boolean
+  current_user_can_edit?: boolean
   content_json: Record<string, unknown> | null
   content_schema_version: number
   plain_text: string | null
@@ -1610,6 +1615,15 @@ export interface NoteJotBody {
    */
   target_id?: string
   reader_excerpt?: { item_id: string; artifact_id: string }
+  /**
+   * Chosen Project Reading rows by reference (each row's copy ids) and the person's labels for why an item is
+   * here (`supplied` may contain `{by}`). The server re-checks every reference in the write and writes each line
+   * from one copy every current Project reader may see; `text` is then the heading only.
+   */
+  reading_materials?: {
+    items: { source_item_ids: string[] }[]
+    labels: { project_material: string; project_topic: string; project_digest: string; supplied: string }
+  }
   text: string
   /** Appends to this note when given; otherwise a new note is created. */
   note_id?: string
@@ -1752,6 +1766,7 @@ export interface ActivityInboxRecord {
 }
 
 export interface Session {
+  notebook_chat?: true
   id: string
   space_id: string
   user_id: string
@@ -1811,6 +1826,8 @@ export interface ChatActionPreview {
    * are worse than no card.
    */
   decidable_by_user_id?: string | null
+  /** The asking person's own status panel (a status read where others read); shown only to `decidable_by_user_id`. */
+  owner_view?: true
 }
 
 /** Product task board item (`TaskOut`). */
@@ -2165,11 +2182,13 @@ export interface WorkflowExecutionSummary {
   status: string
   trigger_type: string
   root_run_id: string | null
+  input_json: unknown
+  resolution_trace_json: unknown
   created_at: string
-  updated_at: string
+  started_at: string | null
+  ended_at: string | null
   node_count: number
-  completed_node_count: number
-  waiting_node_count: number
+  pending_node_count: number
 }
 
 export interface EvolutionBundleMember {
@@ -2357,6 +2376,8 @@ export interface Proposal {
   incomplete_patch?: boolean
   /** Its Agent and model are chosen on its card (ADR 0036): accepted only where that choice is shown. */
   chosen_on_card?: true
+  /** An Information follow card's details (owner-only `information_follow`). */
+  information_follow?: import("@rainver/protocol").InformationFollowCard
   skipped_changes?: Array<Record<string, unknown>>
   skipped_count?: number
 }
@@ -2777,6 +2798,7 @@ export interface AgentModelSummary {
 }
 
 export interface AgentOut {
+  note_grant?: { mode: 'off' | 'read' | 'write'; folder_id: string | null; revision: number }
   id: string
   space_id: string
   project_id: string | null
@@ -2918,6 +2940,10 @@ export interface AgentConfigUpdateBody {
 }
 
 export interface CreateAgentFromRoleBody {
+  /** The model source of the default Profile; left out, the Space's default for new Agents. */
+  runtime?: AgentInitialRuntime
+  /** Without `runtime`: the default the person was shown. Refused (409) when it changed or is not installed. */
+  expected_default_runtime?: AgentInitialRuntime
   role_version_id?: string | null
   project_id?: string | null
   name?: string | null
@@ -2933,6 +2959,10 @@ export interface CreateAgentFromRoleBody {
 }
 
 export interface AgentCreateBody {
+  /** The model source of the default Profile; left out, the Space's default for new Agents. */
+  runtime?: AgentInitialRuntime
+  /** Without `runtime`: the default the person was shown. Refused (409) when it changed or is not installed. */
+  expected_default_runtime?: AgentInitialRuntime
   name: string
   project_id?: string | null
   description?: string | null
@@ -2950,6 +2980,7 @@ export interface AgentCreateBody {
 }
 
 export interface AgentUpdateBody {
+  note_grant?: AgentOut['note_grant']
   name?: string
   description?: string | null
   role_instruction?: string | null
@@ -3834,6 +3865,8 @@ export interface DailyCaptureReportSettingOut {
   enabled: boolean
   local_time: string
   timezone: string
+  /** Reports triggered by this time rule instead of daily at `local_time`; each trigger reports the complete local days not yet reported. */
+  schedule: import('@rainver/protocol').ScheduleSpec | null
   include_source_types: string[]
   create_experience_proposals: boolean
   create_memory_proposals: boolean

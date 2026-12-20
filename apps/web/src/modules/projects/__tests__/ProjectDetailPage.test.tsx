@@ -48,6 +48,8 @@ vi.mock('../../../api/client', () => ({
     publishInstruction: vi.fn(),
     archive: vi.fn(),
     getMovingCards: vi.fn(),
+    getBoard: vi.fn(),
+    conversations: vi.fn(),
     updates: vi.fn(),
   },
 }))
@@ -110,6 +112,12 @@ function freshReadEachTime() {
   vi.mocked(projectsApi.getOverview).mockImplementation(async (...args) => structuredClone(await overviewRead!(...args)))
 }
 
+/** Every other read of the overview answered, with nothing in it. */
+function nothingYet() {
+  vi.mocked(projectsApi.getBoard).mockResolvedValue({ project: { id: 'project-1', name: 'Project One' }, columns: [], cards: [], viewer_user_id: 'user-1', viewer_can_write: true } as never)
+  vi.mocked(projectsApi.conversations).mockResolvedValue({ items: [], empty_rooms: [], total: 0, limit: 3, offset: 0, viewer_can_write: true } as never)
+}
+
 /** Lets a background read that already started resolve and render. */
 async function settle() {
   for (let i = 0; i < 3; i += 1) await act(() => new Promise(resolve => setTimeout(resolve, 0)))
@@ -132,6 +140,21 @@ function renderPage(search = '') {
       </Routes>
     </MemoryRouter>,
   )
+}
+
+/** Occasional actions live in the menu beside the Project's name. */
+async function chooseFromMenu(name: string) {
+  fireEvent.keyDown(await screen.findByRole('button', { name: 'Project options' }), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('menuitem', { name }))
+  await screen.findByRole('dialog')
+}
+
+/** The goal row opens on its description, Domain and editing. */
+async function openGoal() {
+  fireEvent.click(await screen.findByRole('button', { name: 'Show goal and details' }))
+}
+async function openPublicSummary() {
+  fireEvent.click(await screen.findByRole('button', { name: 'Public summary' }))
 }
 
 /**
@@ -167,17 +190,17 @@ describe('ProjectDetailPage (Pulse)', () => {
     expect(await screen.findByText('Project access required')).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Project One' })).toBeInTheDocument()
     expect(screen.queryByText('Project not found')).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Members' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Project options' })).not.toBeInTheDocument()
     expect(projectsApi.getOverview).not.toHaveBeenCalled()
   })
 
   it('keeps a read-only Project member out of member management and edit controls', async () => {
     setup({ project: { owner_user_id: 'other', current_user_can_read: true, current_user_can_write: false, current_user_grantable_member_role: null } })
     renderPage()
+    await openGoal()
     expect(await screen.findByRole('heading', { name: 'Project One' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Members' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument()
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Project options' }), { key: 'Enter' })
+    expect((await screen.findAllByRole('menuitem')).map(item => item.textContent)).toEqual(['Runtime settings', 'Notifications', 'Shared resources'])
     expect(screen.queryByRole('button', { name: 'Edit goal' })).not.toBeInTheDocument()
     expect(screen.queryByText('Project access required')).not.toBeInTheDocument()
   })
@@ -198,7 +221,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     vi.mocked(projectsApi.addMember).mockResolvedValue(member)
     vi.mocked(projectsApi.removeMember).mockResolvedValue(undefined)
     renderPage()
-    fireEvent.click(await screen.findByRole('button', { name: 'Members' }))
+    await chooseFromMenu('Members')
     fireEvent.click(await screen.findByRole('button', { name: 'Space member' }))
     fireEvent.click(screen.getByRole('option', { name: 'Teammate (team@example.test)' }))
     fireEvent.click(screen.getByRole('button', { name: 'Add member' }))
@@ -220,7 +243,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     vi.mocked(spacesApi.members).mockResolvedValue([{ user_id: 'user-1', display_name: 'Admin', email: 'admin@example.test' }, { user_id: 'user-2', display_name: 'Creator', email: 'creator@example.test' }] as never)
     vi.mocked(projectsApi.members).mockResolvedValue([])
     renderPage()
-    fireEvent.click(await screen.findByRole('button', { name: 'Members' }))
+    await chooseFromMenu('Members')
     expect(await screen.findByText('Project access required')).toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: 'Project role' }))
     expect(screen.queryByRole('option', { name: 'Owner' })).not.toBeInTheDocument()
@@ -235,6 +258,7 @@ describe('ProjectDetailPage (Pulse)', () => {
       { id: 'domain-2', name: 'Health', archived_at: null },
     ] as never)
     renderPage()
+    await openGoal()
 
     const selector = await screen.findByRole('button', { name: 'Domain' })
     await waitFor(() => expect(selector).toHaveTextContent('Work'))
@@ -248,6 +272,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     setup({ project: { focus_area_id: 'domain-1', current_user_can_write: false } })
     vi.mocked(focusAreasApi.list).mockResolvedValue([{ id: 'domain-1', name: 'Work', archived_at: null }] as never)
     renderPage()
+    await openGoal()
 
     const selector = await screen.findByRole('button', { name: 'Domain' })
     await waitFor(() => expect(selector).toHaveTextContent('Work'))
@@ -277,6 +302,7 @@ describe('ProjectDetailPage (Pulse)', () => {
       can_publish: false,
     })
     renderPage()
+    await openPublicSummary()
     expect(await screen.findByDisplayValue('Draft text, not yet reviewed.')).toBeInTheDocument()
     expect(screen.getByText('Published text everyone sees.')).toBeInTheDocument()
     expect(screen.getByText(/the draft has changed since/)).toBeInTheDocument()
@@ -300,6 +326,7 @@ describe('ProjectDetailPage (Pulse)', () => {
       payload: { error: { code: 'operation_conflict', metadata: { code: 'project_public_summary_draft_changed' } } },
     }))
     renderPage()
+    await openPublicSummary()
     fireEvent.change(await screen.findByDisplayValue('Opened draft.'), { target: { value: 'Old edited text.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
     expect(await screen.findByDisplayValue('New generation.')).toBeInTheDocument()
@@ -323,6 +350,7 @@ describe('ProjectDetailPage (Pulse)', () => {
       redaction_version: 'v1', source_draft_version: 3, published_by_user_id: 'user-1', published_at: '2026-01-03T00:00:00.000Z',
     })
     renderPage()
+    await openPublicSummary()
     expect(await screen.findByText('Nothing is published. Other projects cannot see a summary of this one yet.')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Publish' }))
@@ -348,6 +376,34 @@ describe('ProjectDetailPage (Pulse)', () => {
     expect(projectsApi.operations).not.toHaveBeenCalled()
   })
 
+  it('leads an empty Project without a goal with defining it, and opens the goal editor from there', async () => {
+    setup({ overview: { brief: null, attention: [], in_progress: [], definition_status: { status: 'needs_definition', basis: 'missing_published_brief_goal', goal_or_problem: null } } as never })
+    nothingYet()
+    renderPage()
+    await screen.findByTestId('overview-empty')
+    const filled = () => [...document.querySelectorAll('a, button')].filter(node => node.className.split(' ').includes('bg-primary')).map(node => node.textContent)
+    // One action leads; adding the first Task is offered beside it, quietly.
+    expect(filled()).toEqual(['Define the goal'])
+    expect(screen.getByRole('link', { name: 'Add the first task' })).toBeInTheDocument()
+    expect(screen.queryByText('Nothing is waiting on you.')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Define the goal' }))
+    expect(await screen.findByRole('dialog')).toHaveTextContent(/goal/i)
+  })
+
+  it('leads an empty Project whose goal is set with its first Task, and offers a reader neither', async () => {
+    setup({ overview: { attention: [], in_progress: [] } as never })
+    nothingYet()
+    const writer = renderPage()
+    expect((await screen.findByRole('link', { name: 'Add the first task' })).className.split(' ')).toContain('bg-primary')
+    expect(screen.queryByRole('button', { name: 'Define the goal' })).not.toBeInTheDocument()
+    writer.unmount()
+    setup({ project: { current_user_can_write: false }, overview: { brief: null, attention: [], in_progress: [], definition_status: { status: 'needs_definition', basis: 'missing_published_brief_goal', goal_or_problem: null } } as never })
+    renderPage()
+    await screen.findByTestId('overview-empty')
+    expect(screen.queryByRole('link', { name: 'Add the first task' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Define the goal' })).not.toBeInTheDocument()
+  })
+
   it('carries none of the Overview workbench blocks', async () => {
     setup()
     renderPage()
@@ -370,7 +426,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     setup()
     renderPage()
     expect(await screen.findByText('Project One')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Settings/ }))
+    await chooseFromMenu('Settings')
     expect(screen.queryByLabelText('How this Project advances')).toBeNull()
   })
 
@@ -396,6 +452,7 @@ describe('ProjectDetailPage (Pulse)', () => {
   it('keeps project current_focus visibly separate from the Inquiry-owned research question', async () => {
     setup({ project: { current_focus: 'How should agents use source evidence?' } })
     renderPage()
+    await openGoal()
 
     expect(await screen.findByText('How should agents use source evidence?')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /edit question/i })).toBeNull()
@@ -407,7 +464,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     vi.mocked(projectsApi.archive).mockResolvedValueOnce({} as never)
     renderPage()
 
-    fireEvent.click(await screen.findByRole('button', { name: /^archive$/i }))
+    await chooseFromMenu('Archive')
     expect(screen.getByRole('heading', { name: /archive “project one”/i })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /archive project/i }))
 
@@ -419,7 +476,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     vi.mocked(projectsApi.update).mockResolvedValueOnce({ ...project, name: 'Renamed' } as never)
     renderPage()
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }))
+    await chooseFromMenu('Settings')
     expect(screen.getByRole('link', { name: 'Information monitoring and sources' })).toHaveAttribute('href', '/spaces/space-1/projects/project-1/sources?tab=settings&from=settings')
     expect(screen.getByLabelText('Current focus')).toBeInTheDocument()
     expect(screen.queryByText('Saved intake configuration')).toBeNull()
@@ -438,7 +495,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     freshReadEachTime()
     renderPage()
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }))
+    await chooseFromMenu('Settings')
     fireEvent.change(screen.getByLabelText('Current focus'), { target: { value: 'Half-typed focus' } })
     const reads = vi.mocked(projectsApi.get).mock.calls.length
     document.dispatchEvent(new Event('visibilitychange'))
@@ -462,6 +519,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     freshReadEachTime()
     vi.mocked(projectsApi.listBriefVersions).mockResolvedValue([draft])
     renderPage()
+    await openGoal()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
     expect(await screen.findByDisplayValue('Unsent draft goal')).toBeDisabled()
@@ -508,6 +566,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     vi.mocked(projectsApi.submitBriefForReview).mockResolvedValueOnce(reviewed)
     vi.mocked(projectsApi.publishBrief).mockResolvedValueOnce(published)
     renderPage()
+    await openGoal()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
     expect(screen.getByRole('button', { name: 'Save goal' })).toBeDisabled()
@@ -557,6 +616,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     vi.mocked(projectsApi.listBriefVersions).mockResolvedValueOnce([])
       .mockReturnValueOnce(new Promise(resolve => { finishReload = resolve }))
     renderPage()
+    await openGoal()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
     const save = await screen.findByRole('button', { name: 'Save goal' })
@@ -576,6 +636,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     setup()
     vi.mocked(projectsApi.listBriefVersions).mockRejectedValueOnce(new Error('Brief versions are temporarily unavailable'))
     renderPage()
+    await openGoal()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
     const dialog = within(screen.getByRole('dialog'))
@@ -601,6 +662,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     vi.mocked(projectsApi.listBriefVersions).mockResolvedValueOnce([submitted])
     vi.mocked(projectsApi.publishBrief).mockResolvedValueOnce(published)
     renderPage()
+    await openGoal()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
     expect(await screen.findByDisplayValue('Ready for owner review')).toBeDisabled()
@@ -625,6 +687,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     vi.mocked(projectsApi.listBriefVersions).mockResolvedValueOnce([draft, active])
     vi.mocked(projectsApi.createBriefVersion).mockResolvedValueOnce({ ...draft, id: 'brief-4', version: 'v4', goal: 'Corrected draft goal' })
     renderPage()
+    await openGoal()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
     expect(await screen.findByDisplayValue('Unsent draft goal')).toBeDisabled()
@@ -665,6 +728,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     })
     setup()
     renderPage()
+    await openGoal()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Instruction' }))
     expect(await screen.findByDisplayValue('Delivery rules')).toBeDisabled()
@@ -685,6 +749,7 @@ describe('ProjectDetailPage (Pulse)', () => {
   it('offers Project Instruction mutation to an active Project co-owner', async () => {
     setup({ project: { owner_user_id: 'user-2', current_user_can_approve_context: true } })
     renderPage()
+    await openGoal()
 
     expect(await screen.findByRole('button', { name: 'Instruction' })).toBeInTheDocument()
   })
@@ -704,7 +769,7 @@ describe('Project settings link to Source management', () => {
   async function openSettingsWithDraft() {
     setup()
     renderPage()
-    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }))
+    await chooseFromMenu('Settings')
     const settings = screen.getByRole('dialog', { name: 'Project settings' })
     fireEvent.change(within(settings).getByDisplayValue('Project One'), { target: { value: 'Unsaved name' } })
     fireEvent.click(within(settings).getByRole('link', { name: 'Information monitoring and sources' }))
@@ -734,7 +799,7 @@ describe('Project settings link to Source management', () => {
   it('opens Source management directly from unchanged settings', async () => {
     setup()
     renderPage()
-    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }))
+    await chooseFromMenu('Settings')
     fireEvent.click(screen.getByRole('link', { name: 'Information monitoring and sources' }))
 
     expect(await screen.findByRole('status', { name: 'Source management route' })).toHaveTextContent(sourcesRoute)
@@ -747,7 +812,7 @@ describe('Project settings link to Source management', () => {
     let finishSave!: (value: never) => void
     vi.mocked(projectsApi.update).mockReturnValueOnce(new Promise(resolve => { finishSave = resolve }))
     renderPage()
-    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }))
+    await chooseFromMenu('Settings')
     const settings = screen.getByRole('dialog', { name: 'Project settings' })
     fireEvent.change(within(settings).getByDisplayValue('Project One'), { target: { value: 'Saved name' } })
     fireEvent.click(within(settings).getByRole('button', { name: /save changes/i }))

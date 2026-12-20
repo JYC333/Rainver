@@ -64,12 +64,19 @@ Role-specific resources require a readable active Agent of the matching Role;
 plugin companions also require current enablement, Project binding and an
 eligible Room. The Skill library list, index, package details, files, bindings, overlays
 and proposal entry points use the same visibility rule for Role-internal releases.
-The library index reads its active Space overlays with the package rows.
+The Skills page lists packages from `GET /api/v1/skill-packages` and filters
+loaded rows by package name.
 Agent references follow the linked Agent detail's read boundary.
 `GET /api/v1/system-resources/options` returns only names and keys for the blank
-form or an admitted public catalog Role. Plugin Role creation retains its Project setup path. The panels show the
-current release, historical releases, Rainver as maintainer, and visible
-Agents whose current version actually references that resource.
+form or an admitted public catalog Role. Plugin Role creation retains its Project setup path.
+
+In an active Space, the Data Packs page shows release details for a selected,
+available pack. It defaults to the current release when no version is specified
+and renders Markdown only when the selected release is available. The Skills
+package panel shows its release section only for a builtin package with a
+matching system resource. Both sections show the current release, a release
+history selector, Rainver as maintainer, and visible Agents whose current
+version actually references that resource.
 
 System resource publication stays in source. Skills reuse the builtin package
 seeder and immutable package IDs. Data Packs use stable pack IDs and immutable

@@ -5,6 +5,8 @@ import { ROOM_DISCUSSION_DEFAULT_ROUND_CAP } from '@rainver/protocol'
 import { Button } from '../../components/ui/button'
 import { errMsg } from '../../lib/utils'
 import i18n, { useAppTranslation } from '../../i18n'
+import { runNotice } from '@rainver/protocol'
+import { runFailureText } from './runFailureText'
 import { formatDateTime, formatNumber, formatTime } from '../../i18n/format'
 import type {
   RoomDiscussion,
@@ -184,9 +186,11 @@ export function DiscussionGroup({
   const topic = namedTopic ?? t('conversation_ui.discussion.default_topic')
   const participants = (discussion?.participant_agent_ids ?? [])
     .map(agentId => agents.find(agent => agent.id === agentId)?.name ?? t('conversation_ui.discussion.fallback_agent'))
-  const conclusion = discussion?.conclusion_message_id
-    ? messages.find(message => message.id === discussion.conclusion_message_id)?.content.trim()
-    : undefined
+  const concluding = discussion?.conclusion_message_id
+    ? messages.find(message => message.id === discussion.conclusion_message_id) : undefined
+  const conclusionNotice = concluding && runNotice(concluding)
+  const conclusion = conclusionNotice?.kind === 'failed'
+    ? runFailureText(t, conclusionNotice.error_code, conclusionNotice.detail) : concluding?.content.trim()
   const hold = detail?.quota_hold ?? null
   const holdReset = resetLabel(hold?.resets_at)
   const pricedLine = detail ? pricedCostLine(detail.usage, discussion) : null
@@ -243,7 +247,7 @@ export function DiscussionGroup({
             {detail.usage.subscription.map(line => (
               <li
                 key={line.account_label}
-                className={warnPct !== undefined && line.window && line.window.utilization >= warnPct ? 'text-amber-600 dark:text-amber-400' : undefined}
+                className={warnPct !== undefined && line.window && line.window.utilization >= warnPct ? 'text-warning' : undefined}
               >
                 {subscriptionCostLine(line)}
               </li>
@@ -251,7 +255,7 @@ export function DiscussionGroup({
           </ul>
         )}
         {latest && hold && (
-          <p className="flex w-full flex-wrap items-center gap-1 pl-9 text-xs text-amber-700 dark:text-amber-400" data-testid={`discussion-quota-hold-${discussionId}`}>
+          <p className="flex w-full flex-wrap items-center gap-1 pl-9 text-xs text-warning" data-testid={`discussion-quota-hold-${discussionId}`}>
             <span>
               {hold.can_continue ? t('conversation_ui.discussion.waiting_window') : t('conversation_ui.discussion.waiting_account_window', { account: hold.account_label })}
               {holdReset ? t('conversation_ui.discussion.resets_suffix', { reset: holdReset }) : ''}

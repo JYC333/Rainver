@@ -401,17 +401,25 @@ curl -s "http://localhost:3000/api/v1/activity?space_id=<user-a-personal-space-i
 
 ### Step 6 — Memory proposal from Activity
 
-Trigger consolidation or create a proposal manually:
+Use User A's test session cookie and a fresh `Idempotency-Key`.
+
 ```bash
-# Consolidate activity into proposal
 curl -s -X POST "http://localhost:3000/api/v1/memory/consolidation/run" \
-  -H "X-API-Key: <user-a-api-key>" \
+  --cookie 'better-auth.session_token=<user-a-test-session>' \
+  -H "X-Rainver-Space-Id: <user-a-personal-space-id>" \
+  -H "Idempotency-Key: <unique-request-key>" \
   -H "Content-Type: application/json" \
   -d '{"batch_limit": 50}'
+# Expected: 202 receipt with data.job_id and data.space_id
+
+# Poll in the receipt's Space until status is completed and result is available
+curl -s "http://localhost:3000/api/v1/memory/retrieval/requests/<receipt-job-id>" \
+  --cookie 'better-auth.session_token=<user-a-test-session>' \
+  -H "X-Rainver-Space-Id: <receipt-space-id>"
 
 # Check proposals
 curl -s "http://localhost:3000/api/v1/proposals?space_id=<user-a-personal-space-id>" \
-  -H "X-API-Key: <user-a-api-key>"
+  --cookie 'better-auth.session_token=<user-a-test-session>'
 # Expected: at least one proposal with provenance_entries referencing the ActivityRecord
 ```
 

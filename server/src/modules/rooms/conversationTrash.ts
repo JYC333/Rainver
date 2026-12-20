@@ -45,6 +45,7 @@ export const PROTECTED_SESSION_REFERENCES = [
 /** The conversation's own content, removed by the purge in this order. */
 export const EXCLUSIVE_SESSION_CONTENT = [
   "room_queued_messages",
+  "personal_conversation_sends",
   "conversation_folder_access_grants",
   "message_input_parts",
   "conversation_file_snapshots",
@@ -60,6 +61,8 @@ export const EXCLUSIVE_SESSION_CONTENT = [
  * routing bindings are cleared even when the conversation is tombstoned.
  */
 export const SESSION_BINDING_REFERENCES = [
+  // Owner navigation only. Deleting the source clears the pointer, deleting the child cascades.
+  "private_thread_state",
   "session_conversation_backends",
   "conversation_execution_contexts",
   "room_conversation_recipients",
@@ -237,6 +240,7 @@ async function purgeConversation(
         AND input.status='pending'`, scope,
   );
   await db.query("DELETE FROM room_queued_messages WHERE space_id = $1 AND session_id = $2", scope);
+  await db.query("DELETE FROM personal_conversation_sends WHERE space_id = $1 AND session_id = $2", scope);
   await db.query("DELETE FROM conversation_folder_access_grants WHERE space_id = $1 AND session_id = $2", scope);
   await db.query("DELETE FROM message_input_parts WHERE space_id = $1 AND session_id = $2", scope);
   await db.query("DELETE FROM conversation_file_snapshots WHERE space_id = $1 AND session_id = $2", scope);

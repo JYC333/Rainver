@@ -46,6 +46,12 @@ export const pluginDataGrants = pgTable("plugin_data_grants", {
 	connectionGeneration: integer("connection_generation"),
 	/** `project` scope only: what the consent is for (`on_demand_read`). */
 	purpose: varchar({ length: 32 }),
+	/**
+	 * A task's own consent (ADR 0039 §3): the Gmail digest it authorizes, so several independent digests of one Project,
+	 * mailbox and purpose each hold their own consent and ending one never ends another's. Null for a reusable scope
+	 * (the on-demand read consent every conversation of the Project shares).
+	 */
+	subjectId: varchar("subject_id", { length: 36 }),
 	revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "string" }),
 	revokedByUserId: varchar("revoked_by_user_id", { length: 36 }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull(),
@@ -57,6 +63,7 @@ export const pluginDataGrants = pgTable("plugin_data_grants", {
 		table.spaceId, table.pluginId, table.toolset, table.dataClass, table.scope,
 		sql`COALESCE(${table.targetRunId}, '')`, sql`COALESCE(${table.dataOwnerUserId}, '')`,
 		sql`COALESCE(${table.projectId}, '')`, sql`COALESCE(${table.connectionId}, '')`, sql`COALESCE(${table.purpose}, '')`,
+		sql`COALESCE(${table.subjectId}, '')`,
 	).where(sql`status = 'active'`),
 	index("ix_plugin_data_grants_connection").on(table.connectionId),
 	foreignKey({ columns: [table.spaceId], foreignColumns: [spaces.id], name: "plugin_data_grants_space_id_fkey" }).onDelete("cascade"),
@@ -75,6 +82,8 @@ export const pluginDataGrants = pgTable("plugin_data_grants", {
 		OR (data_class = 'sensitive' AND scope = 'project' AND data_owner_user_id IS NOT NULL AND data_owner_user_id = granted_by_user_id AND toolset = 'read'
 			AND target_run_id IS NULL AND expires_at IS NULL AND plugin_id LIKE 'core:%' AND project_id IS NOT NULL AND connection_id IS NOT NULL
 			AND connection_generation IS NOT NULL AND connection_generation >= 1 AND purpose IS NOT NULL AND purpose IN ('on_demand_read', 'daily_digest', 'rule_digest', 'application_update'))`),
+	// A task's consent is a Project consent of a scheduled Gmail purpose; the reusable on-demand read consent has no task.
+	check("ck_plugin_data_grants_subject", sql`subject_id IS NULL OR (scope = 'project' AND purpose IS NOT NULL AND purpose IN ('daily_digest', 'rule_digest', 'application_update'))`),
 	check("ck_plugin_data_grants_binding", sql`scope = 'project' OR (project_id IS NULL AND connection_id IS NULL AND connection_generation IS NULL AND purpose IS NULL)`),
 	// A core data tool's only active consent is the owner's Project consent (ADR 0033); earlier per-Run rows stay as history.
 	check("ck_plugin_data_grants_core_scope", sql`status <> 'active' OR plugin_id NOT LIKE 'core:%' OR scope = 'project'`),

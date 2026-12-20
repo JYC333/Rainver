@@ -7,7 +7,7 @@ import { HttpError } from "../routeUtils/common.js";
 import { contentReadSql, contentAccessLevelSql, runReadSql, proposalReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { responsibleUserSql, responsibleAgentSql } from "../projectWork/index.js";
-import { visibleRoomTranscriptSql, openHumanQuestionSql, attentionSessionReadSql } from "../sessions/index.js";
+import { visibleRoomTranscriptAgainstHeadSql, openHumanQuestionSql, attentionSessionReadSql } from "../sessions/index.js";
 import { conversationIntegrationSummaries, integrationSessionKey, type ConversationIntegrationSummary } from "../projectFolders/workspaceIntegrationSummary.js";
 import { firstWorkPage } from "./readModel.js";
 import type { WorkRunFacts } from "./semantics.js";
@@ -139,6 +139,9 @@ const level = (kind: string, alias: string) => contentAccessLevelSql({
 export class AgentAttentionRepository {
   constructor(readonly db: Queryable) {}
   async baseline(userId: string): Promise<string> {
+    const existing = await this.db.query<{ enabled_at: string }>(
+      `SELECT enabled_at::text FROM agent_attention_baselines WHERE user_id=$1`, [userId]);
+    if (existing.rows[0]) return new Date(existing.rows[0].enabled_at).toISOString();
     await this.db.query(`INSERT INTO agent_attention_baselines(user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
     const result = await this.db.query<{
       enabled_at: string;
@@ -249,7 +252,26 @@ export class AgentAttentionRepository {
     }
     return [...visited];
   }
-  async facts(userId: string, target?: WorkTarget, purpose: "display" | "read_state" = "display"): Promise<{
+  async readStatesForRuns(userId: string, target: WorkTarget | undefined, runs: readonly Pick<RunFact, "id" | "message_id" | "workspace_merge_outcome">[]): Promise<StoredRead[]> {
+    // A Session-targeted view may resolve to a Task-owned work. Include the
+    // authorized messages' decisions and any read of the former merge Run result.
+    const messageIds = target ? runs.flatMap(run => run.message_id ? [run.message_id] : []) : [];
+    const mergeNoticeRunIds = target ? runs.flatMap(run => run.workspace_merge_outcome ? [run.id] : []) : [];
+    const reads = await this.db.query<StoredRead>(`SELECT space_id,work_kind,work_source_id,read_subject_kind,read_subject_id,
+      last_read_revision_json,read_at::text,manual_unread,state_version,updated_at::text FROM agent_attention_read_states WHERE user_id=$1
+      AND ($2::text IS NULL OR (space_id=$2 AND ((work_kind=$3 AND work_source_id=$4)
+        OR (read_subject_kind='message' AND read_subject_id=ANY($5::varchar[]))
+        OR (read_subject_kind='run_result' AND read_subject_id=ANY($6::varchar[])))))`,
+    [userId, target?.space_id ?? null, target?.identity.kind ?? null, target?.identity.source_id ?? null, messageIds, mergeNoticeRunIds]);
+    return reads.rows;
+  }
+
+  async facts(
+    userId: string,
+    target?: WorkTarget,
+    purpose: "display" | "read_state" = "display",
+    options?: { selectedRunIds?: readonly string[]; includeReads?: boolean },
+  ): Promise<{
     runs: RunFact[];
     tasks: TaskFact[];
     reads: StoredRead[];
@@ -257,40 +279,72 @@ export class AgentAttentionRepository {
     activity: OwnActivity[];
     integrations: Map<string, ConversationIntegrationSummary>;
   }> {
-    const selectedIds = target ? await this.targetRunIds(userId, target) : null;
+    const selectedIds = options?.selectedRunIds !== undefined
+      ? [...options.selectedRunIds]
+      : target ? await this.targetRunIds(userId, target) : null;
+    if (selectedIds && selectedIds.length === 0) {
+      return { runs: [], tasks: [], reads: [], extras: [], activity: [], integrations: new Map() };
+    }
     const runs = await this.db.query<RunFact>(`WITH readable AS MATERIALIZED (
       SELECT r.id,r.space_id,r.execution_kind,r.agent_id,r.status,r.status_version,r.owner_user_id,r.instructed_by_user_id,
         r.project_id,r.session_id,r.parent_run_id,r.root_run_id,r.cause_run_id,r.delegation_id,
         r.trigger_origin,r.run_role,r.run_group_id,r.created_at,r.started_at,r.ended_at,r.runtime_key,
-        r.contract_snapshot_json->>'workspace_merge_change_set_id' IS NOT NULL AS is_workspace_merge,
-        jsonb_build_object('waiting_for_quota',r.output_json->'waiting_for_quota' IS NOT NULL,
-          'waiting_for_turn',r.output_json->'waiting_for_turn' IS NOT NULL) AS wait_flags,
-        r.output_json->'waiting_for_results'->>'scope' AS wait_scope,
-        r.output_json->'waiting_for_results'->'depends_on_run_ids' AS dependencies,
-        CASE WHEN r.contract_snapshot_json->'source'->>'kind' IS NOT NULL THEN jsonb_build_object('kind',r.contract_snapshot_json->'source'->>'kind','id',r.contract_snapshot_json->'source'->>'id') END AS contract_source,
+        fields.contract->>'workspace_merge_change_set_id' IS NOT NULL AS is_workspace_merge,
+        jsonb_build_object('waiting_for_quota',fields.output->'waiting_for_quota' IS NOT NULL,
+          'waiting_for_turn',fields.output->'waiting_for_turn' IS NOT NULL) AS wait_flags,
+        fields.output->'waiting_for_results'->>'scope' AS wait_scope,
+        fields.output->'waiting_for_results'->'depends_on_run_ids' AS dependencies,
+        CASE WHEN fields.contract->'source'->>'kind' IS NOT NULL THEN jsonb_build_object('kind',fields.contract->'source'->>'kind','id',fields.contract->'source'->>'id') END AS contract_source,
         COALESCE(r.trigger_origin IN ('system','job') AND (
-          r.contract_snapshot_json #>> '{workflow_input_json,gmail_digest,delivery_id}' IS NOT NULL
-          OR r.contract_snapshot_json #>> '{policy_context_json,managed_execution}'='gmail_digest'
-          OR r.contract_snapshot_json #>> '{workflow_input_json,phd_search,revision}' IS NOT NULL
-          OR (r.contract_snapshot_json #>> '{policy_context_json,managed_execution}'='source_annotation'
-            AND r.contract_snapshot_json #>> '{source,id}'='source_annotation:' || r.space_id)
+          fields.contract #>> '{workflow_input_json,gmail_digest,delivery_id}' IS NOT NULL
+          OR fields.contract #>> '{policy_context_json,managed_execution}'='gmail_digest'
+          OR fields.contract #>> '{workflow_input_json,phd_search,revision}' IS NOT NULL
+          OR (fields.contract #>> '{policy_context_json,managed_execution}'='source_annotation'
+            AND fields.contract #>> '{source,id}'='source_annotation:' || r.space_id)
         ),false) AS domain_background,
         COALESCE(r.trigger_origin IN ('system','job') AND (
-          r.contract_snapshot_json->'workflow_input_json'->'source_goal'->>'purpose'='collect'
-          OR r.contract_snapshot_json->'workflow_input_json'->'information_briefing'->>'scope_key' LIKE 'following:%'
+          fields.contract->'workflow_input_json'->'source_goal'->>'purpose'='collect'
+          OR fields.contract->'workflow_input_json'->'information_briefing'->>'scope_key' LIKE 'following:%'
         ),false) AS reading_background,
-        r.contract_snapshot_json->>'workspace_merge_change_set_id' AS workspace_merge_change_set_id,
-        r.model_override_json->'chat_turn'->>'retry_of_run_id' AS retry_of_run_id,
-        r.model_override_json->'chat_turn'->>'schema_version'='chat_turn.v1' AS is_chat_turn,
+        fields.contract->>'workspace_merge_change_set_id' AS workspace_merge_change_set_id,
+        fields.turn->>'retry_of_run_id' AS retry_of_run_id,
+        fields.turn->>'schema_version'='chat_turn.v1' AS is_chat_turn,
         r.error_json->>'authorization_request_id' AS authorization_request_id,
         r.error_json->>'supervisor_review'='true' AS supervisor_review,
         ${level("run", "r")} AS effective_level
-      FROM runs r WHERE ${runReadSql("$1")} AND ($2::varchar[] IS NULL OR r.id=ANY($2))
-        AND NOT EXISTS (
-          SELECT 1 FROM sessions connector_session
-          WHERE connector_session.space_id=r.space_id AND connector_session.id=r.session_id
-            AND connector_session.metadata_json->'wechat_personal'='true'::jsonb
-        )
+      FROM runs r
+      -- Keep large JSON values local to this Run. Empty paths return the
+      -- original JSONB value, detoasted once for all the small fields below.
+      CROSS JOIN LATERAL (
+        SELECT r.output_json #> '{}' AS output, r.model_override_json->'chat_turn' AS turn,
+               r.contract_snapshot_json #> '{}' AS contract OFFSET 0
+      ) fields
+      WHERE ${runReadSql("$1")} AND ($2::varchar[] IS NULL OR r.id=ANY($2))
+    ),
+    session_refs AS (
+      SELECT DISTINCT r.space_id,r.session_id
+      FROM readable r WHERE r.session_id IS NOT NULL
+      UNION
+      SELECT DISTINCT g.space_id,g.session_id
+      FROM readable r
+      JOIN agent_run_groups g ON g.id=r.run_group_id AND g.space_id=r.space_id
+      WHERE g.session_id IS NOT NULL
+    ),
+    session_meta AS MATERIALIZED (
+      SELECT s.space_id,s.id,s.project_id,s.room_id,s.title,
+        -- Session metadata can hold megabytes of Note receipts. Read these
+        -- flags once per referenced Session, including on targeted reads.
+        (s.metadata_json->'wechat_personal'='true'::jsonb
+          OR s.metadata_json->'private_participant'='true'::jsonb) AS excluded,
+        COALESCE(${attentionSessionReadSql('s', '$1')},false) AS readable,
+        path_head.path_depth AS head_path_depth,
+        path_head.branch_path AS head_branch_path
+      FROM session_refs ref
+      JOIN sessions s ON s.space_id=ref.space_id AND s.id=ref.session_id
+      LEFT JOIN messages path_head
+        ON path_head.id=s.head_message_id
+       AND path_head.space_id=s.space_id
+       AND path_head.session_id=s.id
     )
     SELECT r.id,r.space_id,r.execution_kind,r.agent_id,r.status,r.status_version,r.owner_user_id,r.instructed_by_user_id,
       CASE WHEN r.effective_level='full' THEN left(agent.name,500) END AS agent_name,r.runtime_key,
@@ -309,10 +363,10 @@ export class AgentAttentionRepository {
       CASE WHEN g.id IS NOT NULL THEN jsonb_build_object('id',g.id,'session_id',g.session_id) END AS "group",
       COALESCE(g.room_id,s.room_id) AS room_id,
       CASE WHEN r.effective_level='full'
-        AND (COALESCE(g.session_id,r.session_id) IS NULL OR ${attentionSessionReadSql('s', '$1')})
+        AND (COALESCE(g.session_id,r.session_id) IS NULL OR COALESCE(s.readable,false))
         THEN left(g.title,500) END AS group_title,
-      CASE WHEN r.effective_level='full' AND ${attentionSessionReadSql('s', '$1')} THEN left(s.title,500) END AS session_title,
-      COALESCE(${attentionSessionReadSql('s', '$1')},false) AS session_readable,
+      CASE WHEN r.effective_level='full' AND COALESCE(s.readable,false) THEN left(s.title,500) END AS session_title,
+      COALESCE(s.readable,false) AS session_readable,
       COALESCE(links.task_ids,'{}') AS task_ids, links.role AS task_run_role,
       CASE WHEN r.contract_source->>'kind'='task' THEN r.contract_source->>'id' END AS contract_task_id,
       plan_link.source_task_id AS plan_task_id,plan_link.plan_id,plan_link.plan_node_id,
@@ -339,7 +393,8 @@ export class AgentAttentionRepository {
     FROM readable r
     LEFT JOIN agents agent ON agent.id=r.agent_id AND agent.space_id=r.space_id
     LEFT JOIN agent_run_groups g ON g.id=r.run_group_id AND g.space_id=r.space_id
-    LEFT JOIN sessions s ON s.id=COALESCE(g.session_id,r.session_id) AND s.space_id=r.space_id
+    LEFT JOIN session_meta s ON s.id=COALESCE(g.session_id,r.session_id) AND s.space_id=r.space_id
+    LEFT JOIN session_meta r_session ON r_session.id=r.session_id AND r_session.space_id=r.space_id
     LEFT JOIN LATERAL (
       SELECT bool_or(EXISTS (SELECT 1 FROM run_delegations d
         WHERE d.space_id=related.space_id AND d.group_id=related.id AND (
@@ -366,12 +421,17 @@ export class AgentAttentionRepository {
       WHERE ar.run_id=r.id ORDER BY ar.created_at DESC,ar.id LIMIT 1
     ) origin ON true
     LEFT JOIN LATERAL (
-      SELECT execution.id,execution.automation_id,execution.trigger_type FROM workflow_executions execution
-      WHERE execution.space_id=r.space_id AND (execution.root_run_id=r.id OR EXISTS (
-        SELECT 1 FROM workflow_execution_node_runs node_run JOIN workflow_execution_nodes node
-          ON node.id=node_run.node_id AND node.space_id=node_run.space_id
-        WHERE node_run.run_id=r.id AND node_run.space_id=r.space_id AND node.execution_id=execution.id
-      )) ORDER BY execution.id LIMIT 1
+      SELECT linked.id,linked.automation_id,linked.trigger_type FROM (
+        SELECT execution.id,execution.automation_id,execution.trigger_type
+        FROM workflow_executions execution
+        WHERE execution.space_id=r.space_id AND execution.root_run_id=r.id
+        UNION ALL
+        SELECT execution.id,execution.automation_id,execution.trigger_type
+        FROM workflow_execution_node_runs node_run
+        JOIN workflow_execution_nodes node ON node.id=node_run.node_id AND node.space_id=node_run.space_id
+        JOIN workflow_executions execution ON execution.id=node.execution_id AND execution.space_id=node.space_id
+        WHERE node_run.run_id=r.id AND node_run.space_id=r.space_id
+      ) linked ORDER BY linked.id LIMIT 1
     ) workflow_origin ON true
     LEFT JOIN LATERAL (SELECT candidate.id,candidate.launch_tick_id FROM autonomy_candidates candidate
       WHERE candidate.run_id=r.id AND candidate.space_id=r.space_id ORDER BY candidate.id LIMIT 1) ac ON true
@@ -396,11 +456,16 @@ export class AgentAttentionRepository {
       WHERE ra.space_id=r.space_id AND ra.run_id=r.id ORDER BY ra.attempt_number DESC LIMIT 1) a ON true
     LEFT JOIN messages m ON m.run_id=r.id AND m.space_id=r.space_id AND m.role='assistant'
       AND r.effective_level='full'
-      AND EXISTS (SELECT 1 FROM sessions message_session WHERE message_session.id=m.session_id AND message_session.space_id=m.space_id AND ${attentionSessionReadSql('message_session', '$1')})
-      AND ${visibleRoomTranscriptSql({
+      AND ((m.session_id=s.id AND COALESCE(s.readable,false))
+        OR (m.session_id IS DISTINCT FROM s.id AND EXISTS (
+          SELECT 1 FROM sessions message_session
+          WHERE message_session.id=m.session_id AND message_session.space_id=m.space_id
+            AND ${attentionSessionReadSql('message_session', '$1')}
+        )))
+      AND ${visibleRoomTranscriptAgainstHeadSql({
       alias: "m",
-      spaceParam: "r.space_id",
-      sessionParam: "r.session_id"
+      headDepthExpr: "r_session.head_path_depth",
+      headBranchExpr: "r_session.head_branch_path"
     })}
     LEFT JOIN LATERAL (
       SELECT notice.id,notice.created_at,details.payload->>'outcome' AS outcome,
@@ -408,17 +473,27 @@ export class AgentAttentionRepository {
       FROM messages notice
       CROSS JOIN LATERAL (SELECT notice.metadata_json->'execution_details' AS payload) details
       WHERE r.workspace_merge_change_set_id IS NOT NULL AND r.effective_level='full' AND m.id IS NULL
-        AND ${attentionSessionReadSql('s', '$1')}
+        AND COALESCE(s.readable,false)
         AND notice.space_id=r.space_id AND notice.session_id=r.session_id AND notice.role='system'
         AND notice.metadata_json->>'room_display'='system_notice' AND notice.metadata_json->>'execution_event'='workspace_integration'
         AND details.payload->>'schema_version'='workspace_integration_notice.v1'
         AND details.payload->>'run_id'=r.id AND details.payload->>'change_set_id'=r.workspace_merge_change_set_id
         AND details.payload->>'outcome' IN ('integrated','no_changes','conflict','verification_failed','failed')
-        AND ${visibleRoomTranscriptSql({alias: 'notice', spaceParam: 'r.space_id', sessionParam: 'r.session_id'})}
+        AND ${visibleRoomTranscriptAgainstHeadSql({
+          alias: 'notice',
+          headDepthExpr: 'r_session.head_path_depth',
+          headBranchExpr: 'r_session.head_branch_path'
+        })}
       ORDER BY notice.path_depth DESC,notice.id DESC LIMIT 1
     ) merge_notice ON true
-    LEFT JOIN LATERAL (SELECT e.status FROM run_events e WHERE e.space_id=r.space_id AND e.run_id=r.id
-      AND e.event_type='chat_completed' ORDER BY e.event_index DESC LIMIT 1) completion ON true ORDER BY r.id`, [userId, selectedIds]);
+    LEFT JOIN LATERAL (SELECT e.status FROM run_events e
+      WHERE r.is_chat_turn AND r.status IN ('succeeded','degraded')
+        AND e.space_id=r.space_id AND e.run_id=r.id
+        AND e.event_type='chat_completed' ORDER BY e.event_index DESC LIMIT 1) completion ON true
+    -- Only the Run's own Session controls exclusion. A detached Run or
+    -- missing flag still participates, regardless of the group Session.
+    WHERE r_session.excluded IS NOT TRUE
+    ORDER BY r.id`, [userId, selectedIds]);
     // Authorize referenced dependencies in one batch, independently of target membership.
     const dependencyIds = [...new Set(runs.rows.flatMap(run => run.dependency_run_ids))];
     if (dependencyIds.length) {
@@ -432,25 +507,18 @@ export class AgentAttentionRepository {
     }
     const runIds = runs.rows.map(run => run.id);
     const taskIds = [...new Set(runs.rows.flatMap(run => [...(run.task_ids ?? []), ...(run.plan_task_id ? [run.plan_task_id] : [])]))];
-    const tasks = await this.db.query<TaskFact>(`SELECT t.id,t.space_id,t.project_id,
+    const tasks = taskIds.length ? await this.db.query<TaskFact>(`SELECT t.id,t.space_id,t.project_id,
       CASE WHEN ${projectReadAccessSql("p.space_id", "p.id", "$1")} THEN p.name END AS project_name,left(t.title,500) AS title,t.status,
       t.completed_at::text,t.updated_at::text,t.source_run_id,
       ${responsibleUserSql("t", "p")} AS responsible_user_id,
       ${responsibleAgentSql("t")} AS responsible_agent_id,
       ${level("task", "t")} AS access_level
       FROM tasks t LEFT JOIN projects p ON p.id=t.project_id AND p.space_id=t.space_id
-      WHERE t.deleted_at IS NULL AND t.id=ANY($2::varchar[]) AND ${contentReadSql("task", "t", "$1")}`, [userId, taskIds]);
-    // A Session-targeted view may resolve to a Task-owned work. Include the
-    // authorized messages' decisions and any read of the former merge Run result.
-    const messageIds = runs.rows.flatMap(run => run.message_id ? [run.message_id] : []);
-    const mergeNoticeRunIds = runs.rows.flatMap(run => run.workspace_merge_outcome ? [run.id] : []);
-    const reads = await this.db.query<StoredRead>(`SELECT space_id,work_kind,work_source_id,read_subject_kind,read_subject_id,
-      last_read_revision_json,read_at::text,manual_unread,state_version,updated_at::text FROM agent_attention_read_states WHERE user_id=$1
-      AND ($2::text IS NULL OR (space_id=$2 AND ((work_kind=$3 AND work_source_id=$4)
-        OR (read_subject_kind='message' AND read_subject_id=ANY($5::varchar[]))
-        OR (read_subject_kind='run_result' AND read_subject_id=ANY($6::varchar[])))))`,
-    [userId, target?.space_id ?? null, target?.identity.kind ?? null, target?.identity.source_id ?? null, messageIds, mergeNoticeRunIds]);
-    const extras = await this.db.query<ExtraSubject>(`SELECT p.created_by_run_id AS run_id,NULL::text AS task_id,p.space_id,
+      WHERE t.deleted_at IS NULL AND t.id=ANY($2::varchar[]) AND ${contentReadSql("task", "t", "$1")}`, [userId, taskIds]) : { rows: [] as TaskFact[] };
+    const reads = options?.includeReads === false
+      ? []
+      : await this.readStatesForRuns(userId, target, runs.rows);
+    const extras = runIds.length || taskIds.length ? await this.db.query<ExtraSubject>(`SELECT p.created_by_run_id AS run_id,NULL::text AS task_id,p.space_id,
       jsonb_build_object('kind','proposal','schema_version',1,'proposal_id',p.id,'revision',p.updated_at::text) AS subject,
       jsonb_build_object('kind','proposal','proposal_id',p.id,'responsible',
         jsonb_build_object('kind',CASE WHEN COALESCE(r.instructed_by_user_id,r.owner_user_id) IS NOT NULL THEN 'user' END,
@@ -474,10 +542,10 @@ export class AgentAttentionRepository {
         WHERE e.space_id=m.space_id AND e.subject_id=m.task_id AND e.event_kind='task.merge_blocked'
           AND e.data_json->>'merge_id'=m.id ORDER BY e.created_at DESC LIMIT 1) e ON true
       WHERE m.task_id=ANY($4::varchar[]) AND m.status=ANY($2::text[]) AND t.deleted_at IS NULL
-        AND ${contentReadSql("task", "t", "$1")} AND ${level("task", "t")}='full'`, [userId, STOPPED_MERGE_STATUSES, runIds, taskIds]);
+        AND ${contentReadSql("task", "t", "$1")} AND ${level("task", "t")}='full'`, [userId, STOPPED_MERGE_STATUSES, runIds, taskIds]) : { rows: [] as ExtraSubject[] };
     // Read receipts need the authorized subjects and their revisions. Neither the
     // activity ordering nor the workspace badge contributes to a read decision.
-    const subjects = { runs: runs.rows, tasks: tasks.rows, reads: reads.rows, extras: extras.rows };
+    const subjects = { runs: runs.rows, tasks: tasks.rows, reads, extras: extras.rows };
     if (purpose === "read_state") return { ...subjects, activity: [], integrations: new Map() };
     const sessionKeys = [...new Map(runs.rows.flatMap(run => [run.session_id, run.group?.session_id]
       .flatMap(id => id ? [[`${run.space_id}:${id}`, [run.space_id, id]] as const] : []))).values()];
@@ -542,18 +610,20 @@ export class AgentAttentionRepository {
       next_cursor: string | null;
       unread_count: number;
       eligible_keys: string[];
+      visible_keys: string[];
     }>(`
       WITH candidates AS (SELECT value AS item FROM jsonb_array_elements($1::jsonb)),
-      eligible AS MATERIALIZED (
+      visible AS (
         SELECT item, array_position(ARRAY['needs_you','recently_finished','working','waiting','idle'],item->>'group') AS rank,
           (item->>'last_activity_at')::timestamptz AS at,item->>'work_key' AS key
-        FROM candidates WHERE ($2::text='all_visible' OR (item->>'mine')::boolean)
-          AND ($3::text IS NULL OR item->>'space_id'=$3)
+        FROM candidates WHERE ($3::text IS NULL OR item->>'space_id'=$3)
           AND ($4::text IS NULL OR item->>'project_id'=$4)
           AND ($5::text='history' OR item->>'group' IN ('needs_you','working','waiting') OR (item->>'unread')::boolean
             OR (item->>'kind' <> 'run' AND (item->>'last_activity_at')::timestamptz >= $6::timestamptz - interval '24 hours'))
           AND ($7::timestamptz IS NULL OR (item->>'last_activity_at')::timestamptz >= $7)
           AND ($8::timestamptz IS NULL OR (item->>'last_activity_at')::timestamptz < $8)
+      ), eligible AS MATERIALIZED (
+        SELECT * FROM visible WHERE $2::text='all_visible' OR (item->>'mine')::boolean
       ), numbered AS (
         SELECT * FROM eligible WHERE ($9::text IS NULL OR item->>'group'=$9)
           AND ($10::int IS NULL OR rank>$10 OR (rank=$10 AND at<$11::timestamptz)
@@ -567,6 +637,7 @@ export class AgentAttentionRepository {
           'waiting',count(*) FILTER(WHERE item->>'group'='waiting'),
           'idle',count(*) FILTER(WHERE item->>'group'='idle')) FROM eligible) AS counts,
         ${includeSignals ? `(SELECT count(*)::int FROM eligible WHERE (item->>'unread_badge')::boolean) AS unread_count,
+        COALESCE((SELECT jsonb_agg(key) FROM visible),'[]') AS visible_keys,
         COALESCE((SELECT jsonb_agg(key ORDER BY key) FROM eligible),'[]') AS eligible_keys` : "0 AS unread_count, '[]'::jsonb AS eligible_keys"}`, [JSON.stringify(ordering), query.scope, query.space_id ?? null, query.project_id ?? null, query.view, now, query.since ?? null, query.until ?? null, query.group ?? null, cursor?.rank ?? null, cursor?.at ?? null, cursor?.key ?? null, query.limit + 1]);
     const { items: keys, counts } = result.rows[0]!;
     const hasMore = keys.length > query.limit;
@@ -579,26 +650,43 @@ export class AgentAttentionRepository {
       filter
     })).toString("base64url") : null;
     return { page: { items, counts, next_cursor: next, as_of: now } satisfies AgentAttentionPage,
-      unread_count: result.rows[0]!.unread_count, eligible_keys: result.rows[0]!.eligible_keys };
+      unread_count: result.rows[0]!.unread_count, eligible_keys: result.rows[0]!.eligible_keys, visible_keys: result.rows[0]!.visible_keys };
   }
-  /**
-   * Insert a first reading decision or compare-and-swap an existing one, in one
-   * statement: version 0 may only create an absent row, a later version may only
-   * update the row at exactly that version. Anything else is a stale decision
-   * and returns null. Callers serialize per subject with the advisory lock.
-   */
-  async writeRead(userId: string, input: AgentAttentionReadRequest): Promise<StoredRead | null> {
-    const result = await this.db.query<StoredRead>(`INSERT INTO agent_attention_read_states
-      (id,user_id,space_id,work_kind,work_source_id,read_subject_kind,read_subject_id,last_read_revision_json,read_at,manual_unread,state_version)
-      SELECT $1,$2,$3,$4,$5,$6,$7,CASE WHEN $9='read' THEN $8::jsonb END,CASE WHEN $9='read' THEN now() END,$9='unread',1
-      WHERE $10::int=0 OR EXISTS (SELECT 1 FROM agent_attention_read_states
-        WHERE user_id=$2::varchar AND space_id=$3::varchar AND work_kind=$4::varchar AND work_source_id=$5::varchar AND read_subject_kind=$6::varchar AND read_subject_id=$7::varchar)
-      ON CONFLICT (user_id,space_id,work_kind,work_source_id,read_subject_kind,read_subject_id) DO UPDATE SET
-        last_read_revision_json=CASE WHEN $9='read' THEN $8::jsonb ELSE agent_attention_read_states.last_read_revision_json END,
-        read_at=CASE WHEN $9='read' THEN now() ELSE agent_attention_read_states.read_at END,
-        manual_unread=$9='unread',state_version=agent_attention_read_states.state_version+1,updated_at=now()
-      WHERE agent_attention_read_states.state_version=$10
-      RETURNING *,read_at::text,updated_at::text`, [randomUUID(), userId, input.space_id, input.identity.kind, input.identity.source_id, input.subject.kind, subjectId(input.subject), JSON.stringify(input.subject), input.action, input.state_version]);
-    return result.rows[0] ?? null;
+  /** Version zero only creates an absent row. A positive version only updates
+   * that exact row. Return successes so a view can reconcile partial conflicts. */
+  async writeReads(userId: string, inputs: AgentAttentionReadRequest[]): Promise<StoredRead[]> {
+    if (!inputs.length) return [];
+    const decisions = inputs.map(input => ({
+      id: randomUUID(), space_id: input.space_id, work_kind: input.identity.kind, work_source_id: input.identity.source_id,
+      read_subject_kind: input.subject.kind, read_subject_id: subjectId(input.subject), revision: input.subject,
+      manual_unread: input.action === "unread", state_version: input.state_version,
+    }));
+    const result = await this.db.query<StoredRead>(`WITH requested AS MATERIALIZED (
+      SELECT * FROM jsonb_to_recordset($2::jsonb) AS decision(id varchar, space_id varchar, work_kind varchar,
+        work_source_id varchar, read_subject_kind varchar, read_subject_id varchar, revision jsonb,
+        manual_unread boolean, state_version integer)
+    ), created AS (
+      INSERT INTO agent_attention_read_states
+        (id,user_id,space_id,work_kind,work_source_id,read_subject_kind,read_subject_id,last_read_revision_json,read_at,manual_unread,state_version)
+      SELECT id,$1,space_id,work_kind,work_source_id,read_subject_kind,read_subject_id,
+        CASE WHEN NOT manual_unread THEN revision END,CASE WHEN NOT manual_unread THEN now() END,manual_unread,1
+      FROM requested WHERE state_version=0
+      ORDER BY space_id, work_kind, work_source_id, read_subject_kind, read_subject_id
+      ON CONFLICT (user_id,space_id,work_kind,work_source_id,read_subject_kind,read_subject_id) DO NOTHING
+      RETURNING *
+    ), changed AS (
+      UPDATE agent_attention_read_states s SET
+        last_read_revision_json=CASE WHEN d.manual_unread THEN s.last_read_revision_json ELSE d.revision END,
+        read_at=CASE WHEN d.manual_unread THEN s.read_at ELSE now() END,
+        manual_unread=d.manual_unread,state_version=s.state_version+1,updated_at=now()
+      FROM requested d WHERE d.state_version>0 AND s.state_version=d.state_version AND s.user_id=$1
+        AND s.space_id=d.space_id AND s.work_kind=d.work_kind AND s.work_source_id=d.work_source_id
+        AND s.read_subject_kind=d.read_subject_kind AND s.read_subject_id=d.read_subject_id
+      RETURNING s.*
+    )
+    SELECT space_id,work_kind,work_source_id,read_subject_kind,read_subject_id,
+      last_read_revision_json,read_at::text,manual_unread,state_version,updated_at::text
+    FROM (SELECT * FROM created UNION ALL SELECT * FROM changed) stored`, [userId, JSON.stringify(decisions)]);
+    return result.rows;
   }
 }

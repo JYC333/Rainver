@@ -95,10 +95,7 @@ export function ResearchOperationRow({
             <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 p-3">
               <p className="text-sm font-medium text-destructive">{failure.conclusion}</p>
               <p className="mt-1 text-xs text-muted-foreground">{failure.suggestion}</p>
-              <details className="mt-2 text-xs text-muted-foreground">
-                <summary className="cursor-pointer select-none hover:text-foreground">Technical details</summary>
-                <pre className="mt-2 max-h-56 overflow-auto rounded border border-border bg-background/80 p-2 font-mono text-[11px] whitespace-pre-wrap">{failure.technical}</pre>
-              </details>
+              {failure.detail && <p className="mt-1 break-words text-xs text-muted-foreground">{failure.detail}</p>}
             </div>
           )}
           {!readOnly && <div className="flex flex-wrap gap-2">

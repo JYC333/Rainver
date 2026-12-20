@@ -26,6 +26,15 @@ function sourceNotice(raw:Binding|undefined,error:string|null):string|null{
  return null
 }
 
+const CHANNEL_HOLDS=new Set(['legacy_schedule_paused','topic_paused'])
+const CHANNEL_BLOCKS=new Set(['source_authority_revoked','source_policy_refused','source_goal_source_inactive','source_repair_disabled','source_channel_not_scannable'])
+/** A channel topic's own reason: why it is held paused, or why its last due slot queued nothing (checked again at its next time). */
+function channelNote(state:SourceGoalFollowState):string|null{
+ const reason=state.blocked_reason
+ if(state.collector!=='channel'||!reason)return null
+ if(state.intent==='paused')return CHANNEL_HOLDS.has(reason)?`topics.channel.hold.${reason}`:null
+ return CHANNEL_BLOCKS.has(reason)?`topics.channel.blocked.${reason}`:null
+}
 const PHASE_VARIANT:Record<SourceGoalFollowState['phase'],BadgeProps['variant']>={none:'muted',preparing:'warning',waiting_for_permission:'warning',first_collection:'warning',checking:'warning',scheduled:'success',stopped:'muted',blocked:'destructive'}
 const HEALTH_VARIANT:Record<SourceGoalFollowState['health'],BadgeProps['variant']>={unknown:'muted',ok:'success',partial:'warning',needs_permission:'warning',failing:'destructive'}
 /** Separate dimensions from the server's follow_state: intent/phase, source
@@ -41,10 +50,11 @@ export function TopicStatus({state,onRefresh,refreshing,actions}:{state:SourceGo
   <div role="status" aria-live="polite" className="space-y-2">
    <div className="flex flex-wrap gap-2"><Badge variant={PHASE_VARIANT[state.phase]}>{phaseLabel(state,t)}</Badge>{state.intent!=='paused'&&<Badge variant={HEALTH_VARIANT[state.health]}>{healthLabel(state,t)}</Badge>}</div>
    {state.intent==='paused'&&<p className="text-sm text-muted-foreground">{t('topics.empty.stopped')}</p>}
+   {channelNote(state)&&<p className="text-sm">{t(channelNote(state)!)}</p>}
    {(queued>0||running>0)&&<p className="text-xs text-muted-foreground">{t('topics.queue',{queued,running})}</p>}
    {state.sources.some(s=>s.retryable)&&queued+running===0&&<p className="text-sm text-muted-foreground">{t('topics.retryCollectionHint')}</p>}
    {state.health==='needs_permission'&&<p className="text-sm">{t(state.sources.some(s=>s.attention==='source_changed')?'topics.sourceChangedNotice':'topics.needsPermission')}</p>}
-   {state.phase==='blocked'&&state.blocked_reason&&<p className="text-sm">{t('topics.blocked',{reason:state.blocked_reason})}</p>}
+   {state.phase==='blocked'&&state.blocked_reason&&!channelNote(state)&&<p className="text-sm">{t('topics.blocked',{reason:state.blocked_reason})}</p>}
   </div>
   <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm">
    <dt className="text-muted-foreground">{t('topics.lastChecked')}</dt><dd>{time(r.last_checked_at)}</dd>
@@ -62,10 +72,11 @@ export function TopicSources({state,bindings,refreshing,goalId,spaceId,act}:{sta
  const binding=(id:string)=>bindings.find(b=>b.id===id)
  return <section aria-labelledby="topic-sources" className="space-y-3">
   {state.sources.length>0&&<div className="space-y-2"><h2 id="topic-sources" className="text-sm font-semibold">{t('topics.sources')}</h2><ul className="space-y-2">{state.sources.map(s=><li key={s.binding_id} className="space-y-1 rounded-md border border-border p-2 text-sm">
-   <div className="flex flex-wrap items-center justify-between gap-2"><span className="min-w-0 break-words">{readable(binding(s.binding_id))?.spec_json.reason??t(binding(s.binding_id)?'topics.unavailableSource':'topics.sources')}</span><Badge variant={s.health==='ok'||s.health==='collecting'?'success':s.health==='stopped'?'muted':s.health==='failing'?'destructive':'warning'}>{t(s.attention&&s.health!=='ok'&&s.health!=='collecting'?`topics.attentionBadge.${s.attention}`:`topics.sourceHealth.${s.health}`)}</Badge></div>
+   <div className="flex flex-wrap items-center justify-between gap-2"><span className="min-w-0 break-words">{readable(binding(s.binding_id))?.spec_json.reason??t(state.collector==='channel'?'topics.channel.source':binding(s.binding_id)?'topics.unavailableSource':'topics.sources')}</span><Badge variant={s.health==='ok'||s.health==='collecting'?'success':s.health==='stopped'?'muted':s.health==='failing'?'destructive':'warning'}>{t(s.attention&&s.health!=='ok'&&s.health!=='collecting'?`topics.attentionBadge.${s.attention}`:`topics.sourceHealth.${s.health}`)}</Badge></div>
+   {state.collector==='channel'&&<SpaceLink className="text-xs underline" to={`/sources/${s.source_connection_id}`}>{t('sourceGoals.sourceSettings')}</SpaceLink>}
    {readable(binding(s.binding_id))&&<p className="text-xs text-muted-foreground">{t(readable(binding(s.binding_id))!.spec_json.implementation.kind==='agent_search'?'topics.agentSearch':'topics.connectedSource')}{s.last_success_at&&<> · {t('topics.lastSuccess')}: {formatDateTime(s.last_success_at)}</>}</p>}
    {s.attention?<p className="text-xs text-muted-foreground">{t(`topics.attention.${s.attention}.${s.resolvable_by??'you'}`)}</p>
-    :(()=>{const notice=['ok','collecting'].includes(s.health)||s.retryable?null:sourceNotice(binding(s.binding_id),s.error);return notice&&<p className="text-xs text-muted-foreground">{t(notice)}</p>})()}
+    :(()=>{const notice=['ok','collecting'].includes(s.health)||s.retryable||state.collector==='channel'?null:sourceNotice(binding(s.binding_id),s.error);return notice&&<p className="text-xs text-muted-foreground">{t(notice)}</p>})()}
    {s.attention==='source_changed'&&s.resolvable_by==='you'&&goalId&&spaceId&&act&&<SourceChangeConfirm goalId={goalId} bindingId={s.binding_id} spaceId={spaceId} act={act} disabled={refreshing}/>}
    {s.retry_at&&s.health!=='stopped'&&s.health!=='ok'&&<p className="text-xs text-muted-foreground">{t(s.retryable?'topics.automaticBackoffUntil':'topics.retryAt',{time:formatDateTime(s.retry_at)})}</p>}
    {(readable(binding(s.binding_id))?.gaps_json.length??0)>0&&<p className="text-xs text-muted-foreground">{t('sourceGoals.gaps')} ({readable(binding(s.binding_id))!.gaps_json.length})</p>}

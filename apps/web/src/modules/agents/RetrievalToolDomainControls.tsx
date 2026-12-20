@@ -1,5 +1,6 @@
 import { Database, FolderKanban, Inbox } from 'lucide-react'
 import { Badge } from '../../components/ui/badge'
+import { useAppTranslation } from '../../i18n'
 
 export interface RetrievalToolDomainState {
   memory: boolean
@@ -82,18 +83,19 @@ export function RetrievalToolDomainControls({
   onChange: (value: RetrievalToolDomainState) => void
   compact?: boolean
 }) {
+  const { t } = useAppTranslation()
   const set = (key: keyof RetrievalToolDomainState, checked: boolean) =>
     onChange({ ...value, [key]: checked })
 
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-sm font-medium">Domain retrieval tools</span>
-        <Badge variant="muted">opt-in</Badge>
+        <span className="text-sm font-medium">{t('retrieval_tools.title')}</span>
+        <Badge variant="muted">{t('retrieval_tools.opt_in')}</Badge>
       </div>
       {!compact && (
         <p className="text-xs text-muted-foreground">
-          Knowledge tools use the space retrieval mode. Memory, Project, and Source tools are separately exposed only when enabled here.
+          {t('retrieval_tools.note')}
         </p>
       )}
       <div className="grid gap-2 sm:grid-cols-3">
@@ -107,10 +109,10 @@ export function RetrievalToolDomainControls({
           <span>
             <span className="flex items-center gap-1.5 font-medium">
               <Database className="size-3.5" />
-              Memory
+              {t('retrieval_tools.memory')}
             </span>
             <span className="block text-xs text-muted-foreground">
-              Enables memory.retrieval.search and memory.retrieval.brief under the instructing user's visibility.
+              {t('retrieval_tools.memory_note')}
             </span>
           </span>
         </label>
@@ -124,10 +126,10 @@ export function RetrievalToolDomainControls({
           <span>
             <span className="flex items-center gap-1.5 font-medium">
               <FolderKanban className="size-3.5" />
-              Project summaries
+              {t('retrieval_tools.project')}
             </span>
             <span className="block text-xs text-muted-foreground">
-              Enables project.summary.search and project.summary.brief over approved public summaries.
+              {t('retrieval_tools.project_note')}
             </span>
           </span>
         </label>
@@ -141,10 +143,10 @@ export function RetrievalToolDomainControls({
           <span>
             <span className="flex items-center gap-1.5 font-medium">
               <Inbox className="size-3.5" />
-              Source
+              {t('retrieval_tools.source')}
             </span>
             <span className="block text-xs text-muted-foreground">
-              Enables source.retrieval.search and source.retrieval.brief over indexed source items and evidence.
+              {t('retrieval_tools.source_note')}
             </span>
           </span>
         </label>

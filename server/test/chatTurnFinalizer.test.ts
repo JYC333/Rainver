@@ -1,3 +1,4 @@
+import { MessageMetadataSchema } from "@rainver/protocol";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { finalizeChatTurn } from "../src/modules/runs/chatTurnFinalizer.js";
@@ -504,6 +505,7 @@ describe("finalizeChatTurn", () => {
   it("publishes a visible Room reply when execution fails", async () => {
     const events: RunEventInput[] = [];
     const messages: string[] = [];
+    const metadata: unknown[] = [];
     const completion = await finalizeChatTurn(
       loadConfig({ SERVER_DATABASE_URL: "postgresql://unused/test" }),
       {
@@ -543,6 +545,7 @@ describe("finalizeChatTurn", () => {
           },
           async addRoomAgentMessageForRun(input) {
             messages.push(input.content);
+            metadata.push(input.metadata);
             return {
               id: "room-failure-1",
               session_id: "session-1",
@@ -571,6 +574,9 @@ describe("finalizeChatTurn", () => {
     expect(messages).toEqual([
       "Room task failed (run_orchestration_failed): The conversation context could not be loaded.",
     ]);
+    // Readers word the failure themselves from this marker and code.
+    expect(metadata).toEqual([expect.objectContaining({ status: "failed", error_code: "run_orchestration_failed", run_notice: "failed" })]);
+    expect(MessageMetadataSchema.safeParse(metadata[0]).success).toBe(true);
     expect(events[0]).toMatchObject({ event_type: "chat_completed", status: "failed" });
   });
 

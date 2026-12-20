@@ -105,7 +105,6 @@ export class PgFrontendSupportService {
       model_provider_status: modelProviderStatus,
       suggested_actions: suggestedActions({
         pendingCount: pending.count,
-        retryableJobs: jobStatus.retryable,
         missingModelProvider: modelProviderStatus.missing_model_provider_config,
       }),
       source_summary: sourceSummary,

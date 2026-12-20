@@ -473,7 +473,7 @@ export default function ExperimentAreaPage({ embedded = false }: { embedded?: bo
             <Card className="space-y-3 p-4">
               <h3 className="font-medium">Interpretation → Inquiry</h3>
               {!definition.primary_hypothesis_thread_id && (
-                <p className="text-xs text-amber-700 dark:text-amber-300">Link a primary Hypothesis Thread before converting a reviewed Interpretation.</p>
+                <p className="text-xs text-warning">Link a primary Hypothesis Thread before converting a reviewed Interpretation.</p>
               )}
               <div className="grid gap-2 sm:grid-cols-[180px_1fr_auto]">
                 <Select

@@ -229,7 +229,7 @@ describe('Shell AgentAttentionProvider', () => {
     await act(async () => sinks[0]!(frame()))
     const next = { ...frame(2, 'attention.invalidation'), notices: [{ key: 'new-result', kind: 'finished' as const, work_key: 'another-project' }] }
     await act(async () => sinks[0]!(next))
-    expect(toast).toHaveBeenCalledWith('An Agent turn finished', expect.any(Object))
+    expect(toast).toHaveBeenCalledWith('An Agent has new results', expect.any(Object))
     expect(screen.getByText('Filtered work')).toBeVisible()
     expect(agentAttentionApi.list).toHaveBeenCalledWith(expect.objectContaining({ project_id: 'project-b' }), expect.any(Object))
   })

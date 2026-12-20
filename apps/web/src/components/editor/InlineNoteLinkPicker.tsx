@@ -40,23 +40,34 @@ export function InlineNoteLinkPicker({ query, blocksOnly, search, loadBlocks, on
   const { t } = useAppTranslation()
   const [source, setSource] = useState<InlineNoteLink | null>(null)
   const [items, setItems] = useState<(InlineNoteLink | InlineNoteBlock)[] | null>(null)
+  const [cycle, setCycle] = useState(0)
+  const [pinned, setPinned] = useState(false)
   const [failed, setFailed] = useState(false)
 
+  useEffect(() => {
+    const reload = () => setCycle(value => value + 1)
+    const timer = setInterval(reload, 15_000)
+    window.addEventListener('focus', reload)
+    return () => { clearInterval(timer); window.removeEventListener('focus', reload) }
+  }, [])
   useEffect(() => {
     const request = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const results = source ? await loadBlocks(source.id, request.signal) : await search(query, blocksOnly, request.signal)
-        if (!request.signal.aborted) setItems(results)
+        const results = source ? await loadBlocks(source.id, request.signal, source.spaceId) : await search(query, blocksOnly, request.signal)
+        if (!request.signal.aborted) {
+          setItems(results)
+          setFailed(false)
+        }
       } catch {
-        if (!request.signal.aborted) setFailed(true)
+        if (!request.signal.aborted) { setItems(null); setFailed(true) }
       }
     }, source ? 0 : 200)
     return () => {
       request.abort()
       clearTimeout(timer)
     }
-  }, [query, blocksOnly, search, source, loadBlocks])
+  }, [query, blocksOnly, search, source, loadBlocks, cycle])
 
   const status = failed ? 'failed' : !items ? 'searching'
     : source ? (items.length ? 'choose_block' : 'no_blocks')
@@ -65,9 +76,12 @@ export function InlineNoteLinkPicker({ query, blocksOnly, search, loadBlocks, on
     <div className="min-w-0 basis-full space-y-1 border-t border-border bg-background pt-2">
       <div className="flex items-center justify-between gap-2">
         <span role="status" className="min-w-0 text-xs text-muted-foreground">
-          {t(`knowledge_ui.inline_link.${status}`, { title: source?.label })}
+          {t(`knowledge_ui.inline_link.${status}`, { title: items?.length ? source?.label : undefined })}
           {source && <> · {t('knowledge_ui.inline_link.edit_source_search')}</>}
         </span>
+        {(source?.spaceId || items?.some(item => 'spaceId' in item && item.spaceId)) &&
+          <Button size="sm" variant="outline" aria-pressed={pinned} onMouseDown={event => event.preventDefault()}
+            onClick={() => setPinned(!pinned)}>{t(pinned ? 'knowledge_ui.workbench.pinnedVersion' : 'knowledge_ui.workbench.liveVersion')}</Button>}
         <Button size="sm" variant="ghost" onClick={onDismiss}>{t('knowledge_ui.inline_link.close')}</Button>
       </div>
       {items?.length ? (
@@ -81,12 +95,12 @@ export function InlineNoteLinkPicker({ query, blocksOnly, search, loadBlocks, on
                 onMouseDown={event => event.preventDefault()}
                 onClick={() => {
                   if ('sourceBlockId' in item) {
-                    if (source) onSelect(source, item)
+                    if (source) onSelect(source.spaceId ? { ...source, pinned } : source, item)
                   } else if (blocksOnly) {
                     setItems(null)
                     setSource(item)
                     onChooseSource()
-                  } else onSelect(item)
+                  } else onSelect(item.spaceId ? { ...item, pinned } : item)
                 }}
               >
                 <span className="truncate">{item.label}</span>

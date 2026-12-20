@@ -11,7 +11,8 @@ import {
   __clearRuntimeOptionsCache,
   type RuntimeLookup,
 } from "../src/capabilities.js";
-import { toolsDir } from "../src/tools.js";
+import * as tools from "../src/tools.js";
+const { toolsDir } = tools;
 import { helloInfo } from "../src/api.js";
 import * as acpProbe from "../src/acpProbe.js";
 
@@ -28,6 +29,18 @@ function own(capabilities: Awaited<ReturnType<typeof detectCapabilities>>, runti
 }
 
 describe("capability discovery", () => {
+  it("distinguishes a cold hello from a probe with an empty catalog", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rainver-cold-hello-"));
+    vi.stubEnv("RAINVER_HOST_CONFIG_DIR", root);
+    try {
+      expect(await helloInfo()).toMatchObject({ runtime_probes_applied: false, capabilities_json: { installations: {} } });
+      expect(await helloInfo({}, [])).toMatchObject({ runtime_probes_applied: true, capabilities_json: { installations: {} } });
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('does not offer colon-named worktree resources on native Windows',()=>{
     expect(executionWorkspaceCapability('win32')).toBeUndefined();
     expect(executionWorkspaceCapability('linux')).toEqual({version:2,reclaim:7,shared_review:1,preserve_source:1,lifecycle:1});
@@ -264,6 +277,320 @@ describe("what a runtime says it can be set to", () => {
         cli_login_available: true,
       });
     } finally {
+      if (previous === undefined) delete process.env.RAINVER_HOST_CONFIG_DIR;
+      else process.env.RAINVER_HOST_CONFIG_DIR = previous;
+      await rm(configDir, { recursive: true, force: true });
+      __clearRuntimeOptionsCache();
+    }
+  });
+
+  it("treats inconclusive empty options as transient (short retry backoff, no 15-minute cache, no retry storm) and clears on reconnect", async () => {
+    const configDir = await mkdtemp(join(tmpdir(), "rainver-transient-backoff-"));
+    const previous = process.env.RAINVER_HOST_CONFIG_DIR;
+    process.env.RAINVER_HOST_CONFIG_DIR = configDir;
+    __clearRuntimeOptionsCache();
+    const lookup: RuntimeLookup[] = [{ runtime_key: "acp_cursor", runtime: "git", login: null }];
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const inconclusive = {
+      config_options: [],
+      auth_methods: [{ id: "cursor_login", name: "Cursor Login", description: null, type: "agent" as const, args: [], env: {} }],
+      session_available: null,
+    };
+    const recovered = {
+      config_options: [{
+        id: "model", name: "Model", description: null, category: "model", type: "select" as const,
+        current_value: "default", options: [
+          { value: "default", name: "Auto", description: null, group: null },
+          { value: "claude-4.5-sonnet", name: "Claude 4.5 Sonnet", description: null, group: null },
+        ],
+      }],
+      auth_methods: inconclusive.auth_methods,
+      session_available: null,
+    };
+    let shouldRecover = false;
+    let asks = 0;
+    const ask = async () => {
+      asks += 1;
+      return shouldRecover ? recovered : inconclusive;
+    };
+    try {
+      expect(own(await detectCapabilities(ask, lookup), "acp_cursor")?.options).toEqual(inconclusive);
+      expect(asks).toBe(1);
+      // Immediate heartbeat within backoff window does not retry storm.
+      now += 10_000;
+      expect(own(await detectCapabilities(ask, lookup), "acp_cursor")?.options).toEqual(inconclusive);
+      expect(asks).toBe(1);
+      // After short retry window (15s), retries once; still failing backs off to 30s.
+      now += 6_000;
+      expect(own(await detectCapabilities(ask, lookup), "acp_cursor")?.options).toEqual(inconclusive);
+      expect(asks).toBe(2);
+      now += 20_000;
+      expect(own(await detectCapabilities(ask, lookup), "acp_cursor")?.options).toEqual(inconclusive);
+      expect(asks).toBe(2);
+      // Reconnect boundary clears failed backoff immediately.
+      shouldRecover = true;
+      clearFailedRuntimeOptionsCache();
+      expect(own(await detectCapabilities(ask, lookup), "acp_cursor")?.options).toEqual(recovered);
+      expect(asks).toBe(3);
+    } finally {
+      clock.mockRestore();
+      if (previous === undefined) delete process.env.RAINVER_HOST_CONFIG_DIR;
+      else process.env.RAINVER_HOST_CONFIG_DIR = previous;
+      await rm(configDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains the last good list within the same scope across transient failures up to its ceiling, and invalidates on logout/re-login/copy change", async () => {
+    const configDir = await mkdtemp(join(tmpdir(), "rainver-cursor-cache-"));
+    const previous = process.env.RAINVER_HOST_CONFIG_DIR;
+    process.env.RAINVER_HOST_CONFIG_DIR = configDir;
+    let now = 2_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const dir = join(toolsDir(), "acp_cursor", "2026.12.15");
+      const home = join(configDir, "managed-state", "acp_cursor", "home");
+      const authDir = join(home, ".config", "cursor");
+      const authFile = join(authDir, "auth.json");
+      await mkdir(dir, { recursive: true });
+      await mkdir(authDir, { recursive: true });
+      await writeFile(authFile, "{\"logged\":1}");
+      await writeFile(join(dir, "manifest.json"), JSON.stringify({
+        runtime_key: "acp_cursor", version: "2026.12.15", command: "/bin/false",
+        args: [], env: {}, home, login_command: null, login: null, installed_at: "",
+      }));
+      const state = { env: { CURSOR_CONFIG_DIR: ".cursor", CURSOR_DATA_DIR: ".cursor" }, home_subdir: ".config", credential_file: "cursor/auth.json" };
+      const lookup: RuntimeLookup[] = [{ runtime_key: "acp_cursor", runtime: null, login: null, state }];
+      const good = {
+        config_options: [{
+          id: "model", name: "Model", description: null, category: "model", type: "select" as const,
+          current_value: "default",
+          options: [
+            { value: "default", name: "Auto", description: null, group: null },
+            { value: "claude-4.5-sonnet", name: "Claude 4.5 Sonnet", description: null, group: null },
+          ],
+        }],
+        auth_methods: [{ id: "cursor_login", name: "Cursor Login", description: null, type: "agent" as const, args: [], env: {} }],
+        session_available: null,
+      };
+      const transient = { config_options: [], auth_methods: good.auth_methods, session_available: null };
+      const authRefused = { config_options: [], auth_methods: good.auth_methods, session_available: false };
+      let nextResponse: typeof good | typeof transient | typeof authRefused = good;
+      let asks = 0;
+      const ask = async () => { asks += 1; return nextResponse; };
+
+      // Cold success populates cache and lastGood.
+      const first = await detectCapabilities(ask, lookup);
+      expect(first.installations.acp_cursor?.[0]?.options?.config_options[0]?.id).toBe("model");
+      expect(asks).toBe(1);
+
+      // After 15m TTL, transient failure retains lastGood within the same scope without caching failure for 15m.
+      now += 16 * 60_000;
+      nextResponse = transient;
+      const duringTransient = await detectCapabilities(ask, lookup);
+      expect(duringTransient.installations.acp_cursor?.[0]?.options).toEqual(good);
+      expect(asks).toBe(2);
+
+      // Short retry fires after 15s (not 15m).
+      now += 16_000;
+      await detectCapabilities(ask, lookup);
+      expect(asks).toBe(3);
+
+      // Past the 60m retention ceiling from the last good read, stale retention expires honestly.
+      now += 50 * 60_000;
+      const expired = await detectCapabilities(ask, lookup);
+      expect(expired.installations.acp_cursor?.[0]?.options).toEqual(transient);
+      expect(asks).toBe(4);
+
+      // Recover again, then simulate credential file replacement (re-login): scope changes and invalidates immediately.
+      now += 61_000;
+      nextResponse = good;
+      expect((await detectCapabilities(ask, lookup)).installations.acp_cursor?.[0]?.options).toEqual(good);
+      expect(asks).toBe(5);
+
+      await writeFile(authFile, "{\"logged\":2,\"rotated\":true}");
+      nextResponse = transient;
+      const afterRelogin = await detectCapabilities(ask, lookup);
+      expect(afterRelogin.installations.acp_cursor?.[0]?.options).toEqual(transient);
+      expect(asks).toBe(6);
+
+      // Recover again, then auth refusal (`session_available: false`) evicts lastGood immediately.
+      now += 61_000;
+      nextResponse = good;
+      expect((await detectCapabilities(ask, lookup)).installations.acp_cursor?.[0]?.options).toEqual(good);
+      now += 16 * 60_000;
+      nextResponse = authRefused;
+      const afterRefusal = await detectCapabilities(ask, lookup);
+      expect(afterRefusal.installations.acp_cursor?.[0]?.options).toEqual(authRefused);
+
+      // Recover again, then logout (credential file removed) evicts lastGood immediately.
+      now += 16 * 60_000;
+      nextResponse = good;
+      expect((await detectCapabilities(ask, lookup)).installations.acp_cursor?.[0]?.options).toEqual(good);
+      await rm(authFile);
+      nextResponse = transient;
+      const afterLogout = await detectCapabilities(ask, lookup);
+      expect(afterLogout.installations.acp_cursor?.[0]?.logged_in).toBe(false);
+      expect(afterLogout.installations.acp_cursor?.[0]?.options).toEqual(transient);
+    } finally {
+      clock.mockRestore();
+      if (previous === undefined) delete process.env.RAINVER_HOST_CONFIG_DIR;
+      else process.env.RAINVER_HOST_CONFIG_DIR = previous;
+      await rm(configDir, { recursive: true, force: true });
+      __clearRuntimeOptionsCache();
+    }
+  });
+
+  it("clears only the targeted installation cache without invalidating sibling copies, and reads login/account state once per copy", async () => {
+    const configDir = await mkdtemp(join(tmpdir(), "rainver-scoped-clear-"));
+    const previous = process.env.RAINVER_HOST_CONFIG_DIR;
+    process.env.RAINVER_HOST_CONFIG_DIR = configDir;
+    const loggedInSpy = vi.spyOn(tools, "loggedIn");
+    const heldAccountsSpy = vi.spyOn(tools, "heldAccounts");
+    try {
+      const dir = join(toolsDir(), "acp_cursor", "2026.12.15");
+      const home = join(configDir, "managed-state", "acp_cursor", "home");
+      await mkdir(dir, { recursive: true });
+      await mkdir(join(home, ".cursor"), { recursive: true });
+      await writeFile(join(home, ".cursor", "auth.json"), "{\"logged\":1}");
+      await writeFile(join(dir, "manifest.json"), JSON.stringify({
+        runtime_key: "acp_cursor", version: "2026.12.15", command: "/bin/false",
+        args: ["acp"], env: {}, home, login_command: null, login: null, installed_at: "",
+      }));
+      __clearRuntimeOptionsCache();
+      const lookup: RuntimeLookup[] = [{
+        runtime_key: "acp_cursor",
+        runtime: "git",
+        login: null,
+        state: { env: {}, home_subdir: ".cursor", credential_file: "auth.json" },
+      }];
+      const asks: string[] = [];
+      const ask = async (_lookup: RuntimeLookup, installation: string) => {
+        asks.push(installation);
+        return {
+          config_options: [{
+            id: "model", name: "Model", description: null, category: "model", type: "select" as const,
+            current_value: "default", options: [
+              { value: "default", name: "Auto", description: null, group: null },
+              { value: "claude-4.5-sonnet", name: "Claude 4.5 Sonnet", description: null, group: null },
+            ],
+          }],
+          auth_methods: [],
+          session_available: true,
+        };
+      };
+
+      await detectCapabilities(ask, lookup);
+      expect(asks).toEqual(["own", "managed:2026.12.15"]);
+      // Exactly 1 loggedIn + 1 heldAccounts read per copy (own + managed:2026.12.15 = 2 total, never 4).
+      expect(loggedInSpy).toHaveBeenCalledTimes(2);
+      expect(heldAccountsSpy).toHaveBeenCalledTimes(2);
+
+      // Clearing only managed:2026.12.15 must keep `own` cached on the next heartbeat.
+      clearRuntimeOptionsCache("acp_cursor", "managed:2026.12.15");
+      asks.length = 0;
+      await detectCapabilities(ask, lookup);
+      expect(asks).toEqual(["managed:2026.12.15"]);
+    } finally {
+      loggedInSpy.mockRestore();
+      heldAccountsSpy.mockRestore();
+      if (previous === undefined) delete process.env.RAINVER_HOST_CONFIG_DIR;
+      else process.env.RAINVER_HOST_CONFIG_DIR = previous;
+      await rm(configDir, { recursive: true, force: true });
+      __clearRuntimeOptionsCache();
+    }
+  });
+
+  it("uses short backoff and last-good retention for successful acp_cursor probes without switchable models (empty, mode-only, default-only) without changing other runtimes", async () => {
+    const configDir = await mkdtemp(join(tmpdir(), "rainver-cursor-no-models-"));
+    const previous = process.env.RAINVER_HOST_CONFIG_DIR;
+    process.env.RAINVER_HOST_CONFIG_DIR = configDir;
+    let now = 5_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    __clearRuntimeOptionsCache();
+    try {
+      const cursorLookup: RuntimeLookup[] = [{ runtime_key: "acp_cursor", runtime: "git", login: null }];
+      const otherLookup: RuntimeLookup[] = [{ runtime_key: "other_vendor_acp", runtime: "git", login: null }];
+      const modeOnly = {
+        config_options: [{
+          id: "mode", name: "Mode", description: null, category: "mode", type: "select" as const,
+          current_value: "agent", options: [{ value: "agent", name: "Agent", description: null, group: null }],
+        }],
+        auth_methods: [],
+        session_available: true,
+      };
+      const defaultOnly = {
+        config_options: [
+          ...modeOnly.config_options,
+          {
+            id: "model", name: "Model", description: null, category: "model", type: "select" as const,
+            current_value: "default", options: [{ value: "default", name: "Auto", description: null, group: null }],
+          },
+        ],
+        auth_methods: [],
+        session_available: true,
+      };
+      const emptySuccess = { config_options: [], auth_methods: [], session_available: true };
+      const good = {
+        config_options: [
+          ...modeOnly.config_options,
+          {
+            id: "model", name: "Model", description: null, category: "model", type: "select" as const,
+            current_value: "default",
+            options: [
+              { value: "default", name: "Auto", description: null, group: null },
+              { value: "claude-4.5-sonnet", name: "Claude 4.5 Sonnet", description: null, group: null },
+            ],
+          },
+        ],
+        auth_methods: [],
+        session_available: true,
+      };
+
+      // 1. Cold acp_cursor probe returning session_available: true with mode-only or real default-only
+      // must NOT be cached for 15 minutes; short retry fires after 15s and recovers.
+      let cursorResponse: typeof modeOnly | typeof defaultOnly | typeof emptySuccess | typeof good = modeOnly;
+      let cursorAsks = 0;
+      const askCursor = async () => { cursorAsks += 1; return cursorResponse; };
+
+      expect(own(await detectCapabilities(askCursor, cursorLookup), "acp_cursor")?.options).toEqual(modeOnly);
+      expect(cursorAsks).toBe(1);
+      // Within 15s backoff: no retry storm.
+      now += 10_000;
+      expect(own(await detectCapabilities(askCursor, cursorLookup), "acp_cursor")?.options).toEqual(modeOnly);
+      expect(cursorAsks).toBe(1);
+      // After 15s: retries even though session_available was true; default-only is STILL not treated as switchable!
+      now += 6_000;
+      cursorResponse = defaultOnly;
+      expect(own(await detectCapabilities(askCursor, cursorLookup), "acp_cursor")?.options).toEqual(defaultOnly);
+      expect(cursorAsks).toBe(2);
+      // Second backoff is 30s (not 15 minutes!).
+      now += 31_000;
+      cursorResponse = good;
+      expect(own(await detectCapabilities(askCursor, cursorLookup), "acp_cursor")?.options).toEqual(good);
+      expect(cursorAsks).toBe(3);
+
+      // 2. Once good catalog is cached and expires after 15m, a subsequent session_available: true
+      // with empty, mode-only, or default-only retains lastGood and retries on short backoff.
+      now += 16 * 60_000;
+      cursorResponse = defaultOnly;
+      expect(own(await detectCapabilities(askCursor, cursorLookup), "acp_cursor")?.options).toEqual(good);
+      expect(cursorAsks).toBe(4);
+      now += 16_000;
+      cursorResponse = emptySuccess;
+      expect(own(await detectCapabilities(askCursor, cursorLookup), "acp_cursor")?.options).toEqual(good);
+      expect(cursorAsks).toBe(5);
+
+      // 3. Other runtimes keep existing 15-minute caching for session_available: true with default-only or empty options.
+      let otherAsks = 0;
+      const askOther = async () => { otherAsks += 1; return defaultOnly; };
+      expect(own(await detectCapabilities(askOther, otherLookup), "other_vendor_acp")?.options).toEqual(defaultOnly);
+      expect(otherAsks).toBe(1);
+      now += 5 * 60_000;
+      expect(own(await detectCapabilities(askOther, otherLookup), "other_vendor_acp")?.options).toEqual(defaultOnly);
+      expect(otherAsks).toBe(1);
+    } finally {
+      clock.mockRestore();
       if (previous === undefined) delete process.env.RAINVER_HOST_CONFIG_DIR;
       else process.env.RAINVER_HOST_CONFIG_DIR = previous;
       await rm(configDir, { recursive: true, force: true });

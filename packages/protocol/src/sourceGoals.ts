@@ -5,6 +5,7 @@ import {RuntimeSessionConfigSelectionSchema} from './hosts.js';
 import {ActionPreviewSchema} from './memorySessions.js';
 import {IdSchema} from './common.js';
 import {SourceRecipeDefinitionSchema} from './sourceRecipes.js';
+import {ScheduleSpecSchema} from './schedules.js';
 const JsonObject=z.record(z.string(),z.unknown());
 export const SourceGoalBudgetSchema=z.object({
  requests_per_run:z.number().int().min(1).max(20).default(8),
@@ -85,6 +86,8 @@ export const SourceGoalFollowSchema=z.object({
  rules:z.object({excluded_origins:z.array(z.string().url().max(2048)).max(50),excluded_terms:z.array(z.string().trim().min(1).max(200)).max(50)}).strict().optional(),
  /** Applied feedback as `key|payload-hash`; a reused key with another payload is refused. */
  feedback_keys:z.array(z.string().max(160)).max(50).optional(),
+ /** Sources the bound planning Agent added within the owner's authorization in the last day (reason, plan version); the owner undoes one by excluding it. */
+ agent_additions:z.array(z.object({source_connection_id:IdSchema,version_id:IdSchema,reason:z.string().max(2000),at:z.string()}).strict()).max(50).optional(),
 }).strict();
 export type SourceGoalFollow=z.infer<typeof SourceGoalFollowSchema>;
 /** Owner feedback on a followed topic. Only tightening is applied directly:
@@ -96,6 +99,11 @@ export const SourceGoalFeedbackRequestSchema=z.discriminatedUnion('kind',[
  z.object({kind:z.literal('exclude_term'),idempotency_key:z.string().min(1).max(128),term:z.string().trim().min(1).max(200)}).strict(),
  z.object({kind:z.literal('not_relevant'),idempotency_key:z.string().min(1).max(128),source_item_id:IdSchema}).strict(),
  z.object({kind:z.literal('slow_down'),idempotency_key:z.string().min(1).max(128),interval_seconds:z.number().int().min(3600).max(604800)}).strict(),
+ /** When it collects, within the usage limit its owner approved (`follow_json.interval_seconds`): a plain interval (no
+  * explicit anchor, at most 7 days) is the elapsed cadence after each collection, any other recurring rule (calendar,
+  * cron, a longer or anchored interval, a start or end) its slots. A rule with any wall-clock gap shorter than that
+  * limit is refused; a slot sooner than it at run time is delayed. The limit itself changes only through follow. */
+ z.object({kind:z.literal('schedule'),idempotency_key:z.string().min(1).max(128),schedule:ScheduleSpecSchema}).strict(),
 ]);
 export type SourceGoalFeedbackRequest=z.infer<typeof SourceGoalFeedbackRequestSchema>;
 export const SourceGoalSourceHealthSchema=z.enum(['ok','collecting','backoff','needs_permission','failing','stopped']);
@@ -103,6 +111,10 @@ export const SourceGoalSourceHealthSchema=z.enum(['ok','collecting','backoff','n
  * four dimensions stay separate: missing permission is never "no new items". */
 export const SourceGoalFollowStateSchema=z.object({
  intent:z.enum(['unconfirmed','following','paused','deleted']),pending_adjustment:z.boolean(),
+ /** `channel`: a channel topic, collected by its Channel's own connector on the Channel's rule (no plan or Agent).
+  * Its one source is the Channel (`binding_id` is the Channel id); its collections are the Channel's scans, a refused
+  * slot is checked again at its next time, and `blocked_reason` while paused is why it is held paused. */
+ collector:z.enum(['channel']).optional(),
  /** Collection audits in flight now: queued (waiting for a worker or Agent slot) and running. */
  collections:z.object({queued:z.number().int().nonnegative(),running:z.number().int().nonnegative()}).strict().default({queued:0,running:0}),
  phase:z.enum(['none','preparing','waiting_for_permission','first_collection','checking','scheduled','stopped','blocked']),
@@ -139,8 +151,6 @@ export type SourceGoalBindingSpec=z.infer<typeof SourceGoalBindingSpecSchema>;
 export type SourceGoalBudget=z.infer<typeof SourceGoalBudgetSchema>;
 export type SourceGoalImplementation=z.infer<typeof SourceGoalImplementationSchema>;
 
-export const SourceGoalLegacyRequestSchema=z.object({channel_id:IdSchema,dry_run:z.boolean().optional()}).strict();
-export const SourceGoalCompatibilityRollbackSchema=z.object({goal_id:IdSchema}).strict();
 export const SourceGoalMessageRequestSchema=z.object({search_path:z.enum(['agent','api']).optional(),goal_id:IdSchema,session_config:z.array(RuntimeSessionConfigSelectionSchema).max(32).optional(),content:z.string().trim().min(1).max(8000),idempotency_key:z.string().min(1).max(128),agent_id:IdSchema.optional(),runtime_profile_id:IdSchema.optional()}).strict().refine(v=>!!v.agent_id===!!v.runtime_profile_id,{message:'Agent and runtime profile must be selected together'});
 /** Topic creation. With `follow`, creating the topic and its one follow
  * confirmation (frequency and per-run budget) commit in one transaction keyed
@@ -158,7 +168,7 @@ export const SourceGoalItemChangeSchema=z.object({id:IdSchema,source_item_id:IdS
 /** A binding whose Source the viewer can no longer read: only identity and
  * state remain; its spec, fixture, cursor and gaps are deliberately omitted. */
 export const SourceGoalUnavailableBindingSchema=z.object({id:IdSchema,goal_id:IdSchema,source_connection_id:IdSchema,status:z.string(),revision:z.number().int(),unavailable:z.literal(true),collection_error:z.literal('source_unavailable')}).strict();
-export const SourceGoalDetailSchema=z.object({changes:z.array(SourceGoalItemChangeSchema).optional(),native_runs:z.array(z.object({id:IdSchema,status:z.string(),phase:z.string().optional(),version_id:IdSchema}).passthrough()).optional(),action_previews:z.array(ActionPreviewSchema).optional(),can_manage:z.boolean().optional(),legacy:z.object({id:IdSchema,source_connection_id:IdSchema,name:z.string(),channel_name:z.string(),status:z.string(),scheduler_owner:z.string(),schedule:z.object({status:z.string(),next_run_at:z.string().nullish(),last_run_at:z.string().nullish()}).nullish()}).nullish(),goal:SourceGoalOutSchema.extend({session_id:IdSchema.nullish(),legacy_channel_id:IdSchema.nullish(),compatibility_json:JsonObject.nullish()}),messages:z.array(z.object({id:IdSchema,role:z.string(),content:z.string(),run_id:IdSchema.nullish(),metadata_json:JsonObject.nullish()}).passthrough()).nullish(),versions:z.array(z.object({id:IdSchema,plan_json:SourceGoalPlanSchema,revision:z.number()}).passthrough()),previews:z.array(z.object({id:IdSchema,version_id:IdSchema,status:z.string(),expires_at:z.string(),result_json:z.object({observed_at:z.string().optional(),contributions:z.array(SourceGoalContributionSchema),limitations:z.array(z.string()).optional()}).passthrough()}).passthrough()),bindings:z.array(z.union([SourceGoalUnavailableBindingSchema,z.object({id:IdSchema,status:z.string(),collection_error:z.string().nullish(),repair_block_reason:z.enum(['source_repair_calibration_unavailable','source_authority_revoked','source_repair_validation_insufficient']).nullish(),spec_json:SourceGoalBindingSpecSchema,last_success_at:z.string().nullish(),retry_at:z.string().nullish(),gaps_json:z.array(JsonObject),cursor_json:JsonObject}).passthrough()])),agent_runs:z.array(z.object({id:IdSchema,status:z.string(),chat_completed:z.boolean().optional()}).passthrough()),schedule:z.object({next_run_at:z.string().nullish()}).passthrough().nullish(),repairs:z.array(JsonObject),runs:z.array(JsonObject)}).passthrough();
+export const SourceGoalDetailSchema=z.object({changes:z.array(SourceGoalItemChangeSchema).optional(),native_runs:z.array(z.object({id:IdSchema,status:z.string(),phase:z.string().optional(),version_id:IdSchema}).passthrough()).optional(),action_previews:z.array(ActionPreviewSchema).optional(),can_manage:z.boolean().optional(),can_manage_timing:z.boolean().optional(),legacy:z.object({id:IdSchema,source_connection_id:IdSchema,name:z.string(),channel_name:z.string(),status:z.string(),scheduler_owner:z.string(),schedule:z.object({status:z.string(),next_run_at:z.string().nullish(),last_run_at:z.string().nullish()}).nullish()}).nullish(),goal:SourceGoalOutSchema.extend({session_id:IdSchema.nullish(),legacy_channel_id:IdSchema.nullish(),compatibility_json:JsonObject.nullish()}),messages:z.array(z.object({id:IdSchema,role:z.string(),content:z.string(),run_id:IdSchema.nullish(),metadata_json:JsonObject.nullish()}).passthrough()).nullish(),versions:z.array(z.object({id:IdSchema,plan_json:SourceGoalPlanSchema,revision:z.number()}).passthrough()),previews:z.array(z.object({id:IdSchema,version_id:IdSchema,status:z.string(),expires_at:z.string(),result_json:z.object({observed_at:z.string().optional(),contributions:z.array(SourceGoalContributionSchema),limitations:z.array(z.string()).optional()}).passthrough()}).passthrough()),bindings:z.array(z.union([SourceGoalUnavailableBindingSchema,z.object({id:IdSchema,status:z.string(),collection_error:z.string().nullish(),repair_block_reason:z.enum(['source_repair_calibration_unavailable','source_authority_revoked','source_repair_validation_insufficient']).nullish(),spec_json:SourceGoalBindingSpecSchema,last_success_at:z.string().nullish(),retry_at:z.string().nullish(),gaps_json:z.array(JsonObject),cursor_json:JsonObject}).passthrough()])),agent_runs:z.array(z.object({id:IdSchema,status:z.string(),chat_completed:z.boolean().optional()}).passthrough()),schedule:z.object({next_run_at:z.string().nullish()}).passthrough().nullish(),repairs:z.array(JsonObject),runs:z.array(JsonObject)}).passthrough();
 export type SourceGoalDetail=z.infer<typeof SourceGoalDetailSchema>;
 
 /** Recognizable secret patterns only; arbitrary secrets cannot be detected. */

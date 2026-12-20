@@ -50,32 +50,31 @@ beforeEach(async()=>{
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();if(root)await rm(root,{recursive:true,force:true});});
 
-/** A mapped Monitor with one written plan, through the retained legacy URL. */
+/** A Monitor's Channel topic (found through the retained old-link lookup) with one written plan. */
 async function mappedPlan(){
-  const mapped=await post('goal-setup/legacy',{channel_id:channelId});
-  expect(mapped.statusCode,mapped.body).toBe(200);
-  const goal=mapped.json().data.goal_id as string;
+  const found=await app.inject({method:'GET',url:`/api/v1/sources/goal-setup/legacy/${channelId}`});
+  expect(found.statusCode,found.body).toBe(200);
+  const goal=found.json().goal_id as string;
+  // The topic binds no Agent; planning starts from the owner's explicit choice.
+  await db.pool.query("UPDATE source_goals SET agent_id='stage3-agent',runtime_profile_id=(SELECT id FROM agent_runtime_profiles WHERE agent_id='stage3-agent' ORDER BY id LIMIT 1) WHERE id=$1",[goal]);
   await db.pool.query('UPDATE runs SET instructed_by_user_id=$2,contract_snapshot_json=$3 WHERE id=$1',[author,identity.userId,{workflow_input_json:{source_goal:{goal_id:goal,purpose:'explore'}}}]);
   const version=await new SourceGoalService(db.pool,config,port).writeVersion(identity,{goal_id:goal,expected_revision:0,plan:{title:'Robotics',summary:'Preserve this source',sources:[{source_connection_id:connectionId,source_channel_id:channelId,reason:'Existing robotics source',supports_history:false,implementation:{kind:'connector'}}],limitations:[]}},author);
   return {goal,version:version.id};
 }
 
-it('maps a Monitor through the retained URL: explicit key, dry run writes nothing, replay is the same receipt, others are hidden',async ctx=>{
+it('the retired mapping POST is gone; the retained old-link lookup is read-only, binds no Agent and hides the topic from others',async ctx=>{
   if(!db.available)return ctx.skip();
-  expect((await post('goal-setup/legacy',{channel_id:channelId},null)).statusCode).toBe(422);
-  expect((await post('goal-setup/legacy',{channel_id:channelId,extra:true})).statusCode).toBe(422);
-  const dry=await post('goal-setup/legacy',{channel_id:channelId,dry_run:true});
-  expect(dry.statusCode,dry.body).toBe(200);
-  expect(dry.json().data).toMatchObject({id:channelId,space_id:identity.spaceId,goal_id:null,created:false,dry_run:true,source_connection_id:connectionId});
-  expect(await rows('SELECT id FROM source_goals')).toEqual([]);
-  const key=randomUUID();
-  const first=await post('goal-setup/legacy',{channel_id:channelId},key);
-  expect(first.json().data).toMatchObject({id:channelId,created:true,dry_run:false});
-  const replay=await post('goal-setup/legacy',{channel_id:channelId},key);
-  expect(replay.json()).toEqual(first.json());
-  expect(await rows('SELECT count(*)::int AS n FROM source_goals')).toEqual([{n:1}]);
-  __setAuthIdentityForTests({...identity,userId:'goal-ops-other'});
   expect((await post('goal-setup/legacy',{channel_id:channelId})).statusCode).toBe(404);
+  expect((await post('goal-setup/compatibility_rollback',{goal_id:randomUUID()})).statusCode).toBe(404);
+  const before=await rows('SELECT to_jsonb(g) AS row FROM source_goals g');
+  expect(before).toHaveLength(1);
+  const found=await app.inject({method:'GET',url:`/api/v1/sources/goal-setup/legacy/${channelId}`});
+  expect(found.statusCode,found.body).toBe(200);
+  expect(found.json().goal_id).toBe((before[0] as {row:{id:string}}).row.id);
+  expect((before[0] as {row:Record<string,unknown>}).row).toMatchObject({agent_id:null,legacy_channel_id:channelId});
+  expect(await rows('SELECT to_jsonb(g) AS row FROM source_goals g')).toEqual(before);
+  __setAuthIdentityForTests({...identity,userId:'goal-ops-other'});
+  expect((await app.inject({method:'GET',url:`/api/v1/sources/goal-setup/legacy/${channelId}`})).statusCode).toBe(404);
 });
 
 it('queues the preview as a single-attempt Job, refuses a second in flight, and a Job after a pause stores nothing',async ctx=>{

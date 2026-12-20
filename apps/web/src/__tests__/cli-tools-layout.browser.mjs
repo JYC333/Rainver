@@ -63,7 +63,14 @@ async function mockApi(page, counts, hostList = hosts) {
     else if (/^\/hosts\/[^/]+\/(usage|tool-operations)$/.test(path)) data = { items: [] }
     else if (path.endsWith('/runtime-provisioning/opencode')) data = { host_id: 'builtin', runtime_key: 'opencode', installation: { state: 'ready', desired_version: '1.2.3', installed_version: '1.2.3', active_version: '1.2.3', error: null, attempts: 1 }, native_account: { installation_id: 'managed:1.2.3', logged_in: false, accounts: [] } }
     else if (path === '/acp-agents' || path === '/acp-agents/registry') data = { items: [] }
-    else if (path === '/agents') data = [{ id: 'agent-1', name: 'Research assistant', description: 'Reads and summarises sources', status: 'active', agent_kind: 'custom', model: null }]
+    else if (path === '/me/agents') data = {
+      items: [{
+        agent_id: 'agent-1', space_id: space, space_name: 'CLI Space', name: 'Research assistant',
+        description: 'Reads and summarises sources', status: 'active', access: 'owner', management: 'manage',
+        can_open_detail: true, can_direct_chat: true, plugin_id: null, home_project: null, usable_room_count: 0, locations: [],
+      }],
+      total: 1, limit: 50, offset: 0, revision: 'cli',
+    }
     else if (path.endsWith('/runtime-profiles')) data = []
     else if (path.endsWith('/account/session/stream')) return route.continue()
     else if (/^\/hosts\/[^/]+\/ordinary-tools$/.test(path)) { counts.tools += 1; data = toolsFor[path.split('/')[2]] }
@@ -119,23 +126,24 @@ for (const locale of ['en', 'zh-CN']) {
       const page = await browser.newPage({ viewport: { width: 1280, height: 1000 }, serviceWorkers: 'block' })
       const c = copy[locale]
       try {
-        await page.addInitScript(value => localStorage.setItem('rainver:locale', value), locale)
+        await page.addInitScript(({ locale, theme }) => {
+          localStorage.setItem('rainver:locale', locale)
+          localStorage.setItem('rainver:theme', theme)
+        }, { locale, theme })
         await mockApi(page, counts)
         const tag = `${locale}-${theme}`
         // The Agents page has no CLI tools view; its own actions stay.
         await page.goto(`${baseUrl}/spaces/${space}/agents`)
-        if (theme === 'light') await page.evaluate(() => document.documentElement.classList.add('theme-light'))
         await page.getByText('Research assistant').waitFor()
         assert.equal(await page.getByRole('tab').count(), 0)
         assert.equal(await page.getByText(c.tabTools, { exact: true }).count(), 0)
-        await page.getByRole('link', { name: /New agent/ }).waitFor()
-        await page.getByRole('link', { name: /Templates/ }).first().waitFor()
+        await page.getByRole('link', { name: locale === 'en' ? 'New agent' : '新建智能体' }).waitFor()
+        await page.getByTestId('my-agents-page').getByRole('link', { name: locale === 'en' ? 'Roles' : '角色库' }).waitFor()
         await settled(page)
         await page.screenshot({ path: `${shots}/agents-${tag}-1280.png` })
 
         // Command Center: the Host list beside the instance Host's detail.
         await page.goto(`${baseUrl}/spaces/${space}/command-center`)
-        if (theme === 'light') await page.evaluate(() => document.documentElement.classList.add('theme-light'))
         await article(page, c.builtin).waitFor()
         assert.equal(await hostButton(page, c, c.builtin).getAttribute('aria-current'), 'true')
         await hostButton(page, c, 'Desk workstation').waitFor()

@@ -1,3 +1,5 @@
+import {pluginCorePorts} from './corePorts.js';
+import {sessionActor} from '../systemActions/operations/actor.js';
 import { z } from 'zod';
 import { OperationActorSchema, type RainverPlugin, type PluginOperationManifest } from '@rainver/protocol';
 import type { ServerConfig } from '../../config.js';
@@ -5,7 +7,7 @@ import type { OperationRegistration } from '../systemActions/operations/types.js
 import type { ProposalApplier, ProposalApplierContributor } from '../proposals/applierRegistry.js';
 import { insertProposalRow } from '../proposals/reviewPackets.js';
 import { withPluginDb } from './operationDb.js';
-import { suppressApplicationHistory } from './egress.js';
+import { suppressApplicationHistory } from './applicationHistoryPrivacy.js';
 import { pluginServiceFor } from './service.js';
 import type { PluginBackground } from './background.js';
 const contributors = new WeakMap<ServerConfig, ProposalApplierContributor>();
@@ -82,6 +84,12 @@ export function pluginProposalContributions(config: ServerConfig, plugin: Rainve
       const result = await withPluginDb(context.db, plugin.id, actor, db => apply(payload.input, {
         db,
         actor,
+        ...(plugin.id === 'phd_application' && spec.id === 'plugin.phd_application.application.decide'
+          && typeof (payload.input as {project_id?: unknown})?.project_id === 'string' ? {
+            core: pluginCorePorts(db, config, plugin.operationManifest!, sessionActor({
+              spaceId: actor.space_id, userId: context.userId,
+            }), 'non_sensitive', {kind: 'command', references: [], projectId: (payload.input as {project_id: string}).project_id}),
+          } : {}),
         approval: {approved_by_user_id: context.userId},
         ...(suppressHistory ? {suppressApplicationHistory: suppressHistory} : {}),
         settings,

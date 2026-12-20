@@ -38,7 +38,6 @@ import { enforceRetrievalToolCallPolicy, type RetrievalToolPolicyAction } from "
 import { loadActionRegistry } from "../policy/actionRegistry.js";
 import { enforce } from "../policy/service.js";
 import { assembleRunInputEnvelope } from "../runs/runInputEnvelope.js";
-import { canWriteGmailDerivedProjectContent, sensitiveTaintEgressContext } from "../plugins/egress.js";
 import { ActionApprovalGrantService } from "../policy/actionApprovalGrantService.js";
 import { registerModuleSystemActionExecutors } from "./executorRegistry.js";
 import { memoryPolicyContext } from "../memory/memoryPolicyContext.js";
@@ -236,7 +235,7 @@ export class SystemActionDispatcher {
         onValidated: (definition, _input, context) => emitActionEvent(definition, "action_invoked", context),
         onCompleted: async (definition, result, context) => {
           // These executors commit their attempt-bound receipt before acknowledging it.
-          if (definition.id === "project.reading.read_public" || definition.id === PERSONAL_ACCOUNT_READ_ACTION) return;
+          if (definition.id === "project.reading.read_public" || definition.id === PERSONAL_ACCOUNT_READ_ACTION || definition.id === "conversation.notes.read") return;
           await emitActionEvent(definition, "action_completed", context, {
             policy_decision_record_id: result.policy_decision_record_id,
             ...((result.output as { summary?: Record<string, unknown> }).summary ?? {}),
@@ -483,11 +482,6 @@ export async function enforceDeclaredResourcePolicy(
     && await (await import("../sources/index.js")).canRequestGoalSourceActivation(getDbPool(databaseUrl), run);
   const db = getDbPool(databaseUrl);
   const origin = (await effectiveRunTrigger(db, run)).origin;
-  const egress = await sensitiveTaintEgressContext(db, run.space_id, run.id, definition);
-  if (definition.id === "task.create_batch" && egress.sensitive_plugin_read_taint &&
-    await canWriteGmailDerivedProjectContent(db, {
-      space_id: run.space_id, run_id: run.id, effective_origin: origin, on_behalf_of_user_id: run.instructed_by_user_id ?? null,
-    }, definition.id, {project_id: run.project_id}, input)) egress.outward_action = false;
   const decision = await enforce({ databaseUrl }, await loadActionRegistry(config), {
     action: definition.policy_action,
     force_record: true,
@@ -518,7 +512,6 @@ export async function enforceDeclaredResourcePolicy(
       // the target row, not in the arguments.
       ...(await memoryPolicyContext(getDbPool(databaseUrl), definition.id, run.space_id, run.agent_id, input)),
       surface: "managed_run_system_action_gateway",
-      ...egress,
       ...(hasActionGrant !== undefined ? { has_action_approval_grant: hasActionGrant } : {}),
       source_goal_setup_request: goalSetupRequest,
     },

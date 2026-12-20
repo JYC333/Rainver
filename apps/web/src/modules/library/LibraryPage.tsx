@@ -523,7 +523,7 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
       ) : briefings.length === 0 ? (
         <EmptyState
           title={briefingDay ? t('reading.briefingDateEmpty') : 'No digests'}
-          description={briefingDay ? t('reading.briefingDateEmptyHint') : 'Digests appear here after a source post-processing rule finishes a run.'}
+          description={briefingDay ? t('reading.briefingDateEmptyHint') : 'Digests appear here after a source post-processing rule finishes.'}
         />
       ) : (
         <div className="space-y-3">
@@ -634,7 +634,7 @@ function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null 
       <details className="rounded-lg border border-border bg-card p-4">
         <summary className="cursor-pointer text-sm font-medium">{t('monitoring.sourceProcessingHistory')}</summary>
         <div className="mt-4 space-y-3">
-          <h3 className="text-sm font-semibold">Source run briefings</h3>
+          <h3 className="text-sm font-semibold">Source briefings</h3>
           {!historyError && <p className="text-xs text-muted-foreground">{briefingTotal} digests from individual processing rules</p>}
           {history}
         </div>

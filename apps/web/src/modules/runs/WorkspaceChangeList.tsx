@@ -7,10 +7,9 @@ import {Button} from '../../components/ui/button'
 import {Badge} from '../../components/ui/badge'
 import {Textarea} from '../../components/ui/textarea'
 import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription,DialogFooter} from '../../components/ui/dialog'
-import {SpaceLink} from '../../core/spaceNav'
 import {useConversationScope} from '../conversation/ConversationScope'
 import {useAppTranslation} from '../../i18n'
-import {formatBytes,formatDateTime} from '../../i18n/format'
+import {formatDateTime} from '../../i18n/format'
 import {errMsg} from '../../lib/utils'
 import {ConversationRunControls,PresentedRunDecisions} from '../conversation/ConversationRunControls'
 
@@ -26,6 +25,22 @@ export function canRequestNativeIntegration(c:WorkspaceChangeView){
  return c.can_manage&&c.native_integration&&!c.parent_workspace_id&&!c.merge_blocker&&c.integration_detail?.checkpoint_blocked!==true&&c.integration_detail?.continuation_active!==true
   &&c.workspace_state!=='blocked'&&c.retention?.state!=='missing'
   &&(c.state==='blocked'||c.state==='open'&&Boolean(c.source_commit&&c.source_commit!==c.base_commit))
+}
+
+// A collapsed action must identify one saved batch. Keep conflicts in the
+// expanded list with their details, but expose a failed merge for retry.
+export function primaryMergeChange(entries:WorkspaceChangeEntryView[]){
+ if(entries.length!==1||entries[0].runActive)return
+ const c=entries[0].change
+ if(c.cleanup_only||!c.source_commit||c.source_commit===c.base_commit||!canRequestNativeIntegration(c))return
+ if(c.state==='open'||c.state==='blocked'&&c.integration_status==='failed'&&!workspaceIntegrationAttentionKey(c))return c
+}
+
+export function WorkspaceMergeAction({change,onChanged}:{change:WorkspaceChangeView;onChanged:()=>void}){
+ const {t}=useAppTranslation()
+ const target=change.target_ref?.replace(/^refs\/heads\//,'')
+ return <WorkspaceVerificationAction changeSetId={change.change_set_id} onRetried={onChanged}
+  label={target?t('agent_workspaces_ui.turn_summary.merge_target',{target}):t('agent_workspaces_ui.turn_summary.merge')}/>
 }
 
 export const TERMINAL_CHANGE_STATES=['integrated','no_changes','abandoned']
@@ -74,7 +89,7 @@ export function workspaceChangeLabelKey(c:WorkspaceChangeView,runActive=false){
  * command goes through Operation Core with the batch's current revision, and a
  * row never claims a merge the server has not recorded.
  */
-export function WorkspaceChangeList({entries,onChanged,showRunLink=false,showClosure=true,primaryChangeId}:{entries:WorkspaceChangeEntryView[];onChanged:()=>void;showRunLink?:boolean;showClosure?:boolean;primaryChangeId?:string}){
+export function WorkspaceChangeList({entries,onChanged,showClosure=true,primaryChangeId}:{entries:WorkspaceChangeEntryView[];onChanged:()=>void;showClosure?:boolean;primaryChangeId?:string}){
  const {t}=useAppTranslation(),scope=useConversationScope()
  const presentedDecisions=useContext(PresentedRunDecisions)
  const [error,setError]=useState<string|null>(null),[busy,setBusy]=useState(false)
@@ -126,8 +141,6 @@ export function WorkspaceChangeList({entries,onChanged,showRunLink=false,showClo
    const saved=c.source_commit!==null,terminal=TERMINAL_CHANGE_STATES.includes(c.state)
    const message=continuing?null:checkpointBlocked?'workspace_checkpoint_blocked':typeof c.integration_detail?.error==='string'?c.integration_detail.error:c.integration_status==='waiting_local_changes'?'integration_waiting_local_changes':null
    const target=c.target_ref&&!c.parent_workspace_id?c.target_ref.replace(/^refs\/heads\//,''):null
-   const freeBytes=typeof c.inventory?.free_bytes==='number'?c.inventory.free_bytes:null
-   const technical=Boolean(c.base_commit||c.target_ref||freeBytes!==null||(firstOfWorkspace&&c.retention&&(c.retention.retained_refs>0||c.retention.unclaimed_refs>0)))
    return <Fragment key={c.change_set_id}><div className="min-w-0 space-y-2 border-t border-border pt-3 first:border-t-0 first:pt-0" data-testid={`workspace-change-${c.change_set_id}`}>
     <div className="flex flex-wrap items-center gap-2">
      {entry.agentLabel&&<span className="text-xs font-medium text-muted-foreground">{entry.agentLabel}</span>}
@@ -139,23 +152,12 @@ export function WorkspaceChangeList({entries,onChanged,showRunLink=false,showClo
     {c.lifecycle&&<p role="status" className="text-xs text-muted-foreground">{t(`workspace_ui.execution.lifecycle.${c.lifecycle.phase}`)}</p>}
     {c.summary&&<p className="break-words text-sm">{c.summary}</p>}
     {typeof c.integration_detail?.continuation_from_workspace_id==='string'&&<p role="status" className="text-xs text-muted-foreground">{t('workspace_ui.execution.continued')}</p>}
-    {message&&<p role="status" className="break-words text-xs text-muted-foreground">{t('workspace_ui.execution.blocked_detail',{reason:t(`workspace_ui.execution.reason.${message}`,{defaultValue:message})})}</p>}
+    {message&&<p role="status" className="break-words text-xs text-muted-foreground">{t('workspace_ui.execution.blocked_detail',{reason:t(`workspace_ui.execution.reason.${message}`,{defaultValue:t('conversation_ui.integration.unknown_reason')})})}</p>}
     {c.integration_status==='conflict'&&Array.isArray(c.integration_detail?.conflicted_files)&&<ul className="break-words pl-4 text-xs text-muted-foreground">{c.integration_detail.conflicted_files.filter((path):path is string=>typeof path==='string').slice(0,50).map(path=><li key={path}>{path}</li>)}</ul>}
     {firstOfWorkspace&&!c.lifecycle&&(terminal||c.cleanup_state==='blocked')&&c.retention?.state!=='reclaimed'&&<p className="text-xs text-muted-foreground">{t(c.integration_detail?.pending_checkpoint_retained===true?'workspace_ui.execution.retained_pending_checkpoint':`workspace_ui.execution.cleanup.${c.cleanup_state}`)}</p>}
     {firstOfWorkspace&&(Number(c.inventory?.quarantined_whole??0)>0||Number(c.inventory?.retained_quarantine??0)>0)&&<p className="text-xs text-muted-foreground">{t('workspace_ui.execution.retained_evidence',{whole:Number(c.inventory?.quarantined_whole??0),captured:Number(c.inventory?.retained_quarantine??0)})}</p>}
-    {firstOfWorkspace&&c.cleanup_errors.map((e,i)=><p key={i} className="break-words text-xs text-muted-foreground">{e}</p>)}
     {/* A missing-branch reading is not repeated while the batch is merging or its Run is working: the live state above outranks it. */}
-    {firstOfWorkspace&&!(c.retention?.state==='missing'&&(entry.runActive||['ready','integrating'].includes(c.state)))&&<WorkspaceRetentionStatus change={c} onChanged={onChanged} showRefCounts={false}/>}
-    {technical&&<details className="text-xs text-muted-foreground">
-     <summary className="cursor-pointer">{t('agent_workspaces_ui.technical')}</summary>
-     <div className="mt-1 space-y-1 break-all font-mono">
-      {c.base_commit&&<p>{t(c.baseline_mode==='snapshot'?'workspace_ui.execution.snapshot_base':'workspace_ui.execution.committed_base',{commit:c.base_commit.slice(0,8)})}</p>}
-      {c.target_ref&&<p>{t('workspace_ui.execution.target',{target:c.target_ref})}</p>}
-      {freeBytes!==null&&<p>{t('workspace_ui.execution.disk_available',{size:formatBytes(freeBytes)})}</p>}
-      {firstOfWorkspace&&c.retention&&c.retention.retained_refs>0&&<p>{t('workspace_ui.execution.retention.refs',{count:c.retention.retained_refs})}</p>}
-      {firstOfWorkspace&&c.retention&&c.retention.unclaimed_refs>0&&<p>{t('workspace_ui.execution.retention.unclaimed',{count:c.retention.unclaimed_refs})}</p>}
-     </div>
-    </details>}
+    {firstOfWorkspace&&!(c.retention?.state==='missing'&&(entry.runActive||['ready','integrating'].includes(c.state)))&&<WorkspaceRetentionStatus change={c} onChanged={onChanged}/>}
     <div className="flex flex-wrap gap-2 empty:hidden">
      {c.can_manage&&c.state==='blocked'&&!continuing&&c.integration_id&&!checkpointBlocked&&<Button size="sm" variant="outline" disabled={busy} onClick={()=>void execute(entry,'reconcile')}>{t('workspace_ui.execution.reconcile')}</Button>}
      {c.can_manage&&c.native_integration&&c.state==='blocked'&&c.integration_id&&c.candidate_commit&&message==='location_busy'&&<Button size="sm" variant="outline" disabled={busy} onClick={()=>void execute(entry,'retry')}>{t('workspace_ui.execution.retry')}</Button>}
@@ -164,7 +166,6 @@ export function WorkspaceChangeList({entries,onChanged,showRunLink=false,showClo
      {c.can_manage&&!c.native_integration&&c.integration_id&&(c.integration_detail?.error==='verification_unconfigured'||['verification_failed','conflict'].includes(c.integration_status??''))&&<WorkspaceVerificationAction integrationId={c.integration_id} onRetried={onChanged}/>}
      {c.can_manage&&!c.native_integration&&c.state==='blocked'&&c.integration_id&&(c.integration_detail?.error==='verification_unconfigured'||c.integration_status==='verification_failed'?null:canResolve?<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>{setText('');setDialog({entry,action:'resolve'})}}>{t('workspace_ui.execution.resolve')}</Button>:<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>void execute(entry,'retry')}>{t('workspace_ui.execution.retry')}</Button>)}
      {showClosure&&c.can_manage&&!continuing&&['open','ready','blocked'].includes(c.state)&&<Button size="sm" variant="ghost" disabled={busy} onClick={()=>{setText('');setDialog({entry,action:'abandon'})}}>{t('workspace_ui.execution.abandon')}</Button>}
-     {showRunLink&&entries.findIndex(other=>other.runId===entry.runId)===index&&<Button size="sm" variant="ghost" asChild><SpaceLink to={`/runs/${entry.runId}`}>{t('workspace_ui.execution.details')}</SpaceLink></Button>}
     </div>
    </div>{c.resolution_run_id&&!presentedDecisions.has(c.resolution_run_id)&&c.integration_status==='resolving'&&<div className="min-w-0 space-y-2 border-t border-border pt-3"><p className="text-sm font-medium">{t('workspace_ui.execution.repair_task')}</p><ConversationRunControls runId={c.resolution_run_id} reviewOnly onChanged={onChanged} /></div>}</Fragment>
   })}

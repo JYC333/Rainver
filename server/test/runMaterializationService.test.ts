@@ -145,7 +145,7 @@ describe("RunMaterializationService (real PG)", () => {
     expect(result.errors[0]).toContain("has_context_taint without a valid context_taint_json summary");
   });
 
-  it("materializes nothing when the Run's stored taint is unparsable, as for a sensitive read", async () => {
+  it("materializes nothing when the Run's stored taint is unparsable", async () => {
     await shared.pool.query("UPDATE runs SET has_context_taint=false, context_taint_json='[]'::jsonb WHERE id='run-1'");
     const db = new ObservedDb();
     const service = new RunMaterializationService(loadConfig({ SERVER_DATABASE_URL: shared.connectionUri }), db, undefined, async () => ({ status: "allow" }));
@@ -157,8 +157,33 @@ describe("RunMaterializationService (real PG)", () => {
       },
     });
     expect(db.artifacts).toHaveLength(0);
-    expect(result.items).toEqual([]);
-    expect(result.errors[0]).toContain("A Run that read sensitive data materializes no artifacts");
+    expect(result.items).toMatchObject([{ kind: "artifact", status: "failed" }]);
+    expect(result.errors[0]).toContain("without a valid context_taint_json summary");
+  });
+
+  it("keeps what a Run made after a sensitive read private, though the claimed Run predates the read, and proposes no Memory from it", async () => {
+    await shared.pool.query("UPDATE runs SET has_context_taint=true, context_taint_json=$1::jsonb WHERE id='run-1'", [JSON.stringify({
+      schema_version: 1, narrowest_visibility: "private", input_owner_user_ids: ["user-1"], non_instructing_owner_user_ids: [],
+      personal_memory_grant_ids: [], plugin_reads: [{ plugin_id: "core:browser_page", data_class: "sensitive", owner_user_id: "user-1" }],
+    })]);
+    const db = new ObservedDb();
+    const service = new RunMaterializationService(loadConfig({ SERVER_DATABASE_URL: shared.connectionUri }), db, undefined, async () => ({ status: "allow" }));
+    const result = await service.materializeAdapterResult({
+      run: run({ visibility: "space_shared" }),
+      adapterResult: {
+        runtime_key: "opencode", adapter_kind: "managed_api", success: true, output_text: "",
+        output_json: {
+          artifacts: [{ title: "Summary", content: "From the page", visibility: "space_shared" }],
+          proposed_changes: [{ proposal_type: "memory_create", payload_json: { proposed_content: "From the page" } }],
+        },
+        exit_code: 0,
+      },
+    });
+    expect(result.items).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "artifact", status: "succeeded" })]));
+    expect((await shared.pool.query("SELECT title,visibility,owner_user_id FROM artifacts WHERE run_id='run-1'")).rows)
+      .toEqual([{ title: "Summary", visibility: "private", owner_user_id: "user-1" }]);
+    expect(db.proposals).toHaveLength(0);
+    expect(result.errors.join(" ")).toContain("memory.remember or memory.revise");
   });
 
   it("stages proposals and reconciles delegation only from terminal output", async () => {

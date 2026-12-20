@@ -1,3 +1,4 @@
+import { ProjectPrivateChats } from "../personal_assistant/PrivateDirectory"
 import { ProjectHistoryImport } from './ProjectHistoryImport'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LimitedRoomDialog } from '../agent_groups/LimitedRoomDialog'
@@ -21,6 +22,7 @@ import { formatDate, formatDateTime } from '../../i18n/format'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useUnreadConversations } from '../conversation/useUnreadConversations'
 import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
+import { runFailureText } from '../conversation/runFailureText'
 import { ConversationRowStatus } from '../conversation/ConversationRowStatus'
 
 /**
@@ -180,8 +182,8 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
     <div className="space-y-4 p-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Conversations</h1>
-          <p className="text-sm text-muted-foreground">Everything said in this Project, newest first.</p>
+          <h1 className="text-xl font-semibold tracking-tight">{t('personal_assistant.directory_title')}</h1>
+          <p className="text-sm text-muted-foreground">{t('personal_assistant.directory_subtitle')}</p>
         </div>
         <div className="flex flex-wrap gap-2">
           <ProjectHistoryImport projectId={projectId!} showReminder={false} />
@@ -194,7 +196,7 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button size="sm">
-                <Plus className="size-4" />New conversation<ChevronDown className="size-4" />
+                <Plus className="size-4" />{t('personal_assistant.directory_new')}<ChevronDown className="size-4" />
               </Button>
             </DropdownMenuTrigger>
             {/* Two entries, because there are exactly two answers to "who
@@ -209,13 +211,13 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
                 // entry offers.
                 onSelect={() => { if (mainlineRoomId) navigate(`/projects/${projectId}/rooms?room=${mainlineRoomId}&new=1`) }}
               >
-                In this Project
+                {t('personal_assistant.directory_main')}
               </DropdownMenuItem>
               {/* Opening a Room asserts writer authority on the Project;
                   speaking in the one that already exists does not. */}
               {canWrite && (
                 <DropdownMenuItem onSelect={() => setPickerOpen(true)}>
-                  With a limited group…
+                  {t('personal_assistant.directory_limited')}
                 </DropdownMenuItem>
               )}
             </DropdownMenuContent>
@@ -241,6 +243,7 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
           <TabsTrigger value="imported" className="flex-1">{t('conversation_ui.imported.imported_tab')}</TabsTrigger>
         </TabsList>
         <TabsContent value="system" className="space-y-5">
+          <ProjectPrivateChats projectId={projectId} />
           {loading ? (
             <Skeleton className="h-40 w-full" />
           ) : failed ? (
@@ -250,8 +253,8 @@ function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; 
             </Card>
           ) : items.length === 0 && emptyLimitedRooms.length === 0 ? (
             <EmptyState
-              title="No conversations yet"
-              description="Say what this Project should do first — the conversation starts when you do."
+              title={t('personal_assistant.directory_empty')}
+              description={t('personal_assistant.directory_start')}
             />
           ) : (
             <>
@@ -373,7 +376,8 @@ function Section({ title, rosterHref, items, projectId }: {
                 )}
                 <div className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
                   <p className="min-w-0 flex-1 truncate">
-                    {item.last_message_preview ? <>
+                    {item.last_message_notice ? (item.last_message_notice.kind === 'review' ? t('conversation_ui.turn.review') : runFailureText(t, item.last_message_notice.error_code))
+                      : item.last_message_preview ? <>
                       <span className="uppercase">{item.last_message_role === 'user' ? 'You' : 'Agent'}</span>
                       {' · '}{item.last_message_preview}
                     </> : 'Nothing said yet.'}

@@ -10,6 +10,7 @@ import { hostsApi } from '../../../api/client'
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 const authState = vi.hoisted(() => ({ currentUser: null as null | { is_instance_admin: boolean } }))
 vi.mock('../../../contexts/AuthContext', () => ({ useAuth: () => authState }))
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: 'space-1' }) }))
 vi.mock('../../../api/client', () => ({
   acpAgentsApi: { list: vi.fn().mockResolvedValue({ items: [] }), registry: vi.fn().mockResolvedValue({ items: [] }) },
   hostsApi: {

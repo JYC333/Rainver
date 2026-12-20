@@ -16,6 +16,12 @@ export interface ResolveEvolvableAssetVersionInput {
    * opts into user-personal behavior. Defaults to false.
    */
   allowUserPin?: boolean;
+  /**
+   * User-personal behavior where the asset permits it (the person's own asset, or one allowing user overrides), and
+   * the shared resolution otherwise, without the refusal `allowUserPin` gives an asset that does not. For a caller
+   * whose output only that person reads (a personal Automation).
+   */
+  userPinWhereAllowed?: boolean;
 }
 
 export interface ResolvedEvolvableAssetVersion {
@@ -87,7 +93,7 @@ export async function resolveEvolvableAssetVersion(
   if (input.allowUserPin && !input.userId) {
     throw new EvolutionAssetRefusal(422, "allowUserPin requires userId");
   }
-  const allowUserPin = Boolean(input.allowUserPin && input.userId && assetAllowsUserScope(assetRow, input.userId));
+  const allowUserPin = Boolean((input.allowUserPin || input.userPinWhereAllowed) && input.userId && assetAllowsUserScope(assetRow, input.userId));
   if (input.allowUserPin && input.userId && !allowUserPin) {
     throw new HttpError(403, "User-scoped overrides are not allowed for this asset");
   }

@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../agent_work/workLinks'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { ObjectNoteReferences } from '../knowledge/ObjectNoteReferences'
@@ -28,6 +29,7 @@ export default function ArtifactDetailPage() {
 }
 
 function ArtifactDetail() {
+  const { t } = useAppTranslation()
   const { artifactId = '' } = useParams()
   const [searchParams] = useSearchParams()
   const { activeSpaceId, activeSpaceName } = useSpace()
@@ -125,19 +127,15 @@ function ArtifactDetail() {
             {a.preview && <PreviewBadge />}
             <span>{formatDateTime(a.created_at, { timeStyle: 'medium' })}</span>
             {a.run_id && (
-              <Link to={`/runs/${a.run_id}`} className="text-accent-foreground hover:underline ml-2">
-                Open run
+              <Link to={sourceWorkPath(a.run_id)} className="text-accent-foreground hover:underline ml-2">
+                {t('work_ui.view_source')}
               </Link>
             )}
           </div>
           <ObjectNoteReferences kind="artifact" id={a.id} path={`/artifacts/${encodeURIComponent(a.id)}`} />
           <div className="grid gap-3 rounded-md border border-border bg-muted/15 p-3 text-xs sm:grid-cols-2">
-            <div><p className="text-muted-foreground">Artifact ID</p><p className="break-all font-mono">{a.id}</p></div>
-            <div><p className="text-muted-foreground">Surface role</p><p>{a.surface_role.replace(/_/g, ' ')}</p></div>
-            {a.project_id && <div><p className="text-muted-foreground">Project ID</p><p className="break-all font-mono">{a.project_id}</p></div>}
-            {a.project_folder_id && <div><p className="text-muted-foreground">Project Folder ID</p><p className="break-all font-mono">{a.project_folder_id}</p></div>}
+            {a.project_id && <div><p className="text-muted-foreground">{t('agent_work.project_unavailable')}</p><Link to={`/projects/${encodeURIComponent(a.project_id)}`} className="text-accent-foreground hover:underline">{t('work_ui.open_project')}</Link></div>}
             <div><p className="text-muted-foreground">Updated</p><p>{formatDateTime(a.updated_at, { timeStyle: 'medium' })}</p></div>
-            <div><p className="text-muted-foreground">Storage</p><p>{a.storage_ref ?? (a.has_inline_content ? 'Inline archive' : 'Unavailable')}</p></div>
           </div>
         </Card>
       )}

@@ -1,3 +1,5 @@
+import { useSpaceLabels } from './spaceLabels'
+import { readDirectory, recentFirst } from './recentConversations'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, FolderKanban, Layers, MessagesSquare } from 'lucide-react'
 import type { AgentWorkItem, ProjectConversation } from '@rainver/protocol'
@@ -64,7 +66,7 @@ export function ConversationTree({ active, refreshToken, selectedKey, ...open }:
         return <li key={space.id} className="border-b border-border last:border-b-0">
           <NodeToggle nodeKey={key} expanded={expanded.has(key)} onToggle={toggle} depth={0} icon={<Layers className="size-3.5" />} label={space.name}
             counts={status.counts()} />
-          {expanded.has(key) && <SpaceChildren spaceId={space.id} status={status} expanded={expanded} onToggle={toggle} refreshToken={refreshToken} selectedKey={selectedKey} {...open} />}
+          {expanded.has(key) && <SpaceChildren active={active} spaceId={space.id} status={status} expanded={expanded} onToggle={toggle} refreshToken={refreshToken} selectedKey={selectedKey} {...open} />}
         </li>
       })}
     </ul>
@@ -114,65 +116,66 @@ function LevelState<T extends { id: string }>({ node, depth, empty }: { node: Pa
   </>
 }
 
-type ChildProps = OpenHandlers & { spaceId: string; status: SpaceAttention; expanded: Set<string>; onToggle: (key: string) => void; refreshToken: number; selectedKey?: string }
+type ChildProps = OpenHandlers & { active: boolean; spaceId: string; status: SpaceAttention; expanded: Set<string>; onToggle: (key: string) => void; refreshToken: number; selectedKey?: string }
 
-function SpaceChildren({ spaceId, status, expanded, onToggle, refreshToken, selectedKey, ...open }: ChildProps) {
+function SpaceChildren({ active, spaceId, status, expanded, onToggle, refreshToken, selectedKey, ...open }: ChildProps) {
   const { t } = useAppTranslation()
   const load = useCallback(({ offset, limit }: PageRequest, signal: AbortSignal) =>
     projectsApi.list({ status: 'active', limit, offset }, { spaceId, signal }), [spaceId])
-  const projects = usePagedNode<Project>(load, true, refreshToken, PAGE)
+  const projects = usePagedNode<Project>(load, active, refreshToken, PAGE)
   const directKey = `direct:${spaceId}`
   return <ul>
-    {projects.items.map(project => {
+    {projects.items.filter(project => project.space_id === spaceId).map(project => {
       const key = `project:${spaceId}:${project.id}`
       return <li key={project.id}>
         <NodeToggle nodeKey={key} expanded={expanded.has(key)} onToggle={onToggle} depth={1} icon={<FolderKanban className="size-3.5" />} label={project.name}
           counts={status.counts({ kind: 'project', projectId: project.id })} />
-        {expanded.has(key) && <ProjectConversations spaceId={spaceId} project={project} status={status} refreshToken={refreshToken} selectedKey={selectedKey} {...open} />}
+        {expanded.has(key) && <ProjectConversations active={active} spaceId={spaceId} project={project} status={status} refreshToken={refreshToken} selectedKey={selectedKey} {...open} />}
       </li>
     })}
     <li><LevelState node={projects} depth={1} empty={t('agent_work.tree_no_projects')} /></li>
     <li>
       <NodeToggle nodeKey={directKey} expanded={expanded.has(directKey)} onToggle={onToggle} depth={1} icon={<MessagesSquare className="size-3.5" />} label={t('agent_work.direct_chats')}
         counts={status.counts({ kind: 'direct' })} />
-      {expanded.has(directKey) && <DirectConversations spaceId={spaceId} status={status} refreshToken={refreshToken} selectedKey={selectedKey} {...open} />}
+      {expanded.has(directKey) && <DirectConversations active={active} projects={projects.items} spaceId={spaceId} status={status} refreshToken={refreshToken} selectedKey={selectedKey} {...open} />}
     </li>
   </ul>
 }
 
-type RowProps = OpenHandlers & { spaceId: string; status: SpaceAttention; refreshToken: number; selectedKey?: string }
+type RowProps = OpenHandlers & { active: boolean; spaceId: string; status: SpaceAttention; refreshToken: number; selectedKey?: string }
 
-function ProjectConversations({ spaceId, project, status, refreshToken, selectedKey, ...open }: RowProps & { project: Project }) {
+function ProjectConversations({ active, spaceId, project, status, refreshToken, selectedKey, ...open }: RowProps & { project: Project }) {
   const { t } = useAppTranslation()
   // A pure read: expanding, paging or refreshing a Project here never enrols the viewer or changes a roster.
   // Each row's is_running carries the Runs it rests on with their status versions, so the projection answers
   // that exact claim only with a later server state, never because its response happened to arrive last.
   const load = useCallback(({ offset, limit }: PageRequest, signal: AbortSignal) =>
     projectsApi.conversations(project.id, { limit, offset, enrol: false }, { spaceId, signal }), [project.id, spaceId])
-  const node = usePagedNode<ProjectConversation>(load, true, refreshToken, PAGE)
+  const node = usePagedNode<ProjectConversation>(load, active, refreshToken, PAGE)
   return <ul>
     {node.items.map(conversation => <li key={conversation.id}>
       <ConversationRow spaceId={spaceId} sessionId={conversation.id} title={conversation.title ?? t('agent_work.untitled_conversation')}
         detail={conversation.last_message_at ? t('agent_work.updated', { time: formatRelativeTime(conversation.last_message_at) }) : t('agent_work.no_messages')}
         status={status} running={conversation.is_running === true && !status.runningAnswered(conversation.id, conversation.running_runs)} integration={conversation.workspace_integration_status}
         selectedKey={selectedKey} {...open}
-        target={{ space_id: spaceId, session_id: conversation.id, room_id: conversation.room_id, agent_id: null, project_id: project.id, title: conversation.title ?? t('agent_work.untitled_conversation') }} />
+        target={{ space_id: spaceId, session_id: conversation.id, room_id: conversation.room_id, agent_id: null, project_id: project.id, projectName: project.name, title: conversation.title ?? t('agent_work.untitled_conversation') }} />
     </li>)}
     <li><LevelState node={node} depth={2} empty={t('agent_work.tree_no_conversations')} /></li>
   </ul>
 }
 
-function DirectConversations({ spaceId, status, refreshToken, selectedKey, ...open }: RowProps) {
+function DirectConversations({ active, projects, spaceId, status, refreshToken, selectedKey, ...open }: RowProps & { projects: Project[] }) {
   const { t } = useAppTranslation()
+  const { userId } = useSpace()
   const load = useCallback(({ offset, limit }: PageRequest, signal: AbortSignal) =>
     sessionsApi.list({ limit: String(limit), offset: String(offset) }, { spaceId, signal }), [spaceId])
-  const node = usePagedNode<Session>(load, true, refreshToken, PAGE)
+  const node = usePagedNode<Session>(load, active, refreshToken, PAGE)
   return <ul>
-    {node.items.map(session => <li key={session.id}>
+    {node.items.filter(session => session.space_id === spaceId && session.user_id === userId && session.status === 'active').map(session => <li key={session.id}>
       <ConversationRow spaceId={spaceId} sessionId={session.id} title={session.title ?? t('agent_work.untitled_conversation')}
-        detail={t('agent_work.updated', { time: formatRelativeTime(session.updated_at) })}
+        detail={session.notebook_chat ? t('agent_work.notebook_chat') : t('agent_work.updated', { time: formatRelativeTime(session.updated_at) })}
         status={status} selectedKey={selectedKey} {...open}
-        target={{ space_id: spaceId, session_id: session.id, room_id: null, agent_id: session.agent_id ?? null, project_id: session.project_id, title: session.title ?? t('agent_work.untitled_conversation') }} />
+        target={{ space_id: spaceId, notebook_chat: session.notebook_chat, session_id: session.id, room_id: null, agent_id: session.agent_id ?? null, project_id: session.project_id, projectName: projects.find(p => p.space_id === spaceId && p.id === session.project_id)?.name, title: session.title ?? t('agent_work.untitled_conversation') }} />
     </li>)}
     <li><LevelState node={node} depth={2} empty={t('agent_work.tree_no_direct')} /></li>
   </ul>
@@ -201,7 +204,7 @@ function ConversationRow({ spaceId, sessionId, title, detail, status, running, i
   const key = treeRowKey(spaceId, sessionId)
   const selected = selectedKey === key
   // A Session-owned work opens with its reasons and reading; anything else opens the conversation itself.
-  const asWork = work?.access_level === 'full' && work.operations.some(operation => operation.kind === 'open_session') ? work : undefined
+  const asWork = !target.notebook_chat && work?.access_level === 'full' && work.operations.some(operation => operation.kind === 'open_session') ? work : undefined
   return <button type="button" data-tree-nav="" data-tree-row={key} aria-current={selected ? 'true' : undefined}
     onClick={event => asWork ? onOpenWork(asWork, event.detail === 0) : onOpenConversation(target, event.detail === 0)}
     className={cn('flex w-full min-w-0 flex-col gap-0.5 py-2 pr-3 text-left transition-colors hover:bg-accent/30', INDENT[2],
@@ -211,6 +214,65 @@ function ConversationRow({ spaceId, sessionId, title, detail, status, running, i
       <LocalActivityStatus kind={local.pending} spinner={!working} />
       {needs && <Badge variant="warning" className="shrink-0">{t('agent_work.needs_action')}</Badge>}
     </RowHeading>
-    <span className="truncate text-xs text-muted-foreground">{detail}</span>
+    <span className="max-w-full truncate text-xs text-muted-foreground">{detail}</span>
   </button>
+}
+
+/** Read the whole directory only on request. Removed memberships immediately
+ * discard their rows, including when an older page is still in flight. */
+export function RecentConversations({ active, refreshToken, selectedKey, ...open }: OpenHandlers & {
+  active: boolean; refreshToken: number; selectedKey?: string
+}) {
+  const { t } = useAppTranslation()
+  const { spaces, userId } = useSpace()
+  const label = useSpaceLabels()
+  const attention = useDirectoryAttention(active)
+  const membership = JSON.stringify(spaces.map(space => space.id).sort())
+  const [limit, setLimit] = useState(20)
+  const [result, setResult] = useState<{ userId: string; membership: string; rows: ReturnType<typeof recentFirst>; incomplete: boolean }>()
+  const refresh = useRef<() => void>(undefined)
+  // Only the reader and membership own the request lifetime. Invalidations
+  // during a scan request one more pass, even if every scan takes >10s.
+  useEffect(() => {
+    if (!active) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const ids: string[] = JSON.parse(membership)
+    let running = false
+    let queued = false
+    const scan = async () => {
+      if (running) { queued = true; return }
+      running = true
+      do {
+        queued = false
+        const pages = await Promise.all(ids.map(id => readDirectory(id, userId, signal, undefined, () => {
+          // Do not wait for slower Spaces before withdrawing refused rows.
+          setResult(old => old && { ...old, incomplete: true, rows: old.rows.filter(row => row.space_id !== id) })
+        })))
+        if (signal.aborted) return
+        setResult({ userId, membership, rows: recentFirst(pages.flatMap(page => page.entries)),
+          incomplete: pages.some(page => page.incomplete) })
+      } while (queued)
+      running = false
+    }
+    refresh.current = scan
+    return () => { controller.abort(); refresh.current = undefined }
+  }, [active, membership, userId])
+  useEffect(() => { refresh.current?.() }, [active, membership, userId, refreshToken])
+  if (result?.membership !== membership || result.userId !== userId) return <p role="status" className="p-3 text-sm">{t('agent_work.loading')}</p>
+  return <>
+    {(result.incomplete || attention.error) && <p role="status" className="p-3 text-sm text-muted-foreground">{t('agent_work.recent_error')}</p>}
+    {!result.incomplete && !result.rows.length && <p className="p-3 text-sm text-muted-foreground">{t('agent_work.tree_no_conversations')}</p>}
+    <h2 className="px-3 pt-2 text-xs font-medium text-muted-foreground">{t('agent_work.recent_title')}</h2>
+    <ul>{result.rows.slice(0, limit).map(row => {
+      const status = attention.bySpace(row.space_id)
+      const title = row.title || t('agent_work.untitled_conversation')
+      return <li key={treeRowKey(row.space_id, row.session_id)} className="border-b border-border">
+        <ConversationRow spaceId={row.space_id} sessionId={row.session_id} title={title} target={{ ...row, title }}
+          detail={[label(row.space_id), row.projectName, row.notebook_chat ? t('agent_work.notebook_chat') : !row.room_id && t('agent_work.direct_chats'), formatRelativeTime(row.activity)].filter(Boolean).join(' · ')}
+          status={status} running={row.running && !status.runningAnswered(row.session_id, row.runs)} integration={row.integration} selectedKey={selectedKey} {...open} />
+      </li>
+    })}</ul>
+    {result.rows.length > limit && <Button size="sm" variant="ghost" onClick={() => setLimit(limit + 20)}>{t('agent_work.load_more')}</Button>}
+  </>
 }

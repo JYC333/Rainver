@@ -47,15 +47,7 @@ export type RuntimeDistribution =
  * or ACP Agent Auth. Every CLI differs here and nothing infers it; a
  * runtime without one is not host-executable.
  */
-export interface RuntimeStateBoundary {
-  env: Record<string, string>;
-  home_subdir: string;
-  credential_file: string;
-  /** Native credential-directory selector; sessions and memory still use `env`. */
-  shared_credential_env?: string;
-  /** Declared for a CLI that holds several accounts in its credential file (see the protocol schema). */
-  accounts_format?: "json_object_by_provider";
-}
+export type RuntimeStateBoundary = import("@rainver/protocol").RuntimeStateBoundary;
 
 /**
  * How a runtime is logged into from a terminal, when its CLI has such a
@@ -252,8 +244,6 @@ export interface RuntimeAdapterSpec {
      * sending; never acted on automatically.
      */
     prompt_cache_ttl_seconds?: number;
-    supports_usage_probe: boolean;
-    usage_probe_kind?: string;
     /**
      * How this runtime says it refused because the subscription's window is
      * used up: case-insensitive regular expressions over a failed Run's error
@@ -334,7 +324,6 @@ export const BUILTIN_RUNTIME_ADAPTER_SPECS: Readonly<Record<RuntimeKey, RuntimeA
     permissions: { supports_permission_bypass: false },
     usage: {
       usage_accuracy: "unknown",
-      supports_usage_probe: false,
     },
     output: {
       patch_strategy: "none",
@@ -430,8 +419,6 @@ export const BUILTIN_RUNTIME_ADAPTER_SPECS: Readonly<Record<RuntimeKey, RuntimeA
       // to 51 minutes apart rewrote 1–19 % of the context, turns 106 and 525
       // minutes apart rewrote 84–92 %.
       prompt_cache_ttl_seconds: 60 * 60,
-      supports_usage_probe: false,
-      usage_probe_kind: "cached_claude_quota",
       // "Claude AI usage limit reached|<epoch>", "5-hour limit reached ∙
       // resets 3pm", "You've hit your limit · resets 3pm".
       quota_exhausted_patterns: [
@@ -527,7 +514,6 @@ export const BUILTIN_RUNTIME_ADAPTER_SPECS: Readonly<Record<RuntimeKey, RuntimeA
     usage: {
       usage_accuracy: "precise",
       prompt_cache_ttl_seconds: 10 * 60,
-      supports_usage_probe: false,
       // `usage_limit_reached`; "You've hit your usage limit. … try again in 2 hours".
       quota_exhausted_patterns: [
         "usage_limit_reached",
@@ -585,6 +571,9 @@ export const BUILTIN_RUNTIME_ADAPTER_SPECS: Readonly<Record<RuntimeKey, RuntimeA
         home_subdir: ".local/share/opencode",
         credential_file: "auth.json",
         accounts_format: "json_object_by_provider",
+        // 2.0.0 moved accounts into `opencode.db`, the same SQLite file as the
+        // sessions, and imports an `auth.json` it finds into a new one.
+        login_embedded_since: "2.0.0",
       },
       credential_mode: "cli_profile_or_model_provider",
       credential_runtime_name: "opencode",
@@ -605,7 +594,6 @@ export const BUILTIN_RUNTIME_ADAPTER_SPECS: Readonly<Record<RuntimeKey, RuntimeA
     permissions: { supports_permission_bypass: false },
     usage: {
       usage_accuracy: "precise",
-      supports_usage_probe: false,
     },
     output: {
       patch_strategy: "git_diff",
@@ -643,7 +631,6 @@ export const BUILTIN_RUNTIME_ADAPTER_SPECS: Readonly<Record<RuntimeKey, RuntimeA
     permissions: { supports_permission_bypass: false },
     usage: {
       usage_accuracy: "unknown",
-      supports_usage_probe: false,
     },
     output: {
       patch_strategy: "git_diff",
@@ -680,7 +667,6 @@ export const BUILTIN_RUNTIME_ADAPTER_SPECS: Readonly<Record<RuntimeKey, RuntimeA
     permissions: { supports_permission_bypass: false },
     usage: {
       usage_accuracy: "unknown",
-      supports_usage_probe: false,
     },
     output: {
       patch_strategy: "git_diff",

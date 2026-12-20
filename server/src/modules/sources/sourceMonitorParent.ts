@@ -1,26 +1,32 @@
 import {OperationBusinessError} from '../systemActions/operations/errors.js';
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
 import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation} from '../projects/access.js';
-import {assertSourceConnectionManageable} from './sourceConnectionAccess.js';
+import {assertSourceConnectionManageable,assertSourceConnectionReadable} from './sourceConnectionAccess.js';
+/**
+ * `manage` (default): the person manages the Source. `read`: they read it, and the command itself decides the rest
+ * (processing rules: its manager, or the owner's offer to the Source's Project, ADR 0039 §2).
+ */
+export type MonitorParentAccess='manage'|'read';
+const assertParentAccess=(db:Queryable,identity:SpaceUserIdentity,id:string,access:MonitorParentAccess)=>access==='read'?assertSourceConnectionReadable(db,identity,id):assertSourceConnectionManageable(db,identity,id);
 export class SourceMonitorScopeConflict extends OperationBusinessError {constructor(){super('operation_conflict',409,'sources');}}
 export interface MonitorParent {id:string;project_id:string|null;owner_user_id:string;visibility:string}
 /** Discover only in the authenticated Space; never discover a Space from an id. */
-export async function discoverMonitorParent(db:Queryable,identity:SpaceUserIdentity,id:string):Promise<MonitorParent>{
+export async function discoverMonitorParent(db:Queryable,identity:SpaceUserIdentity,id:string,access:MonitorParentAccess='manage'):Promise<MonitorParent>{
  const row=(await db.query<MonitorParent>('SELECT id,project_id,owner_user_id,visibility FROM source_connections WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL',[id,identity.spaceId])).rows[0];
  if(!row)throw new HttpError(404,'Source not found');
- await assertSourceConnectionManageable(db,identity,id);
+ await assertParentAccess(db,identity,id,access);
  if(row.project_id)await assertProjectWriter(db,identity.spaceId,row.project_id,identity.userId,{allowArchived:true});
  return row;
 }
 /** Keys have already been admitted. Project -> parent -> child, with a recheck. */
-export async function lockMonitorParent(db:Queryable,identity:SpaceUserIdentity,expected:MonitorParent){
+export async function lockMonitorParent(db:Queryable,identity:SpaceUserIdentity,expected:MonitorParent,access:MonitorParentAccess='manage'){
  if(expected.project_id){try{await lockActiveProjectForMutation(db,identity.spaceId,expected.project_id);}catch(error){if(error instanceof HttpError&&error.statusCode===409)throw new SourceMonitorScopeConflict();throw error;}await assertProjectWriterForMutation(db,identity.spaceId,expected.project_id,identity.userId);}
  // A control may rename the parent. Serialize here rather than upgrade shared
  // locks after locking different children of the same Source.
  const row=(await db.query<MonitorParent>('SELECT id,project_id,owner_user_id,visibility FROM source_connections WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL FOR UPDATE',[expected.id,identity.spaceId])).rows[0];
  if(!row)throw new HttpError(404,'Source not found');
  if(row.project_id!==expected.project_id||row.owner_user_id!==expected.owner_user_id||row.visibility!==expected.visibility)throw new SourceMonitorScopeConflict();
- await assertSourceConnectionManageable(db,identity,row.id);return row;
+ await assertParentAccess(db,identity,row.id,access);return row;
 }
 /** Owner-scoped domain admission covers implicit and explicit parent reuse.
  * Waiting is only for known root/pre-domain entry; composed writers try instead.

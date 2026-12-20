@@ -42,15 +42,24 @@ POST   /api/v1/activity                    — ingest
 POST   /api/v1/activity/upload             — keyed multipart upload intent (202; single-attempt Job)
 GET    /api/v1/activity                    — list (filters: source_type, status, project_folder_id, project_id; pagination: limit, offset)
 GET    /api/v1/activity/{id}
-PATCH  /api/v1/activity/{id}/review        — mark as reviewed (status-only; no proposals)
+PATCH  /api/v1/activity/{id}/review        — mark as reviewed (status=processed)
 PATCH  /api/v1/activity/{id}/archive
-POST   /api/v1/activity/{id}/consolidate   — run consolidation for this activity only (no body)
+POST   /api/v1/activity/{id}/consolidate   — keyed activity.consolidate command for one record (no body)
 ```
 
-Batch / explicit ids: `POST /api/v1/memory/consolidation/run` with optional `activity_ids` and `batch_limit`.
+For a batch, `memory.consolidation.run` accepts optional `activity_ids` and
+`batch_limit`. Its retained `POST /api/v1/memory/consolidation/run` adapter
+returns a queue receipt. The requester reads the authorized result through the
+[Memory request reader](memory.md#maintenance-and-consolidation-commands).
 
 The list also accepts `for_user_id` for the authenticated user. A different
 user ID returns 403.
+
+Marking a record as reviewed runs the status-only `activity.review` command.
+Send an `Idempotency-Key` header with an empty body or `{}`. Success returns
+HTTP 200 with the updated Activity record in `data`. A retry with the same key
+and input returns the stored result only if current access still permits the
+operation and its result.
 
 ## Flow
 
@@ -111,11 +120,21 @@ reactivated link counts as collected.
 For operational alerts configured to resurface on change, an identical replay
 keeps the original timestamps and Inbox position.
 
+Gmail monitoring notices (`operational_alert`, `pointer_type =
+gmail_monitoring_health`) are one private row per mailbox or application
+automation, for its owner alone. `problem` and `state` select the translated title
+and text (`activityText`); an unknown problem keeps the server's words. A mailbox notice opens
+the Gmail connector. One about application updates adds the reason its fixed code stands for and opens the
+owner's rules that need attention there. A relapse or recovery too soon to announce corrects the row in place
+(`OperationalAlertService.amend`): its handled state stays. When they appear: [Sources, Notices](sources.md#new-mail-monitors-gmail-v2-first-version).
+
 Briefing change notices (`operational_alert`, `pointer_type =
 briefing_changes`) are private per-recipient pointers: one per briefing scope
-and person, with a generic title and no Project on the row. They open the
-Project's Sources digest tab or `/library/reading`, where the briefing is
-re-authorized.
+and person, with a generic title and no Project on the row. Project notices open
+the Sources Overview (`tab=digest` redirects to `tab=overview`), where
+`ProjectComposition` reads the Project Reading composition via `reading-compositions`.
+Personal notices open `/library/reading`, where `PersonalBriefingPanel` reads
+the signed-in person's own briefing under current access rules.
 
 Following collection commits a private `following_updates` pointer for its
 owner only when new topic memberships or newly delivered cited changes were
@@ -159,9 +178,14 @@ place every time:
 | `/projects/:projectId/sources?tab=raw` (Raw material; `/projects/:projectId/raw` redirects here) | pinned to that Project |
 
 One queue, one implementation: both render `ActivityQueue`, which owns the
-filters, the records and the review/archive actions. If a successful load
-finds an empty page after a queue change, it goes back one page with the same
-Space, status and Project filter. A second implementation
+filters, the records and the review/archive actions. When the list request
+fails, the queue clears the rows, shows the error in a toast and offers an
+inline **Try again** button. The button retries the same page in place with the
+current Space, status and Project filter. A successful empty response at a
+nonzero offset fetches the previous page with the same filters. If the first
+page is empty, the queue shows the status-specific empty state. For Raw, both
+mountings show **No captures yet** with their own guidance, and only the Space
+Inbox offers **Open Capture**. A second implementation
 would be free to drift on what "reviewed" does, which is the entire content of
 the pipeline — so a Project surface that needs different framing adds a header,
 not a queue. The pinned mounting takes its Project from the route and ignores
@@ -172,9 +196,11 @@ Both mountings page over authorized records in the same order. Quick Capture's
 View action opens the exact Activity receipt in its recorded Space when there
 is no note to open.
 
-Space-wide rows carry a Project tag so a capture made inside a Project is not
-read as having been filed somewhere the user did not choose; the pinned
-mounting drops it, since every row would repeat it.
+In the Space Inbox, rows with a Project show a clickable tag with its name when
+available and `project` as the English fallback. The tag makes a capture's
+Project ownership visible. Clicking it sets `project_id` in the URL. The header
+filter's clear button removes that parameter and keeps the status filter. The
+pinned mounting omits the row tag because every row belongs to the same Project.
 
 ## Invariants
 - `ActivityRecord` is L0 raw event layer; it is not active Memory

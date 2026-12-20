@@ -1,7 +1,7 @@
 import type {Queryable} from '../../routeUtils/common.js';
 /** Per-material signals the collecting Agent submitted with its results (same
  * managed Run and budget). Keyed by canonical URL. Never trusted for identity. */
-export interface TopicSignals{items:Record<string,{judgment?:{importance:'important'|'not_selected';reason:string}|null;change?:{kind:'new_publication'|'release'|'update';evidence_url:string}|null}>;judgment_failure?:string|null}
+export interface TopicSignals{items:Record<string,{judgment?:{importance:'important'|'not_selected';reason:string}|null;change?:{kind:'new_publication'|'release'|'update';evidence_url:string}|null;urgency?:{level:'high'|'normal';reason:string}|null}>;judgment_failure?:string|null}
 type Rules={excluded_origins?:string[];excluded_terms?:string[]};
 type Row={source_item_id:string;selection_status:string;selection_reason:string|null;selection_source:string;source_uri:string|null;title:string;occurred_at:string|null};
 type Judgment={status:string;reason:string|null;by:string}|null;

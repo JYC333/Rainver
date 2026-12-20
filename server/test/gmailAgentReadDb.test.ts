@@ -26,7 +26,6 @@ import { AuthorizationRequestService } from "../src/modules/policy/authorization
 import { disconnectGmailConnectionIn, lockOwnedGmailConnection, setGmailAgentReadIn } from "../src/modules/sources/gmail/gmailConnections.js";
 import type { OperationToolResponse } from "../src/modules/systemActions/operations/agentResult.js";
 import { contentDecisionFromDb } from "../src/modules/access/contentAccessQuery.js";
-import { sensitiveTaintEgressContext } from "../src/modules/plugins/egress.js";
 import { runInSensitiveConversation, runPinsSensitivePluginTool } from "../src/modules/runs/modelChannelLaunch.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { createPrivateToolCallFilter } from "../src/modules/runtimeAdapters/privateToolCalls.js";
@@ -406,8 +405,6 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     const stored = JSON.stringify([taint, logs, audits, (await db.pool.query(`SELECT * FROM policy_decision_records`)).rows, (await db.pool.query(`SELECT * FROM authorization_requests`)).rows]);
     expect(stored).not.toContain(BODY);
     expect(stored).not.toContain("Superlinear");
-    // After the read every outward write of the Run is refused by the hard invariant.
-    expect(await sensitiveTaintEgressContext(db.pool, space, run.id, { id: "task.create", side_effects: "durable" })).toEqual({ sensitive_plugin_read_taint: true, outward_action: true });
     // The owner sees it in their own read audit; the Space owner sees nothing.
     expect((await app.inject({ method: "GET", url: "/api/v1/sources/gmail/read-audit" })).json().events).toEqual([expect.objectContaining({ operation: "agent_read", item_count: 5 })]);
     as(spaceOwner);
@@ -621,21 +618,13 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
     } as never);
     // A Project-bound read (ADR 0033 §6) does not mark the conversation for isolation: the next turn keeps the
     // conversation's selected runtime. Independently of that, it inherits the read's taint, so the mail in the
-    // conversation's history keeps its Project constraint (no outward write, no materialization, no Memory).
+    // conversation's history keeps its Project constraint (private outputs, no Memory).
     expect(runInSensitiveConversation(next)).toBe(false);
     expect(runRequiresIsolatedLaunch(next)).toBe(false);
     const inherited = (await db.pool.query(`SELECT has_context_taint,context_taint_json FROM runs WHERE id=$1`, [next.id])).rows[0];
     expect(inherited.has_context_taint).toBe(true);
     expect(inherited.context_taint_json.plugin_reads).toEqual([{ plugin_id: "core:gmail", data_class: "sensitive", owner_user_id: member,
       gmail_scope: { project_id: project, grant_id: grantId } }]);
-    const { canWriteGmailDerivedProjectContent } = await import("../src/modules/plugins/egress.js");
-    const actor = { space_id: space, run_id: next.id, on_behalf_of_user_id: member, effective_origin: "manual" as const };
-    const mayWrite = () => canWriteGmailDerivedProjectContent(
-      db.pool, actor, "plugin.phd_application.application.create", { project_id: project }, {},
-    );
-    expect(await mayWrite()).toBe(true);
-    expect((await setAgentRead(connectionId, false)).statusCode).toBe(200);
-    expect(await mayWrite()).toBe(false);
     // A user-requested reflection does not turn the conversation into a memory.
     expect(await new PgSessionRepository(db.pool).addMessage(space, member, session, { role: "user", content: "summarize my latest mail" })).toBeTruthy();
     expect(await new PgSessionRepository(db.pool).reflectSession(space, member, session)).toEqual({ session_id: session, proposals_created: 0 });

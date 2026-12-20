@@ -1,7 +1,10 @@
 import {goalPresentation} from './presentation.js';
+import {assertPlanKeepsSourceChoices,excludedGoalSources} from './sourcePreferences.js';
+import {clearSourceStopped} from './sourceFailureNotice.js';
 import {goalTransaction,lockGoal} from './transaction.js';
 import {goalCollectionReadableSql,goalItemReadableSql,goalVisibleSql} from './itemVisibility.js';
 import {activateGoalVersion,markSupersededCollectionsIn,stopCancellingGoalRuns} from './activation.js';
+import {activateAgentSourceAddition} from './agentSourceAddition.js';
 import {goalFollowState} from './followState.js';
 import {goalFollowFacts} from './followFacts.js';
 import {ownerExclusion} from './topicJudgment.js';
@@ -26,6 +29,8 @@ import {resolveContentCreationContext} from '../../access/creationContext.js';
 import {PgSchedulerTaskStore} from '../../scheduler/taskStore.js';
 import {activeGoalIntent,readableGoalSources,requireGoal,requireLegacyGoalSource,requireGoalSource,requireAuthorRun,goalSourceFingerprint,type GoalSourceRow,type GoalRow} from './access.js';
 import {validateGoalSample} from './validation.js';
+import {approvedIntervalSeconds,elapsedIntervalSeconds,goalScheduleRule,nextGoalCollection,resumedGoalCollection,shortestGapSeconds} from './cadence.js';
+import {InvalidScheduleError,normalizeScheduleSpec} from '../../scheduler/scheduleSpec.js';
 export interface GoalExecutionResult {/** Already-persisted SourceItems in this bounded result (membership only, never rewritten). */memberItemIds?:string[];/** Collecting Agent's per-material topic signals (judgment, change evidence). */topicSignals?:import('./topicJudgment.js').TopicSignals|null;selection?:{observed_count:number;filtered_count:number;selected_count:number;remaining_count:number};output:unknown;fixture:unknown;source_kind:string;cursor:Record<string,unknown>;cleanup:()=>Promise<void>;filesRoot:string;envelope:unknown;}
 export interface GoalExecutionPort {execute(identity:SpaceUserIdentity,g:GoalRow,spec:SourceGoalBindingSpec,cursor:Record<string,unknown>,signal:AbortSignal,fixture?:unknown,inspectOnly?:boolean):Promise<GoalExecutionResult>;}
 export class SourceGoalService {
@@ -37,11 +42,13 @@ export class SourceGoalService {
   if(!profile.rows[0])throw new HttpError(403,'Owned enabled Agent/Profile required');
   const r=await this.db.query(`INSERT INTO source_goals(id,space_id,owner_user_id,project_id,agent_id,runtime_profile_id,intent_json,budget_json,creation_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(space_id,owner_user_id,creation_key) DO NOTHING RETURNING *`,[randomUUID(),scope.spaceId,identity.userId,scope.projectId,input.agent_id,input.runtime_profile_id,{intent:input.intent,includes:input.includes,excludes:input.excludes},input.budget,input.creation_key??null]);if(r.rows[0])return r.rows[0];const existing=(await this.db.query('SELECT * FROM source_goals WHERE space_id=$1 AND owner_user_id=$2 AND creation_key=$3',[scope.spaceId,identity.userId,input.creation_key])).rows[0];if(!existing || existing.intent_json.intent!==input.intent || existing.project_id!==scope.projectId || existing.agent_id!==input.agent_id || existing.runtime_profile_id!==input.runtime_profile_id)throw new HttpError(409,'Goal creation key changed');return existing;
  }
- async list(identity: SpaceUserIdentity, projectId?: string | null) {
+ /** `options` serve in-process readers (the Information Center): a larger bound and each goal's Sources the viewer
+  * may no longer read (ownership, Project or consent drift), so their material can be withheld the same way. */
+ async list(identity: SpaceUserIdentity, projectId?: string | null, options?: { pageSize?: number; withUnavailable?: boolean }) {
   return withQueryableTransaction(this.db, async db => {
    await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
    const result = [];
-   const pageSize = 50;
+   const pageSize = Math.min(Math.max(options?.pageSize ?? 50, 1), 500);
    // A legacy goal with a revoked Source must not consume one of the 50 slots.
    let cursor: { at: string; id: string } | null = null;
    while (result.length < pageSize) {
@@ -69,10 +76,13 @@ export class SourceGoalService {
     const channels=await readableGoalSources(db,identity,candidates.flatMap(({goal,sources})=>[
      ...sources.map(spec=>spec.source_channel_id),...(goal.legacy_channel_id?[goal.legacy_channel_id]:[]),
     ]));
+    const offered=new Set((await db.query<{key:string}>(`SELECT subject_id||':'||resource_id AS key FROM project_resource_grant_uses WHERE subject_kind='source_goal' AND status='active' AND subject_id=ANY($1::varchar[])`,
+     [candidates.map(({goal})=>goal.id)])).rows.map(row=>row.key));
     const visible = [];
     for (const { sort_at, versions, sources, goal } of candidates) {
      cursor = { at: sort_at, id: goal.id };
-     const belongs=(row: GoalSourceRow|undefined)=>row&&row.owner_user_id===goal.owner_user_id&&row.project_id===goal.project_id;
+     // Another member's Source counts while the topic's use of it under their offer is active (ADR 0039 §2).
+     const belongs=(row: GoalSourceRow|undefined)=>row&&row.project_id===goal.project_id&&(row.owner_user_id===goal.owner_user_id||offered.has(`${goal.id}:${row.id}`));
      if(goal.legacy_channel_id&&!belongs(channels.get(goal.legacy_channel_id))) continue;
      const unavailable=new Set<string>();
      for(const spec of sources) {
@@ -91,7 +101,8 @@ export class SourceGoalService {
      const follow=await goalFollowState(db,goal,execution,unavailable,identity.userId,{
       facts:facts.get(goal.id), sources:channels, canWrite:!goal.project_id||writable.has(goal.project_id),
      });
-     result.push({...goalWithProgress(goal,execution),follow_state:follow,display:goalPresentation(goal,versions)});
+     result.push({...goalWithProgress(goal,execution),follow_state:follow,display:goalPresentation(goal,versions),
+      ...(options?.withUnavailable?{unavailable_source_ids:[...unavailable].filter((id):id is string=>typeof id==='string')}:{})});
     }
     if (page.length < pageSize) break;
    }
@@ -107,6 +118,8 @@ export class SourceGoalService {
  async resumeIn(outer:Queryable,identity:SpaceUserIdentity,id:string,versionId:string):Promise<{status:string;prepare?:boolean;activated?:boolean}>{
   return goalTransaction(outer,async db=>{
    await lockGoal(db,id);const g=await requireGoal(db,identity,id,true);
+   // A topic retired by the one-time upgrade keeps its items readable but never collects again: follow it anew.
+   if(g.compatibility_json?.retired_by_upgrade)throw sourceGoalError(409,'source_goal_stopped');
    if(g.compatibility_json?.execution_mode==='manual')throw sourceGoalError(409,'source_manual_requires_preview');
    if(await setLegacyGoalPaused(db,identity,id,false,this.config)){await db.query(`UPDATE source_goals SET status='running' WHERE id=$1`,[id]);return {status:'running'};}
    // A confirmed follow paused while still preparing (nothing active yet)
@@ -125,10 +138,18 @@ export class SourceGoalService {
    if(g.status!=='paused')throw new HttpError(409,'Goal is not paused');
    const activeGoal=await activeGoalIntent(db,g);const activePlan=SourceGoalPlanSchema.parse((await db.query('SELECT plan_json FROM source_goal_versions WHERE id=$1',[versionId])).rows[0].plan_json);
    const bindings=await db.query<{spec_json:SourceGoalBindingSpec;fixture_json:{authority_sha256:string}}>('SELECT spec_json,fixture_json FROM source_goal_bindings WHERE goal_id=$1 AND source_connection_id=ANY($2::varchar[])',[id,activePlan.sources.map(s=>s.source_connection_id)]);
-   for(const b of bindings.rows){const c=await preflightGoalSource(db,this.config,identity,activeGoal,b.spec_json);if(goalSourceFingerprint(c)!==b.fixture_json.authority_sha256)throw new HttpError(409,'Source scope changed; new preview required');}
+   // An excluded Source is not collected for this follow, so it neither needs nor blocks re-authorization:
+   // excluding a deleted or revoked Source (sourcePreferences.ts) is the safe way to resume without it.
+   const excluded=await excludedGoalSources(db,id);
+   for(const b of bindings.rows){if(excluded.has(b.spec_json.source_connection_id))continue;let c;try{c=await preflightGoalSource(db,this.config,identity,activeGoal,b.spec_json);}catch(error){if(isAccessRefusal(error))throw sourceGoalError(409,'source_goal_source_unavailable');throw error;}if(goalSourceFingerprint(c)!==b.fixture_json.authority_sha256)throw new HttpError(409,'Source scope changed; new preview required');}
    await db.query(`UPDATE source_goal_bindings SET status='active',retry_at=NULL,fixture_json=fixture_json-'collection_error' WHERE goal_id=$1 AND source_connection_id=ANY($2::varchar[]) AND fixture_json->>'collection_error' IN ('source_native_cancelled','source_native_deadline_exceeded')`,[id,activePlan.sources.map(s=>s.source_connection_id)]);
    await db.query(`UPDATE source_goals SET status='running',updated_at=now() WHERE id=$1`,[id]);
-   await new PgSchedulerTaskStore(db).upsert({taskType:'source_goal_tick',taskKey:id,scopeType:'space',scopeId:g.space_id,spaceId:g.space_id,userId:g.owner_user_id,status:'active',nextRunAt:new Date().toISOString(),metadataJson:{version_id:versionId}});
+   // A resume collects within what was approved: the limit after the last collection, and a rule's own start and end.
+   const store=new PgSchedulerTaskStore(db);const prior=await store.get('source_goal_tick',id);
+   const last=prior?.last_run_at?new Date(prior.last_run_at as string|Date):null;
+   await store.upsert({taskType:'source_goal_tick',taskKey:id,scopeType:'space',scopeId:g.space_id,spaceId:g.space_id,userId:g.owner_user_id,status:'active',nextRunAt:resumedGoalCollection(g as GoalRow&{follow_json?:SourceGoalFollow|null},last)?.toISOString()??null,...(last?{lastRunAt:last.toISOString()}:{}),metadataJson:{version_id:versionId}});
+   // The owner resumed with what they know now: earlier stop notices are retired, and a failure that comes back notifies again.
+   await clearSourceStopped(db,g.space_id,id);
    return {status:'running'};
   });
  }
@@ -172,7 +193,9 @@ export class SourceGoalService {
   const changes=(await this.db.query<{id:string;source_item_id:string;change_kind:'release'|'update';evidence_url:string;delivery_kind:'baseline'|'evidenced_change';selection_status:'unjudged'|'important'|'not_selected'|'judgment_failed';selection_reason:string|null;judged_by:'topic_rules'|'collection_agent'|'owner'|null;goal_run_id:string;agent_run_id:string|null;detected_at:string;source_connection_id:string}>(`SELECT c.id,c.source_item_id,c.change_kind,c.evidence_url,c.delivery_kind,c.selection_status,c.selection_reason,c.judged_by,c.goal_run_id,c.agent_run_id,c.detected_at,gi.source_connection_id FROM source_goal_item_changes c JOIN source_goal_items gi ON gi.goal_id=c.goal_id AND gi.source_item_id=c.source_item_id JOIN source_items item ON item.id=c.source_item_id AND item.space_id=c.space_id WHERE c.goal_id=$1 AND c.space_id=$2 AND ${goalItemReadableSql('item','$3',true)} AND ${goalCollectionReadableSql('c','$3')} AND NOT(gi.source_connection_id=ANY($4::varchar[])) ORDER BY c.detected_at DESC,c.id LIMIT 50`,[id,identity.spaceId,identity.userId,[...unavailable]])).rows;
   const legacy=await legacyGoalView(this.db,goal);
   const can_manage=goal.owner_user_id===identity.userId&&(!goal.project_id||await canWriteProject(this.db,goal.space_id,goal.project_id,identity.userId));
-  return {changes:changes.filter(c=>!hidden(c.source_connection_id)),goal:{...await goalWithFollowState(this.db,goal,unavailable,identity.userId),display:goalPresentation(goal,versions.rows)},can_manage,messages,action_previews:actionPreviews,legacy,agent_runs:agentRuns.rows,native_runs:nativeRuns.rows,schedule:goal.compatibility_json?.scheduler_owner==='legacy'?legacy?.schedule:schedule,repairs:repairs.rows.filter(r=>!hidden(bindings.rows.find(b=>b.id===r.binding_id)?.source_connection_id)).map(r=>({...r,validation_json:r.validation_json?{checks:r.validation_json.checks?.map(publicGoalValidation),scope_unchanged:r.validation_json.scope_unchanged,validated_at:r.validation_json.validated_at}:null})),versions:versions.rows.map(v=>{const plan=v.plan_json as {sources:{source_connection_id:string}[]};const removed=plan.sources.filter(x=>hidden(x.source_connection_id)).map(x=>x.source_connection_id);return removed.length?{...v,plan_json:{...plan,sources:plan.sources.filter(x=>!hidden(x.source_connection_id))},unavailable_sources:removed}:v;}),bindings:bindings.rows.map(b=>hidden(b.source_connection_id)?{id:b.id,goal_id:b.goal_id,source_connection_id:b.source_connection_id,status:b.status,revision:b.revision,unavailable:true,collection_error:'source_unavailable'}:({...b,gaps_json:b.gaps_json?.map((gap:Record<string,unknown>)=>{const {retired_cursor,...publicGap}=gap;return publicGap}),collection_error:b.fixture_json?.collection_error??null,repair_block_reason:b.fixture_json?.repair_block_reason??null,fixture_json:b.fixture_json?{authority_sha256:b.fixture_json.authority_sha256,validation:publicGoalValidation(b.fixture_json.validation),failure:b.fixture_json.failure?{code:b.fixture_json.failure.code,responses:b.fixture_json.failure.responses}:null}:null})),previews:previews.rows.map(p=>({...p,result_json:{...p.result_json,contributions:(p.result_json.contributions??[]).map((c:{source_connection_id:string})=>hidden(c.source_connection_id)?{source_connection_id:c.source_connection_id,status:'unavailable'}:publicGoalContribution(c as never))}})),runs:runs.rows.map(r=>({...r,result_json:r.result_json&&!hidden(bindings.rows.find(b=>b.id===r.binding_id)?.source_connection_id)?publicGoalRunResult(r.result_json):null}))};
+  // A Project topic's timing (pause, resume, check, frequency within the approved limit) is every Project writer's (ADR 0039 §1).
+  const can_manage_timing=can_manage||!!goal.project_id&&await canWriteProject(this.db,goal.space_id,goal.project_id,identity.userId);
+  return {changes:changes.filter(c=>!hidden(c.source_connection_id)),goal:{...await goalWithFollowState(this.db,goal,unavailable,identity.userId),display:goalPresentation(goal,versions.rows)},can_manage,can_manage_timing,messages,action_previews:actionPreviews,legacy,agent_runs:agentRuns.rows,native_runs:nativeRuns.rows,schedule:goal.compatibility_json?.scheduler_owner==='legacy'?legacy?.schedule:schedule,repairs:repairs.rows.filter(r=>!hidden(bindings.rows.find(b=>b.id===r.binding_id)?.source_connection_id)).map(r=>({...r,validation_json:r.validation_json?{checks:r.validation_json.checks?.map(publicGoalValidation),scope_unchanged:r.validation_json.scope_unchanged,validated_at:r.validation_json.validated_at}:null})),versions:versions.rows.map(v=>{const plan=v.plan_json as {sources:{source_connection_id:string}[]};const removed=plan.sources.filter(x=>hidden(x.source_connection_id)).map(x=>x.source_connection_id);return removed.length?{...v,plan_json:{...plan,sources:plan.sources.filter(x=>!hidden(x.source_connection_id))},unavailable_sources:removed}:v;}),bindings:bindings.rows.map(b=>hidden(b.source_connection_id)?{id:b.id,goal_id:b.goal_id,source_connection_id:b.source_connection_id,status:b.status,revision:b.revision,unavailable:true,collection_error:'source_unavailable'}:({...b,gaps_json:b.gaps_json?.map((gap:Record<string,unknown>)=>{const {retired_cursor,...publicGap}=gap;return publicGap}),collection_error:b.fixture_json?.collection_error??null,repair_block_reason:b.fixture_json?.repair_block_reason??null,fixture_json:b.fixture_json?{authority_sha256:b.fixture_json.authority_sha256,validation:publicGoalValidation(b.fixture_json.validation),failure:b.fixture_json.failure?{code:b.fixture_json.failure.code,responses:b.fixture_json.failure.responses}:null}:null})),previews:previews.rows.map(p=>({...p,result_json:{...p.result_json,contributions:(p.result_json.contributions??[]).map((c:{source_connection_id:string})=>hidden(c.source_connection_id)?{source_connection_id:c.source_connection_id,status:'unavailable'}:publicGoalContribution(c as never))}})),runs:runs.rows.map(r=>({...r,result_json:r.result_json&&!hidden(bindings.rows.find(b=>b.id===r.binding_id)?.source_connection_id)?publicGoalRunResult(r.result_json):null}))};
  }
  /** Sources this viewer can no longer read for this goal. Only Source access
   * refusals count; unexpected errors propagate instead of masquerading as
@@ -185,19 +208,26 @@ export class SourceGoalService {
  }
  async writeVersion(identity:SpaceUserIdentity,raw:unknown,runId:string){
   const input=SourceGoalVersionWriteSchema.parse(raw);
-  return goalTransaction(this.db,async db=>{
+  const written=await goalTransaction(this.db,async db=>{
    await lockGoal(db,input.goal_id);
    const g=await requireGoal(db,identity,input.goal_id,true);await requireAuthorRun(db,g,runId,'explore');
    if(g.revision!==input.expected_revision)throw new HttpError(409,'Goal revision changed or running');
    const sources:SourceGoalBindingSpec[]=[];for(const source of input.plan.sources){if(source.implementation.kind==='agent_search'){sources.push(await bindNativeSource(db,this.config,identity,g,{reason:source.reason,implementation:{kind:'agent_search',query:source.implementation.query},supports_history:false}));}else sources.push(SourceGoalBindingSpecSchema.parse(source));}
    const plan=SourceGoalPlanSchema.parse({...input.plan,sources,search_path_snapshot:g.compatibility_json?.search_path??(sources.some(x=>x.implementation.kind==='agent_search')?'agent':'api')});
-   for(const spec of plan.sources)await preflightGoalSource(db,this.config,identity,g,spec,g.status==='paused');
+   // The follow's Source choices outrank a plan the Agent writes (sourcePreferences.ts).
+   await assertPlanKeepsSourceChoices(db,g,plan.sources.map(spec=>spec.source_connection_id));
+   // Another member's Source beyond what they offered the Project can still be planned: following it asks them first (ADR 0039 §2).
+   for(const spec of plan.sources)await preflightGoalSource(db,this.config,identity,g,spec,g.status==='paused').catch(error=>{if(!(error instanceof HttpError&&error.message==='source_grant_required'))throw error;});
    const count=await db.query('SELECT count(*)::int AS n FROM source_goal_versions WHERE goal_id=$1 AND adjustment_cycle=$2',[g.id,g.adjustment_cycle??0]);if(count.rows[0].n>=g.budget_json.agent_attempts)throw new HttpError(429,'source_goal_exploration_budget_exhausted');
    const id=randomUUID();await db.query('INSERT INTO source_goal_versions(id,space_id,goal_id,revision,plan_json,created_by_run_id,adjustment_cycle) VALUES($1,$2,$3,$4,$5,$6,$7)',[id,g.space_id,g.id,g.revision+1,{...plan,intent_snapshot:{intent:g.intent_json.intent,includes:input.plan.filters?.includes??g.intent_json.includes,excludes:input.plan.filters?.excludes??g.intent_json.excludes}},runId,g.adjustment_cycle??0]);
    await db.query(`UPDATE source_goals SET revision=revision+1,current_version_id=$2,compatibility_json=COALESCE(compatibility_json,'{}'::jsonb)||$3::jsonb,status=CASE WHEN status='paused' OR active_version_id IS NOT NULL AND status='running' THEN status ELSE 'draft' END,updated_at=now() WHERE id=$1`,[g.id,id,plan.title?{display_title:plan.title}:{}]);
    await this.activateConfirmedFirstPlan(db,identity,g as GoalRow&{follow_json?:SourceGoalFollow|null},id);
-   return {id,revision:g.revision+1};
+   // Only adding owner-owned, credential-free, already-authorized Sources to a running follow takes effect at once.
+   const addition=await activateAgentSourceAddition(db,this.config,identity,g.id,id,plan);
+   return {id,revision:g.revision+1,...(addition?{activated:true,added_source_connection_ids:addition.added,undo:'The topic owner can exclude an added Source in Information Center → All Sources.'}:{})};
   });
+  if('activated' in written)await stopCancellingGoalRuns(this.db,this.config,identity,input.goal_id,'A newly confirmed Source plan superseded this collection');
+  return written;
  }
  /** A confirmed follow whose plan did not yet exist activates the first plan
   * the bound planning Run writes, inside that write's transaction. Later plans
@@ -248,7 +278,9 @@ export class SourceGoalService {
   const {plan,versionId}=admitted;const g={...admitted.goal,intent_json:plan.intent_snapshot??admitted.goal.intent_json,execution_filters:plan.filters,execution_search_path:plan.search_path_snapshot??'api',execution_scope:previewId};const contributions:Record<string,unknown>[]=[];
   for(const spec of plan.sources){
    try{
-    const authority=goalSourceFingerprint(await preflightGoalSource(this.db,this.config,identity,g,spec));
+    const source=await preflightGoalSource(this.db,this.config,identity,g,spec);const authority=goalSourceFingerprint(source);
+    // Another member's offered Source: the preview's read takes one of the offer's daily runs (ADR 0039 §2).
+    if(source.owner_user_id!==g.owner_user_id){const {reserveGrantedGoalRead}=await import('./grantedSources.js');await reserveGrantedGoalRead(this.db,g,source.id,'preview');}
     const rawRun=await this.executor.execute(identity,g,spec,{},signal);
     let run;try{run=await selectGoalResult(this.db,g,spec,{},rawRun);}catch(e){await rawRun.cleanup();throw e;}
     try{const check=validateGoalSample(run.output,{allowUndated:run.source_kind==='search',budget:g.budget_json,...g.intent_json});
@@ -310,9 +342,9 @@ export class SourceGoalService {
   return result;
  }
  /** The follow confirmation (and optional analysis consent) in the caller's transaction. */
- async followIn(outer:Queryable,identity:SpaceUserIdentity,id:string,raw:unknown){
+ async followIn(outer:Queryable,identity:SpaceUserIdentity,id:string,raw:unknown,caller?:{runId:string|null;agentId:string|null}){
   const input=SourceGoalFollowRequestSchema.parse(raw);
-  return goalTransaction(outer,async db=>{const result=await this.followLocked(db,identity,id,input);if(input.theme_analysis){if(!input.version_id)throw new HttpError(422,'Analysis consent requires an exact prepared purpose version');await (await import('../../informationDigest/index.js')).configureThemeAnalysis(db,this.config,identity,id,{...input.theme_analysis,expected_version_id:input.version_id});}return result;});
+  return goalTransaction(outer,async db=>{const result=await this.followLocked(db,identity,id,input,caller);if(input.theme_analysis){if(!input.version_id)throw new HttpError(422,'Analysis consent requires an exact prepared purpose version');await (await import('../../informationDigest/index.js')).configureThemeAnalysis(db,this.config,identity,id,{...input.theme_analysis,expected_version_id:input.version_id});}return result;});
  }
  /** Post-commit work of a follow that activated a version. */
  async afterFollow(identity:SpaceUserIdentity,id:string,result:{activated:boolean;follow:SourceGoalFollow|null}){
@@ -320,11 +352,15 @@ export class SourceGoalService {
  }
  /** The follow confirmation inside the caller's transaction (also used by
   * topic creation, so creating and confirming commit together). */
- async followLocked(db:import('../../routeUtils/common.js').Queryable,identity:SpaceUserIdentity,id:string,input:import('@rainver/protocol').SourceGoalFollowRequest){
+ async followLocked(db:import('../../routeUtils/common.js').Queryable,identity:SpaceUserIdentity,id:string,input:import('@rainver/protocol').SourceGoalFollowRequest,caller?:{runId:string|null;agentId:string|null}):Promise<{goal_id:string;status:string;follow:SourceGoalFollow;activated:boolean;prepare:boolean;source_requests?:{request_id:string;exceeded:string[]}[]}>{
   {
    await lockGoal(db,id);const g=await requireGoal(db,identity,id,true) as GoalRow&{follow_json?:SourceGoalFollow|null};
+   // An active plan on another member's Source whose offer no longer covers it (narrowed, revoked, expired): confirming
+   // it again asks that owner (below) rather than answering as already following or as a resume (ADR 0039 §2).
+   const {grantedSourcesWithoutUse}=await import('./grantedSources.js');
+   const regrant=!!g.active_version_id&&(input.version_id??g.current_version_id)===g.active_version_id&&g.compatibility_json?.execution_mode!=='manual'&&await grantedSourcesWithoutUse(db,g,g.active_version_id);
    // A manual-save goal rests paused; an ordinary paused follow resumes instead.
-   if(g.status==='paused'&&g.compatibility_json?.execution_mode!=='manual')throw sourceGoalError(409,'source_goal_paused_resume_required');
+   if(g.status==='paused'&&g.compatibility_json?.execution_mode!=='manual'&&!regrant)throw sourceGoalError(409,'source_goal_paused_resume_required');
    const prior=g.follow_json??null;
    if(prior?.idempotency_key===input.idempotency_key){
     if(JSON.stringify(input.theme_analysis??null)!==JSON.stringify(prior.theme_analysis??null)||(input.version_id??null)!==prior.version_id||(input.interval_seconds??prior.interval_seconds)!==prior.interval_seconds||(input.requests_per_run??prior.requests_per_run)!==prior.requests_per_run||(input.items_per_source??prior.items_per_source)!==prior.items_per_source)throw sourceGoalError(409,'source_goal_follow_key_changed');
@@ -341,14 +377,23 @@ export class SourceGoalService {
    if(input.version_id&&input.version_id!==g.current_version_id)throw new HttpError(409,'Plan changed; confirm the current plan');
    const budget=SourceGoalBudgetSchema.parse({...g.budget_json,...(input.interval_seconds?{interval_seconds:input.interval_seconds}:{}),...(input.requests_per_run?{requests_per_run:input.requests_per_run}:{}),...(input.items_per_source?{items_per_source:input.items_per_source}:{})});
    const follow:SourceGoalFollow={...(input.theme_analysis?{theme_analysis:input.theme_analysis}:{}),confirmed_at:new Date().toISOString(),confirmed_by_user_id:identity.userId,idempotency_key:input.idempotency_key,version_id:input.version_id??null,interval_seconds:budget.interval_seconds,requests_per_run:budget.requests_per_run,items_per_source:budget.items_per_source,activated_version_id:null,reused_preview_id:null,last_error:null};
-   await db.query('UPDATE source_goals SET budget_json=$2,follow_json=$3,updated_at=now() WHERE id=$1',[id,budget,follow]);
+   // The owner's confirmed frequency is the new approved limit and cadence; it replaces a rule set in a conversation.
+   await db.query(`UPDATE source_goals SET budget_json=$2,follow_json=$3,compatibility_json=CASE WHEN compatibility_json ? 'schedule' THEN compatibility_json-'schedule' ELSE compatibility_json END,updated_at=now() WHERE id=$1`,[id,budget,follow]);
    const goal={...g,budget_json:budget,follow_json:follow};
    const target=input.version_id??g.current_version_id;
    // Intent and its preparation commit together: no window where a confirmed
    // follow exists without durable background work (or a recorded refusal).
    if(!target){await this.ensurePreparation(db,identity,id);const current=(await db.query<{follow_json:SourceGoalFollow}>('SELECT follow_json FROM source_goals WHERE id=$1',[id])).rows[0].follow_json;return {goal_id:id,status:g.status,follow:current,activated:false,prepare:true};}
    // Already continuously following this exact version; a manual-save goal still converts.
-   if(target===g.active_version_id&&g.status==='running'&&g.compatibility_json?.execution_mode!=='manual')return {goal_id:id,status:g.status,follow,activated:false,prepare:false};
+   if(target===g.active_version_id&&g.status==='running'&&g.compatibility_json?.execution_mode!=='manual'&&!regrant)return {goal_id:id,status:g.status,follow,activated:false,prepare:false};
+   // Another member's Source beyond their offer: each is asked of its owner, and their approval continues this follow.
+   const {requestGrantedSourcesBeyondScope}=await import('./grantedSources.js');
+   const requested=await requestGrantedSourcesBeyondScope(db,goal,target,input.idempotency_key,{runId:caller?.runId??null,agentId:caller?.agentId??null});
+   if(requested.length){
+    follow.version_id=target;follow.last_error='source_grant_requested';
+    await db.query('UPDATE source_goals SET follow_json=$2 WHERE id=$1',[id,follow]);
+    return {goal_id:id,status:g.status,follow,activated:false,prepare:false,source_requests:requested};
+   }
    const activation=await activateGoalVersion(db,this.config,identity,goal,{versionId:target,mode:'continuous',key:input.idempotency_key,requirePreview:false,reusePreview:true});
    follow.activated_version_id=target;follow.reused_preview_id=activation.reusedPreviewId;
    await db.query('UPDATE source_goals SET follow_json=$2 WHERE id=$1',[id,follow]);
@@ -368,6 +413,26 @@ export class SourceGoalService {
    const body=(error.responseBody as {error?:unknown}|undefined)?.error;const code=typeof body==='string'&&/^source_[a-z_]+$/.test(body)?body:'source_goal_preparation_failed';
    await db.query(`UPDATE source_goals SET follow_json=follow_json||jsonb_build_object('last_error',$2::text) WHERE id=$1`,[id,code]);}
  }
+ /**
+  * A Source owner approved a request this follow made (ADR 0039 §2, `grantedSources.ts`): the same follow continues, as
+  * its topic's owner — the exact plan version it confirmed is activated (a first activation, or a new plan of a topic
+  * already following another), inside a savepoint. Anything that refuses it now is recorded on the follow, as a refused
+  * activation always is. Nothing continues when the topic, its plan or its follow changed since the request.
+  */
+ async continueFollowAfterGrant(outer:Queryable,identity:SpaceUserIdentity,id:string,versionId:string,followKey:string):Promise<boolean>{
+  return goalTransaction(outer,async db=>{
+   await lockGoal(db,id);const g=await requireGoal(db,identity,id,true) as GoalRow&{follow_json?:SourceGoalFollow|null};
+   const follow=g.follow_json;
+   // A topic whose offered Source's bindings paused when the offer stopped covering it is re-activated by the approval.
+   const regranted=g.active_version_id===versionId&&(await db.query(`SELECT 1 FROM source_goal_bindings WHERE goal_id=$1 AND status='paused' AND fixture_json->>'collection_error'='source_grant_ended' LIMIT 1`,[id])).rows.length>0;
+   if(!follow||follow.idempotency_key!==followKey||g.current_version_id!==versionId||g.status==='paused'&&!regranted||g.status==='deleted')return false;
+   if(g.active_version_id===versionId&&g.status==='running'&&!regranted)return true;
+   const {requestGrantedSourcesBeyondScope}=await import('./grantedSources.js');
+   // Another offered Source of the same plan still waits for its own owner.
+   if((await requestGrantedSourcesBeyondScope(db,g,versionId,followKey,{runId:null,agentId:null})).length)return false;
+   return !!await this.tryActivateInSavepoint(db,identity,g,versionId,follow);
+  });
+ }
  /** Retry a confirmed first activation (nothing active yet) inside a savepoint. */
  private async tryActivateInSavepoint(db:import('../../routeUtils/common.js').Queryable,identity:SpaceUserIdentity,g:GoalRow,versionId:string,follow:SourceGoalFollow):Promise<SourceGoalFollow|null>{
   await db.query('SAVEPOINT source_goal_follow_replay');
@@ -380,9 +445,11 @@ export class SourceGoalService {
  /** Owner feedback on a followed topic. Only tightening applies here: an
   * excluded origin/term or "not relevant" marks matching members not selected
   * (owner-judged, kept and still readable under "all") and governs later
-  * judgments; slow_down lengthens the interval without an earlier check.
-  * Faster collection, more budget or new Sources go through follow and the
-  * existing Source/credential gates. Each key applies once. */
+  * judgments; slow_down lengthens the interval without an earlier check;
+  * schedule sets when it collects within the usage limit its owner approved
+  * (cadence.ts). Neither lowers that limit: collecting faster again up to it
+  * needs no new confirmation. A faster rate, more budget or new Sources go
+  * through follow and the existing Source/credential gates. Each key applies once. */
  async feedback(identity:SpaceUserIdentity,id:string,raw:unknown){return this.feedbackIn(this.db,identity,id,raw);}
  async feedbackIn(outer:Queryable,identity:SpaceUserIdentity,id:string,raw:unknown){
   const input=SourceGoalFeedbackRequestSchema.parse(raw);
@@ -402,12 +469,34 @@ export class SourceGoalService {
    if(input.kind==='exclude_origin'){const origin=new URL(input.origin).origin;if(!rules.excluded_origins.includes(origin)){if(rules.excluded_origins.length>=50)throw sourceGoalError(409,'source_goal_feedback_limit');rules.excluded_origins.push(origin);}await mark([],row=>ownerExclusion(row,{excluded_origins:[origin]}));}
    else if(input.kind==='exclude_term'){const term=input.term;if(!rules.excluded_terms.some(t=>t.toLowerCase()===term.toLowerCase())){if(rules.excluded_terms.length>=50)throw sourceGoalError(409,'source_goal_feedback_limit');rules.excluded_terms.push(term);}await mark([],row=>ownerExclusion(row,{excluded_terms:[term]}));}
    else if(input.kind==='not_relevant'){const member=(await db.query('SELECT 1 FROM source_goal_items WHERE goal_id=$1 AND space_id=$2 AND source_item_id=$3',[id,g.space_id,input.source_item_id])).rows[0];if(!member)throw new HttpError(404,'Material is not part of this topic');await mark([input.source_item_id],()=>'Marked not relevant by you');}
-   else{
-    // Only slowing down is direct; a faster cadence needs a new confirmation.
-    if(input.interval_seconds<=g.budget_json.interval_seconds)throw sourceGoalError(409,'source_goal_feedback_requires_confirmation');
+   else if(input.kind==='slow_down'){
+    // Only slowing down is direct here. It changes the cadence (and replaces a rule), never the approved limit.
+    if(input.interval_seconds<=g.budget_json.interval_seconds&&!goalScheduleRule(g))throw sourceGoalError(409,'source_goal_feedback_requires_confirmation');
+    if(input.interval_seconds<approvedIntervalSeconds(g))throw sourceGoalError(409,'source_goal_feedback_requires_confirmation');
     budget=SourceGoalBudgetSchema.parse({...g.budget_json,interval_seconds:input.interval_seconds});
-    await db.query('UPDATE source_goals SET budget_json=$2,updated_at=now() WHERE id=$1',[id,budget]);
+    await db.query(`UPDATE source_goals SET budget_json=$2,compatibility_json=COALESCE(compatibility_json,'{}'::jsonb)-'schedule',updated_at=now() WHERE id=$1`,[id,budget]);
     await db.query(`UPDATE scheduler_tasks SET next_run_at=GREATEST(next_run_at,COALESCE(last_run_at,now())+make_interval(secs=>$2::int)) WHERE task_type='source_goal_tick' AND task_key=$1 AND next_run_at IS NOT NULL`,[id,input.interval_seconds]);
+   }
+   else{
+    // When it collects, within the approved limit (a faster one goes through follow, the owner's own confirmation).
+    let spec;try{spec=normalizeScheduleSpec(input.schedule);}catch(error){if(error instanceof InvalidScheduleError)throw sourceGoalError(422,'source_goal_schedule_invalid');throw error;}
+    if(shortestGapSeconds(spec)<approvedIntervalSeconds(g))throw sourceGoalError(409,'source_goal_feedback_requires_confirmation');
+    const task=await new PgSchedulerTaskStore(db).get('source_goal_tick',id);
+    const last=task?.last_run_at?new Date(task.last_run_at as string|Date):null;
+    let next:Date|null;
+    const elapsed=elapsedIntervalSeconds(spec,input.schedule);
+    if(elapsed!==null){
+     budget=SourceGoalBudgetSchema.parse({...g.budget_json,interval_seconds:elapsed});
+     await db.query(`UPDATE source_goals SET budget_json=$2,compatibility_json=COALESCE(compatibility_json,'{}'::jsonb)-'schedule',updated_at=now() WHERE id=$1`,[id,budget]);
+     next=new Date(Math.max(Date.now(),nextGoalCollection({...g,budget_json:budget,compatibility_json:null},last)!.getTime()));
+    }else{
+     next=nextGoalCollection({...g,compatibility_json:{...(g.compatibility_json??{}),schedule:spec}},last);
+     // Every slot it has left would be delayed by the limit past its end: it would never collect, so it is not taken.
+     if(!next)throw sourceGoalError(422,'source_goal_schedule_invalid');
+     await db.query(`UPDATE source_goals SET compatibility_json=COALESCE(compatibility_json,'{}'::jsonb)||jsonb_build_object('schedule',$2::jsonb),updated_at=now() WHERE id=$1`,[id,JSON.stringify(spec)]);
+    }
+    // A paused or manual topic keeps its due state; its resume or check starts from the cadence.
+    await db.query(`UPDATE scheduler_tasks SET next_run_at=$2,updated_at=now() WHERE task_type='source_goal_tick' AND task_key=$1 AND status='active'`,[id,next?.toISOString()??null]);
    }
    const next:SourceGoalFollow={...follow,rules,feedback_keys:[...(follow.feedback_keys??[]),fingerprint].slice(-50)};
    await db.query('UPDATE source_goals SET follow_json=$2 WHERE id=$1',[id,next]);

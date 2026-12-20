@@ -62,6 +62,7 @@ export interface Queryable {
 }
 
 interface SessionRow {
+  notebook_chat?: boolean;
   id: string;
   space_id: string;
   user_id: string | null;
@@ -104,6 +105,15 @@ interface MessageRow {
 /** How much of a direct chat a reflection proposal carries, from its newest message back. */
 const REFLECTION_TRANSCRIPT_CHARS = 12_000;
 
+export interface NamedRoomMessage {
+  id: string;
+  role: string;
+  content: string;
+  created_at: string;
+  metadata_json: Record<string, unknown> | null;
+  run_error_code: string | null;
+}
+
 export class PgSessionRepository {
   constructor(private readonly db: Queryable) {}
 
@@ -135,7 +145,7 @@ export class PgSessionRepository {
         versionKeys: ["id", "updated_at"],
         limit: "$3",
         offset: "$4",
-        pageColumns: `COALESCE(
+        pageColumns: `${notebookChatSql("list_page")} AS notebook_chat, COALESCE(
                 list_page.agent_id,
                 (SELECT b.agent_id FROM session_conversation_backends b
                   WHERE b.space_id = list_page.space_id AND b.session_id = list_page.id
@@ -151,7 +161,7 @@ export class PgSessionRepository {
       [spaceId, userId, limit, offset],
     )).rows);
     return {
-      items: listed.rows.map(row => ({ ...sessionToOut(row), agent_id: row.direct_agent_id })),
+      items: listed.rows.map(row => ({ ...sessionToOut(row), agent_id: row.notebook_chat ? null : row.direct_agent_id })),
       total: listed.total,
       limit,
       offset,
@@ -165,7 +175,8 @@ export class PgSessionRepository {
          FROM sessions s
          JOIN space_memberships sm ON sm.space_id=s.space_id AND sm.user_id=$1 AND sm.status='active'
          JOIN users u ON u.id=sm.user_id AND u.status='active'
-        WHERE s.status='active' AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
+        WHERE s.status='active' AND s.metadata_json->'private_participant' IS DISTINCT FROM 'true'::jsonb
+          AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
           AND ($2 = '' OR strpos(lower(s.title), lower($2)) > 0)
           AND (s.project_id IS NULL OR ${projectReadAccessSql("s.space_id", "s.project_id", "$1")})
           AND (
@@ -198,13 +209,53 @@ export class PgSessionRepository {
     return row ? sessionToOut(row) : null;
   }
 
+  async privateParticipantSession(spaceId: string, userId: string, sessionId: string) {
+    const row = (await this.db.query<SessionRow>(
+      `${sessionSelectSql()} WHERE s.id=$1 AND s.space_id=$2 AND s.user_id=$3 AND s.status='active'
+         AND s.metadata_json->'private_participant'='true'::jsonb AND s.room_id IS NULL
+         AND s.project_id IS NULL AND s.project_folder_id IS NULL`, [sessionId,spaceId,userId])).rows[0];
+    return row ? sessionToOut(row) : null;
+  }
+
+  async addPrivateParticipantInput(spaceId: string, userId: string, sessionId: string, content: string) {
+    if (!await this.privateParticipantSession(spaceId,userId,sessionId)) return null;
+    return this.insertAttributedMessage(spaceId,userId,sessionId,{role:"user",content});
+  }
+
+  async listPrivateAssistantThreads(spaceId: string, userId: string) {
+    return (await this.db.query<import("@rainver/protocol").PersonalAssistantThread>(
+      `SELECT s.id AS session_id, s.created_at, st.source_id,
+          s.metadata_json->'assistant_web_only' IS DISTINCT FROM 'true'::jsonb AS "primary",
+          CASE WHEN p.id IS NOT NULL THEN json_build_object('id',p.id,'space_id',p.space_id,'name',p.name) END AS project,
+          (EXISTS (SELECT 1 FROM personal_conversation_sends waiting
+             WHERE waiting.session_id=s.id AND waiting.space_id=s.space_id AND waiting.status='queued')
+           OR s.id IN (
+             SELECT COALESCE(sent.session_id,r.session_id) FROM runs r
+               LEFT JOIN personal_conversation_sends sent ON sent.run_id=r.id
+                 AND sent.target_id=r.session_id AND sent.space_id=r.space_id
+              WHERE r.space_id=$1 AND r.owner_user_id=$2 AND r.visibility='private'
+                AND r.project_id IS NULL AND r.session_id IS NOT NULL
+                AND r.status IN ('queued','running','cancelling','waiting_for_dependency','waiting_for_review'))) AS busy
+        FROM sessions s LEFT JOIN private_thread_state st ON st.session_id=s.id
+        LEFT JOIN projects p ON p.id=st.project_id AND p.status='active'
+          AND EXISTS (SELECT 1 FROM space_memberships m WHERE m.space_id=p.space_id AND m.user_id=$2 AND m.status='active')
+          AND ${projectReadAccessSql("p.space_id","p.id","$2")}
+        WHERE s.space_id=$1 AND s.user_id=$2 AND s.status='active'
+          AND s.project_id IS NULL AND s.room_id IS NULL AND s.project_folder_id IS NULL
+          AND s.metadata_json->'wechat_personal'='true'::jsonb
+        ORDER BY s.created_at DESC,s.id DESC`, [spaceId, userId],
+    )).rows;
+  }
+
+  // With no explicit target only the deployed primary Session is eligible.
   async getWechatPersonalSession(spaceId: string, userId: string, sessionId?: string): Promise<SessionOut | null> {
     const result = await this.db.query<SessionRow>(
       `${sessionSelectSql()}
         WHERE s.space_id=$1 AND s.user_id=$2 AND s.status='active'
           AND s.project_id IS NULL AND s.room_id IS NULL AND s.project_folder_id IS NULL
           AND s.metadata_json->'wechat_personal'='true'::jsonb
-          AND ($3::varchar IS NULL OR s.id=$3)
+          AND (CASE WHEN $3::varchar IS NULL THEN s.metadata_json->'assistant_web_only' IS DISTINCT FROM 'true'::jsonb
+                    ELSE s.id=$3 END)
         ORDER BY s.created_at,s.id LIMIT 1`,
       [spaceId, userId, sessionId ?? null],
     );
@@ -317,7 +368,12 @@ export class PgSessionRepository {
     /** One message by id, through this same projection rather than a second one. */
     messageId: string | null = null,
     view?: "personal_assistant" | "workspace_integration" | { replyToRun: string },
+    includeParticipants = false,
   ): Promise<MessageOut[]> {
+    // Only the owner-facing Web projection merges the exact Runs dispatched
+    // by this parent. No participant or model history reader gets this view.
+    const merged = view === "personal_assistant" && includeParticipants;
+    const order = merged ? "m.created_at" : "m.path_depth";
     const result = await this.db.query<MessageRow>(
       // Newest-first with LIMIT/OFFSET selects the window, then the outer
       // query returns it in transcript order. `path` restricts both to the
@@ -371,19 +427,23 @@ export class PgSessionRepository {
                   m.created_at
              FROM (
            SELECT m.* FROM messages m
-            WHERE m.session_id = $1
+            WHERE (m.session_id = $1 ${merged ? `OR EXISTS (
+              SELECT 1 FROM personal_conversation_sends send JOIN sessions child ON child.id=send.target_id
+              WHERE send.session_id=$1 AND send.space_id=$2 AND send.target_id=m.session_id AND send.run_id=m.run_id
+                AND child.status='active' AND child.space_id=$2 AND child.metadata_json->'private_participant'='true'::jsonb
+                AND child.user_id=(SELECT user_id FROM sessions WHERE id=$1) AND child.project_id IS NULL AND child.room_id IS NULL)` : ""})
               AND m.space_id = $2
-              AND ${visibleRoomTranscriptSql({ alias: "m", spaceParam: "$2", sessionParam: "$1" })}
+              AND ${visibleRoomTranscriptSql({ alias: "m", spaceParam: "$2", sessionParam: "m.session_id" })}
               AND ($5::varchar IS NULL OR m.id = $5)
               ${typeof view === "object" ? "AND m.role = 'assistant' AND m.run_id = $7" : ""}
               AND (NOT $6::boolean OR m.role IN ('user','assistant'))
-            ORDER BY m.path_depth DESC, m.id DESC
+            ORDER BY ${order} DESC, m.path_depth DESC, m.id DESC
             LIMIT $3 OFFSET $4
          ) m
         ${view === "workspace_integration" ? `WHERE m.role = 'system'
           AND m.metadata_json->>'room_display' = 'system_notice'
           AND m.metadata_json->>'execution_event' = 'workspace_integration'` : ""}
-        ORDER BY m.path_depth ASC, m.id ASC`,
+        ORDER BY ${order} ASC, m.path_depth ASC, m.id ASC`,
       [sessionId, spaceId, limit, offset, messageId, view === "personal_assistant",
         ...(typeof view === "object" ? [view.replyToRun] : [])],
     );
@@ -501,15 +561,20 @@ export class PgSessionRepository {
    * viewer may read it; this only fetches what they named. Internal
    * instructions are excluded, as they are from the transcript: the pick
    * surface must not be wider than what the person can read.
+   *
+   * `run_error_code` is what the message's unsuccessful Run recorded, so a
+   * caller can recognize a notice stored without metadata (`runNotice`).
    */
   async roomMessagesByIds(
     spaceId: string,
     sessionId: string,
     ids: readonly string[],
-  ): Promise<Array<{ id: string; role: string; content: string; created_at: string }>> {
-    const result = await this.db.query<{ id: string; role: string; content: string; created_at: string }>(
-      `SELECT m.id, m.role, m.content, m.created_at
+  ): Promise<NamedRoomMessage[]> {
+    const result = await this.db.query<NamedRoomMessage>(
+      `SELECT m.id, m.role, m.content, m.created_at, m.metadata_json,
+              CASE WHEN run.status NOT IN ('succeeded', 'degraded') THEN run.error_json->>'error_code' END AS run_error_code
          FROM messages m
+         LEFT JOIN runs run ON run.space_id = m.space_id AND run.id = m.run_id
         WHERE m.space_id = $1 AND m.session_id = $2 AND m.id = ANY($3::varchar[])
           AND ${visibleRoomTranscriptSql({ alias: "m", spaceParam: "$1", sessionParam: "$2" })}
         ORDER BY m.path_depth ASC, m.id ASC`,
@@ -687,9 +752,9 @@ export class PgSessionRepository {
     return rows[0]?.id ?? null;
   }
 
-  async listPersonalAssistantMessages(spaceId: string, userId: string, limit: number, offset: number) {
-    const session = await this.getWechatPersonalSession(spaceId, userId);
-    return session ? this.loadMessagePage(spaceId, session.id, limit, offset, null, "personal_assistant") : [];
+  async listPersonalAssistantMessages(spaceId: string, userId: string, limit: number, offset: number, sessionId?: string, includeParticipants = false) {
+    const session = await this.getWechatPersonalSession(spaceId, userId, sessionId);
+    return session ? this.loadMessagePage(spaceId, session.id, limit, offset, null, "personal_assistant", includeParticipants) : [];
   }
 
   async addWechatPersonalMessage(spaceId: string, userId: string, sessionId: string, content: string, requestId?: string, inputFingerprint?: string): Promise<MessageOut | null> {
@@ -1168,7 +1233,9 @@ export class PgSessionRepository {
   ): Promise<MessageOut | null> {
     const session = options?.wechatPersonal
       ? await this.getWechatPersonalSession(spaceId, userId, sessionId)
-      : await this.getSession(spaceId, userId, sessionId);
+      : await this.getSession(spaceId, userId, sessionId)
+        ?? ((await this.db.query("SELECT 1 FROM personal_conversation_sends WHERE space_id=$1 AND target_id=$2 AND run_id=$3",
+          [spaceId,sessionId,runId])).rowCount && await this.privateParticipantSession(spaceId,userId,sessionId));
     if (!session) return null;
     const now = new Date().toISOString();
     await this.lockConversationForAppend(spaceId, sessionId);
@@ -1518,8 +1585,15 @@ function sessionMetadataParam(value: Record<string, unknown> | null | undefined)
   return value === null || value === undefined ? null : JSON.stringify(value);
 }
 
+function notebookChatSql(alias: 's' | 'list_page') {
+  return `EXISTS (SELECT 1 FROM runs nr
+    WHERE nr.space_id=${alias}.space_id AND nr.project_id=${alias}.project_id
+      AND nr.session_id=${alias}.id AND nr.instructed_by_user_id=${alias}.user_id
+      AND nr.contract_snapshot_json #>> '{workflow_input_json,notebook_chat,session_id}'=${alias}.id)`;
+}
+
 function sessionSelectSql(): string {
-  return `SELECT s.id,
+  return `SELECT s.id, ${notebookChatSql("s")} AS notebook_chat,
                  s.space_id,
                  s.user_id,
                  s.project_folder_id,
@@ -1534,6 +1608,7 @@ function sessionSelectSql(): string {
 
 function sessionToOut(row: SessionRow): SessionOut {
   return {
+    ...(row.notebook_chat ? { notebook_chat: true as const } : {}),
     id: row.id,
     space_id: row.space_id,
     user_id: row.user_id,

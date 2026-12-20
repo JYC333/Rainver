@@ -19,6 +19,14 @@ import { readPublicOriginal } from './publicOriginalRead.js';
 import { currentWebOriginal, evidenceAttempt, originalReadReceipt } from './webOriginal.js';
 import { sourceConnectionIdsFromMetadata } from '../retrieval/sourcePolicy.js';
 import { lineageConnectionIds } from '../retrieval/objectSourceConnections.js';
+import { liveProjectSupplyGrantIds } from '../informationCenter/repository.js';
+import type { ReadingItem } from '@rainver/protocol';
+import { projectCopyReasons, type ProjectNoteReason } from './projectNoteMaterials.js';
+
+/** Pages a list may skip when every row on them is refused for this conversation; bounded, then the cursor is returned. */
+const LIST_SCAN_PAGES = 5;
+const ORIGIN_REASON: Record<'following' | 'material' | 'supply', ProjectNoteReason> = { following: 'project_topic', material: 'project_material', supply: 'supplied' };
+const released = (error: unknown) => error instanceof HttpError && [403, 404].includes(error.statusCode);
 
 /** Project conversations read the same retained materials as Reading, without
  * opening documents, changing progress, starting research or asking for a grant. */
@@ -33,6 +41,7 @@ export class ProjectReadingTools {
     if (itemId) {
       const page = await new ReadingRepository(db).rows(identity, await new ReadingPreferences(db).enabled(identity), {
         view: 'all', limit: 1, asOf: new Date().toISOString(), anchorId: itemId, projectId: run.project_id,
+        supplyGrantIds: await liveProjectSupplyGrantIds(db, identity.spaceId, run.project_id),
       });
       if (!page.rows.some(row => row.source_item_ids.includes(itemId))) throw new HttpError(404, 'Material not found in this Project Reading');
     }
@@ -107,17 +116,46 @@ export class ProjectReadingTools {
     }
   }
 
-  async list(input: { q?: string; cursor?: string; limit?: number }) {
+  async list(input: { q?: string; cursor?: string; limit?: number; origin?: 'following' | 'material' | 'supply' }) {
     await this.scope();
-    const page = await new ReadingService(this.db).list(this.identity, { ...input, view: 'all', limit: input.limit ?? 10 }, this.run.project_id!);
-    const items = [];
-    for (const item of page.items) {
-      try {
-        await this.document(item.source_item_id);
-        items.push({ item_id: item.source_item_id, title: item.title, source_uri: item.source_uri });
-      } catch (error) { if (!(error instanceof HttpError) || ![403, 404].includes(error.statusCode)) throw error; }
+    // No private links: this list may reach the conversation's whole audience and the model.
+    const service = new ReadingService(this.db), limit = input.limit ?? 10;
+    const items: Array<{ item_id: string; title: string | null; source_uri: string | null; visible_because: ProjectNoteReason[] }> = [];
+    let cursor = input.cursor, next: string | null = null, pages = 0;
+    do {
+      const page = await service.list(this.identity, { q: input.q, origin: input.origin, cursor, view: 'all', limit }, this.run.project_id!);
+      pages += 1;
+      for (const item of page.items) {
+        const listed = await this.releasedCopy(item, input);
+        if (listed) items.push(listed);
+      }
+      next = page.next_cursor ?? null;
+      cursor = next ?? undefined;
+      // A page whose rows are all refused is skipped, a bounded number of times, so refusals never read as "no more".
+    } while (!items.length && next && pages < LIST_SCAN_PAGES);
+    return { items, next_cursor: next };
+  }
+
+  /**
+   * One copy of a list row that this conversation may see, with only that copy's fields. Each copy is judged on its
+   * own: its own Project reason (never a private link or another copy's topic or supply), every audience member's full
+   * read and the Source's model release (`document`), and — with a search — a match on its own released title or
+   * address, so a hit from a copy that may not leave never names another. Two members each reading a different copy
+   * never add up to one shared release.
+   */
+  private async releasedCopy(item: ReadingItem, input: { q?: string; origin?: 'following' | 'material' | 'supply' }) {
+    const reasons = await projectCopyReasons(this.db, { spaceId: this.run.space_id, projectId: this.run.project_id!, readerId: this.identity.userId, ids: item.source_item_ids });
+    const ids = [item.source_item_id, ...item.source_item_ids.filter(id => id !== item.source_item_id).sort()];
+    const needle = input.q?.trim().toLocaleLowerCase();
+    for (const id of ids) {
+      const own = reasons.get(id) ?? [];
+      if (!own.length || (input.origin && !own.includes(ORIGIN_REASON[input.origin]))) continue;
+      let doc: Awaited<ReturnType<ProjectReadingTools['document']>>;
+      try { doc = await this.document(id); } catch (error) { if (released(error)) continue; throw error; }
+      if (needle && ![doc.title, doc.source_uri].some(field => field?.toLocaleLowerCase().includes(needle))) continue;
+      return { item_id: id, title: doc.title ?? null, source_uri: doc.source_uri ?? null, visible_because: own };
     }
-    return { items, next_cursor: page.next_cursor };
+    return null;
   }
 
   async records(input: { item_id: string; offset?: number }) {
@@ -126,7 +164,7 @@ export class ProjectReadingTools {
     const items = [];
     for (const record of page.items) {
       try { await this.document(input.item_id, record.snapshot_id); items.push(record); }
-      catch (error) { if (!(error instanceof HttpError) || ![403, 404].includes(error.statusCode)) throw error; }
+      catch (error) { if (!released(error)) throw error; }
     }
     return { item_id: input.item_id, items, next_offset: page.next_offset, truncated: page.truncated };
   }

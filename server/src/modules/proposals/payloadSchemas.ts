@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { GmailDelegationProposalPayloadSchema, GmailDigestProposalPayloadSchema, GmailMonitorProposalPayloadSchema, GmailSetupProposalPayloadSchema, GmailPrivateCheckProposalPayloadSchema, GmailPrivateReadProposalPayloadSchema } from "@rainver/protocol";
+import { GmailDelegationProposalPayloadSchema, GmailDigestProposalPayloadSchema, GmailMonitorProposalPayloadSchema, GmailSetupProposalPayloadSchema, GmailPrivateCheckProposalPayloadSchema, GmailPrivateReadProposalPayloadSchema, ScheduleRequestProposalPayloadSchema, InformationFollowProposalPayloadSchema, ProjectResourceGrantProposalPayloadSchema, ProjectResourceGrantRevokeProposalPayloadSchema, ProjectResourceRequestProposalPayloadSchema } from "@rainver/protocol";
 import {
   SOURCE_CAPTURE_POLICIES,
   SOURCE_RETENTION_POLICIES,
@@ -438,12 +438,20 @@ const ProposalPayloadSchema = z.discriminatedUnion("proposal_type", [
   projectSourceBind,
   sourceBackfillStart,
   gmailMonitorCreate,
+  // An owner-only follow card (informationCenter/followProposal.ts).
+  InformationFollowProposalPayloadSchema,
   GmailDigestProposalPayloadSchema,
   GmailSetupProposalPayloadSchema,
   GmailDelegationProposalPayloadSchema,
   projectMemberMailboxRequestSchema.extend({ proposal_type: z.literal("project_member_mailbox_approval") }),
   GmailPrivateReadProposalPayloadSchema,
   GmailPrivateCheckProposalPayloadSchema,
+  // A schedule request whose item its owner chooses on the card (monitoringStatus/scheduleRequests.ts).
+  ScheduleRequestProposalPayloadSchema,
+  // An owner-only Project resource grant card and a request beyond one (projectResources/requests.ts).
+  ProjectResourceGrantProposalPayloadSchema,
+  ProjectResourceGrantRevokeProposalPayloadSchema,
+  ProjectResourceRequestProposalPayloadSchema,
   projectBriefPublish,
   researchQueryStrategyActivation,
   sourceRecipeActivation,

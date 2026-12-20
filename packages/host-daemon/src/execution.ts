@@ -1,6 +1,7 @@
+import { pathBoundMounts, preparePathBoundLogin, type PathBoundLogin } from "./pathBoundLogin.js";
 import {publicWorkspaceError,publicWorkspaceLaunchError,workspaceScopedCwd} from './workspaceScope.js';
 import {prepareWorkspaceAttachments,attachmentReports,attachmentGitBinds,type PreparedAttachment} from './workspaceAttachments.js';
-import { prepareExecutionWorkspace,prepareExecutionWorkspaceResolution } from "./executionWorkspace.js";
+import { executionWorkspacePath,prepareExecutionWorkspace,prepareExecutionWorkspaceResolution } from "./executionWorkspace.js";
 import { workspaceRunKey,workspaceWorktreeKey } from "./worktreeIdentity.js";
 import { isWorkspaceReview, verifyWorkspaceReviewBasis, workspaceReviewCwd, workspaceReviewLeaseKey } from "./workspaceReview.js";
 import {readOnlyIpcFilter} from './readOnlyIpc.js';
@@ -30,15 +31,17 @@ import { collectOutputFiles } from "./outputFiles.js";
 import { clearStateRootEnv, clearVendorCredentialEnv, filterAmbientEnv, materializeProviderBinding, sweepOrphanedRunDirectories } from "./providerBinding.js";
 import { applyRunOrdinaryToolsEnv, prepareRunOrdinaryTools, type RunOrdinaryTools } from "./ordinaryToolRunAccess.js";
 import { managedNativeExecutable, managedToolTree, OWN_INSTALLATION, readToolManifestSync } from "./tools.js";
-import { ensureManagedWorkspace, runtimeProfileContainerPath, type ManagedWorkspaceContainer } from "./managedWorkspaces.js";
+import { ensureManagedWorkspace, holdProfileCaches, runtimeProfileContainerPath, type ManagedWorkspaceContainer } from "./managedWorkspaces.js";
 import { isPackagedAdapter, resolvePackagedAdapter } from "./adapterInstallation.js";
 import { prepareAntigravityProfile } from "./antigravity.js";
+import { grantWorkspaceTrust, workspaceTrustArgs, type WorkspaceTrustSource } from "./workspaceTrust.js";
 import { ownLaunchFor } from "./ownCopies.js";
 import { probeVersion } from "./capabilities.js";
+import { copyLoginEmbedded } from "./embeddedLogin.js";
 import { egressProxyEnv, proxyBypassHosts, type EgressProfile, type EgressProxyHandle } from "./egressProxy.js";
 import { startModelChannel, type ModelChannelHandle } from "./modelChannel.js";
 import { ensureCodexStrictSandboxConfig } from "./codexStrictSandbox.js";
-import { claudeLoginStorage, prepareClaudeLogin } from "./claudeLogin.js";
+import { claudeLoginStorage, holdClaudeAccess, prepareClaudeLogin, type ClaudeLoginReporter } from "./claudeLogin.js";
 import { startLocalToolBridge, type LocalToolBridge } from "@rainver/agent-cli/local-bridge";
 import { runToolImageFiles } from "./runToolImages.js";
 import type { RunToolChannel } from "./runToolChannel.js";
@@ -975,8 +978,7 @@ export function strictBindsForRun(input: {
   // refresh its own token through that link: on a shared host this is the
   // instance's single subscription login, and a Run that could rewrite it
   // could point every other member's Runs at an account of its own choosing.
-  // A refresh that fails surfaces as the runtime's login prompt, which an
-  // instance admin answers through the host card — outside any namespace.
+  // Claude mounts its access-only directory instead of this login home.
   if (input.loginHome) binds.push({ path: input.loginHome, access: "read_only" });
   // A managed copy's versioned executable tree is separate from its stable
   // login HOME, which is bound above on its own.
@@ -1025,6 +1027,7 @@ export function planStrictLaunch(input: {
   readOnlyExecutables?: string[];
   personalAmbient?: Record<string,string>;
   loginFiles?:string[];
+  pathBoundLogin?: PathBoundLogin;
   /** Ordinary tools and the instructing person's account directories (`ordinaryToolRunAccess.ts`). */
   ordinaryToolBinds?: StrictBind[];
   /** An egress-`none` Run's model channel relay (`modelChannel.ts`), already listening. */
@@ -1074,14 +1077,15 @@ export function planStrictLaunch(input: {
       : "read_only" as const,
   }));
   const namespace = buildStrictNamespaceCommand({
+    pathBoundLogin: input.pathBoundLogin,
     command: input.command,
     args: input.args,
     cwd: input.cwd,
     home,
     binds: [...[...(input.readOnlyExecutables??[]),...(input.loginFiles??[])].map(path=>({path,access:"read_only" as const})),...(input.ordinaryToolBinds ?? []),...strictBindsForRun({
       runDir: input.runDir,
-      profileDir: input.profileDir,
-      loginHome: input.loginFiles?null:input.loginHome,
+      profileDir: input.pathBoundLogin ? null : input.profileDir,
+      loginHome: input.loginFiles || input.pathBoundLogin ? null : input.loginHome,
       toolTree: input.toolTree,
       runtimeRoot: input.runtimeRoot,
       workspaceBinds,
@@ -1157,7 +1161,11 @@ export async function handleLaunch(
     // that did leaves that to its child's close handler. A Task worktree
     // stays either way: it is the Task's, and settle removes it.
     if (!hold.spawned) {
-      try { await hold.modelChannel?.close(); await hold.toolBridge?.close(); }
+      try {
+        await hold.claudeAccess?.release().catch(() => log("Claude sandbox access cleanup failed"));
+        await hold.modelChannel?.close();
+        await hold.toolBridge?.close();
+      }
       finally {
         releaseHeldLeases(frame, hold);
         hold.ordinaryTools?.release();
@@ -1174,6 +1182,8 @@ export async function handleLaunch(
  * the Run at that point.
  */
 interface LaunchHold {
+  claudeAccess?: Awaited<ReturnType<typeof holdClaudeAccess>>;
+  releaseProfile?: () => void;
   leases: string[];
   attachedWorktrees?:PreparedAttachment[];
   worktree: (TaskWorktree & {targetRef?:string|null;baselineKind?:string;snapshotHead?:string|null;baselineTree?:string|null;launchSequence?:number}) | null;
@@ -1188,6 +1198,7 @@ interface LaunchHold {
 }
 
 function releaseHeldLeases(frame: Pick<LaunchFrame, "launch_id">, hold: LaunchHold): void {
+  hold.releaseProfile?.();
   const leases = hold.leases;
   hold.leases = [];
   releaseLocationLeases(leases, frame.launch_id);
@@ -1426,6 +1437,9 @@ async function launchRun(
       return;
     }
   }
+  // The directory this Host prepared or verified for the Run's execution
+  // workspace grant; the only kind a CLI may trust (`workspaceTrust.ts`).
+  let trustRoot: { source: WorkspaceTrustSource; root: string | null } | null = null;
   if (reviewRef && reviewKey && locationId) {
     // A command still running in that worktree (a writer's verification) finishes first.
     let waited = waitingSent;
@@ -1447,6 +1461,7 @@ async function launchRun(
       send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false, error: refusal });
       return;
     }
+    trustRoot = { source: "execution_workspace_review", root: await executionWorkspacePath(root!, locationId, reviewRef).catch(() => null) };
   }
   if (taskKey && locationId && taskId && taskRepository) {
     // A verification command still running in the Task's worktree finishes
@@ -1488,6 +1503,9 @@ async function launchRun(
       });
       return;
     }
+  }
+  if (hold.worktree ?? hold.resolution) {
+    trustRoot = { source: executionRef ? "execution_workspace" : "task_worktree", root: (hold.worktree ?? hold.resolution)!.root };
   }
   let attachedWorkspaceEnv: Record<string, string> = {};
   const attachmentExecutionRoots:Record<string,string>={};
@@ -1601,6 +1619,7 @@ async function launchRun(
   // Kept out of the binding block so the strict namespace below can bind them:
   // a profile that is not in the namespace is a runtime with no login.
   let profileDir: string | null = null;
+  let pathBoundLogin: PathBoundLogin | undefined;
   let loginHome: string | null = null;
   if (frame.work_surface) {
     try {
@@ -1634,11 +1653,25 @@ async function launchRun(
       if(personalNamespace&&binding.credential_source==='host_login'&&!relocatesState)throw new Error('This runtime requires a declared login/state boundary for read-only execution; update its runtime definition, not its login.');
       if (relocatesState) {
         profileDir = providerProfileDir(binding.profile_key, frame.run_id);
-        loginHome = loginHomeFor(runtimeKey, frame.installation ?? OWN_INSTALLATION);
+        if (binding.profile_key.split("/")[2] === "workspace") {
+          hold.releaseProfile = await holdProfileCaches(profileDir);
+        }
+        // Only a frame that shares the installation's login needs its HOME: a
+        // strict namespace mounts the whole directory, with every session and
+        // account in it. A provider-bound Run carries no link and gets none.
+        if (binding.login_link) loginHome = loginHomeFor(runtimeKey, frame.installation ?? OWN_INSTALLATION);
       }
-      bindingEnv = relocatesState
-        ? await materializeProviderBinding(binding, profileDir!, loginHome, log)
-        : {};
+      const installation = frame.installation ?? OWN_INSTALLATION;
+      const loginEmbedded = relocatesState && await copyLoginEmbedded(binding.login_link, runtimeKey, installation, rawCommand);
+      if (binding.login_link?.path_bound_login) {
+        pathBoundLogin = preparePathBoundLogin(runtimeKey, binding, profileDir!, loginHome);
+        bindingEnv = pathBoundLogin.env;
+      } else if (relocatesState) {
+        bindingEnv = await materializeProviderBinding(binding, profileDir!, loginHome, log, loginEmbedded);
+      }
+      // The whole store is sessions and accounts together, so a namespace
+      // must not be able to read it either.
+      if (loginEmbedded) loginHome = null;
       if (binding.credential_source === "provider_lease") {
         baseEnv = filterAmbientEnv(process.env);
       } else if (relocatesState) {
@@ -1682,24 +1715,31 @@ async function launchRun(
   const egressProfile = frame.isolation?.egress_profile ?? (strict ? DEFAULT_STRICT_ISOLATION.egress_profile : "default");
   // The native Claude process owns rotation in its writable store. Only a
   // namespace with a read-only credential mount needs preparation on the Host.
-  if (strict && process.platform === "linux" && egressProfile !== "none" && claudeStorage && claudeExecutable) {
+  if (strict && process.platform === "linux" && egressProfile !== "none" && claudeStorage) {
+    if (!claudeExecutable) throw new Error("Claude sandbox requires the native executable");
     if (stoppedLaunches.has(frame.launch_id)) {
       sendStoppedBeforeStart(frame, send);
       return;
     }
-    const readiness = await prepareClaudeLogin(claudeStorage, claudeExecutable, check => {
+    const report: ClaudeLoginReporter = check => {
       log(`claude_oauth_preflight ${JSON.stringify({
         installation: frame.installation ?? OWN_INSTALLATION,
         run_id: frame.run_id,
         launch_id: frame.launch_id,
         ...check,
       })}`);
-    });
+    };
+    const readiness = await prepareClaudeLogin(claudeStorage, claudeExecutable, report);
     if (stoppedLaunches.has(frame.launch_id)) {
       sendStoppedBeforeStart(frame, send);
       return;
     }
-    if (readiness !== "ready") {
+    if (readiness === "ready") {
+      hold.claudeAccess = await holdClaudeAccess(claudeStorage, claudeExecutable, check => {
+        log(`claude_oauth_renewal ${JSON.stringify({ installation: frame.installation ?? OWN_INSTALLATION, ...check })}`);
+      });
+      bindingEnv.CLAUDE_SECURESTORAGE_CONFIG_DIR = hold.claudeAccess.directory;
+    } else {
       send({
         type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
         startup_failure: readiness,
@@ -1737,6 +1777,18 @@ async function launchRun(
   // authority, and this machine does not get to override which Rainver a run
   // reports to.
   const derivedEnv: Record<string, string> = { RAINVER_OUTPUT_DIR: outputsDir, ...attachedWorkspaceEnv, ...acpAdapterEnv, ...bindingEnv, ...workSurfaceEnv };
+  // Trust only the Host-resolved launch directory of the CLI's own ACP
+  // server, persisted only in this Run's own profile (`workspaceTrust.ts`).
+  const trusted = await workspaceTrustArgs({
+    runtimeKey: frame.runtime_key,
+    command,
+    args: spawnArgs,
+    grant: trustRoot ? await grantWorkspaceTrust({ ...trustRoot, cwd }) : null,
+    cwd,
+    env: { ...baseEnv, ...derivedEnv },
+    profileDir,
+  });
+  spawnArgs.push(...trusted.slice(spawnArgs.length));
   if (frame.runtime_key === "acp_antigravity_acp") {
     try {
       spawnArgs.push(...await prepareAntigravityProfile(bindingEnv.RAINVER_ANTIGRAVITY_STATE_DIR, workSurfaceEnv.RAINVER_SKILL_ROOT));
@@ -1811,9 +1863,17 @@ async function launchRun(
       const workspaceGitEntry=executionRef&&ownedMetadata&&taskRepository
         ? await ownEntry(taskRepository,ownedMetadata.root):null;
       if(executionRef&&ownedMetadata&&!workspaceGitEntry)throw new Error('execution_workspace_git_entry_unverified');
+      let loginFiles: string[] | undefined;
+      if (claudeStorage) {
+        // No network means no credential and no renewal on behalf of this Run.
+        loginFiles = hold.claudeAccess ? [hold.claudeAccess.directory] : [];
+      } else if (personalNamespace && profileDir) {
+        loginFiles = login && !login.path_bound_login && loginHome ? [join(loginHome, login.home_subdir, login.credential_file)].filter(existsSync) : [];
+      }
       const plan = planStrictLaunch({
         personalAmbient:personalNamespace?baseEnv:undefined,
-        loginFiles:personalNamespace&&profileDir?(frame.provider_binding?.login_link&&loginHome?[join(loginHome,frame.provider_binding.login_link.home_subdir,frame.provider_binding.login_link.credential_file)].filter(existsSync):[]):undefined,
+        loginFiles,
+        pathBoundLogin,
         readOnlyExecutables:personalNamespace?[...executableRoots(fileURLToPath(import.meta.url),spawnEnv),...executableRoots(command,spawnEnv),...((frame.installation??OWN_INSTALLATION)===OWN_INSTALLATION&&frame.runtime_key==='codex_cli'?executableRoots('codex',spawnEnv):[]),...((frame.installation??OWN_INSTALLATION)===OWN_INSTALLATION&&frame.runtime_key==='claude_code'?executableRoots('claude',spawnEnv):[]),...(spawnArgs[0]?.startsWith('/')&&existsSync(spawnArgs[0])?executableRoots(spawnArgs[0],spawnEnv):[]),...['NODE_EXTRA_CA_CERTS','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE'].map(key=>baseEnv[key]).filter((p):p is string=>!!p&&existsSync(p))]:undefined,
         runId: frame.run_id,
         runDir: runDir(frame.run_id),
@@ -1865,6 +1925,12 @@ async function launchRun(
       });
       return;
     }
+  } else if (pathBoundLogin) {
+    // Native trusted writes already see the owner's filesystem. Add only
+    // a mount namespace, never this root bind to a strict/read-only Run.
+    spawnCommand = readOnlyBinary();
+    spawnCommandArgs = ["--die-with-parent", "--dev-bind", "/", "/", ...pathBoundMounts(pathBoundLogin),
+      "--chdir", cwd, "--", command, ...spawnArgs];
   }
 
   if (hold.ordinaryTools) spawnEnv = applyRunOrdinaryToolsEnv(spawnEnv, hold.ordinaryTools);
@@ -1998,6 +2064,7 @@ async function launchRun(
       // The runtime has exited: its model channel closes now, whether or not
       // the rest of its process group is confirmed gone, so nothing left
       // behind keeps the Run's one network path.
+      await hold.claudeAccess?.release().catch(() => log("Claude sandbox access cleanup failed"));
       await hold.modelChannel?.close().catch((error: unknown) => {
         log(`run ${frame.run_id}: model channel cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
       });

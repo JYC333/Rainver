@@ -2,6 +2,7 @@ import { registerProjectReadingTools } from './projectReadingTools.js';
 import { registerGmailMonitorTools } from './gmail/gmailMonitorProposal.js';
 import { registerGmailDigestTools } from './gmail/gmailDigestProposal.js';
 import { registerGmailApplicationUpdateTools } from './gmail/gmailApplicationUpdates.js';
+import { registerGmailMonitoringStatusTool } from './gmail/gmailMonitoringStatusTool.js';
 import { registerGmailSetupTools } from './gmail/gmailSetupProposal.js';
 import { registerGmailDelegationTools } from './gmail/gmailDelegations.js';
 import {submitMaterialResults} from './materialProcessing/submission.js';
@@ -33,6 +34,7 @@ export function registerSourcesSystemActionExecutors(
   registerGmailMonitorTools(executors,config,run);
   registerGmailDigestTools(executors,config,run);
   registerGmailApplicationUpdateTools(executors,config,run);
+  registerGmailMonitoringStatusTool(executors,config,run);
   registerGmailSetupTools(executors,config,run);
   registerGmailDelegationTools(executors,config,run);
   executors.set('source.material.investigate',async input=>{const {investigateMaterial}=await import('./materialProcessing/investigation.js');return {modelResult:{ok:true,result:await investigateMaterial(config,run,input)},summary:{tool_name:'source.material.investigate',ok:true}}});

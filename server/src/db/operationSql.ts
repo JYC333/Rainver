@@ -3,7 +3,18 @@
  */
 export function operationSqlCode(sql: string, opaqueIdentifiers=false): string {
   let code = '', i = 0;
+  // Copy ordinary SQL in spans. Stop at every possible start of a
+  // comment, literal or quoted identifier, including U&"..." and $tags$.
+  const special = /--|\/\*|[uU]&"|['"$]/g;
   while (i < sql.length) {
+    special.lastIndex = i;
+    const next = special.exec(sql);
+    if (!next) {
+      code += sql.slice(i);
+      break;
+    }
+    code += sql.slice(i, next.index);
+    i = next.index;
     if (sql.startsWith('--', i)) {
       const end = sql.indexOf('\n', i + 2);
       i = end < 0 ? sql.length : end + 1;

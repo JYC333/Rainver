@@ -3,7 +3,7 @@ import type { Job, JobEvent, Page, Run } from '../types/api'
 import { commandReceipt, operationAt } from './operations'
 import { pollRead, READ_PENDING } from './pollRead'
 import type { RequestOptions } from './transport'
-import { ApiRequestError, get } from './transport'
+import { ApiRequestError, _spaceId, get, refusalMetadata } from './transport'
 import type { HostCommandStatus, OperationOutput, SourceRetrievalRequestView, SystemCommandStatus } from '@rainver/protocol'
 
 export const hostPath = (hostId: string) => `/hosts/${encodeURIComponent(hostId)}`
@@ -68,7 +68,7 @@ export function waitForProviderRun(receipt: { run_id: string; space_id: string }
 }
 
 type CommandMethod = 'POST' | 'PUT' | 'PATCH' | 'DELETE'
-type CommandReceipt = { id: string; job_id: string; space_id: string }
+type CommandReceipt = { id: string; job_id: string | null; space_id: string }
 
 function waitForCommand<T>(receipt: CommandReceipt, statusPath: string, label: string, kind: 'host' | 'system', timeoutMs: number, epoch: number, signal?: AbortSignal): Promise<T> {
   const onHost = kind === 'host'
@@ -115,6 +115,55 @@ export async function systemCommand<T>(method: CommandMethod, path: string, body
   const epoch = sessionEpoch()
   const receipt = await operationAt<import('@rainver/protocol').SystemCommandReceipt>(method, path, body, key, options)
   return waitForCommand(receipt, `/system/commands/${encodeURIComponent(receipt.id)}`, label, 'system', timeoutMs, epoch, options.signal)
+}
+
+/** How a joined command ended, for `JoinRecovery.superseded`. */
+export type JoinedOutcome<T> = { value: T } | { error: unknown }
+/**
+ * A caller that joins someone's command for an input that has since moved
+ * (a plan read joined from a newer connection revision) may find that command
+ * answered for the old input. `superseded` says so; the caller then submits
+ * its own command once, after the joined one is terminal.
+ */
+export type JoinRecovery<T> = { superseded: (outcome: JoinedOutcome<T>) => boolean }
+
+/**
+ * The same submission for a read-only command (`repeatable`) two of the
+ * person's own views may ask for at once: when its scope already has their
+ * active command (`409 operation_conflict`, `error.metadata.code`
+ * `system_command_busy` with that command's id), this waits for that
+ * command's durable status instead — the issuer-only read in the Space the
+ * submission was sent to, which rechecks the command's authority. Joined
+ * once: never resubmitted, so no second effect; a busy refusal without an
+ * id (someone else's command) and every other refusal surface as they are.
+ * With `recovery`, a joined command that ended `superseded` is followed by
+ * exactly one new submission in the same session and Space (which may itself
+ * join a newer active command, without further recovery): at most two
+ * commands are awaited and never two at once.
+ */
+export async function systemCommandJoiningOwnActive<T>(method: CommandMethod, path: string, body: unknown, label: string, key: string = crypto.randomUUID(), timeoutMs = 10 * 60_000, options: RequestOptions = {}, recovery?: JoinRecovery<T>): Promise<T> {
+  const epoch = sessionEpoch()
+  const spaceId = options.spaceId ?? _spaceId
+  let receipt: CommandReceipt, joined = false
+  try {
+    receipt = await operationAt<import('@rainver/protocol').SystemCommandReceipt>(method, path, body, key, { ...options, spaceId })
+  } catch (error) {
+    const metadata = refusalMetadata(error)
+    if (!(error instanceof ApiRequestError) || error.status !== 409 || metadata?.code !== 'system_command_busy' || typeof metadata.command_id !== 'string' || !metadata.command_id) throw error
+    receipt = { id: metadata.command_id, job_id: null, space_id: spaceId }
+    joined = true
+  }
+  const wait = waitForCommand<T>(receipt, `/system/commands/${encodeURIComponent(receipt.id)}`, label, 'system', timeoutMs, epoch, options.signal)
+  if (!joined || !recovery) return wait
+  let outcome: JoinedOutcome<T>
+  try { outcome = { value: await wait } } catch (error) { outcome = { error } }
+  if (!recovery.superseded(outcome)) {
+    if ('error' in outcome) throw outcome.error
+    return outcome.value
+  }
+  if (sessionEpoch() !== epoch) throw new ApiRequestError(`The session changed while the ${label} was running`, 401, 'authentication_required')
+  options.signal?.throwIfAborted()
+  return systemCommandJoiningOwnActive<T>(method, path, body, label, crypto.randomUUID(), timeoutMs, { ...options, spaceId })
 }
 
 // ── Jobs ──────────────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@ import { NoteBlockReferenceSchema, SpaceObjectProfileListRequestSchema } from "@
 import { csvQuery, HttpError, independentPoolOrNull, optionalString, parsePage, withQueryableTransaction, withReadSnapshot, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { givenOrSummary, MODEL_NARROWED, namedOnly, optionalPointer, ownGated, personReadEntry, pointerAt, type PersonReadInput, type ReadPointer } from "../systemActions/personReadEntry.js";
 import { READER_BODY_TEXT_LIMIT, READER_BODY_TEXT_MAX, readerPassage } from "../reader/passage.js";
+import { noteBlocks } from "./noteBlockIds.js";
 import { pmBlocksText } from "./noteDocument.js";
 import { PgKnowledgeRepository } from "./repository.js";
 import type { ServerConfig } from "../../config.js";
@@ -331,10 +332,49 @@ function notePassageQuery(query: PersonReadInput["query"]): { offset: number; li
   return { offset, limit, version };
 }
 
+/**
+ * The exact range and blocks a model `notes.get` passage of `note` releases for `offset`/`limit`: `readerPassage`'s
+ * whole characters, ended earlier where the block spans run out of room. Pure, so a caller planning a read of the same
+ * Note version can know beforehand where the gate will cut it.
+ */
+export function notePassageRange(note: Record<string, unknown>, offset: number, limit: number) {
+  const text = noteText(note);
+  const { start, end: limitEnd } = readerPassage(text, offset, limit);
+  return { text, start, ...passageBlocks(note, text, start, limitEnd) };
+}
+
 /** A Note's text as the model reads it in passages: its plain text, or — none stored — its blocks' text. */
-function noteText(note: Record<string, unknown>): string {
+export function noteText(note: Record<string, unknown>): string {
   if (typeof note.plain_text === "string" && note.plain_text) return note.plain_text;
   return note.content_json ? pmBlocksText(note.content_json).join("\n\n") : "";
+}
+
+/** Only locate exact spans of the released text. Stored plain text can
+ * differ from the document, so never guess an index from line numbers. */
+function passageBlocks(note: Record<string,unknown>, text: string, start: number, end: number) {
+  const spans = [];
+  // Leave room beside a full 16k serialized passage for the Note and selector.
+  let remaining = 5_000;
+  let cursor = 0;
+  for (const block of noteBlocks(note.content_json)) {
+    if (!block.text) continue;
+    const offset = text.indexOf(block.text,cursor);
+    if (offset < 0) continue;
+    cursor = offset + block.text.length;
+    if (offset >= end) break;
+    if (!block.id || cursor <= start) continue;
+    const span = {block_id:block.id,text_offset:offset,text_end:cursor};
+    const cost = JSON.stringify(span).length + 1;
+    if (spans.length === 64 || cost > remaining) {
+      // Continue at this block, so pagination never skips a usable id.
+      // A malformed oversized id alone cannot stall the text cursor.
+      if (offset > start) return {blocks:spans,end:offset};
+      continue;
+    }
+    spans.push(span);
+    remaining -= cost;
+  }
+  return {blocks:spans,end};
 }
 
 /** Beside a Note on the model read alone: the passage asked for continues a version other than the Note's own. */
@@ -373,7 +413,10 @@ export const knowledgePersonReads = {
     id: "notes.get", resource: "note", url: "/api/v1/knowledge/notes/:noteId", deps, recordsReads: true,
     read: async (repository, identity, { params, query, model, redisplay }) => {
       const passage = model ? notePassageQuery(query) : null;
-      const note = await repository.getNote(identity, noteId(params), { logRead: !redisplay });
+      const editor = query.editor === "true" ? "personal" : query.editor === "project" ? "project" : undefined;
+      const note = await repository.getNote(identity, noteId(params), {
+        logRead: !redisplay, editor: model || redisplay ? undefined : editor,
+      });
       if (!note) throw new HttpError(404, "Note not found");
       return passage?.version != null && passage.version !== note.version ? { ...note, [NOTE_TEXT_STALE]: true } : note;
     },
@@ -384,10 +427,10 @@ export const knowledgePersonReads = {
       const note = record(row) ?? {};
       const passage = notePassageQuery(input.query);
       if (!passage) return note;
-      const text = noteText(note);
-      const { start, end } = readerPassage(text, passage.offset, passage.limit);
+      const { text, start, end, blocks } = notePassageRange(note, passage.offset, passage.limit);
       return {
         id: note.id, space_id: note.space_id, title: note.title, status: note.status,
+        blocks,
         text: text.slice(start, end), text_offset: start, text_end: end, text_length: text.length, text_version: String(note.version),
         ...(end < text.length && { next_text_offset: end }),
         ...((start > 0 || end < text.length) && { [MODEL_NARROWED]: true }),
@@ -427,8 +470,14 @@ export const knowledgePersonReads = {
     id: "notes.revisions", resource: "space_object", limitQuery: true, url: "/api/v1/knowledge/notes/:noteId/revisions", deps, recordsReads: true,
     // Whole bodies of the Note: through its own formal gate in full (`ownGated`, as `notes.get`).
     pointers: (row, { params }) => [ownGated(pointerAt("space_object", { id: noteId(params) })), ...optionalPointer("run", row, "created_by_run_id")],
-    read: (repository, identity, { params, query: q, redisplay }) =>
-      repository.listNoteRevisions(identity, noteId(params), revisionLimit(q.limit), { logRead: !redisplay }),
+    read: (repository, identity, { params, query: q, redisplay }) => {
+      if (q.version !== undefined && (!/^[1-9]\d{0,9}$/.test(q.version) || Number(q.version) > 2147483647)) {
+        throw new HttpError(422, "Invalid note version");
+      }
+      return repository.listNoteRevisions(identity, noteId(params), revisionLimit(q.limit), {
+        logRead: !redisplay, ...(q.version && { version: Number(q.version) }),
+      });
+    },
   }),
   // Blocks of other Notes linking to this one: each carries its own Note's excerpt, and names the Note it links to.
   blockBacklinks: personReadEntry({

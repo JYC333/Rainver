@@ -22,8 +22,8 @@
  *   is withheld with the same fixed refusal a send would give (`OperationReleaseRefusal`), never a generic failure.
  * - **The owner's data, the owner's audit.** The Run's taint records a sensitive `core:gmail` read whose owner is
  *   the mailbox owner. Later turns inherit the same scope, with `gmail_scope.grant_id` the delegation id.
- *   Only reads made under a still-live Project-wide share of that Project allow eligible same-Project Applications
- *   and Task writes (`gmailSharedProjectWriteDecision`); other outward writes and Memory stay restricted. The owner's audit row
+ *   The read itself never decides what the conversation may write afterwards (ADR 0030); Memory keeps its own rule
+ *   (ADR 0033 §6). The owner's audit row
  *   (`delegated_read`, actor = the member, the delegation) and the delegation's count and last use are written
  *   in the same transaction. Arguments and results never enter event logs (`privateToolCalls.ts`).
  */
@@ -33,7 +33,7 @@ import { getDbPool } from "../../../db/pool.js";
 import { runHostWorkOutsideOperation } from "../../../db/operationTransaction.js";
 import { lockActivePeople } from "../../access/activePerson.js";
 import { recordAgentDataRead } from "../../contentAccess/agentReads.js";
-import { audienceWithinProject, runScenario, scenarioOrigin } from "../../plugins/dataAccess.js";
+import { audienceWithinProject, scenarioOrigin } from "../../plugins/dataAccess.js";
 import { actorReaders } from "../../plugins/releaseGate.js";
 import { assertProjectReadableLocked, canReadProject } from "../../projects/access.js";
 import type { Queryable } from "../../routeUtils/common.js";
@@ -111,7 +111,7 @@ async function liveDelegations(db: Queryable, input: { spaceId: string; granteeU
        FROM gmail_read_delegations d JOIN gmail_connections c ON c.id=d.gmail_connection_id AND c.space_id=d.space_id AND c.owner_user_id=d.owner_user_id
        JOIN users o ON o.id=d.owner_user_id AND o.status='active'
        JOIN space_memberships om ON om.space_id=d.space_id AND om.user_id=d.owner_user_id AND om.status='active'
-      WHERE d.space_id=$1 AND (d.grantee_user_id=$2 OR d.grantee_user_id IS NULL) AND d.owner_user_id<>$2 AND d.project_id=$3 AND d.status='active'
+      WHERE d.space_id=$1 AND (d.grantee_user_id=$2 OR (d.grantee_user_id IS NULL AND (d.member_user_ids IS NULL OR $2=ANY(d.member_user_ids)))) AND d.owner_user_id<>$2 AND d.project_id=$3 AND d.status='active'
         AND c.status='active' AND c.agent_read_enabled AND c.generation=d.connection_generation
         AND ($4::text IS NULL OR lower(c.mailbox_email)=$4)
         AND ${projectReadAccessSql("d.space_id", "d.project_id", "d.owner_user_id")}
@@ -159,7 +159,7 @@ async function resolveSharedMailbox(db: Queryable, input: { spaceId: string; mem
     [input.spaceId, input.member, input.mailbox])).rows.length) throw refuse(409, "gmail_delegation_own_mailbox");
   const ended = (await db.query(
     `SELECT 1 FROM gmail_read_delegations d JOIN gmail_connections c ON c.id=d.gmail_connection_id AND c.space_id=d.space_id
-      WHERE d.space_id=$1 AND (d.grantee_user_id=$2 OR d.grantee_user_id IS NULL) AND d.owner_user_id<>$2 AND d.project_id=$3
+      WHERE d.space_id=$1 AND (d.grantee_user_id=$2 OR (d.grantee_user_id IS NULL AND (d.member_user_ids IS NULL OR $2=ANY(d.member_user_ids)))) AND d.owner_user_id<>$2 AND d.project_id=$3
         AND ($4::text IS NULL OR (lower(c.mailbox_email)=$4 AND c.generation=d.connection_generation))
         AND (d.grantee_user_id=$2 OR EXISTS (SELECT 1 FROM gmail_read_audit_events a
               WHERE a.space_id=d.space_id AND a.owner_user_id=d.owner_user_id AND a.delegation_id=d.id
@@ -176,7 +176,12 @@ async function resolveSharedMailbox(db: Queryable, input: { spaceId: string; mem
 export async function gmailDelegatedReadAvailable(db: Queryable, input: { spaceId: string; userId: string; sessionId: string | null }): Promise<boolean> {
   if (!input.sessionId) return false;
   const projectId = await memberProjectConversation(db, { spaceId: input.spaceId, sessionId: input.sessionId, member: input.userId });
-  return !!projectId && (await liveDelegations(db, { spaceId: input.spaceId, granteeUserId: input.userId, projectId })).length > 0;
+  return !!projectId && hasDelegatedProjectMail(db, input.spaceId, projectId, input.userId);
+}
+
+/** Only for an already authorized Project reader. Never return a mailbox, owner or query scope. */
+export async function hasDelegatedProjectMail(db: Queryable, spaceId: string, projectId: string, userId: string): Promise<boolean> {
+  return (await liveDelegations(db, { spaceId, granteeUserId: userId, projectId })).length > 0;
 }
 
 /**
@@ -216,51 +221,6 @@ async function delegatedReadAudienceAdmits(db: Queryable, input: { spaceId: stri
     `SELECT m.user_id FROM sessions s JOIN room_user_members m ON m.space_id=s.space_id AND m.room_id=s.room_id AND m.status='active' WHERE s.id=$1 AND s.space_id=$2`,
     [input.sessionId, input.spaceId])).rows) readers.add(row.user_id);
   return audienceWithinProject(db, input.spaceId, input.projectId, [...readers]);
-}
-
-/**
- * Whether the member's turn may save Gmail-derived facts to `projectId` under the Project-wide shares that cover
- * its reads (`grants`: each read's recorded grant id → mailbox owner, as verified at that read's release).
- *
- * - **The conversation.** The member's own `manual` turn in an ordinary conversation of that Project whose every
- *   reader (Run audience and Room roster) reads the Project — the delegated-read audience rule.
- * - **Coverage, from server facts only.** A read is covered only by the grant it was released under: that grant
- *   (`gmail_scope.grant_id`) must itself be a live Project-wide share (no named member, no search scope) of this
- *   Project by the recorded owner, on its connection's current generation. A later share does not reach back over
- *   reads made under an individual or owner-only grant or an ended share: the owner never agreed to that use, so
- *   the recovery is a new conversation that reads again under the share.
- *
- * The covering connections and shares are held `FOR SHARE` through the write (revocation takes them `FOR UPDATE`),
- * at submission and again in the transaction that applies an approved proposal.
- */
-export async function gmailSharedProjectWriteDecision(
-  db: Queryable, actor: Parameters<typeof runScenario>[1], projectId: string, grants: ReadonlyMap<string, string>,
-): Promise<"admitted" | "conversation_not_eligible" | "gmail_share_required"> {
-  const member = actor.on_behalf_of_user_id;
-  if (!member) return "conversation_not_eligible";
-  const session = (await db.query<{id: string}>(
-    `SELECT s.id FROM runs r JOIN sessions s ON s.id=r.session_id AND s.space_id=r.space_id
-      WHERE r.id=$1 AND r.space_id=$2 AND r.instructed_by_user_id=$3
-        AND (r.project_id IS NULL OR r.project_id=$4)
-        AND s.project_id=$4 AND s.status='active' AND (s.room_id IS NOT NULL OR s.user_id=$3)`,
-    [actor.run_id, actor.space_id, member, projectId])).rows[0];
-  if (!session) return "conversation_not_eligible";
-  const scenario = await runScenario(db, actor);
-  if (scenario?.origin !== "manual" || !await delegatedReadAudienceAdmits(db, {
-    spaceId: actor.space_id, readers: scenario.audience, member, sessionId: session.id, projectId,
-  })) return "conversation_not_eligible";
-  const live = (await db.query<{id: string; owner_user_id: string}>(
-    `SELECT d.id,d.owner_user_id FROM gmail_connections c
-       JOIN gmail_read_delegations d ON d.gmail_connection_id=c.id AND d.space_id=c.space_id AND d.owner_user_id=c.owner_user_id
-       JOIN users o ON o.id=d.owner_user_id AND o.status='active'
-       JOIN space_memberships om ON om.space_id=d.space_id AND om.user_id=d.owner_user_id AND om.status='active'
-      WHERE d.space_id=$1 AND d.project_id=$2 AND d.id=ANY($3::varchar[])
-        AND d.grantee_user_id IS NULL AND d.query_scope IS NULL AND d.status='active'
-        AND c.status='active' AND c.agent_read_enabled AND c.generation=d.connection_generation
-        AND ${projectReadAccessSql("d.space_id", "d.project_id", "d.owner_user_id")}
-      ORDER BY c.id,d.id FOR SHARE OF c,d`,
-    [actor.space_id, projectId, [...grants.keys()]])).rows;
-  return live.length === grants.size && live.every(row => grants.get(row.id) === row.owner_user_id) ? "admitted" : "gmail_share_required";
 }
 
 /**

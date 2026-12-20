@@ -151,6 +151,7 @@ export interface NoteRow {
   created_at: unknown;
   updated_at: unknown;
   archived_at: unknown;
+  status_before_trash: string | null;
   deleted_at: unknown;
   version: unknown;
   content_hash: string | null;
@@ -270,7 +271,7 @@ const NOTE_SUMMARY_COLUMNS = `
   note_placements.items AS placements
 `;
 
-function spaceObjectAccessLevelSql(userExpr: string): string {
+export function spaceObjectAccessLevelSql(userExpr: string): string {
   const definition = contentResourceDefinition("space_object");
   if (!definition) throw new Error("space_object content resource is not registered");
   return contentAccessLevelSql({ definition, alias: "so", userExpr });
@@ -309,7 +310,7 @@ export function sourceColumnsWithAccess(userExpr: string): string {
 /** Viewer-facing note SELECT: includes owner and effective access level for summary redaction. */
 export function noteColumnsWithAccess(userExpr: string, includeBody = true): string {
   return `${NOTE_SUMMARY_COLUMNS},
-  ${includeBody ? "n.content_json, n.content_schema_version, n.plain_text, n.created_from_activity_id, so.created_by_user_id, so.archived_at, so.owner_user_id," : ""}
+  ${includeBody ? "n.content_json, n.content_schema_version, n.plain_text, n.created_from_activity_id, so.created_by_user_id, so.archived_at, so.owner_user_id, n.status_before_trash," : ""}
   ${spaceObjectAccessLevelSql(userExpr)} AS effective_access_level`;
 }
 

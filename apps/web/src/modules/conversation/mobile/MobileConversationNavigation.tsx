@@ -10,11 +10,13 @@ import { useAppTranslation } from '../../../i18n'
 import type { RoomConversation } from '../../../types/api'
 
 /** Navigation only: the transcript stays mounted across drawer/viewport changes. */
-export function MobileConversationNavigation({ title, room, audience, conversationAudience, conversations, selected, unread, onSelect, onNew, back, children, onCarry, carryLabel }: {
+export function MobileConversationNavigation({ title, room, audience, conversationAudience, conversations, selected, unread, onSelect, onNew, back, children, onCarry, carryLabel, action }: {
   /** `audience` is the Room's (the drawer lists its conversations); `conversationAudience`, when given, is the open conversation's own. */
   title: string; room: string; audience: string; conversationAudience?: string; conversations: RoomConversation[]; selected: string | null
   unread: ReadonlySet<string>; onSelect: (id: string) => void; onNew: () => void
   back: ReactNode; children?: ReactNode; onCarry?: () => void; carryLabel?: string
+  /** What the open conversation itself offers, beside the drawer. */
+  action?: ReactNode
 }) {
   const { t } = useAppTranslation()
   const { open, close, show } = useConversationOverlay('conversationDrawer')
@@ -29,15 +31,16 @@ export function MobileConversationNavigation({ title, room, audience, conversati
   }, [open])
   const [query, setQuery] = useState('')
   const drawerRef = useRef<HTMLDivElement>(null)
-  return <header className="flex shrink-0 items-center gap-1 border-b border-border bg-card p-2 lg:hidden" data-mobile-conversation-header>
+  return <header className="reading-touch flex shrink-0 items-center gap-1 border-b border-border bg-card px-2 py-0.5 lg:hidden" data-mobile-conversation-header>
     {back}
     <div className="min-w-0 flex-1">
       <p className="truncate text-sm font-semibold">{title}</p>
       <p className="truncate text-xs text-muted-foreground" data-testid="mobile-conversation-audience">{room} · {conversationAudience ?? audience}</p>
     </div>
+    {action}
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild><Button size="sm" variant="ghost" className="min-h-11 min-w-11" aria-label={t('collab_ui.mobile.conversations')}><Menu className="size-5" /></Button></DialogTrigger>
-      <DialogContent ref={drawerRef} className="mobile-conversation-drawer translate-x-0 translate-y-0 flex min-h-0 flex-col gap-3" aria-describedby="mobile-room-audience"
+      <DialogContent ref={drawerRef} className="reading-touch mobile-conversation-drawer translate-x-0 translate-y-0 flex min-h-0 flex-col gap-3" aria-describedby="mobile-room-audience"
         onOpenAutoFocus={event => { event.preventDefault(); drawerRef.current?.focus({ preventScroll: true }) }}>
         <DialogTitle className="pr-6">{room}</DialogTitle>
         <DialogDescription id="mobile-room-audience">{audience}</DialogDescription>

@@ -3,6 +3,7 @@ import { toast } from 'sonner'
 import { focusAreasApi } from '../../api/client'
 import { Select } from '../../components/ui/select'
 import { useSpace } from '../../contexts/SpaceContext'
+import { spacePath } from '../../core/spacePath'
 import { SpaceLink } from '../../core/spaceNav'
 import { errMsg } from '../../lib/utils'
 import { useAppTranslation } from '../../i18n'
@@ -10,6 +11,7 @@ import type { FocusArea } from '../../types/api'
 
 /** Classification is navigation only; the owning endpoint checks every write. */
 export function FocusAreaField({
+  sourceSpaceId,
   targetKind,
   targetId,
   focusAreaId,
@@ -17,6 +19,7 @@ export function FocusAreaField({
   compact = false,
   onChanged,
 }: {
+  sourceSpaceId?: string
   targetKind: 'object' | 'project'
   targetId: string
   focusAreaId: string | null | undefined
@@ -25,7 +28,8 @@ export function FocusAreaField({
   onChanged: (focusAreaId: string | null) => void
 }) {
   const { t } = useAppTranslation()
-  const { activeSpaceId } = useSpace()
+  const space = useSpace()
+  const activeSpaceId = sourceSpaceId ?? space.activeSpaceId
   const [areas, setAreas] = useState<FocusArea[]>([])
   const [loading, setLoading] = useState(true)
   const [failed, setFailed] = useState(false)
@@ -42,7 +46,8 @@ export function FocusAreaField({
     setLoading(true)
     // An archived Domain may still classify this item. Show its name, but
     // never offer it as a new destination (the server refuses that write).
-    focusAreasApi.list(true).then((next) => {
+    const request = sourceSpaceId ? focusAreasApi.list(true, { spaceId: sourceSpaceId }) : focusAreasApi.list(true)
+    request.then((next) => {
       if (!cancelled) setAreas(next)
     }).catch(() => {
       if (!cancelled) setFailed(true)
@@ -50,7 +55,7 @@ export function FocusAreaField({
       if (!cancelled) setLoading(false)
     })
     return () => { cancelled = true }
-  }, [activeSpaceId])
+  }, [activeSpaceId, sourceSpaceId])
 
   const value = focusAreaId ?? ''
   const options = [
@@ -70,6 +75,7 @@ export function FocusAreaField({
     setSaving(true)
     try {
       if (targetKind === 'project') await focusAreasApi.setForProject(targetId, next || null)
+      else if (sourceSpaceId) await focusAreasApi.setForObject(targetId, next || null, undefined, { spaceId: sourceSpaceId })
       else await focusAreasApi.setForObject(targetId, next || null)
       onChanged(next || null)
     } catch (error) {
@@ -96,7 +102,7 @@ export function FocusAreaField({
         />
       )}
       {canEdit && !loading && !failed && areas.every((area) => area.archived_at !== null) && (
-        <SpaceLink to="/knowledge/domains" className="text-accent-foreground hover:underline">{t('focus_area.create')}</SpaceLink>
+        <SpaceLink to={spacePath(activeSpaceId, "/knowledge/domains")} className="inline-flex items-center text-accent-foreground hover:underline">{t('focus_area.create')}</SpaceLink>
       )}
       {failed && <span>{t('focus_area.load_failed')}</span>}
     </div>

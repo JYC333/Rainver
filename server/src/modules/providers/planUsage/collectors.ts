@@ -1,4 +1,5 @@
 import type { ApiPlanUsageWindow } from "@rainver/protocol";
+import { MINIMAX_CN_ORIGIN, miniMaxOfficialOrigin } from "../miniMaxEndpoints.js";
 
 export interface PlanUsageSource {
   vendor: "minimax" | "kimi" | "zai";
@@ -10,6 +11,9 @@ export function planUsageSource(baseUrl: string): PlanUsageSource | null {
   let base: URL;
   try { base = new URL(baseUrl); } catch { return null; }
   if (base.protocol !== "https:" || base.username || base.password || base.port || base.search || base.hash) return null;
+  if (miniMaxOfficialOrigin(baseUrl) === MINIMAX_CN_ORIGIN) {
+    return { vendor: "minimax", url: MINIMAX_CN_ORIGIN + "/backend/account/token_plan/remains_percent" };
+  }
   if (["api.minimaxi.com", "api.minimax.io"].includes(base.hostname)) {
     return { vendor: "minimax", url: `https://${base.hostname === "api.minimaxi.com" ? "www.minimaxi.com" : "www.minimax.io"}/v1/token_plan/remains` };
   }
@@ -68,6 +72,11 @@ function window(id: string, label: string, used: number | null, resets: string |
 }
 function compact(values: (ApiPlanUsageWindow | null)[]): ApiPlanUsageWindow[] { return values.filter((v): v is ApiPlanUsageWindow => v !== null); }
 
+function miniMaxUsedPercent(value: unknown): number | null {
+  if (typeof value === "string" && /^\d+(?:\.\d+)?%$/.test(value)) return percent(value.slice(0, -1));
+  return typeof value === "number" ? percent(value) : null;
+}
+
 /** MiniMax's count named usage_count is remaining, not consumed. Prefer current percentage meters. */
 export function parseMiniMaxPlanUsage(value: unknown, now = Date.now()): ApiPlanUsageWindow[] {
   const root = row(value);
@@ -81,12 +90,13 @@ export function parseMiniMaxPlanUsage(value: unknown, now = Date.now()): ApiPlan
     const remaining = percent(m.current_interval_remaining_percent);
     const total = number(m.current_interval_total_count);
     const left = number(m.current_interval_usage_count);
-    const used = remaining !== null ? 100 - remaining
-      : total && left !== null && left <= total ? (total - left) / total * 100 : null;
+    const used = miniMaxUsedPercent(m.current_interval_used_percent) ?? (remaining !== null ? 100 - remaining
+      : total && left !== null && left <= total ? (total - left) / total * 100 : null);
     const weekly = percent(m.current_weekly_remaining_percent);
+    const weekUsed = miniMaxUsedPercent(m.current_weekly_used_percent) ?? (weekly === null ? null : 100 - weekly);
     return compact([
       window(`session-${index}`, name ? `${name} · 5h` : "5h", used, miniMaxReset(m.end_time, m.remains_time, now)),
-      window(`week-${index}`, name ? `${name} · 7d` : "7d", weekly === null ? null : 100 - weekly, miniMaxReset(m.weekly_end_time, m.weekly_remains_time, now)),
+      window(`week-${index}`, name ? `${name} · 7d` : "7d", weekUsed, miniMaxReset(m.weekly_end_time, m.weekly_remains_time, now)),
     ]);
   });
 }

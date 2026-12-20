@@ -12,7 +12,6 @@ export type ConversationProps = ComponentProps<typeof StickToBottom>;
 
 interface ConversationDisclosure {
   work: boolean;
-  diagnostics: boolean;
   tools: Record<string, boolean>;
 }
 const DisclosureContext = createContext<Map<string, ConversationDisclosure> | null>(null);
@@ -38,7 +37,7 @@ export function useConversationDisclosure(id: string) {
 }
 
 function emptyDisclosure(): ConversationDisclosure {
-  return { work: false, diagnostics: false, tools: {} };
+  return { work: false, tools: {} };
 }
 
 export const Conversation = ({ className, contextRef, onClickCapture, ...props }: ConversationProps) => {
@@ -54,6 +53,7 @@ export const Conversation = ({ className, contextRef, onClickCapture, ...props }
     initial="smooth"
     resize="smooth"
     role="log"
+    data-conversation-transcript
     contextRef={captureContext}
     onClickCapture={event => {
       onClickCapture?.(event);
@@ -72,6 +72,7 @@ export const ConversationContent = ({
   ...props
 }: ConversationContentProps) => (
   <StickToBottom.Content
+    data-conversation-content
     className={cn("flex flex-col gap-8 p-4", className)}
     {...props}
   />

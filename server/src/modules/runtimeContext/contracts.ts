@@ -1,5 +1,6 @@
 import type {
   ContextEvent,
+  ContextTraceActual,
   DeliveryAcknowledgement,
   InvocationDelivery,
   InvocationSnapshotSafe,
@@ -34,6 +35,7 @@ export interface RuntimeContextDeliveryAcknowledgement {
   actualPromptTokens?: number | null;
   adapterReceiptRef?: { type: string; id: string; version?: string | null } | null;
   errorCode?: string | null;
+  actualContextTrace?: ContextTraceActual | null;
 }
 
 export interface RuntimeContextFinalizeInput {

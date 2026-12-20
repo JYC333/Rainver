@@ -5,7 +5,7 @@ import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {admitAttention} from './admission.js';
 import {subjectId} from './repository.js';
-import {changeReadState,recordViews,loadWorks,findWork} from './readStateService.js';
+import {changeReadState,recordViews,loadWorksFromAdmitted,findWork} from './readStateService.js';
 
 type Views=OperationInput<'attention.views.record'>;
 type Read=OperationInput<'attention.read_state.change'>;
@@ -21,9 +21,9 @@ export function attentionRegistrations(definitions:ReadonlyMap<string,Registered
   async authorizeResult(db,raw,a){
    const out=raw as Views&Read,userId=a.on_behalf_of_user_id!;
    const identity=id==='attention.views.record'?{kind:'session' as const,source_id:out.session_id}:out.identity;
-   await admitAttention(db,userId,out.space_id,identity);
+   const admitted=await admitAttention(db,userId,out.space_id,identity);
    await lockPersonalReceiptSpace(db,userId);
-   const items=await loadWorks(db,userId,undefined,{space_id:out.space_id,identity},"read_state");
+   const items=await loadWorksFromAdmitted(db,admitted);
    if(id==='attention.read_state.change'){
     const item=findWork(items,out.space_id,identity),state=(raw as {state:{subject:Parameters<typeof subjectId>[0]}}).state;
     if(!item.read_states.some(s=>s.subject.kind===state.subject.kind&&subjectId(s.subject)===subjectId(state.subject)))throw hidden();

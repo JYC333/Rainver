@@ -1,3 +1,4 @@
+import { persistRunContextTaint } from "../src/modules/runs/contextTaint.js";
 import {createWorkspaceSlotWorker} from "./support/workspaceSlotWorker.js";
 import {workspaceOperationRegistrations} from '../src/modules/projectFolders/workspaceOperations.js';
 import {SYSTEM_ACTION_REGISTRY} from '@rainver/protocol';
@@ -933,7 +934,12 @@ describe('delegated workspace placement',()=>{
   await db.pool.query("UPDATE host_threads SET context_tokens=100 WHERE id=$1",[thread.id]);
   await db.pool.query("UPDATE runs SET has_context_taint=true WHERE id=$1",[previous]);
   expect(await continuation()).toBeNull();
-  await db.pool.query("UPDATE runs SET has_context_taint=false WHERE id=$1",[previous]);
+  await db.pool.query("UPDATE runs SET has_context_taint=false,visibility='selected_users',owner_user_id=$2 WHERE id=$1",[previous,OWNER]);
+  await persistRunContextTaint(db.pool, {
+    spaceId:SPACE,runId:previous,runVisibility:'selected_users',instructingUserId:OWNER,
+    items:[{visibility:'private',ownerUserId:OWNER,turnFraming:true}],
+  });
+  expect(await continuation()).toMatchObject({thread_id:thread.id,old_commit:B});
   await db.pool.query('UPDATE execution_workspaces SET head_commit=$2 WHERE id=$1',[c.workspace,A]);
   await db.pool.query('UPDATE execution_workspace_runs SET checkpoint_commit=$2 WHERE run_id=$1',[c.parent,A]);
   const next=await child(c.parent,'read');
@@ -941,6 +947,23 @@ describe('delegated workspace placement',()=>{
   expect(await ensurePrimaryExecutionWorkspace(db.pool,await load(next),HOST,LOCATION)).toMatchObject({review:{commit:A}});
   expect(await frozenReview(db.pool,previous,SPACE)).toMatchObject({expected_commit:B,state:'verified'});
   expect(await frozenReview(db.pool,next,SPACE)).toMatchObject({expected_commit:A,state:'pending'});
+
+  // A third pass can reuse the first delivery's digest through the second
+  // pass only while the whole session remains eligible.
+  await recordReviewObservation(db.pool,next,SPACE,{head:A,tree:B});
+  await db.pool.query(`UPDATE runs SET status='succeeded',runtime_profile_id=$2,host_task_thread_id=$3,
+    model_override_json=$4::jsonb WHERE id=$1`,[next,profile,thread.id,JSON.stringify({
+      delegated_review:{session:'resume_requested',audience_digest:audienceDigest},
+      host_thread:{identity_sent:false,identity_digest:identityDigest,runtime_session_id:'vendor-review'},
+    })]);
+  await db.pool.query('UPDATE host_threads SET last_run_id=$2 WHERE id=$1',[thread.id,next]);
+  const follow={...request,previousRunId:next};
+  expect(await continuation(follow)).toMatchObject({thread_id:thread.id,old_commit:A});
+  await persistRunContextTaint(db.pool, {
+    spaceId:SPACE,runId:previous,runVisibility:'selected_users',instructingUserId:OWNER,
+    items:[{visibility:'private',ownerUserId:OWNER}],
+  });
+  expect(await continuation(follow)).toBeNull();
  });
 });
 

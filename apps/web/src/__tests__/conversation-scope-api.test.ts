@@ -13,6 +13,15 @@ describe('conversation source Space transport', () => {
     expect(new Headers(options?.headers).get('X-Rainver-Space-Id')).toBe('source-a')
   })
 
+  it('requests local capabilities on open and keeps the full catalog for settings', async () => {
+    await agentsApi.conversationBackends('agent', { sessionId: 'a/b', catalog: 'local' })
+    await agentsApi.conversationBackends('agent', { sessionId: 'a/b' })
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/v1/agents/agent/conversation-backends?session_id=a%2Fb&catalog=local',
+      '/api/v1/agents/agent/conversation-backends?session_id=a%2Fb',
+    ])
+  })
+
   it.each(['source-a', 'source-b'])('keeps all reads and commands in %s while URL context stays elsewhere', async spaceId => {
     const options = { spaceId, signal: new AbortController().signal }
     // Core commands answer with receipts naming their source Space; follow-up reads stay there.
@@ -216,7 +225,7 @@ it('restores/trashes a Note once through core then reloads its current authorize
   const reply=(data:unknown)=>new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
   vi.mocked(fetch).mockImplementationOnce(async()=>reply({status:'succeeded',data:{id:'note',space_id:'source-space',version:3}})).mockImplementationOnce(async()=>reply({id:'note',version:3})).mockImplementationOnce(async()=>reply({status:'succeeded',data:{id:'note',space_id:'source-space',version:3}})).mockImplementationOnce(async()=>reply({id:'note',version:3,status:'deleted'}));
   expect(await notesApi.rollback('note',1,2,'restore-key')).toEqual({id:'note',version:3});expect(await notesApi.delete('note','trash-key')).toEqual({id:'note',version:3,status:'deleted'});
-  const calls=vi.mocked(fetch).mock.calls;expect(calls.map(c=>c[0])).toEqual(['/api/v1/actions/knowledge.note.rollback','/api/v1/knowledge/notes/note','/api/v1/actions/knowledge.note.delete','/api/v1/knowledge/notes/note']);
+  const calls=vi.mocked(fetch).mock.calls;expect(calls.map(c=>c[0])).toEqual(['/api/v1/actions/knowledge.note.rollback','/api/v1/knowledge/notes/note?editor=true','/api/v1/actions/knowledge.note.delete','/api/v1/knowledge/notes/note']);
   expect(JSON.parse(calls[0]![1]?.body as string)).toEqual({note_id:'note',to_version:1,expect_version:2});expect(JSON.parse(calls[2]![1]?.body as string)).toEqual({note_id:'note'});expect(new Headers(calls[0]![1]?.headers).get('Idempotency-Key')).toBe('restore-key');expect(new Headers(calls[2]![1]?.headers).get('Idempotency-Key')).toBe('trash-key');
   for(const i of [1,3])expect(new Headers(calls[i]![1]?.headers).get('X-Rainver-Space-Id')).toBe('source-space');expect(fetch).toHaveBeenCalledTimes(4);
 });

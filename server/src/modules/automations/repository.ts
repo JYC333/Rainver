@@ -5,13 +5,21 @@ import { PgSchedulerTaskStore, type SchedulerTaskRow } from "../scheduler/taskSt
 import { assertProjectWriter, canWriteProject, lockActiveProjectForMutation } from "../projects/access.js";
 import { canReadAgent } from "../agents/agentAccess.js";
 import { projectReadAccessSql } from "../access/contentAccessSql.js";
-import { computeNextRunAt } from "./schedule.js";
+import { computeNextRunAt, computeNextRunAtOrNull, describeScheduleConfig } from "./schedule.js";
+import { assertMayLeaveProject, automationManageSql, canManageAutomation, normalizeManagerUserIds } from "./sharedAuthority.js";
 import type { AutomationTargetType } from "@rainver/protocol";
 
 export interface AutomationRow {
   id: string;
   space_id: string;
+  /** The responsible person an unattended fire runs under (ADR 0003 §5). */
   owner_user_id: string;
+  /** Provenance only; null on rows recorded before it was kept. */
+  created_by_user_id?: string | null;
+  /** Explicit restriction of a Project-bound Automation's managers; null = every Project writer. */
+  manager_user_ids?: string[] | null;
+  /** Whether the reader may manage it (`automationManageSql`); only on reads for a person. */
+  can_manage?: boolean;
   agent_id: string;
   project_folder_id: string | null;
   project_id: string | null;
@@ -45,10 +53,17 @@ export interface AutomationRepositoryPort {
   assertProjectWriter(spaceId: string, projectId: string, userId: string): Promise<void>;
   canReadAgent(spaceId: string, userId: string, agentId: string): Promise<boolean>;
   canWriteProject(spaceId: string, projectId: string, userId: string): Promise<boolean>;
+  /** `canManageAutomation`, read live on this repository's connection. */
+  canManage(row: AutomationRow, userId: string): Promise<boolean>;
+  /** `normalizeManagerUserIds` on this repository's connection. */
+  normalizeManagers(input: { spaceId: string; projectId: string | null; actorUserId: string; managerUserIds: unknown; existing?: string[] | null }): Promise<string[] | null>;
+  /** `assertMayLeaveProject` on this repository's connection. */
+  assertMayLeaveProject(row: AutomationRow, actorUserId: string): Promise<void>;
   projectInSpace(spaceId: string, projectId: string): Promise<boolean>;
   create(input: {
     spaceId: string;
     ownerUserId: string;
+    managerUserIds?: string[] | null;
     name: string;
     description?: string | null;
     agentId: string;
@@ -67,6 +82,10 @@ export interface AutomationRepositoryPort {
       status?: string;
       config_json?: Record<string, unknown>;
       project_id?: string | null;
+      trigger_type?: string;
+      owner_user_id?: string;
+      manager_user_ids?: string[] | null;
+      actor_user_id?: string;
     },
   ): Promise<AutomationRow>;
   upsertAutonomyAutomation(input: {
@@ -78,7 +97,7 @@ export interface AutomationRepositoryPort {
     preflightSnapshot: Record<string, unknown>;
   }): Promise<AutomationRow>;
   listDue(nowIso: string): Promise<AutomationRow[]>;
-  advanceSchedule(automation: AutomationRow): Promise<void>;
+  advanceSchedule(automation: AutomationRow): Promise<boolean>;
   recordFire(spaceId: string, automationId: string): Promise<void>;
   hasActiveGrant(spaceId: string, automationId: string): Promise<boolean>;
   createAutomationRun(input: {
@@ -100,7 +119,7 @@ export interface AutomationRepositoryPort {
 }
 
 const AUTOMATION_COLUMNS = `
-  id, space_id, owner_user_id, agent_id, project_folder_id, project_id, name, description,
+  id, space_id, owner_user_id, created_by_user_id, manager_user_ids, agent_id, project_folder_id, project_id, name, description,
   trigger_type, status, preflight_snapshot_json, config_json, created_at, updated_at
 `;
 const AUTOMATION_SCHEDULER_TASK_TYPE = "automation";
@@ -155,6 +174,8 @@ export function automationOpsView(row: AutomationRow): AutomationRow {
   return {
     ...row,
     access: "ops",
+    can_manage: false,
+    manager_user_ids: null,
     name: null,
     description: null,
     preflight_snapshot_json: null,
@@ -188,7 +209,7 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         : automationReadableSql("automations", readableParam));
     }
     const result = await this.db.query<AutomationRow & { readable?: boolean }>(
-      `SELECT ${AUTOMATION_COLUMNS}${readableParam ? `, ${automationReadableSql("automations", readableParam)} AS readable` : ""}
+      `SELECT ${AUTOMATION_COLUMNS}${readableParam ? `, ${automationReadableSql("automations", readableParam)} AS readable, ${automationManageSql("automations", readableParam)} AS can_manage` : ""}
          FROM automations
         WHERE ${where.join(" AND ")}
         ORDER BY created_at DESC`,
@@ -212,7 +233,7 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         ? `AND (${automationReadableSql("automations", "$3")} OR ${automationOpsSql("automations", "$3")})`
         : `AND ${automationReadableSql("automations", "$3")}`;
     const result = await this.db.query<AutomationRow & { readable?: boolean }>(
-      `SELECT ${AUTOMATION_COLUMNS}${options.readableBy === undefined ? "" : `, ${automationReadableSql("automations", "$3")} AS readable`}
+      `SELECT ${AUTOMATION_COLUMNS}${options.readableBy === undefined ? "" : `, ${automationReadableSql("automations", "$3")} AS readable, ${automationManageSql("automations", "$3")} AS can_manage`}
          FROM automations
         WHERE space_id = $1 AND id = $2 ${readable}`,
       options.readableBy === undefined ? [spaceId, automationId] : [spaceId, automationId, options.readableBy],
@@ -270,6 +291,18 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
     return canWriteProject(this.db, spaceId, projectId, userId);
   }
 
+  async canManage(row: AutomationRow, userId: string): Promise<boolean> {
+    return canManageAutomation(this.db, row, userId);
+  }
+
+  async normalizeManagers(input: { spaceId: string; projectId: string | null; actorUserId: string; managerUserIds: unknown; existing?: string[] | null }): Promise<string[] | null> {
+    return normalizeManagerUserIds(this.db, input);
+  }
+
+  async assertMayLeaveProject(row: AutomationRow, actorUserId: string): Promise<void> {
+    return assertMayLeaveProject(this.db, row, actorUserId);
+  }
+
   async projectInSpace(spaceId: string, projectId: string): Promise<boolean> {
     const result = await this.db.query<{ id: string }>(
       `SELECT id
@@ -300,6 +333,7 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
   private async createInCurrentUnit(input: {
     spaceId: string;
     ownerUserId: string;
+    managerUserIds?: string[] | null;
     name: string;
     description?: string | null;
     agentId: string;
@@ -318,11 +352,11 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         : null;
     const result = await this.db.query<AutomationRow>(
       `INSERT INTO automations (
-         id, space_id, owner_user_id, agent_id, project_folder_id, project_id, name, description,
+         id, space_id, owner_user_id, created_by_user_id, manager_user_ids, agent_id, project_folder_id, project_id, name, description,
          trigger_type, status, preflight_snapshot_json, config_json,
          created_at, updated_at
        ) VALUES (
-         $1, $2, $3, $4, $5, $6, $7, $8,
+         $1, $2, $3, $3, $13::varchar[], $4, $5, $6, $7, $8,
          $9, 'active', $10::jsonb, $11::jsonb,
          $12, $12
        )
@@ -340,6 +374,7 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         JSON.stringify(input.preflightSnapshot),
         JSON.stringify(input.configJson),
         now,
+        input.projectId && input.managerUserIds?.length ? input.managerUserIds : null,
       ],
     );
     const row = result.rows[0];
@@ -370,6 +405,10 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
       status?: string;
       config_json?: Record<string, unknown>;
       project_id?: string | null;
+      trigger_type?: string;
+      owner_user_id?: string;
+      manager_user_ids?: string[] | null;
+      actor_user_id?: string;
     },
   ): Promise<AutomationRow> {
     return withQueryableTransaction(this.db, (db) =>
@@ -385,6 +424,12 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
       status?: string;
       config_json?: Record<string, unknown>;
       project_id?: string | null;
+      trigger_type?: string;
+      /** The new responsible person: a Project manager who changed what or when it runs takes it over. */
+      owner_user_id?: string;
+      manager_user_ids?: string[] | null;
+      /** Who made the change, recorded on any grant it revokes. */
+      actor_user_id?: string;
     },
   ): Promise<AutomationRow> {
     const existing = await this.get(spaceId, automationId);
@@ -393,25 +438,53 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
     for (const projectId of projectIds) await lockActiveProjectForMutation(this.db, spaceId, projectId);
     const now = new Date().toISOString();
     const configJson = patch.config_json ?? existing.config_json;
+    const triggerType = patch.trigger_type ?? existing.trigger_type;
+    const actor = patch.actor_user_id ?? existing.owner_user_id;
+    const responsible = patch.owner_user_id ?? existing.owner_user_id;
+    const handover = responsible !== existing.owner_user_id;
     let nextRunAt = existing.next_run_at;
     let taskStatus = schedulerStatusFromAutomationStatus(patch.status ?? existing.status);
-    if (existing.trigger_type === "schedule" && patch.config_json) {
-      nextRunAt = computeNextRunAt(configJson).toISOString();
+    // A reschedule in place: the next slot of the new rule from now. A slot already queued keeps its fire intent
+    // (it compares the slot it consumed under this row's lock), so a change neither repeats nor drops a run.
+    if (triggerType === "schedule" && (patch.config_json || patch.trigger_type)) {
+      nextRunAt = computeNextRunAtOrNull(configJson)?.toISOString() ?? null;
+    }
+    if (patch.trigger_type === "manual" && existing.trigger_type !== "manual") {
+      nextRunAt = null;
+      await this.revokeGrants(spaceId, automationId, actor);
+    }
+    // A handover ends the previous responsible person's unattended-credential consent: nobody's schedule runs on
+    // another person's grant. The new responsible person's own change is their consent when it stays scheduled.
+    if (handover) await this.revokeGrants(spaceId, automationId, actor);
+    if (triggerType === "schedule" && (handover || (patch.trigger_type === "schedule" && existing.trigger_type !== "schedule"))
+      && (patch.status ?? existing.status) !== "archived") {
+      // Making an Automation scheduled is, like creating a scheduled one, its responsible person's unattended-credential consent.
+      await this.db.query(
+        `INSERT INTO automation_credential_grants (id, space_id, automation_id, granted_by_user_id, status, created_at)
+         SELECT $1::varchar, $2::varchar, $3::varchar, $4::varchar, 'active', $5::timestamptz
+          WHERE NOT EXISTS (SELECT 1 FROM automation_credential_grants
+                             WHERE space_id=$2 AND automation_id=$3 AND granted_by_user_id=$4 AND status='active')`,
+        [randomUUID(), spaceId, automationId, responsible, new Date().toISOString()],
+      );
     }
     if (patch.status === "archived") {
       nextRunAt = null;
       taskStatus = "archived";
-      await this.revokeGrants(spaceId, automationId, existing.owner_user_id);
+      await this.revokeGrants(spaceId, automationId, actor);
     }
     if (patch.status === "paused") {
       nextRunAt = null;
       taskStatus = "paused";
     }
-    if (patch.status === "active" && existing.trigger_type === "schedule") {
-      nextRunAt = computeNextRunAt(configJson).toISOString();
+    if (patch.status === "active" && triggerType === "schedule") {
+      nextRunAt = computeNextRunAtOrNull(configJson)?.toISOString() ?? null;
       taskStatus = "active";
     }
     const setProject = patch.project_id !== undefined;
+    // A restriction names writers of one Project: moving or unbinding the Automation clears it.
+    const projectMoved = setProject && patch.project_id !== existing.project_id;
+    const setManagers = patch.manager_user_ids !== undefined || projectMoved;
+    const managers = patch.manager_user_ids !== undefined ? patch.manager_user_ids : null;
     const result = await this.db.query<AutomationRow>(
       `UPDATE automations
           SET name = COALESCE($3, name),
@@ -419,6 +492,9 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
               status = COALESCE($5, status),
               config_json = COALESCE($6::jsonb, config_json),
               project_id = CASE WHEN $8::boolean THEN $9 ELSE project_id END,
+              trigger_type = COALESCE($10, trigger_type),
+              owner_user_id = $11,
+              manager_user_ids = CASE WHEN $12::boolean THEN $13::varchar[] ELSE manager_user_ids END,
               updated_at = $7
         WHERE space_id = $1 AND id = $2
         RETURNING ${AUTOMATION_COLUMNS}`,
@@ -432,6 +508,10 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         now,
         setProject,
         setProject ? patch.project_id : null,
+        patch.trigger_type ?? null,
+        responsible,
+        setManagers,
+        managers && managers.length ? managers : null,
       ],
     );
     const row = result.rows[0]!;
@@ -516,11 +596,11 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
     const id = randomUUID();
     const result = await this.db.query<AutomationRow>(
       `INSERT INTO automations (
-         id, space_id, owner_user_id, agent_id, project_folder_id, project_id, name, description,
+         id, space_id, owner_user_id, created_by_user_id, agent_id, project_folder_id, project_id, name, description,
          trigger_type, status, preflight_snapshot_json, config_json,
          created_at, updated_at
        ) VALUES (
-         $1, $2, $3, $4, NULL, NULL, $5, NULL,
+         $1, $2, $3, $3, $4, NULL, NULL, $5, NULL,
          'schedule', 'active', $6::jsonb, $7::jsonb,
          $8, $8
        )
@@ -574,14 +654,17 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
    * schedule state, so the row is read again under its lock and a schedule
    * that is no longer active is left exactly as that change wrote it.
    */
-  async advanceSchedule(automation: AutomationRow): Promise<void> {
-    await withQueryableTransaction(this.db, async (db) => {
+  async advanceSchedule(automation: AutomationRow): Promise<boolean> {
+    return withQueryableTransaction(this.db, async (db) => {
       const locked = await db.query<{ status: string; config_json: Record<string, unknown> | null }>(
-        `SELECT id, status, config_json FROM automations WHERE space_id = $1 AND id = $2 FOR UPDATE`,
-        [automation.space_id, automation.id],
+        `SELECT status, config_json FROM automations
+          WHERE space_id = $1 AND id = $2 AND trigger_type = 'schedule'
+            AND config_json IS NOT DISTINCT FROM $3::jsonb
+            AND date_trunc('milliseconds', updated_at) = $4 FOR UPDATE`,
+        [automation.space_id, automation.id, automation.config_json, automation.updated_at],
       );
       const current = locked.rows[0];
-      if (!current || current.status !== "active") return;
+      if (!current || current.status !== "active") return false;
       // Only the slot the caller fired (or failed to fire) moves. A sweep that
       // already consumed it, or a reschedule, wrote a different slot under
       // this same lock; advancing again would skip or overwrite that slot.
@@ -590,11 +673,12 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         AUTOMATION_SCHEDULER_TASK_TYPE,
         automationSchedulerTaskKey(automation.id),
       );
-      if (dateString(task?.next_run_at) !== automation.next_run_at) return;
+      if (!automation.next_run_at || dateString(task?.next_run_at) !== automation.next_run_at) return false;
       const now = new Date().toISOString();
       let nextRunAt: string | null = null;
       try {
-        nextRunAt = computeNextRunAt(current.config_json ?? {}).toISOString();
+        // A single run has no next slot: its schedule stays active with nothing due, its history kept.
+        nextRunAt = computeNextRunAtOrNull(current.config_json ?? {})?.toISOString() ?? null;
       } catch {
         nextRunAt = null;
       }
@@ -605,6 +689,7 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         status: "active",
         updatedAt: now,
       });
+      return true;
     });
   }
 
@@ -829,6 +914,9 @@ export function automationToOut(row: AutomationRow): Record<string, unknown> {
     space_id: row.space_id,
     access: row.access ?? "full",
     owner_user_id: row.owner_user_id,
+    created_by_user_id: row.access === "ops" ? null : row.created_by_user_id ?? null,
+    manager_user_ids: row.access === "ops" ? null : row.manager_user_ids ?? null,
+    current_user_can_manage: row.access === "ops" ? false : row.can_manage ?? null,
     agent_id: row.agent_id,
     project_folder_id: row.project_folder_id,
     project_id: row.project_id,
@@ -840,6 +928,7 @@ export function automationToOut(row: AutomationRow): Record<string, unknown> {
     config_json: row.config_json,
     next_run_at: row.next_run_at,
     last_fired_at: row.last_fired_at,
+    schedule_description: row.trigger_type === "schedule" ? describeScheduleConfig(row.config_json) : null,
     created_at: dateString(row.created_at),
     updated_at: dateString(row.updated_at),
   };

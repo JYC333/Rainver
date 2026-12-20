@@ -83,11 +83,11 @@ export async function noteRoomDelegationUsage(db: Queryable, spaceId: string, gr
   const container = await roomBudgetContainer(db, spaceId, groupId);
   if (!container || Object.hasOwn(container.budget_json ?? {}, "collaboration") || !container.session_id) return;
   if (container.person_authorized) {
-    const results = await containerResults(db, spaceId, container.id);
+    const count = await countContainerDelegations(db, spaceId, container.id);
     const notified = container.budget_json.reminder_notified_through;
     const through = await postWorkReminder(db, container, {
-      kind: "delegation", key: `${container.id}:delegation`, count: results.length,
-      notifiedThrough: typeof notified === "number" ? notified : 0, results, since: null, turnsOffset: 0,
+      kind: "delegation", key: `${container.id}:delegation`, count,
+      notifiedThrough: typeof notified === "number" ? notified : 0, results: () => containerResults(db, spaceId, container.id), since: null, turnsOffset: 0,
     });
     if (through !== null) await db.query(`UPDATE agent_run_groups SET budget_json=budget_json || jsonb_build_object('reminder_notified_through', $3::int)
       WHERE space_id=$1 AND id=$2`, [spaceId, container.id, through]);
@@ -111,6 +111,25 @@ export async function countContainerDelegations(db: Queryable, spaceId: string, 
     JOIN agent_run_groups g ON g.space_id=d.space_id AND g.id=d.group_id
     WHERE d.space_id=$1 AND (g.id=$2 OR g.budget_json->>'container_group_id'=$2) AND d.status<>'policy_denied'`,
   [spaceId, containerId])).rows[0]?.count ?? 0);
+}
+
+// This is the policy's stop threshold. A fourth result cannot change the
+// decision. Join only the newest children to Runs, even for a long collaboration.
+export const FAILURE_STREAK_LIMIT = 3;
+export async function containerProgress(db: Queryable, spaceId: string, containerId: string, offset = 0) {
+  const rows = (await db.query<{status: string; run_status: string | null; total: string}>(`
+    SELECT recent.status, r.status AS run_status, recent.total
+    FROM (
+      SELECT d.status,d.child_run_id,d.created_at,d.id,count(*) OVER () AS total
+      FROM run_delegations d JOIN agent_run_groups g ON g.space_id=d.space_id AND g.id=d.group_id
+      WHERE d.space_id=$1 AND (g.id=$2 OR g.budget_json->>'container_group_id'=$2)
+        AND d.status <> 'policy_denied'
+      ORDER BY d.created_at DESC,d.id DESC LIMIT $3
+    ) recent LEFT JOIN runs r ON r.space_id=$1 AND r.id=recent.child_run_id
+    ORDER BY recent.created_at DESC,recent.id DESC`,
+  [spaceId, containerId, FAILURE_STREAK_LIMIT])).rows;
+  const count = Math.max(0, Number(rows[0]?.total ?? 0) - offset);
+  return { count, recent: rows.slice(0, count) };
 }
 
 /** Admitted delegations of a container since `offset`, newest first; policy refusals cost nothing. */

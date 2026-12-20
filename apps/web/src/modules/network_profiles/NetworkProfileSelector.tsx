@@ -11,12 +11,15 @@ export default function NetworkProfileSelector({
   ariaLabel,
   disabled = false,
   className = '',
+  spaceId,
 }: {
   value: string | null | undefined
   onChange: (value: string | null) => void
   ariaLabel: string
   disabled?: boolean
   className?: string
+  /** Another Space than the one on screen. */
+  spaceId?: string
 }) {
   const { t } = useAppTranslation()
   const [profiles, setProfiles] = useState<NetworkProfileOut[]>([])
@@ -25,7 +28,7 @@ export default function NetworkProfileSelector({
   async function load() {
     setLoading(true)
     try {
-      setProfiles(await networkProfilesApi.list())
+      setProfiles(await (spaceId ? networkProfilesApi.list({ spaceId }) : networkProfilesApi.list()))
     } catch {
       setProfiles([])
     } finally {
@@ -33,7 +36,7 @@ export default function NetworkProfileSelector({
     }
   }
 
-  useEffect(() => { load() }, [])
+  useEffect(() => { load() }, [spaceId])
 
   const options = [
     { value: '', label: t('management_ui.network_profiles.direct') },

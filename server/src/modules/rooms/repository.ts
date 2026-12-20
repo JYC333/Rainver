@@ -392,12 +392,18 @@ export class PgRoomRepository {
     spaceId: string,
     userId: string,
     roomId: string,
-    lock = false,
+    lock: boolean | "send" = false,
   ): Promise<RoomRecord | null> {
     // Unlocked first, so a non-member never holds the Project's key lock.
     if (lock) {
       if (!await this.getVisibleRoom(spaceId, userId, roomId)) return null;
       await this.lockRoomProjectKey(spaceId, roomId);
+      if (lock === "send") {
+        // Independent conversations can read the roster together. A membership
+        // writer still conflicts. Read visibility in a fresh snapshot after waiting.
+        await this.db.query("SELECT id FROM rooms WHERE space_id=$1 AND id=$2 FOR SHARE", [spaceId, roomId]);
+        return this.getVisibleRoom(spaceId, userId, roomId);
+      }
     }
     const result = await this.db.query<RoomRecord>(
       `SELECT ${ROOM_SELECT}
@@ -635,6 +641,13 @@ export class PgRoomRepository {
    * is the caller's (`requireRoom`); this adds the conversation's audience, so
    * a conversation frozen before the viewer joined is absent, not forbidden.
    */
+  async conversationChair(spaceId: string, sessionId: string) {
+    return (await this.db.query<{chair: string | null}>(
+      "SELECT metadata_json->>'chair_agent_id' AS chair FROM sessions WHERE space_id=$1 AND id=$2 AND room_id IS NOT NULL",
+      [spaceId, sessionId],
+    )).rows[0]?.chair ?? null;
+  }
+
   async getConversation(
     spaceId: string,
     roomId: string,

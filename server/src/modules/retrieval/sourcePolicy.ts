@@ -259,14 +259,20 @@ export async function noteCaptureReadableTargets(
   const readable = await readableSourceConnectionIds(db, spaceId, sourceIds, context);
   const candidates = ids.filter(id => (lineage.get(id) ?? []).every(sourceId => readable.has(sourceId)));
   if (targetType !== "note" || !candidates.length) return new Set(candidates);
+  // Planning the document + Artifact policy is expensive even on an empty
+  // index. Probe the exact capture predicate first, including broken links
+  // with no resolved connection. Only a real absence can skip the gate.
+  const capture = `pl.space_id=$1 AND pl.target_type='note' AND pl.target_id=ANY($2::varchar[])
+    AND pl.source_type='source_item' AND pl.evidence_json ? '${SOURCE_LINEAGE_READER_ARTIFACT_KEY}'`;
+  if (!(await db.query(`SELECT 1 FROM provenance_links pl WHERE ${capture} LIMIT 1`,
+    [spaceId, candidates])).rows.length) return new Set(candidates);
   // Captured text retains the live item and original Reader artifact gates as
   // well as pinned connection policy. Missing dependencies withhold the note.
   const full = (type: "source_item" | "artifact", alias: string) =>
     contentAccessLevelSql({ definition: contentResourceDefinition(type)!, alias, userExpr: "$3" });
   const denied = await db.query<{ target_id: string }>(
     `SELECT DISTINCT pl.target_id FROM provenance_links pl
-      WHERE pl.space_id=$1 AND pl.target_type='note' AND pl.target_id=ANY($2::varchar[])
-        AND pl.source_type='source_item' AND pl.evidence_json ? '${SOURCE_LINEAGE_READER_ARTIFACT_KEY}'
+      WHERE ${capture}
         AND NOT EXISTS (
           SELECT 1 FROM source_items i
           JOIN artifacts a ON a.space_id=i.space_id AND a.id=pl.evidence_json->>'${SOURCE_LINEAGE_READER_ARTIFACT_KEY}'

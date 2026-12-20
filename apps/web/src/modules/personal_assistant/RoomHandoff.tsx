@@ -1,3 +1,5 @@
+import type { PersonalAssistantConversation } from '@rainver/protocol'
+import { TransferReview } from './TransferReview'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Room, RoomConversation, RoomDetail } from '../../types/api'
 import { projectsApi } from '../../api/projects'
@@ -33,8 +35,8 @@ const nextOffset = (offset: number, page: { items: unknown[]; total: number }) =
  * an Agent on its roster, and the Room opens at that conversation with that
  * Agent as the recipient. They write and send the message there, through the
  * Room's own composer and send — under its audience, participants and
- * admission — so the Run it starts is that Room's. Nothing of this
- * conversation is carried, the choice is not remembered, and the Assistant's
+ * admission. A separate explicit review can send selected text to an existing
+ * conversation before opening it. The Assistant's
  * model takes no part.
  *
  * Each Space is read on its own, a page at a time: a Space that cannot be read
@@ -42,7 +44,7 @@ const nextOffset = (offset: number, page: { items: unknown[]; total: number }) =
  * answer for a Space this list no longer reads (the person left it, or a newer
  * read replaced it) is dropped rather than shown.
  */
-export function RoomHandoff({ onNavigate }: { onNavigate: () => void }) {
+export function RoomHandoff({ source, onNavigate }: { source?: PersonalAssistantConversation; onNavigate: () => void }) {
   const { t } = useAppTranslation()
   const { spaces } = useSpace()
   const [bySpace, setBySpace] = useState<Record<string, SpaceRooms>>({})
@@ -232,6 +234,10 @@ export function RoomHandoff({ onNavigate }: { onNavigate: () => void }) {
             : <p className="text-sm text-muted-foreground">{t('personal_assistant.room_no_agents')}</p>}
         </div>
       </>}
+      {href && selected && conversationId !== NEW && source?.session_id &&
+        <TransferReview key={[source.session_id, roomId, conversationId, agentId].join('/')}
+          source={source} target={{ space_id: selected.space_id, project_id: selected.project_id,
+            room_id: roomId, conversation_id: conversationId, agent_id: agentId }} />}
       {href
         ? <Button size="sm" asChild><SpaceLink to={href} onClick={onNavigate}>{t('personal_assistant.room_open')}</SpaceLink></Button>
         : <Button size="sm" disabled>{t('personal_assistant.room_open')}</Button>}

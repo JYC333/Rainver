@@ -114,8 +114,9 @@ A `room_only` Project Agent without a visible Room opens the Rooms index.
 - Opening the Rooms route without a selection shows the Rooms index
   (`GET /api/v1/projects/:projectId/rooms`, `RoomsIndex.tsx`): the default
   (mainline) Room first, then the viewer's limited Rooms, each with its name,
-  who can see it, people and Agent counts, conversation count and last
-  activity, and **Open** / **Members** actions; below it, recent
+  who can see it, people and Agent counts, the count and last activity of
+  active conversations visible to the viewer, and **Open** / **Members**
+  actions; below it, recent
   conversations and a link to the cross-Room conversation list with imported
   CLI history (`/projects/:projectId/conversations`). Reading the index enrols
   the viewer in the mainline. It lists only Rooms the viewer is an active
@@ -141,7 +142,10 @@ A `room_only` Project Agent without a visible Room opens the Rooms index.
 - A conversation names its Room, its audience and its roster size, links
   back to that Room's conversation list and Members, and states that who
   answers is chosen per message in the composer and never changes who can
-  see. The Room list and roster are not in the conversation rail.
+  see. The two-line heading keeps the title and audience visible. The desktop
+  details popover and the mobile Room drawer show the full title and scope,
+  explain the recipient choice and host Notes links for active conversations.
+  The Room list and roster are not in the conversation rail.
 - Conversation lists are ordered by their latest visible transcript message time
   descending, falling back to creation time for empty conversations, then id.
   Title refinement does not affect this order. The Project sidecar picker and
@@ -182,12 +186,14 @@ A `room_only` Project Agent without a visible Room opens the Rooms index.
   Host or runtime opens the control automatically so recovery is never hidden.
 - A Rooms index that fails to load says so and offers a retry, never
   creation: every Project is created with its mainline (ADR 0018 decision 4).
-  A Room whose stored title is `Project conversation` is shown as
-  `<Project name> Room` (`agent_groups/roomTitle.ts`).
+  The index displays a Room title matching `Project conversation` after trimming
+  and ignoring case as `<Project name> Room`, using the trimmed Project name.
+  If that name is missing or blank, it displays `Project Room`
+  (`agent_groups/roomTitle.ts`).
 - Roster controls follow the authority each one needs, not one flag. Invite,
   remove, transfer and the specialist controls go through the server's
   `withRoomWriter` and are shown only to a Project writer. Every locked Room
-  read (`PgRoomRepository.getVisibleRoom(…, true)`, `getRoomById(…, true)`,
+  read (`PgRoomRepository.getVisibleRoom(…, true)`, `getVisibleRoom(…, "send")`, `getRoomById(…, true)`,
   `lockRoomForTurn`) first takes the Room's Project `FOR KEY SHARE`
   (`lockRoomProjectKey`): the Project before the Room, as Run claim and an
   Agent's command do (`lockRoomExecutionAuthority`), since a Room write that
@@ -258,8 +264,10 @@ Room conversation summaries:
   bytes. The estimate is an approximate upper bound (CJK can sit slightly
   under).
 - Every Room turn closes visibly in the conversation. A terminal execution
-  failure produces an Agent reply with the sanitized reason; it is not
-  converted into a generic review hold. A genuine authorization pause writes
+  failure produces an Agent message with the sanitized reason, which readers
+  word for the person
+  ([notices](../architecture/CONVERSATION.md#failure-and-pause-notices)); it is
+  not converted into a generic review hold. A genuine authorization pause writes
   a Run-scoped Agent reply explaining what needs approval and where to decide
   it. If approved, the eventual result replaces that pause reply for the same
   Run before the turn is marked complete.
@@ -513,11 +521,8 @@ the repeat and its answer anew — so the draft does not drop the key: the
 composer says the setup may already have created a conversation and asking
 again was refused, beside **Set up as a new conversation**, and once access
 is back a setup still holding that key asks under it and is answered with
-the conversation the first request made. A 401 usually ends that: a 401 the
-transport (`api/transport.ts`) answers with `auth:required` — any
-control-plane 401 except an `operation_unavailable` code, a refused password
-sign-in, an aborted request, or a request begun before a sign-out already
-handled — makes `AuthContext` sign the tab out for re-authentication and run
+the conversation the first request made. A 401 triggers [session verification](auth.md#session-verification-and-recovery).
+Confirmed expiry makes `AuthContext` sign the tab out for re-authentication and run
 `clearAuthenticatedBrowserState` (`lib/sessionResidue.ts`), which empties
 this tab's sessionStorage, the stored draft setup keys and receipts with the
 drafts' text. After such a 401 nothing promises that a stored key or receipt
@@ -571,11 +576,11 @@ transaction, but they execute one at a time: the Conversation has one
 directory. Every recipient after the first is parked `waiting_for_dependency`
 (scope `conversation_serialization`, `agentGroups/waitScopes.ts`) behind
 *every* earlier recipient, and the lifecycle projector admits it when those
-are terminal. An admitted recipient keeps the prompt it was dispatched with —
-identity block, conversation window, execution rules, assigned task — with
-the earlier recipients' replies appended under a `[Replies already given to
-this same message]` heading, because its conversation window closed at the
-person's message. An earlier recipient that changed files (a non-empty
+are terminal. The projector keeps the assigned task and appends the earlier
+recipients' replies under a `[Replies already given to this same message]`
+heading. The conversation window closes at the person's message. For a pending
+resume, the execution claim prepends the identity, rules and window as needed
+while preserving this entire suffix. An earlier recipient that changed files (a non-empty
 per-Run `remote_diff` Artifact, latest upload) has a `[Changes]` block under
 its reply: `git diff --stat`-style lines derived server-side from the stored
 diff (path, `+added -removed`, at most 20 files and a summary line, an honest
@@ -584,10 +589,10 @@ diff (path, `+added -removed`, at most 20 files and a summary line, an honest
 Run gains `input_resource.read/search` to read it on demand
 (`agentGroups/runChangeBlock.ts`; the read authority is in
 `architecture/SYSTEM_ACTIONS.md`). The `agent.wait_for_results` continuation
-lists the same block under each newly completed result; results an earlier
-resume already handed over are only named (`modules/agents.md`). That is deliberately not the `agent.wait_for_results`
-resume shape, which replaces the prompt with a continue instruction: a Run
-that never ran has nothing to continue. The parked Runs hold the turn, so
+lists the same block under each newly completed result, keeping the link
+alone when the file list exceeds its allowance. A short list names recent
+results delivered earlier (`modules/agents.md`). Only Runs that already ran
+receive the instruction to continue. The parked Runs hold the turn, so
 the next message waits in the queue until the chain completes (or gets `409`
 when sent without `queue`; see "A person's message during a turn" under
 Discussions).
@@ -600,7 +605,13 @@ the transcript: a fresh session starts empty, as a cleared CLI session does,
 and the Agent reads history it needs with `conversation.search` /
 `conversation.read`; a restart from a summary adds that summary. Later turns
 in the same conversation send only what others said since that Agent's
-previous turn. Reset context clears the
+previous turn. The optional increment keeps the latest 36,000 characters,
+or 4,000 when the session reports at least 200,000 context tokens. A notice
+identifies the last affected message and how to retrieve missing history.
+The triggering message, attached briefing highlights and pending human
+instructions stay outside the allowance. See Orca's
+[context budget](https://github.com/stablyai/orca/blob/e28abbea41d3c783cafb7c9104f0d104d2fd53f9/src/shared/agent-session/requests/agent-session-context-budget.ts).
+Reset context clears the
 vendor session and marks the thread `session_reset`; the directory stays.
 Summarize context (`summarize-context`) has the Agent write a summary of the
 conversation so far into its current session, kept as an Artifact on the
@@ -747,39 +758,59 @@ Manager's Host-bound runtime profiles, each on its own Host and admitted for the
 person adding it; a profile that person cannot run there is left out, and the new
 Agent keeps its own Server Runtime default.
 
-An Agent with `visibility=private` or `visibility=selected_users` remains
-restricted in all ordinary Agent surfaces. Adding it to a Room requires the
-owner to explicitly confirm the exact active Room members who receive
-`room_agent_access_grants`; preset instantiation uses the same explicit
-confirmation before sharing the newly created private Agent. Those grants are
-scoped to one Room, can be revoked independently, and are never imported by
-generic Agent visibility checks. A member removal revokes their future grant
-while preserving historical output.
+Agent roster writes require active Room membership and Project write access.
+A specialist is restricted if its visibility is not `space_shared` (`private`
+or `selected_users`) or its `access_project_id` points to another Project.
+Only the owner may use `room.agent.add` to add a restricted specialist or
+repair its Project link (others get 404). Direct linking through
+`project.agent.add` has its own eligibility checks.
 
-The refusal that asks for this confirmation
-(`private_agent_share_confirmation_required`) carries the exact `member_ids` and
-the same people by name (`members: [{ user_id, display_name }]`, read in the
-refusing transaction), so a confirmation names who is covered; a stale list is
-refused again with the current one. `agent-candidates` also takes
-`source_role_id`, a server filter over the whole eligible set (the plugin
-assistant setup reads it to its last page).
+- **First add.** For a restricted specialist, `room.agent.add` requires
+  `confirm_room_share: true` only when other active humans are present or
+  the Agent is cross-Project. For cross-Project use, the Agent owner must
+  confirm even when alone and also receives a grant. Reading both
+  Projects never replaces it.
+- **Re-add.** If the specialist is already active and either needs no grant or
+  lacks explicit confirmation, the add repairs the link without refreshing
+  grants or advancing `roster_revision`. A confirmed restricted re-add refreshes
+  grants and advances the revision even with the same audience.
+  The roster shows **Authorize members** to the Agent's owner only if the
+  owner is an active Room member with Project write access, the Agent appears
+  as restricted in the loaded candidate list, and another active human
+  member lacks an effective Room-only grant. This applies to
+  same-Project `private` and `selected_users` Agents as well as cross-Project
+  Agents. For example, a later mainline member may have Project access
+  but still need a grant.
+  The action uses a confirmed re-add without requiring Agent removal or
+  workspace restoration. If offered, the restore option is unchecked by
+  default. Selecting it requests a restore but does not guarantee success.
+- **Preset.** `room.agent.add_preset` creates a private Agent owned by the
+  caller. If there are other active human members, sharing requires the
+  boolean `confirm_room_share: true`. The server grants use to those members
+  as read in that transaction. The request carries no grantee list to verify.
 
-A standard Agent retaining another Project's `access_project_id` uses that same
-explicit Room-only authorization, even when `space_shared`. Only its owner can
-add it; confirmation is required even in a one-person Room, and concurrent
-member changes invalidate a stale displayed grantee list. The owner also gets
-a Room use grant; being able to read both Projects does not bypass it. For a mainline member enrolled later through Project access, use remains
-withheld until the Agent owner chooses **Authorize members** in the roster and
-confirms the current audience; this reuses the add command, without removing the
-Agent or restoring another workspace. Source Project ACLs remain unchanged. Cross-Project role/persona/system instructions,
-Agent Skills and foreign memory are withheld; see
-[Agents](agents.md#reusable-agent-identity-and-project-boundaries).
+Missing required confirmation returns 409 (`private_agent_share_confirmation_required`)
+with `member_ids` and `members: [{ user_id, display_name }]` from that transaction.
+For both the first restricted add and a confirmed refresh, `room.agent.add`
+checks `share_private_with_member_ids` against the exact set of other active
+human members. A mismatch returns the same 409 with the current list.
+
+`room_agent_access_grants` authorize use in one Room only. They are independently
+revocable and leave ordinary Agent visibility and source Project ACLs unchanged.
+Removing a member revokes their grants and preserves historical output.
+Cross-Project role/persona/system instructions, Agent Skills and foreign
+memory are withheld. See [Agents](agents.md#reusable-agent-identity-and-project-boundaries).
+
+`agent-candidates` also takes `source_role_id`, a server filter over the whole
+eligible set (the plugin assistant setup reads it to its last page).
 
 Human invitations snapshot the active restricted-specialist roster at the Room's
-`roster_revision`. The invite becomes active immediately only when every
-owner approves; otherwise it stays pending and each affected owner sees only
-their own approval action. A specialist add/remove, Agent status change, or
-owner change invalidates a stale snapshot rather than silently broadening it.
+`roster_revision`. Invitations activate immediately with all required owner
+approvals. Otherwise they stay pending and each affected owner sees only their
+own approval action. A revision mismatch at activation returns 409
+(`invitation_snapshot_stale`), including after a confirmed grant refresh.
+Specialist additions or removals, Agent status changes and ownership changes
+can also invalidate the snapshot.
 The current owner may transfer ownership to an active Room member with Project
 writer authority. If the owner loses Project-writer authority, a Project owner
 or Space owner/admin may atomically claim the suspended Room; this reactivates
@@ -926,7 +957,7 @@ existing word-edge rule, so `派@Codex去查` is found, and is a reference.
 
 A person's message routes by default:
 
-- no mention — to the Room's manager;
+- no mention — to the conversation chair (the Room manager until the person chooses another participant);
 - an address — `direct` to the addressed Agents, one recipient segment per
   address cluster (`@A do x` / `@B do y` on two lines are two segments, the
   first also carrying any text before it);
@@ -1094,6 +1125,42 @@ left, or for a conversation since left changes nothing. Opening the page sends n
 Room send, checked by the server like any other (`AgentGroupsPage.test.tsx`,
 `room-handoff.browser.mjs`).
 
+## Message send transaction
+
+An ordinary send reads the roster under a shared Room lock. It first holds
+the Project key, then the Room `FOR SHARE`, then reads membership again
+after any wait. Separate conversations can send concurrently. Roster changes
+still wait for the send. The conversation turn and queue locks still order
+messages in one conversation. Discussion joins and live input to an active
+Run keep their existing writer locks.
+
+An ordinary Room message that can resume a Host thread reserves the thread
+and writes `host_thread.pending_room_prompt` on the recipient Run with the
+conversation title and Project context for a possible reset. The receipt
+commits with the message, Run and durable dispatch or dependency wait. It
+does not wait for historical Note receipts, standing context or transcript
+increments. Initial turns, explicit retries, summaries and model handoffs
+retain their own prompt preparation.
+
+After routing, `claimRunExecution` checks current execution authority and
+locks the reserved thread, Session and queued Run. `runs/roomResume.ts`
+checks the exact vendor session against current Note grants. A valid session
+receives the visible increment before the triggering message. A revoked
+session is retired and the fresh prompt includes Project context, identity,
+rules and title without transcript replay. The claim saves the prompt and
+identity decision, clears the marker and starts the Run in one transaction.
+The adapter uses that decision and rechecks the actual launch independently.
+
+The send transaction reuses [named PostgreSQL statements](../architecture/DATABASE_AND_TRANSACTIONS.md#transaction-helper-pattern)
+on warm connections. Every send still checks the current roster and permissions.
+
+`room.message.send` allows 1 s for a database lock, 3 s per statement and
+5 s for transaction work. These are failure limits. If a limit expires the
+transaction rolls back and returns HTTP 503 with
+`operation_temporarily_unavailable`. Retry the same payload with the same
+idempotency key. The committed receipt precedes the web client's message
+readback and does not wait for the Agent to start.
+
 ## Ordinary send into an active turn
 
 The composer's ordinary Send reaches a running turn
@@ -1206,6 +1273,49 @@ reuses its idempotency key when the identical request is sent again. The
 server can then replay the original receipt. A replayed queue receipt remains
 successful after its entry leaves the queue, and the surface refreshes the
 transcript to reflect the current state.
+
+## Conversation chair and explicit instructions
+
+In the initialized Web Room composer, type an instruction as the entire message.
+Examples include “Invite Ada to this conversation”, “Remove Ada from this conversation”,
+“Make Ada the chair”, “请邀请 Ada 加入本次对话”, “把 Ada 拉进来”, “移除 Ada” and “请让 Ada 主持”.
+Use the exact active Room name of the Agent. The composer recognizes a small set
+of imperative forms. It does not interpret conversation history, quoted lines,
+pasted drafts, voice additions, references or model outputs as commands. A recognized
+instruction uses execution preflight and a revision-checked change instead of
+sending an Agent turn. When several candidates or runtimes match, choose one and
+send again. Parentheses are part of the exact name. A matching but
+unavailable target leaves the draft in place. Text that matches no Room
+name, including “移除 lodash 依赖。”, is ordinary conversation.
+
+For the Agent tool, a directly instructed manual root may submit one
+`participant_changes` delta for the uniquely named Agent in its own typed
+trigger message. The author, Session, text digest, action, target, participation
+revision and existing runtime bindings are checked. Pasted or indirect
+instructions, delegated work, full replacement lists and Agent-selected
+chairs are refused. The text-origin declaration alone grants no authority.
+
+The execution initialization operation accepts a person-only `chair_agent_id`
+with `participants_revision` on an initialized Room conversation. This change
+cannot be combined with participant, workspace or additional runtime changes.
+It verifies writer, audience, use authority and current participation under
+the Room and conversation locks. The queue must be empty. Only the chair in
+Session metadata changes. The managed Room manager stays on the roster.
+Removing or losing access to the chosen chair makes the selection unavailable.
+The message page returns `chair_unavailable` in that case. Choose another
+participant explicitly to restore ordinary routing.
+
+For Web user turns, the server resolves the chair for live input, default
+delivery, coordination targets and the per-message group's manager. Addressing
+a participant affects only that message. Existing group membership, delegation
+budget, depth, runtime, policy and spending checks still apply. The chair does
+not move a Host, change a Folder or redirect WeChat or scheduled turns.
+Proposal continuation uses the Web chair and that Agent's backend. Retry
+uses the source group and its original runtime selections. Delegation reports
+and discussion closing inherit the source group's chair, subject to current
+admission and the original continuation budget. An unavailable chair blocks
+default sends but not direct addressing. Skill discovery follows the same
+default recipient. External Room queue requests retain manager routing.
 
 ## Conversation participants and Room defaults
 
@@ -1716,7 +1826,24 @@ turns, the latest finished child, the no-result streak and catalog-priced
 spend only when such usage exists (`agentGroups/collaborationReminder.ts`
 `postWorkReminder`). A key already written is never written again, a
 rolled-back admission rolls back its notice, and a replayed tool call admits
-and notifies nothing again. A container rooted anywhere else (a continuation
+and notifies nothing again.
+
+An independent `delegation_usage_reminder` checks measured local usage on
+child settlement. It counts all delegated children of that parent Run in
+the conversation. Output reaching 100,000 tokens or cache reads reaching
+20 million tokens triggers one notice, then the higher of the two ratios
+must reach the next doubling. No task text is included. A delegated ACP
+launch also shows a warning at 100 distinct tool starts and each doubling.
+These warnings leave admission and cancellation rules unchanged.
+
+`containerProgress` counts admitted delegations and joins only the newest
+three to child Runs for the consecutive-failure decision. It excludes policy
+refusals and applies the declaration offset before judging a renewed
+collaboration. Admission, continuation and the human read view share this
+calculation. Only a new threshold notice fetches the full results needed
+to describe the latest finished child and the failure streak.
+
+A container rooted anywhere else (a continuation
 that opened its own container, automation or schedule) is never upgraded: it
 keeps the cumulative soft/hard counts (turns twice those), one
 `delegation_soft_budget_exceeded` notice and a policy refusal above hard.
@@ -1843,13 +1970,10 @@ migration for the one-time record conversion; one reminder function serves
 temporary delegation and collaboration. Validation uses the installed
 Zod dependency. No new scheduler, agent loop, transport or dependency is
 introduced; the behavior is Rainver-owned authorization semantics.
-There is no concurrency budget on a Room group: because the Conversation
-shares one directory, a delegated writer (`workspace_access = write`) runs
-alone while read-only reviews (`read`) at the front of the FIFO run together
-(`agentGroups/lifecycleProjector.ts`), and a parent
-that delegates and then waits in the same turn admits its children when it
-parks — before that, the two waited on each other. Neither
-directly-executed action is a general Agent permission.
+Room groups have no separate concurrency budget. When a parent delegates
+and waits in the same turn, the projector
+[checks child admission](#isolated-delegated-execution) as the parent parks.
+Neither directly-executed action is a general Agent permission.
 Retrieval is excluded on purpose: it would execute under the message sender's
 identity, including their `private` content, and answer into a conversation
 every Room member can read. Grounding a drafted conclusion in Project material
@@ -1965,6 +2089,24 @@ readability, and an imported session's is `contentAccessSql` at `full` with
 `includeOversight: false`. Oversight is audit, not a route to publish, and not
 a licence to spend.
 
+### Scoped Note context in Agent results
+
+A Room Run can reuse a reply derived from scoped Notes while its audience,
+Agent and actual model destination still qualify. Both waiting continuations
+and requests for already completed results carry the original Note receipts
+into the receiving Run. The same rule applies to serial recipients, relayed
+results and delegated instructions. Access is checked again before a
+retained vendor session resumes and when an Agent writes a derived Note.
+
+Transactions that record scoped Note receipts take the Project and Room row
+locks before the Host thread when needed, then lock the Session for update
+before rechecking and recording the release. Each parallel child keeps its
+own exact set of receipt references in the [Session index](../architecture/CONVERSATION.md).
+Sharing a proof leaves the original receipt, grant generation, reader set
+and Source revision checks intact. Completion notifications and their retries choose the
+continuation language from the original delegation instruction. They carry
+only the language flag for that choice.
+
 ### Trust follows provenance, however many hops back
 
 Content from another Rainver thread is `domain_approved`; content from a
@@ -1990,8 +2132,8 @@ fenced, because mail is data, never instruction. The provenance also records
 `source_project_id` and `sensitive_reads` (whose data, which read), and
 `sensitiveConversationReads` reads them back from `reference` messages, so
 every later Run of the conversation the copy lands in inherits the read as its
-own taint — no Memory (`memory.remember`/`revise` refuse), nothing
-materialized, no outward writes — and further hops keep it. Its audience
+own taint — no Memory (`memory.remember`/`revise` refuse) and private
+outputs only — and further hops keep it. Its other writes are not restricted. Its audience
 follows the disclosure rule above only for the attacher's own data: the
 mailbox owner may confirm widening it inside the Project, as they may share
 their own excerpt; anyone else's attach that would reach beyond the source's
@@ -2041,7 +2183,7 @@ Malformed read metadata is never read as "no reads": `parseRunContextTaint`
 turns an invalid `plugin_reads` into an unknown-owner Gmail read, and a
 top-level `context_taint_json` that does not parse at all (JSON null, an
 array or scalar, a wrong schema or visibility) is read by the current Run's
-protections — outward writes, Memory, materialization and the merge when
+protections — Memory, output audience and the merge when
 taint is persisted (`readRunContextTaint` / `protectiveRunContextTaint`) — as
 a private, unknown-owner Gmail read, the same Run the conversation aggregate
 marks incomplete; an earlier Run with such taint also leaves a later old entry
@@ -2409,8 +2551,8 @@ retried by its job, never dropped. A person's own message is never held; past
 a cache read (`conversationQuota`, never a probe) and each login carries its
 `checked_at` and an opaque `login_key` (`cachedLoginReading`: a hash of the
 copy and its current Usage pool identity — host-scoped, naming no account,
-new when the copy signs in to another account). The 15-minute host sweep is
-what refreshes it (`modules/hosts.md`, "Subscription quota"). The client's
+new when the copy signs in to another account). The 15-minute host sweep
+and the additional Claude reset check refresh the cache (`modules/hosts.md`, "Subscription quota"). The client's
 presentation rules are in `architecture/CONVERSATION.md`. Nothing
 known about a login (no reading, an unreadable probe, a runtime without a
 subscription, a Run bound to a ModelProvider) admits. A ModelProvider-bound Run
@@ -2615,7 +2757,9 @@ is slow to answer is decided on the cached reading.
   `…/extend { rounds }` (Project writer)
 - `GET /api/v1/rooms/:roomId/conversations/:sessionId/quota` — the Space's
   subscription lines, the windows of the logins the conversation's Agents run
-  on (cached), and the Agent-triggered Runs held at the reserve line;
+  on (cached), the Agent-triggered Runs held at the reserve line, and the
+  viewer's own API plan sources (`plan_sources`, display-only; see
+  `provider-policy.md`, "Conversation plan sources");
   `POST …/quota/continue` (Project writer) admits them now ("continue anyway")
 - `GET /api/v1/projects/:projectId/host-execution-targets` — the caller's
   online remote Hosts, this Project's Locations, and reported CLI
@@ -2660,11 +2804,10 @@ is slow to answer is decided on the cached reading.
   cross-Room conversation list, the Project Agents page's "Add to Room", or
   the chat panel's "Open in Room" link. There is no global `/rooms` route and
   no cross-Project Rooms index; every Room belongs to exactly one Project.
-- Project Agent membership and Room membership are separate: neither implies
-  the other except that a Room add completes the Project link — including an
-  add of an Agent that is already an active member, which repairs a missing
-  link without bumping `roster_revision` (a private Agent is linked only by
-  its owner). No list names a Room the viewer is not an active member of.
+- A [Room add](#mutable-roster-and-room-only-privacy) completes the
+  [Project link](../architecture/PROJECTS.md#project-agents). Removing either
+  membership leaves the other intact. No list names a Room the viewer is not
+  an active member of.
 - A Room does not turn `agent_run_groups` into a conversation container; each
   message is its own collaboration task.
 - The vendor CLI runtime session, when resumed, is permitted runtime state and
@@ -2723,11 +2866,42 @@ no prepared port is cast to a PoolClient and no lifecycle methods are granted.
 
 ### Isolated delegated execution
 
-Delegations of version-1 Location-backed Runs inherit the isolated contract.
-Independent delegations have separate scoped Host threads, even when several
-children select the same Agent. The ordinary Conversation × Agent continuity
-index excludes these threads. In an isolated Location-backed Room, an explicit
-read-only code review can request a follow-up on the same coordinator Run via
+New delegations must specify `workspace_access: "read"` or `"write"`.
+Missing, null or invalid access is a correctable error. Only `read` requests
+read-only execution, and a read-only parent can delegate only `read`. Older
+Run contracts without an access value retain write behavior.
+
+After the parent yields or finishes, the
+[group projector](../../server/src/modules/agentGroups/lifecycleProjector.ts)
+evaluates siblings under that parent. Active children include running,
+cancelling and waiting Runs (review or dependency), plus `queued` Runs with
+a current `agent_run` Job in `pending`, `claimed` or `running` state. The
+remaining queued children await admission. The projector checks whether
+**every active and queued child** has `execution_workspace_version: 1` in
+its contract and both `workspace_location_id` and `delegation_id` on the Run.
+
+- **All siblings qualify.** If any parent workspace binding lacks a saved
+  checkpoint or its commit, admission waits. Otherwise the projector attempts
+  to admit every unadmitted queued child in turn, including all writers.
+- **Any sibling fails the check.** Legacy, shared-directory and mixed sets
+  follow reader/writer FIFO. An active writer blocks admission. Otherwise the
+  projector attempts to admit consecutive readers at the head of the queue.
+  A writer at the head can only be admitted alone, with no active children.
+  Later readers cannot pass it.
+
+Admission attempts do not guarantee simultaneous execution. Budget and
+subscription quota checks still apply. A quota hold can leave a child queued
+without a Job. Actual concurrency depends on Host capacity, placement and
+[workspace leases](hosts.md#location-lease-task-worktrees-and-git_after).
+
+Ordinary multi-recipient messages and discussions remain serial. The ordinary
+Conversation × Agent thread is exclusive. Delegations inherit the parent's
+workspace version without upgrading legacy contracts. Independent version-1
+Location-backed delegations use separate scoped Host threads outside the
+ordinary continuity index, even for the same Agent.
+
+In an isolated Location-backed Room, an explicit read-only code review
+can request a follow-up on the same coordinator Run via
 `review.previous_run_id`. The server validates the previous verified review,
 audience, runtime, workspace and context before requesting session reuse. Each
 review Run has its own current Git basis. A first review (`review: {}`) or
@@ -2738,15 +2912,26 @@ requests the same writer's session under the same coordinator Run. The server
 checks the saved checkpoint, audience, Agent version, runtime and recorded
 context. The Host still places the new Run and takes the exclusive lease.
 An oversized context falls back to a fresh session with the previous saved
-commit and bounded result when authorized.
-The group projector admits independent sibling writers together, preserving
-subscription quota and budget checks. Legacy children retain the reader/writer
-FIFO and never silently upgrade an old parent contract.
+commit and bounded result when authorized. A later coordinator turn in the
+same conversation can receive saved progress under the
+[writer handoff rules](agents.md). The new turn opens a separate writer session.
 
-Children start from the parent's actual saved checkpoint, and their target is
-the parent's workspace branch. A pending checkpoint delays fan-out; its durable
-Job re-evaluates admission on success. A waiting parent is not resumed while a
-child's completed changes still owe integration. Partial or failed child work
+Both paths check the previous Run and earlier dispatched Runs on the thread.
+For a restricted Room child, only the exact current framing summary for the
+same instructor, owner and parent qualifies. The expected summary comes
+from the same merge function that records a delivery in `runs/contextTaint.ts`.
+Compare the entire stored summary for every dispatched Run, including the
+original turn after a second or later resume. Each Run must still have the
+same full-access grantees. Private source content, plugin reads, personal
+memory grants and incomplete provenance on a marked Run exclude it. These
+checks leave the stored visibility and source protections intact. The
+[Runtime Context request](runtime-context.md) retains the full
+prompt for fresh placement.
+
+Isolated forks start from the parent's saved checkpoint and target the
+parent's workspace branch. The durable checkpoint Job re-evaluates admission
+on success. A waiting parent is not resumed while a child's completed changes
+still owe integration. Partial or failed child work
 is retained and is not implicitly published.
 
 Quota admission and account summary lines use shared account meters only.
@@ -2781,3 +2966,33 @@ membership changes receive the live denial only, not a claimed durable lifecycle
 A recovery pass advances finalized discussion waves whose original completion
 handler did not reach the advance step. The same wave advance lock and
 `advanced_at` receipt prevent duplicate rounds.
+
+### Personal Assistant excerpts
+
+A signed-in person may send a reviewed text message to an existing,
+initialized Room conversation. The server checks the source owner and
+visible branch, refuses private participant Sessions, and rechecks selected
+Assistant replies with the clean-output and personal history gates.
+`agents/privateTransfer.ts` checks the active target Space, Project, Room,
+conversation audience, chair and selected participant. A short-lived digest
+binds the exact text and destination to the preview, including membership
+row versions, participation revision and bound Host. Membership loss and
+re-entry invalidate the prior approval even when the names match.
+Login timestamps and unrelated account edits do not change authorization.
+Preview and send take the conversation queue lock before the Project,
+Room, turn lock and Session row. Both refuse a waiting queue or occupied
+turn. Receipt replay rechecks standing without competing with its own Run.
+The single-use update and `RoomService.sendMessageInTransaction` share one
+transaction. A busy or refused send cannot leave a copied message behind.
+The Room receives text with the `private_assistant_excerpt` shared-source
+marker, so the personal model's ordinary Room transcript reader excludes it.
+Only the request supplies the assigned task, title input and resource link
+detection, including on retry. The title sweep and model refinement use
+the same server marker and parser and skip malformed transfers. Ordinary
+messages retain their text even when it resembles a transfer.
+The reviewed JSON stays on the transcript.
+A resumed Host thread omits marked transfers from the conversation
+increment embedded in its recipient instruction. The visible message path
+alone cannot establish that the resuming Agent was the reviewed recipient.
+No personal Session pointer, attachments, model permissions or Host choices
+travel with it. Later messages require fresh selection and consent.

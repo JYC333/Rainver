@@ -6,6 +6,7 @@ import {jsonBody} from '../../routeUtils/common.js';
 import {OperationError,markedRefusal} from './errors.js';
 import {sessionActor} from './actor.js';
 import {operationRuntime} from './runtime.js';
+import {isTimedOperation} from './timing.js';
 import type {OperationResponse} from '@rainver/protocol';
 
 /** One retained URL bound to one core operation. Path parameters (and named
@@ -47,6 +48,8 @@ export interface OperationAdapterRoute {
 export function registerOperationAdapters(app:FastifyInstance,config:ServerConfig,routes:readonly OperationAdapterRoute[]):void{
   for(const route of routes){
     app.route({method:route.method,url:route.url,...(route.bodyLimit?{bodyLimit:route.bodyLimit}:{}),config:{operation:route.operation},async handler(request,reply){
+      const timed=isTimedOperation(route.operation);
+      const startedAt=timed?performance.now():0;
       const requestId=resolveRequestId(request);
       reply.header('x-request-id',requestId).header('cache-control','private, no-store');
       const fail=(e:OperationError)=>reply.code(e.httpStatus).send(e.body(requestId));
@@ -87,7 +90,9 @@ export function registerOperationAdapters(app:FastifyInstance,config:ServerConfi
           return fail(status===403||status===404?new OperationError('operation_not_found',404):new OperationError('operation_temporarily_unavailable',503,true));
         }
       }
-      const run=async()=>(await operationRuntime(config)).execute(route.operation,input,actor,requestId,transportKey);
+      const authMs=timed?performance.now()-startedAt:0;
+      const timing=timed?{logger:request.log,entry:'route_adapter' as const,startedAt,authMs}:undefined;
+      const run=async()=>(await operationRuntime(config)).execute(route.operation,input,actor,requestId,transportKey,undefined,undefined,timing);
       let out:OperationResponse;
       if(route.around){
         try{out=await route.around({spaceId:identity.spaceId,userId:identity.userId},input,run);}

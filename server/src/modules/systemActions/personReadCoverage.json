@@ -151,6 +151,18 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/agents/:agentId/runtime-trials/:trialId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId/runtime-trials/check",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/agents/:agentId/versions",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
@@ -169,6 +181,18 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/agents/new/runtime-trials/:trialId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/new/runtime-trials/check",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/agents/runs",
     "classification": "assistant_read",
     "reason": "person read agents.runs.list"
@@ -184,6 +208,12 @@
     "path": "/api/v1/agents/runtime-default",
     "classification": "assistant_read",
     "reason": "person read agents.runtime_default"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/runtime-default/target",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
   },
   {
     "entry": "GET",
@@ -304,6 +334,12 @@
     "path": "/api/v1/boards/:boardId/tasks",
     "classification": "assistant_read",
     "reason": "person read boards.tasks"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/calendar/application-tasks",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
   },
   {
     "entry": "GET",
@@ -961,6 +997,12 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/me/assistant/threads",
+    "classification": "assistant_account",
+    "reason": "Owner-only Web assistant conversation directory"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/me/connectors/browser",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
@@ -991,9 +1033,105 @@
   },
   {
     "entry": "GET",
+    "path": "/api/v1/me/information-center/alerts",
+    "classification": "uncovered",
+    "reason": "The person's own alert rules and alerted results are never released to an Agent or model; their Assistant's information.alert.manage sees rules, settings and counts only (SECURITY_AND_ACCESS_BOUNDARIES §8b)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-center/follows",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-center/items",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-center/recommendations/preferences",
+    "classification": "uncovered",
+    "reason": "The person's own recommendation preferences are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-center/relations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-center/similar",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-center/sources",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-library",
+    "classification": "uncovered",
+    "reason": "Information Library copies are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-library/backfill",
+    "classification": "uncovered",
+    "reason": "Information Library copies are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-library/entries/:entryId",
+    "classification": "uncovered",
+    "reason": "Information Library copies are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-library/export",
+    "classification": "side_effect",
+    "reason": "Records a B11 Source item read for each exported shared-Space original"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/information-library/search",
+    "classification": "uncovered",
+    "reason": "Information Library copies are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)"
+  },
+  {
+    "entry": "GET",
     "path": "/api/v1/me/keyboard-shortcuts/voice_record",
     "classification": "assistant_account",
     "reason": "personal.account.read settings: voice shortcut binding"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/notes",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/notes/graph",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/notes/organizer",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/notes/preview",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
   },
   {
     "entry": "GET",
@@ -1388,6 +1526,12 @@
   {
     "entry": "GET",
     "path": "/api/v1/projects/:projectId/information-monitoring/runs/:operationId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/information-supply",
     "classification": "uncovered",
     "reason": "Person-visible read not yet shared with the Assistant"
   },
@@ -1864,6 +2008,12 @@
     "path": "/api/v1/proposals/:proposalId",
     "classification": "assistant_read",
     "reason": "person read proposals.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/provider-proxy/*",
+    "classification": "technical",
+    "reason": "Internal service or Host transport authenticated without a person session"
   },
   {
     "entry": "GET",
@@ -3169,6 +3319,12 @@
   },
   {
     "entry": "query",
+    "path": "monitoring.status.mine",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
     "path": "official_plugin.project_binding.list",
     "classification": "uncovered",
     "reason": "Person query operation not yet shared with the Assistant"
@@ -3337,6 +3493,12 @@
   },
   {
     "entry": "query",
+    "path": "plugin.phd_application.opportunity_schedule.list",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
     "path": "plugin.phd_application.opportunity_schedule.preset",
     "classification": "plugin_consent_gate",
     "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
@@ -3364,6 +3526,18 @@
     "path": "plugin.phd_application.opportunity.list",
     "classification": "plugin_consent_gate",
     "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.reminder.get",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "project.resource_grant.list",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
   },
   {
     "entry": "query",
@@ -3397,6 +3571,12 @@
   },
   {
     "entry": "query",
+    "path": "schedule.request.options",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
     "path": "source.backfill.preview",
     "classification": "uncovered",
     "reason": "Person query operation not yet shared with the Assistant"
@@ -3410,6 +3590,12 @@
   {
     "entry": "query",
     "path": "source.gmail.application_updates.project_list",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "source.gmail.monitor.mailbox_options",
     "classification": "uncovered",
     "reason": "Person query operation not yet shared with the Assistant"
   },

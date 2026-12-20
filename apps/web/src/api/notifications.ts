@@ -1,4 +1,4 @@
-import type { BrowserConnectorState, BrowserPageCommand, BrowserPageOutput, ProjectNotificationPreferences, WechatBindingChallenge, WechatBindingProgress, WechatConnectorState, WechatReplyModel, WechatReplyModelSettings } from '@rainver/protocol'
+import type { BrowserConnectorState, BrowserManagement, BrowserSettings, ProjectNotificationPreferences, WechatBindingChallenge, WechatBindingProgress, WechatConnectorState, WechatReplyModel, WechatReplyModelSettings } from '@rainver/protocol'
 import { get, post, request } from './transport'
 
 const connector = '/me/connectors/wechat'
@@ -23,10 +23,7 @@ export const wechatConnectorApi = {
 const browserConnector = '/me/connectors/browser'
 export const browserConnectorApi = {
   state: (signal: AbortSignal) => get<BrowserConnectorState>(browserConnector, { ...personal, signal }),
-  pair: () => post<{ token: string; expires_at: string }>(browserConnector + '/binding', {}, personal),
-  disconnect: () => request<void>('DELETE', browserConnector, undefined, personal),
-  page: (command: BrowserPageCommand, shareId?: string | null) =>
-    post<BrowserPageOutput>(browserConnector + '/page' + (shareId ? '?' + new URLSearchParams({ share_id: shareId }) : ''), command, personal),
+  manage: (input: BrowserManagement) => post<{status:string; active?:number; paused?:number; browsers?:BrowserSettings['browser'][]}>(browserConnector, input, personal),
 }
 
 export const projectNotificationApi = {

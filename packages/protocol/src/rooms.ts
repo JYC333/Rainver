@@ -271,6 +271,8 @@ export const ConversationAudienceSchema = z.object({
 export type ConversationAudience = z.infer<typeof ConversationAudienceSchema>;
 
 export const RoomConversationSchema = z.object({
+  chair_agent_id: IdSchema.nullable().optional(),
+  chair_unavailable: z.boolean().optional(),
   id: IdSchema,
   space_id: IdSchema,
   room_id: IdSchema,
@@ -324,7 +326,9 @@ export const ProjectConversationSchema = z.object({
   created_at: ISODateTimeSchema,
   last_message_at: ISODateTimeSchema.nullable(),
   last_message_role: z.string().nullable(),
+  /** Null when the last message is the server's own notice; the reader words that itself. */
   last_message_preview: z.string().nullable(),
+  last_message_notice: z.object({ kind: z.enum(["failed", "review"]), error_code: z.string().nullable() }).nullable().optional(),
   message_count: z.number().int().nonnegative(),
   is_running: z.boolean().optional(),
   /**

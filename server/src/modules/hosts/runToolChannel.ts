@@ -4,6 +4,7 @@ import {
 } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { dispatchRunTool, resolveRunToolScope } from "../runs/runToolService.js";
+import type { RunToolDelivery } from "../runs/runToolRequest.js";
 
 type Correlation = { request_id: string; run_id: string; launch_id: string };
 type Pending = Correlation & { abort: AbortController; timer: ReturnType<typeof setTimeout>; afterReply?: () => void };
@@ -17,8 +18,7 @@ export class HostRunToolChannel {
     private readonly accepts: (frame: Correlation) => boolean,
     private readonly send: (frame: HostRunToolResultFrame) => void,
     private readonly reportFailure: (error: unknown) => void,
-    /** This connection's hello declared HOST_RUN_TOOL_IMAGE_FILES. */
-    private readonly imageFiles: () => boolean = () => false,
+    private readonly delivery: () => RunToolDelivery = () => ({}),
   ) {}
 
   request(frame: HostRunToolRequestFrame): void {
@@ -50,7 +50,7 @@ export class HostRunToolChannel {
           : await dispatchRunTool(scope, request.kind === "list" ? request
             : request.kind === "describe" ? { kind: "describe", actionId: request.action_id }
             : { kind: "call", actionId: request.action_id, idempotencyKey: request.idempotency_key, arguments: () => request.arguments },
-          pending.abort.signal, { imageFiles: this.imageFiles() });
+          pending.abort.signal, this.delivery());
       if (pending.abort.signal.aborted || !this.accepts(ref)) return;
       // Wait for the Host to publish the durable wait receipt to the local bridge before yielding the Run.
       pending.afterReply = "afterReply" in result ? result.afterReply : undefined;

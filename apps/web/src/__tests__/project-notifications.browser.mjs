@@ -27,11 +27,10 @@ after(async () => {
   if (server) await new Promise(resolve => server.httpServer.close(resolve))
 })
 
-for (const [locale, width, theme, copy] of [
-  ['en', 1280, 'dark', shellUiEn],
-  ['zh-CN', 390, 'light', shellUiZhCN],
-]) {
-  test(`personal connector and Project viewer preferences (${locale}, ${width}px)`, async () => {
+for (const [locale, copy] of [['en', shellUiEn], ['zh-CN', shellUiZhCN]])
+for (const width of [1280, 900, 390])
+for (const theme of ['dark', 'light']) {
+  test(`personal connector and Project viewer preferences (${locale}, ${width}px, ${theme})`, async () => {
     const page = await browser.newPage({ viewport: { width, height: width >= 768 ? 550 : 844 }, serviceWorkers: 'block' })
     page.setDefaultTimeout(8_000)
     if (process.env.NOTIFICATION_DEBUG) {
@@ -41,8 +40,8 @@ for (const [locale, width, theme, copy] of [
     const N = copy.notifications
     let state = 'disconnected'
     const origin = 'https://example.test'
-    let browserState = { paired: false, pairing: false, tab_origin: null }
-    const cursor = '1234a87d-c1de-486a-b356-6ac597a718a0'
+    const browserState = { hosts:[{id:'host',name:'Laptop',online:true}],agents:[{id:'agent',name:'Editor'}],runs:[],tasks:[{id:'task',title:'Synthetic private task',private_tab:true}],grants:[] }
+    let refuseResume = true
     let wechat = false
     let resultRevoked = false
     const resultId = '483fa83e-d46c-4fb2-8cda-4462ab221080'
@@ -55,7 +54,7 @@ for (const [locale, width, theme, copy] of [
     const shot = async name => {
       if (!process.env.NOTIFICATION_SHOTS) return
       await mkdir(process.env.NOTIFICATION_SHOTS, { recursive: true })
-      await page.screenshot({ path: `${process.env.NOTIFICATION_SHOTS}/${locale}-${name}.png`, animations: 'disabled' })
+      await page.screenshot({ path: `${process.env.NOTIFICATION_SHOTS}/${locale}-${width}-${theme}-${name}.png`, animations: 'disabled' })
     }
     try {
       await page.addInitScript(([language, color]) => {
@@ -77,6 +76,7 @@ for (const [locale, width, theme, copy] of [
         if (path.endsWith('/conversation-backends')) return json({ options: [], binding: null })
         if (path.endsWith('/stream')) return route.fulfill({ contentType: 'text/event-stream', body: '' })
         if (path === projectPath) return json(project)
+        if (path === projectPath + '/board') return json({ cards: [] })
         if (path === projectPath + '/mainline-room') return json({ room, viewer_can_write: false })
         if (path === `/rooms/${room.id}`) return json({ room, agent_members: [], user_members: [], viewer_can_write: false })
         if (path === projectPath + '/overview') return json({ project, brief: null, attention: [] })
@@ -95,19 +95,25 @@ for (const [locale, width, theme, copy] of [
         }
         if (path.startsWith(browserPath)) {
           assert.equal(route.request().headers()['x-rainver-space-id'], undefined)
-          if (path === browserPath + '/binding') {
-            browserState = { ...browserState, pairing: true }
-            return json({ token: 'a'.repeat(64), expires_at: '2099-01-01T00:00:00Z' })
-          }
-          if (path === browserPath + '/page') {
-            assert.equal(url.searchParams.get('share_id'), browserState.share_id)
-            const input = route.request().postDataJSON()
-            if (input.cursor) {
-              assert.deepEqual(input, { action: 'inspect', cursor })
-              return json({ status: 'page', page: { title: 'Current tab', text: 'Final section', links: [], truncated: true } })
-            }
-            assert.deepEqual(input, { action: 'inspect' })
-            return json({ status: 'page', page: { title: 'Current tab', text: 'Visible tab text', links: [], next_cursor: cursor } })
+          if (route.request().method()==='POST') {
+            const data=route.request().postDataJSON()
+            if (['monitor','connect'].includes(data.action)) return json({status:'connected',active:2,paused:1})
+            if (data.action==='detect') return json({status:'detected',browsers:['chrome','msedge']})
+            if (data.action==='grant') {
+              assert.equal(data.settings.edit,true)
+              assert.equal(data.settings.unknown_effects,false)
+              if (data.task_id) {
+                assert.equal(data.settings.existing_tab,true)
+                assert.equal(data.settings.share_counts,false)
+              } else assert.equal(data.settings.start_path,'/workspace/editor')
+              browserState.grants=[{...data,id:'grant',task_key:data.task_id ?? '*',paused:false}]
+            } else if (data.action==='resume' && refuseResume) {
+              refuseResume=false
+              return json({status:'resume_refused'})
+            } else if(data.action==='revoke') browserState.grants=[]
+            else browserState.grants[0].paused=data.action==='pause'
+            if (data.action === 'resume') return json({ status: 'authorization_resumed' })
+            return json({status:'ok'})
           }
           return json(browserState)
         }
@@ -137,7 +143,8 @@ for (const [locale, width, theme, copy] of [
       })
 
       await page.goto(`${baseUrl}/spaces/${space.id}${projectPath}`)
-      const preferenceEntry = page.getByRole('button', { name: N.projectTitle, exact: true })
+      await page.getByTestId('project-menu').click()
+      const preferenceEntry = page.getByRole('menuitem', { name: N.projectTitle, exact: true })
       await preferenceEntry.waitFor()
       await shot('project-entry')
       await preferenceEntry.click()
@@ -174,21 +181,56 @@ for (const [locale, width, theme, copy] of [
       await connectorEntry.click()
       await page.getByRole('heading', { name: N.wechat }).waitFor()
       await page.getByRole('heading', { name: N.browser.title }).waitFor()
-      await page.getByRole('button', { name: N.browser.pair }).click()
-      assert.equal(await page.getByLabel(N.browser.code).inputValue(), `${baseUrl}/#${'a'.repeat(64)}`)
-      await shot('browser-pairing')
-      browserState = { paired: true, pairing: false, tab_origin: origin, share_id: 'first-tab' }
-      await page.getByRole('button', { name: N.browser.inspect }).click()
-      await page.getByText('Visible tab text').waitFor()
-      assert.equal(await page.getByLabel(N.browser.code).count(), 0)
-      await shot('browser-selected-tab')
-      await page.getByRole('button', { name: N.browser.continue }).click()
-      await page.getByText(N.browser.limit).waitFor()
-      assert.equal(await page.getByText('Final section').evaluate(el => document.activeElement === el), true)
-      await shot('browser-last-section')
-      browserState = { ...browserState, share_id: 'replacement-tab' }
-      await page.getByText('Final section').waitFor({ state: 'hidden' })
-      assert.equal(await page.getByText(N.browser.limit).count(), 0)
+      const choose = async (key, name) => {
+        await page.getByLabel(N.browser[key], {exact:true}).click()
+        await page.getByRole('option', {name,exact:true}).click()
+      }
+      await choose('host','Laptop')
+      await page.getByRole('button',{name:N.browser.detect}).click()
+      await page.getByRole('button',{name:N.browser.connect,exact:true}).click()
+      await page.getByText(N.browser.connected+' · '+N.browser.running+' 2 · '+N.browser.paused+' 1').waitFor()
+      await choose('agent','Editor')
+      await choose('scope',N.browser.standing)
+      await page.getByPlaceholder('https://example.com').fill(origin)
+      await page.getByLabel(N.browser.startPath).fill('/workspace/editor')
+      await choose('mode',N.browser.custom)
+      await page.getByLabel(N.browser.forms).check()
+      const formsHelp = page.getByText(N.browser.formsHelp, { exact: true })
+      await formsHelp.waitFor()
+      assert.equal(await page.getByRole('button', { name: N.browser.grant }).isEnabled(), false)
+      await formsHelp.evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await shot('forms-dependencies')
+      await page.getByLabel(N.browser.navigate).check()
+      assert.equal(await formsHelp.isVisible(), true)
+      await page.getByLabel(N.browser.unknown_effects).check()
+      await formsHelp.waitFor({ state: 'hidden' })
+      assert.equal(await page.getByRole('button', { name: N.browser.grant }).isEnabled(), true)
+      await page.getByLabel(N.browser.forms).uncheck()
+      await page.getByLabel(N.browser.unknown_effects).uncheck()
+      await page.getByLabel(N.browser.edit).check()
+      await page.getByRole('button',{name:N.browser.grant}).click()
+      await page.getByRole('button',{name:N.browser.pause}).waitFor()
+      await page.getByRole('heading',{name:N.browser.title}).evaluate(el=>el.scrollIntoView())
+      await shot('browser')
+      await page.getByRole('button',{name:N.browser.pause}).evaluate(el=>el.scrollIntoView({block:'center'}))
+      await shot('grant')
+      await page.getByRole('button',{name:N.browser.pause}).click()
+      await page.getByRole('button',{name:N.browser.resume}).click()
+      await page.getByText(N.browser.resume_refused, { exact:true }).waitFor()
+      await shot('resume-refused')
+      await page.getByRole('button',{name:N.browser.resume}).click()
+      await page.getByText(N.browser.authorization_resumed, { exact: true }).waitFor()
+      await page.getByRole('button',{name:N.browser.pause}).waitFor()
+      await page.getByRole('button',{name:N.browser.revoke}).click()
+      await page.getByRole('button',{name:N.browser.resume}).waitFor({state:'hidden'})
+      await choose('scope',N.browser.privateTask+' · Synthetic private task')
+      await choose('tabMode',N.browser.existing)
+      await page.getByText(N.browser.existingHelp).waitFor()
+      await choose('mode',N.browser.edit)
+      await page.getByText(N.browser.existingHelp).evaluate(el => el.scrollIntoView({ block: 'center' }))
+      await shot('existing-tab')
+      await page.getByRole('button',{name:N.browser.grant}).click()
+      await page.getByRole('button',{name:N.browser.revoke}).click()
       await page.getByRole('button', { name: N.start }).click()
       await page.getByText(N.pollFailed).waitFor()
       assert.equal(await page.locator('canvas').count(), 1)

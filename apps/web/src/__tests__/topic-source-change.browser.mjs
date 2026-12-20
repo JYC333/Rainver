@@ -20,6 +20,7 @@ const src=over=>({binding_id:'b',source_connection_id:'c',status:'paused',health
 const followState=(over={})=>({intent:'following',collections:{queued:0,running:0},pending_adjustment:false,phase:'waiting_for_permission',blocked_reason:null,health:'needs_permission',sources:[src()],results,...over})
 const goal=state=>({id:'g',space_id:'s',owner_user_id:'u',project_id:null,agent_id:'a',runtime_profile_id:'rp',intent_json:{intent:'Agent long-term memory',title:'Agent memory'},budget_json:{requests_per_run:8,items_per_source:20,agent_attempts:2,repair_attempts:2,interval_seconds:86400},status:'running',revision:3,current_version_id:'v',active_version_id:'v',follow_state:state,follow_json:{confirmed_at:'2026-10-27T09:00:00Z',confirmed_by_user_id:'u',idempotency_key:'k',version_id:null,interval_seconds:86400,requests_per_run:8,items_per_source:20,activated_version_id:'v',reused_preview_id:null,last_error:null}})
 const detail=(state,binding)=>({goal:goal(state),versions:[{id:'v',revision:1,plan_json:{summary:'Agent memory plan',sources:[spec],limitations:[]}}],previews:[],bindings:[{id:'b',status:'paused',spec_json:spec,gaps_json:[],cursor_json:{},...binding}],agent_runs:[],messages:[],repairs:[],runs:[],changes:[]})
+const agent={id:'a',name:'Search Agent',created_by_user_id:'u',agent_kind:'standard'}
 const view=(over={})=>({binding_id:'b',binding_revision:0,resolvable_by:'you',source_name:'Agent memory search',current:{capture_policy:'extract_text',retention_policy:'full_text',source_status:'active',channel_status:'active',uses_credential:false},changed:null,related_changes:[{kind:'source_material_retention',at:'2026-10-28T14:45:51Z'}],authority:'a'.repeat(64),...over})
 
 before(async()=>{
@@ -55,7 +56,12 @@ async function open(width,fixture){
   else if(path==='/sources/goals')data={goals:[fixture.detail().goal]}
   else if(path==='/sources/goals/g/bindings/b/source-confirmation')data=fixture.view()
   else if(path.endsWith('/information-digests/reading')||path.endsWith('/reading'))data={items:fixture.items?.()??[],total:fixture.items?.().length??0,next_cursor:null}
-  else if(path==='/agents')data=[{id:'a',name:'Search Agent',created_by_user_id:'u',agent_kind:'standard'}]
+  else if(path==='/agents')data=[agent]
+  // The topic page's conversation panel reads its Agent, voice input and shortcut, and the personal Assistant's reply marker.
+  else if(path==='/agents/a')data=agent
+  else if(path==='/me/assistant/latest-reply')data={reply_id:null}
+  else if(path==='/me/keyboard-shortcuts/voice_record')data={binding:'default'}
+  else if(path==='/conversation-inputs/voice')data={available:false}
   else if(path==='/agents/runtime-profiles'||path.endsWith('/runtime-profiles'))data=[]
   else if(path.endsWith('/conversation-backends'))data={options:[],binding:null}
   else if(path.endsWith('/native-availability'))data={supported:false}
@@ -207,3 +213,64 @@ test('Reading and Following share cards, full-width bottom progress, and explici
   }finally{await page.close()}
  }
 });
+
+test('a slowed topic offers its confirmed rate back, never faster, and shows a rule set in a conversation, in both themes',async()=>{
+ for(const theme of ['light','dark'])for(const locale of ['en','zh-CN'])for(const width of [390,1280]){
+  const zh=locale==='zh-CN'
+  const fixture={locale,theme,detail:()=>{
+   const d=detail(followState({phase:'scheduled',health:'ok',sources:[src({status:'active',health:'ok',error:null,attention:null,resolvable_by:null})]}),{status:'active'})
+   d.goal.budget_json={...d.goal.budget_json,interval_seconds:259200}
+   d.goal.compatibility_json={schedule:{kind:'calendar',times:['09:00'],weekdays:[1,2,3,4,5],timezone:'Europe/Berlin'}}
+   return d
+  },view:()=>view(),write:(path,body)=>{assert.equal(path,'/actions/source.goal.feedback');return {json:{applied:true,duplicate:false,kind:body.kind,affected:0}}}}
+  const {page,errors,writes}=await open(width,fixture)
+  try{
+   await page.goto(`${baseUrl}/spaces/s/library/reading/goals/g`)
+   const rule=page.getByTestId('topic-rule');await rule.waitFor()
+   assert.match(await rule.innerText(),zh?/09:00.*Europe\/Berlin.*不会比你确认的频率更频繁/s:/09:00.*Europe\/Berlin.*never more often than you confirmed/s)
+   const manage=page.locator('section[aria-labelledby="topic-manage"]');await manage.scrollIntoViewIfNeeded()
+   assert.equal(await manage.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true,'no horizontal overflow')
+   if(shots)await manage.screenshot({path:`${shots}/frequency-${theme}-${locale}-${width}.png`})
+   await manage.getByRole('button',{name:zh?'应用':'Apply',exact:true}).click()
+   await page.waitForTimeout(300)
+   assert.deepEqual(writes.map(w=>({kind:w.body.kind,schedule:w.body.schedule})),[{kind:'schedule',schedule:{kind:'interval',every_minutes:1440}}])
+   assert.deepEqual(errors,[])
+  }finally{await page.close()}
+ }
+})
+
+test('REPORTED: a Channel topic shows its Source’s latest check below as above and offers no feedback its server refuses, in both themes',async()=>{
+ for(const theme of ['light','dark'])for(const locale of ['en','zh-CN'])for(const width of [390,1280]){
+  const zh=locale==='zh-CN'
+  const channel=()=>{
+   const d=detail(followState({collector:'channel',phase:'scheduled',health:'ok',sources:[src({binding_id:'ch',status:'active',health:'ok',error:null,attention:null,resolvable_by:null,retryable:false,last_success_at:'2026-10-29T01:10:29Z'})],results:{...results,last_outcome:'no_new',last_new_items:0,last_success_at:'2026-10-29T01:10:29Z'}}))
+   Object.assign(d.goal,{agent_id:null,runtime_profile_id:null,current_version_id:null,active_version_id:null,follow_json:null,display:{version_id:null,title:'arXiv — Monitor',summary:null},intent_json:{intent:'arXiv — Monitor',includes:[],excludes:[]},compatibility_json:{collector:'channel',channel_label:'arXiv — Monitor',original_intent_known:false,scheduler_owner:'legacy'}})
+   return {...d,versions:[],bindings:[],runs:[]}
+  }
+  const {page,unknown,errors,writes}=await open(width,{locale,theme,detail:channel,view:()=>view(),write:()=>({status:500,json:{}})})
+  try{
+   await page.goto(`${baseUrl}/spaces/s/library/reading/goals/g`)
+   const checks=page.locator('section[aria-labelledby="topic-executions"]');await checks.waitFor()
+   assert.equal(await checks.getByRole('heading').innerText(),zh?'最近一次检查':'Latest check')
+   await checks.getByText(zh?'上次检查没有新内容':'Last check found nothing new',{exact:true}).waitFor()
+   assert.equal(await page.getByText(zh?'尚无采集检查记录。':'No collection check has been recorded yet.').count(),0,'no claim that it never checked')
+   const manage=page.locator('section[aria-labelledby="topic-manage"]')
+   assert.equal(await manage.getByRole('textbox').count(),0,'no excluded word the server refuses without a follow')
+   assert.equal(await manage.getByRole('combobox').count(),0,'no frequency the server refuses without a follow')
+   assert.ok((await manage.getByRole('link',{name:zh?'在来源设置中修改':'Change in Source settings'}).getAttribute('href')).endsWith('/sources/c'))
+   assert.ok(await manage.getByRole('button',{name:zh?'暂停':'Pause'}).isEnabled())
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,'no horizontal overflow')
+   if(width===390){
+    // Scrolled as far as it goes, the phone launchers sit over the lower right: every character of the hint stays visible and the link stays clickable.
+    await manage.evaluate(el=>el.scrollIntoView({block:'start'}))
+    const hidden=await manage.locator('[data-testid="topic-channel-hint"] p').evaluate(p=>{const node=p.firstChild,out=[];for(let i=0;i<node.length;i++){if(!node.data[i].trim())continue;const r=document.createRange();r.setStart(node,i);r.setEnd(node,i+1);const b=r.getBoundingClientRect();const hit=document.elementFromPoint(b.left+b.width/2,b.top+b.height/2);if(!p.contains(hit))out.push(node.data[i])}return out.join('')})
+    assert.equal(hidden,'','no hint character under a floating launcher')
+    await manage.getByRole('link',{name:zh?'在来源设置中修改':'Change in Source settings'}).click({trial:true,timeout:2000})
+    if(shots)await page.screenshot({path:`${shots}/end-${locale}-${theme}.png`})
+   }
+   if(shots)await page.screenshot({path:`${shots}/channel-${theme}-${locale}-${width}.png`,fullPage:true})
+   if(shots){await manage.scrollIntoViewIfNeeded();await manage.screenshot({path:`${shots}/channel-manage-${theme}-${locale}-${width}.png`})}
+   assert.deepEqual(writes,[]);assert.deepEqual(errors,[]);assert.deepEqual(unknown.filter(p=>!p.startsWith('/proposals')&&p!=='/me/agent-attention/stream'&&!p.startsWith('/sources/goal-setup/')),[])
+  }finally{await page.close()}
+ }
+})

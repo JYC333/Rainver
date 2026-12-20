@@ -11,7 +11,9 @@ import type { AmbientSessionCount, HostRunDiffReceipt, HostRunDiffUpload, HostRu
 import { PgWorkspaceLocationRepository, type WorkspaceLocationHeartbeat } from "../projectFolders/workspaceLocations.js";
 import { isStale } from "./liveness.js";
 import { wakeTaskMergesForLocations } from "./taskMerges.js";
+import { rotateCliCopyGenerationsIn, withPreviousCopyIds } from "./managedCliCopies.js";
 import { syncManagedRuntimeBindings } from "./managedRuntimeBindings.js";
+import { stripServerOnlyHostCapabilities, withCopyAuthChangeWatermarks } from "../sessions/observedSessionOptions.js";
 
 /**
  * ADR 0016: an execution host is the server host (exactly one row, seeded,
@@ -85,6 +87,8 @@ export interface DaemonHelloInfo {
   /** Counts and date ranges of this machine's own ambient CLI history, per Location. */
   ambient_sessions?: AmbientSessionCount[] | null;
   managed_workspaces?: ManagedWorkspaceHeartbeat[] | null;
+  /** Explicitly false before receiving the catalog. Direct repository callers report complete inventories. */
+  runtime_probes_applied?: boolean;
 }
 
 /** Default when a daemon does not report `environment_kind`. */
@@ -142,7 +146,7 @@ function hostOut(row: HostRow): HostOut {
     arch: row.arch,
     daemon_version: row.daemon_version,
     provider_proxy_base_url: row.provider_proxy_base_url ?? null,
-    capabilities_json: row.capabilities_json,
+    capabilities_json: stripServerOnlyHostCapabilities(row.capabilities_json),
     managed_workspaces_json: row.managed_workspaces_json ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -317,6 +321,18 @@ export class PgHostRepository {
   /** False when the row is revoked: the connection that sent this frame must be cut off. */
   async recordHeartbeat(hostId: string, info: DaemonHelloInfo): Promise<boolean> {
     const report = await withQueryableTransaction(this.pool, async db => {
+      // Lock the row first so the replaced capabilities are the ones this report supersedes.
+      const previous = info.capabilities_json
+        ? (await db.query<{ capabilities_json: unknown }>("SELECT capabilities_json FROM hosts WHERE id = $1 AND status <> 'revoked' FOR UPDATE", [hostId])).rows[0]
+        : undefined;
+      // Keep the comparison baseline separate from live dispatch capabilities.
+      const unprobed = info.runtime_probes_applied === false;
+      const withBaseline = info.capabilities_json && previous && unprobed
+        ? withPreviousCopyIds(info.capabilities_json, previous.capabilities_json)
+        : info.capabilities_json;
+      const capabilities = withBaseline && previous
+        ? withCopyAuthChangeWatermarks(withBaseline, previous.capabilities_json, unprobed)
+        : withBaseline;
       const updated = await db.query(
         `UPDATE hosts
             SET status = 'online', last_heartbeat_at = now(),
@@ -331,13 +347,14 @@ export class PgHostRepository {
           info.platform ?? null,
           info.arch ?? null,
           info.daemon_version ?? null,
-          info.capabilities_json ? JSON.stringify(info.capabilities_json) : null,
+          capabilities ? JSON.stringify(capabilities) : null,
           info.managed_workspaces ? JSON.stringify(info.managed_workspaces) : null,
         ],
       );
       if (!updated.rowCount) return null;
-      if (info.capabilities_json) {
-        await syncManagedRuntimeBindings(db, hostId, info.capabilities_json);
+      if (capabilities && previous && !unprobed) {
+        await syncManagedRuntimeBindings(db, hostId, capabilities);
+        await rotateCliCopyGenerationsIn(db, hostId, previous.capabilities_json, capabilities);
       }
       // The locked Host serializes complete reports, including omissions.
       const locations = new PgWorkspaceLocationRepository(db);

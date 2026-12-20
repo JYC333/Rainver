@@ -54,7 +54,7 @@ describe('ProjectResearchStandingPanel', () => {
     expect(screen.getByText('Daily comparison budget reached')).toBeInTheDocument()
     expect(screen.getByText('Provider execution failed')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Open Project notes' })).toHaveAttribute('href', '/projects/project-1/notes')
-    expect(screen.getByRole('link', { name: 'Open run' })).toHaveAttribute('href', '/runs/run-1')
+    expect(document.querySelector('a[href*="/runs"]')).toBeNull()
 
     fireEvent.click(screen.getAllByRole('button', { name: 'Retry comparison' })[0]!)
     await waitFor(() => {

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -24,6 +24,18 @@ afterEach(async () => {
 });
 
 describe("captureWorkspaceDiff", () => {
+  it("keeps Rainver’s local pnpm store out of delivery while retaining new source", async () => {
+    await git(["init", "-q"], dir);
+    await writeFile(join(dir, ".gitignore"), await readFile(new URL("../../../.gitignore", import.meta.url)));
+    const start = await captureWorkspaceTree(dir);
+    await mkdir(join(dir, ".pnpm-store/v11"), { recursive: true });
+    await writeFile(join(dir, ".pnpm-store/v11/blob"), "dependency");
+    await writeFile(join(dir, "sample.ts"), "export const sample = 1;");
+    const diff = await captureWorkspaceDiff(dir, start);
+    expect(diff).toContain("sample.ts");
+    expect(diff).not.toContain(".pnpm-store");
+  });
+
   it("returns null outside a git repository", async () => {
     expect(await captureWorkspaceDiff(dir)).toBeNull();
   });

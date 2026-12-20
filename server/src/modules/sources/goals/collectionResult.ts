@@ -30,7 +30,7 @@ export function prepareCollectionResult(submission:SourceMaterialSubmission,inpu
  if(!validation.ok&&!insufficient)throw new Error('source_native_output_invalid');
  const checked=CustomSourceHandlerOutputSchema.parse(validation.output);
  const returned=input.preview?checked.items.slice(0,input.budget.items_per_source):checked.items;
- const signals={items:Object.fromEntries([...unique].map(([url,item])=>[url,{judgment:item.topic_judgment??null,change:item.change??null}])),judgment_failure:submission.judgment_failure?.message??null};
+ const signals={items:Object.fromEntries([...unique].map(([url,item])=>[url,{judgment:item.topic_judgment??null,change:item.change??null,urgency:item.urgency??null}])),judgment_failure:submission.judgment_failure?.message??null};
  return {
   output:{...checked,items:returned},topicSignals:signals,validation,insufficient,
   coverage:{observed_items:submission.items.length,unique_items:unique.size,eligible_items:checked.items.length,

@@ -9,7 +9,8 @@ import { __setAuthIdentityForTests, sessionCookieName } from "../src/modules/aut
 import { providersModule } from "../src/modules/providers/index.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { resolveProviderCommandStore } from "../src/modules/providers/commands/store.js";
-import { __setPlanUsageFetchForTests, listApiPlanUsageProviders, refreshApiPlanUsage } from "../src/modules/providers/planUsage/service.js";
+import { createProviderFromPreset } from "../src/modules/providers/commands/fromPreset.js";
+import { __setPlanUsageFetchForTests, listApiPlanUsageProviders, listApiPlanUsageSourcesIn, PlanSourceChangedError, refreshApiPlanUsage } from "../src/modules/providers/planUsage/service.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { keyed, refused, succeeded, systemCommandHarness } from "./support/systemCommandHarness.js";
 import { systemCommandsModule } from "../src/modules/systemCommands/index.js";
@@ -34,6 +35,49 @@ beforeAll(async () => {
 beforeEach(() => { __setPlanUsageFetchForTests(vendorFetch); });
 afterEach(() => { __setPlanUsageFetchForTests(null); vendorFetch.mockReset(); __setAuthIdentityForTests(null); });
 afterAll(async () => { if (home) await rm(home, { recursive: true, force: true }); });
+
+it("keeps a Global preset on its selected origin through creation and edits", async () => {
+  const store = resolveProviderCommandStore(config);
+  const { provider } = await createProviderFromPreset(db.pool, store, otherSpace, other, {
+    preset_id: "minimax_global", api_key: "synthetic-global-key",
+  });
+  const endpoints = {
+    base_url: "https://api.minimax.io/anthropic",
+    claude_compatible_base_url: "https://api.minimax.io/anthropic",
+    openai_compatible_base_url: "https://api.minimax.io/v1",
+  };
+  expect(provider).toMatchObject(endpoints);
+  const { id } = provider as { id: string };
+  await expect(store.updateProvider(otherSpace, other, id, { name: "Global plan" })).resolves.toMatchObject(endpoints);
+  vendorFetch.mockResolvedValueOnce(vendorResponse());
+  await refreshApiPlanUsage(config, otherSpace, other, id);
+  expect(vendorFetch).toHaveBeenCalledExactlyOnceWith(
+    "https://www.minimax.io/v1/token_plan/remains", expect.objectContaining({ redirect: "error" }),
+  );
+});
+
+it("uses the domestic API for the CN preset and preserves the original host on unrelated legacy edits", async () => {
+  const store = resolveProviderCommandStore(config);
+  const { provider } = await createProviderFromPreset(db.pool, store, otherSpace, other, {
+    preset_id: "minimax", api_key: "synthetic-plan-key",
+  });
+  const created = provider as { id: string; base_url: string };
+  expect(created.base_url).toBe("https://api.minimax.cn/anthropic");
+  vendorFetch.mockResolvedValueOnce(Response.json({ model_remains: [
+    { model_name: "general", current_weekly_used_percent: "19%" },
+  ] }));
+  const usage = await refreshApiPlanUsage(config, otherSpace, other, created.id);
+  expect(usage.windows).toMatchObject([{ label: "7d", used_pct: 19 }]);
+  expect(vendorFetch).toHaveBeenCalledExactlyOnceWith(
+    "https://api.minimax.cn/backend/account/token_plan/remains_percent",
+    expect.objectContaining({ redirect: "error" }),
+  );
+  await db.pool.query("UPDATE model_providers SET base_url=NULL WHERE id=$1", [created.id]);
+  await expect(store.updateProvider(otherSpace, other, created.id, { name: "Renamed" })).resolves.toMatchObject({
+    base_url: "https://api.minimaxi.com/anthropic",
+    claude_compatible_base_url: "https://api.minimax.cn/anthropic",
+  });
+});
 
 it("lists only the owner's active-space supported providers, without secrets or vendor calls", async () => {
   const fetcher = vi.fn(); vendorFetch.mockImplementation(fetcher);
@@ -111,6 +155,33 @@ it("joins concurrent queries for one owner, Space and key into one vendor reques
   await refreshApiPlanUsage(config, space, owner, providerId);
   expect(vendorFetch).toHaveBeenCalledTimes(2);
 });
+it("keeps a query from before a revoked and restored grant apart from one after it, and releases neither under the other revision", async () => {
+  const store = resolveProviderCommandStore(config);
+  const revision = async () => (await listApiPlanUsageSourcesIn(db.pool, space, owner)).find(p => p.provider_id === providerId)!.revision;
+  const before = await revision();
+  let releaseOld!: () => void;
+  vendorFetch.mockImplementationOnce(async () => { await new Promise<void>(resolve => { releaseOld = resolve; }); return vendorResponse(); });
+  const old = refreshApiPlanUsage(config, space, owner, providerId);
+  await vi.waitFor(() => expect(vendorFetch).toHaveBeenCalledTimes(1));
+  try {
+    // The real revoke and grant commands, while the old vendor read is still on the wire.
+    await store.revokeProviderGrant(space, owner, providerId, space);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await store.grantProviderToSpace(space, owner, providerId, { space_id: space });
+    const restored = await revision();
+    expect(restored).not.toBe(before);
+    // A query at the restored revision does not join the old one: it makes its own vendor request.
+    vendorFetch.mockImplementationOnce(async () => vendorResponse());
+    // Bounded: a query that joined the stalled old request would never settle here.
+    const fresh = await Promise.race([refreshApiPlanUsage(config, space, owner, providerId),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("joined the old revision's query")), 3000))]);
+    expect(vendorFetch).toHaveBeenCalledTimes(2);
+    expect(fresh.source_revision).toBe(restored);
+  } finally { releaseOld(); }
+  // The old reading is refused after its vendor wait (same 409 as before), never released as the restored revision.
+  await expect(old).rejects.toBeInstanceOf(PlanSourceChangedError);
+  await expect(old).rejects.toMatchObject({ statusCode: 409 });
+});
 it("returns a safe failure instead of a zero meter or vendor error body", async () => {
   vendorFetch.mockImplementation(async () => new Response("test-plan-secret", { status: 401 }));
   await expect(refreshApiPlanUsage(config, space, owner, providerId)).rejects.toMatchObject({ statusCode: 502, message: expect.not.stringContaining("test-plan-secret") });
@@ -126,7 +197,7 @@ it("serves owner-only public quota routes and keeps the list route distinct from
     const listed = await app.inject({ method: "GET", url: "/api/v1/providers/plan-usage" });
     expect(listed.statusCode).toBe(200);
     expect(listed.headers["cache-control"]).toContain("no-store");
-    expect(listed.json()).toEqual({ items: [{ provider_id: providerId, name: "MiniMax plan", vendor: "minimax" }] });
+    expect(listed.json()).toEqual({ items: [{ provider_id: providerId, name: "MiniMax plan", vendor: "minimax" }], cli_copies: [] });
     // `provider.plan_usage.refresh`: a receipt; the vendor read runs after commit and the
     // snapshot is released only by the issuer's status read.
     const { receipt, status } = await commands.run(app, { method: "POST", url: `/api/v1/providers/${providerId}/plan-usage`, payload: {} });
@@ -263,6 +334,37 @@ describe("the refresh command releases the quota only to a session that still ho
       expect(b.statusCode, b.body).toBe(401);
       expect(b.body).not.toContain("used_pct");
     } finally { await app.close(); }
+  });
+  it("ends a command whose connection moved during the vendor request with its own refusal code, so a joined caller for the new revision asks once more", async () => {
+    const app = buildModuleServer(routeConfig(), [providersModule, systemCommandsModule]);
+    const commands = systemCommandHarness(db.pool, routeConfig());
+    const store = resolveProviderCommandStore(config);
+    try {
+      const { headers } = await signIn();
+      const vendor = slowVendor();
+      const receipt = succeeded<{ id: string }>(await submit(app, headers), 202);
+      const running = commands.process();
+      await vi.waitFor(() => expect(vendor.fetcher).toHaveBeenCalled());
+      // The new revision's view finds the old command and joins it.
+      await store.updateProvider(space, owner, providerId, { api_key: "replacement-secret" });
+      const busy = await submit(app, headers);
+      expect(busy.json().error.metadata).toEqual({ code: "system_command_busy", command_id: receipt.id });
+      await vendor.release();
+      await running;
+      const read = await status(app, receipt.id, headers);
+      expect(read.statusCode, read.body).toBe(200);
+      expect(read.json()).toMatchObject({ status: "failed", result: null, error: { code: "plan_source_changed" } });
+      expect(read.body).not.toMatch(/used_pct|secret/);
+      // Terminal now: the one follow-up submission is admitted and read at the new revision.
+      vendorFetch.mockImplementation(async () => vendorResponse());
+      const next = succeeded<{ id: string }>(await submit(app, headers), 202);
+      await commands.process();
+      const current = (await listApiPlanUsageSourcesIn(db.pool, space, owner)).find(p => p.provider_id === providerId)!.revision;
+      expect((await status(app, next.id, headers)).json().result.source_revision).toBe(current);
+    } finally {
+      await store.updateProvider(space, owner, providerId, { api_key: "test-plan-secret" });
+      await app.close();
+    }
   });
   it("admits one of two concurrent commands for the same scope and refuses the other", async () => {
     const app = buildModuleServer(routeConfig(), [providersModule, systemCommandsModule]);

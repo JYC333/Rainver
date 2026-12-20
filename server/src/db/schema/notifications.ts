@@ -1,6 +1,6 @@
 import type { WechatReplyModel } from "@rainver/protocol";
 import { sql } from "drizzle-orm";
-import { boolean, check, foreignKey, index, jsonb, pgTable, primaryKey, text, timestamp, unique, varchar } from "drizzle-orm/pg-core";
+import { boolean, check, foreignKey, index, integer, jsonb, pgTable, primaryKey, text, timestamp, unique, varchar } from "drizzle-orm/pg-core";
 import { users } from "./auth.js";
 import { projects } from "./projects.js";
 import { sessions } from "./sessions.js";
@@ -78,13 +78,15 @@ export const wechatRoomInputs = pgTable("wechat_room_inputs", {
   check("ck_wechat_room_input_status", sql`${t.status} in ('pending', 'attempted', 'accepted', 'failed', 'skipped')`),
 ]);
 
-// One browser profile can be paired to a person. The browser keeps the
-// plaintext credential. Rainver stores only digests and invitation expiry.
-export const browserConnectors = pgTable("browser_connectors", {
-  userId: varchar("user_id", { length: 36 }).primaryKey().references(() => users.id, { onDelete: "cascade" }),
-  tokenDigest: varchar("token_digest", { length: 64 }).unique(),
-  inviteDigest: varchar("invite_digest", { length: 64 }).unique(),
-  inviteExpiresAt: timestamp("invite_expires_at", { withTimezone: true, mode: "string" }),
-}, t => [
-  check("ck_browser_connector_invite", sql`(${t.inviteDigest} IS NULL) = (${t.inviteExpiresAt} IS NULL)`),
-]);
+// No extension credentials or page contents cross into connector storage.
+export const browserGrants = pgTable("browser_grants", {
+  id: varchar({ length: 36 }).primaryKey(),
+  userId: varchar("user_id", { length: 36 }).notNull().references(() => users.id, { onDelete: "cascade" }),
+  hostId: varchar("host_id", { length: 36 }).notNull(),
+  agentId: varchar("agent_id", { length: 36 }).notNull(),
+  taskKey: varchar("task_key", { length: 36 }).notNull(),
+  settings: jsonb().notNull(),
+  paused: boolean().notNull().default(false),
+  controlRevision: integer("control_revision").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull().defaultNow(),
+}, t => [unique().on(t.userId,t.agentId,t.taskKey)]);

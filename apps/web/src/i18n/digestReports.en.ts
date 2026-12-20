@@ -38,5 +38,7 @@ export const digestReportsEn = {
   daily_recent_reports: 'Recent reports',
   daily_reports_load_failed: 'Could not load recent reports.',
   daily_run_title: "Generate the last complete day's report",
+  daily_run_ready: 'The report is ready below.',
+  daily_run_requested: 'The report is being prepared and will appear below.',
   daily_run_hint: 'Reports cover one whole day in {{timezone}}; a day still in progress cannot be reported.',
 }

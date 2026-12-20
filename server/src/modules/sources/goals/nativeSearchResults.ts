@@ -1,4 +1,5 @@
 import {cleanGoalSamples} from './samples.js';
+import {clearSourceStopped,notifySourceStopped} from './sourceFailureNotice.js';
 import {sourceCollectionContextOf,assertSourceCollectionContext} from './collectionContext.js';
 import {readingRunContext} from '../readingMethods/followingContext.js';
 import {readingMethodOf,assertFrozenReadingMethod} from '../../prompts/index.js';
@@ -70,7 +71,12 @@ export async function reconcileNativeSearch(db:Pool,config:ServerConfig,goalId:s
   if(p.preview_id){
    const preview=(await tx.query('SELECT result_json FROM source_goal_previews WHERE id=$1 FOR UPDATE',[p.preview_id])).rows[0];if(preview){const prior=preview.result_json.contributions??[];const contribution={source_connection_id:p.spec.source_connection_id,source_kind:'search',status:error?'failed':insufficient?'insufficient':'succeeded',validation,selection,coverage,...(error?{error}:{output,topic_signals:topicSignals,authority_sha256:authority,capture_policy:capturePolicy,retention_policy:retentionPolicy,implementation:p.spec.implementation}),run_id:run.id,usage:{physical_requests:null,provider_quota:null,cost:null,control:'canonical_run_budget'}};const contributions=[...prior.filter((x:{source_connection_id:string})=>x.source_connection_id!==p.spec.source_connection_id),contribution];const pending=contributions.some((x:{status:string})=>x.status==='queued');const ready=contributions.length>0&&contributions.every((x:{status:string})=>x.status==='succeeded');await tx.query(`UPDATE source_goal_previews SET status=$2::varchar,expires_at=CASE WHEN $2::varchar='running' THEN expires_at ELSE now()+interval '15 minutes' END,result_json=result_json||$3::jsonb WHERE id=$1 AND status='running'`,[p.preview_id,pending?'running':ready?'ready':'partial',{contributions,complete:ready,observed_at:new Date().toISOString()}]);if(!pending)await tx.query(`UPDATE source_goals SET status=$3 WHERE id=$1 AND current_version_id=$2 AND status NOT IN ('paused','deleted','running')`,[goalId,audit.version_id,ready?'preview_ready':'needs_information']);}
   }
-  if(error&&audit.binding_id){const stopped=(await tx.query("SELECT status FROM source_goals WHERE id=$1",[goalId])).rows[0]?.status;const explicitStop=error==='source_native_cancelled'&&(audit.result_json.goal_stopped===true||['paused','deleted'].includes(stopped));const pause=error!=='source_native_failed';await tx.query(`UPDATE source_goal_bindings SET failures=failures+CASE WHEN $4 THEN 0 ELSE 1 END,status=CASE WHEN $4 THEN 'active' WHEN $3 OR failures+1>=3 THEN 'paused' ELSE 'cooldown' END,retry_at=CASE WHEN $4 OR $3 OR failures+1>=3 THEN NULL ELSE now()+interval '1 hour' END,fixture_json=CASE WHEN $4 THEN fixture_json-'collection_error' ELSE fixture_json||$2::jsonb END WHERE id=$1 AND status='collecting' AND revision IS NOT DISTINCT FROM $5::int`,[audit.binding_id,{collection_error:error},pause,explicitStop,p.binding_revision]);}
+  if(error&&audit.binding_id){const stopped=(await tx.query("SELECT status FROM source_goals WHERE id=$1",[goalId])).rows[0]?.status;const explicitStop=error==='source_native_cancelled'&&(audit.result_json.goal_stopped===true||['paused','deleted'].includes(stopped));const pause=error!=='source_native_failed';await tx.query(`UPDATE source_goal_bindings SET failures=failures+CASE WHEN $4 THEN 0 ELSE 1 END,status=CASE WHEN $4 THEN 'active' WHEN $3 OR failures+1>=3 THEN 'paused' ELSE 'cooldown' END,retry_at=CASE WHEN $4 OR $3 OR failures+1>=3 THEN NULL ELSE now()+interval '1 hour' END,fixture_json=CASE WHEN $4 THEN fixture_json-'collection_error' ELSE fixture_json||$2::jsonb END WHERE id=$1 AND status='collecting' AND revision IS NOT DISTINCT FROM $5::int RETURNING status,source_connection_id`,[audit.binding_id,{collection_error:error},pause,explicitStop,p.binding_revision]).then(async r=>{
+   // A reconciled failure that stops this Source for a running follow notifies its owner, like a worker failure.
+   const b=r.rows[0];if(b?.status!=='paused'||explicitStop)return;
+   const owner=(await tx.query<{id:string;space_id:string;owner_user_id:string;project_id:string|null;status:string}>('SELECT id,space_id,owner_user_id,project_id,status FROM source_goals WHERE id=$1',[goalId])).rows[0];
+   if(owner&&owner.status==='running')await notifySourceStopped(tx,owner,b.source_connection_id,error!);
+  });}
   await tx.query(`UPDATE source_goal_runs SET status=$2::varchar,result_json=result_json||$3::jsonb,ended_at=CASE WHEN $2::varchar='accepted' THEN NULL ELSE now() END WHERE id=$1`,[audit.id,error?'failed':p.preview_id?'succeeded':'accepted',{...(coverage?{coverage}:{}),...(error?{error}:{}),...(p.preview_id?{}:{accepted_output:output})}]);
  });}
  // Persist submitted output via the sole existing materializer, then commit
@@ -144,6 +150,7 @@ export async function reconcileNativeSearch(db:Pool,config:ServerConfig,goalId:s
     const done=await tx.query(`UPDATE source_goal_runs SET status='succeeded',ended_at=now(),result_json=result_json||$2::jsonb WHERE id=$1 AND status='materializing' AND result_json->>'materialization_token'=$3 AND result_json->>'materialization_claim_id'=$4`,[audit.id,{goal_items_new:newItems,items_observed:observedItems,selection:selected.selection,coverage},token,claimId]);
     if(!done.rowCount)throw new Error('source_materialization_lease_lost');
    });
+   await clearSourceStopped(db,audit.space_id,goalId,b.spec_json.source_connection_id);
   }catch(error){
    const refused=error instanceof HttpError&&[403,404,409].includes(error.statusCode)||error instanceof Error&&/^source_(native_|authority_|scope_|policy_)/.test(error.message);
    if (refused) {
@@ -154,11 +161,14 @@ export async function reconcileNativeSearch(db:Pool,config:ServerConfig,goalId:s
         WHERE id=$1 AND status='materializing' AND result_json->>'materialization_claim_id'=$3`,
      [audit.id, {error:code}, claimId],
     );
-    if (failed.rowCount && token) await db.query(
+    const paused = failed.rowCount && token ? await db.query<{source_connection_id:string}>(
      `UPDATE source_goal_bindings SET status='paused',retry_at=NULL,fixture_json=fixture_json||$2::jsonb
-        WHERE id=$1 AND status='collecting' AND revision IS NOT DISTINCT FROM $3::int AND lease_token=$4`,
+        WHERE id=$1 AND status='collecting' AND revision IS NOT DISTINCT FROM $3::int AND lease_token=$4 RETURNING source_connection_id`,
      [audit.binding_id, {collection_error:code}, p.binding_revision, token],
-    );
+    ) : null;
+    // Pausing the Source on a failed reconciliation is a stop the owner is told about (once per code).
+    const owner = paused?.rows[0] ? (await db.query<{id:string;space_id:string;owner_user_id:string;project_id:string|null;status:string}>('SELECT id,space_id,owner_user_id,project_id,status FROM source_goals WHERE id=$1',[goalId])).rows[0] : undefined;
+    if (paused?.rows[0] && owner?.status === 'running') await notifySourceStopped(db, owner, paused.rows[0].source_connection_id, code);
    } else {
     const returned = await db.query(
      `UPDATE source_goal_runs SET status='accepted'

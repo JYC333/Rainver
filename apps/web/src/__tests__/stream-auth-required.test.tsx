@@ -2,12 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, render, screen } from '@testing-library/react'
 import { AuthProvider, useAuth } from '../contexts/AuthContext'
 import { __resetLogoutChannelForTests } from '../lib/sessionResidue'
+import { post } from '../api/transport'
 import { ApiRequestError, agentAttentionApi, artifactsApi, conversationInputApi, hostsApi, ordinaryToolsApi, projectsApi, providersApi, runsApi } from '../api/client'
 
 /**
  * Authenticated SSE clients against the real AuthProvider and session-residue
  * clearing: only the HTTP fetch is stubbed. A 401 on the control-plane
- * response, or a typed 401 `server.error` inside an opened turn stream, signs
+ * response, or a typed 401 `server.error` inside an opened turn stream, when confirmed by /me signs
  * this browser out exactly once and tells the other tabs; 403/404, aborts and
  * a stream's own business errors do not.
  */
@@ -23,10 +24,15 @@ function sse(frames: string[], status = 200): Response {
 }
 
 /** Serves `/me`, and `stream` for everything else; records what the cancelled bodies were. */
-function serve(stream: (url: string, init?: RequestInit) => Response | Promise<Response>) {
+function serve(stream: (url: string, init?: RequestInit) => Response | Promise<Response>, revoked = true) {
+  let checked = false
   const cancelled: string[] = []
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-    if (url === '/api/v1/me') return new Response(JSON.stringify(user), { status: 200, headers: { 'content-type': 'application/json' } })
+    if (url === '/api/v1/me') {
+      if (checked && revoked) return Response.json({ code: 'authentication_required' }, { status: 401 })
+      checked = true
+      return Response.json(user)
+    }
     const response = await stream(url, init)
     const body = response.body
     if (body) {
@@ -100,6 +106,46 @@ describe('authenticated streams and a session that ended', () => {
       await session.settle()
       expect(screen.getByText('signed out')).toBeInTheDocument()
       expect(session.required).toHaveBeenCalledTimes(1)
+    } finally { session.stop() }
+  })
+
+  it('coalesces proxy refusals and preserves the session, draft and other tabs when /me succeeds', async () => {
+    serve(() => new Response('<h1>Sign in</h1>', { status: 401 }), false)
+    const session = await signedIn()
+    try {
+      await act(async () => {
+        await Promise.allSettled([agentAttentionApi.stream(() => {}), projectsApi.streamUpdates('p1', () => {})])
+      })
+      await session.settle()
+      expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/v1/me')).toHaveLength(2)
+      expect(screen.getByText('Ada')).toBeInTheDocument()
+      expect(localStorage.getItem('project:p1:research-workflow')).toBe('wf-1')
+      expect(session.required).not.toHaveBeenCalled()
+      expect(session.announced).toEqual([])
+    } finally { session.stop() }
+  })
+
+  it('does not replay a refused write when identity recovers after an outage', async () => {
+    let checks = 0, writes = 0
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/v1/me') {
+        if (++checks === 2) return Response.json({}, { status: 503 })
+        return Response.json(user)
+      }
+      writes++
+      return Response.json({ code: 'authentication_required' }, { status: 401 })
+    })
+    const session = await signedIn()
+    try {
+      await act(async () => {
+        await expect(post('/example', {})).rejects.toMatchObject({ status: 401 })
+      })
+      await act(async () => { window.dispatchEvent(new Event('online')) })
+      await session.settle()
+      expect(checks).toBe(3)
+      expect(writes).toBe(1)
+      expect(screen.getByText('Ada')).toBeInTheDocument()
+      expect(session.announced).toEqual([])
     } finally { session.stop() }
   })
 

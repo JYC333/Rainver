@@ -1,12 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Loader2 } from 'lucide-react'
 import { SpaceLink as Link } from '../../core/spaceNav'
-import { useAppTranslation, type Locale } from '../../i18n'
+import i18n, { useAppTranslation, type Locale } from '../../i18n'
 import { errMsg } from '../../lib/utils'
 import type {
   EvolutionExperience,
   EvolutionProposal,
-  EvolutionRunListItem,
   EvolutionSelectorDecision,
   EvolutionSignal,
   EvolutionStrategy,
@@ -50,7 +49,7 @@ const SIGNAL_TYPE_VALUES = [
 ]
 
 const RISK_LEVEL_VALUES = ['low', 'medium', 'high', 'critical']
-export type DetailTab = 'definition' | 'signals' | 'strategies' | 'decisions' | 'experiences' | 'runs' | 'proposals' | 'validation'
+export type DetailTab = 'definition' | 'signals' | 'strategies' | 'decisions' | 'experiences' | 'proposals' | 'validation'
 export type TargetDialogMode = 'create' | 'copy' | 'edit'
 export type TargetListTab = 'active' | 'archived'
 
@@ -81,12 +80,8 @@ function formatCount(value: number, locale: Locale) {
   return new Intl.NumberFormat(locale).format(value)
 }
 
-function shortId(id: string | null | undefined) {
-  return id ? `${id.slice(0, 8)}...` : '-'
-}
-
 export function displayTargetName(row: { target_name?: string | null; capability_key?: string | null; target_id?: string | null; id?: string | null }) {
-  return row.target_name ?? row.capability_key ?? shortId(row.target_id ?? row.id)
+  return row.target_name ?? row.capability_key ?? i18n.t('evolution.unnamed_target')
 }
 
 function displaySignalType(signalType: string, t: ReturnType<typeof useAppTranslation>['t']) {
@@ -129,7 +124,6 @@ export function OverviewCards({ summary }: { summary: EvolutionSummaryOut }) {
     { label: t('evolution.targets'), value: summary.active_targets, empty: t('evolution.no_targets') },
     { label: t('evolution.signals'), value: summary.signals_collected, empty: t('evolution.no_signals') },
     { label: t('evolution.pending_proposals'), value: summary.pending_proposals, empty: t('evolution.no_pending_proposals') },
-    { label: t('evolution.runs'), value: summary.recent_runs, empty: t('evolution.no_runs') },
   ]
   return (
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -204,7 +198,7 @@ export function TargetList({
             ].join(' ')}
           >
             <div className="flex min-w-0 items-center justify-between gap-3">
-              <span className="truncate text-sm font-medium text-foreground">{target.target_name ?? target.capability_key ?? shortId(target.id)}</span>
+              <span className="truncate text-sm font-medium text-foreground">{target.target_name ?? target.capability_key ?? t('evolution.unnamed_target')}</span>
               <EvolutionStatusBadge status={target.enabled ? target.status : 'disabled'} />
             </div>
             <div className="mt-2 flex flex-wrap gap-1.5">
@@ -272,44 +266,8 @@ export function EvolutionSignalsList({ signals, loading }: { signals: EvolutionS
           <p className="mt-1 text-xs text-muted-foreground" style={{ fontFamily: 'var(--font-mono)' }}>{signal.signal_type}</p>
           <p className="mt-2 text-sm text-muted-foreground">{signal.summary ?? t('evolution.no_summary')}</p>
           <p className="mt-1 text-xs text-muted-foreground">
-            {t('evolution.evidence_source', { source: signal.source_type })}{signal.source_id ? ' ' + shortId(signal.source_id) : ''} - {fmt(signal.created_at, locale)}
+            {t('evolution.evidence_source', { source: signal.source_type })} - {fmt(signal.created_at, locale)}
           </p>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-export function EvolutionRunsList({ runs }: { runs: EvolutionRunListItem[] }) {
-  const { t, locale } = useAppTranslation()
-  if (runs.length === 0) {
-    return (
-      <EmptyState
-        title={t('evolution.no_runs_title')}
-        description={t('evolution.no_runs_description')}
-      />
-    )
-  }
-  return (
-    <div className="divide-y divide-border">
-      {runs.map(run => (
-        <div key={run.run_id} className="flex flex-col gap-3 py-3 first:pt-0 last:pb-0 lg:flex-row lg:items-start lg:justify-between">
-          <div className="min-w-0 space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <EvolutionStatusBadge status={run.status} />
-              <Badge variant="outline">{run.engine ?? t('evolution.unknown_engine')}</Badge>
-              {run.strategy_key && <Badge variant="secondary">{run.strategy_key}</Badge>}
-              <span className="font-mono text-xs text-muted-foreground">{shortId(run.run_id)}</span>
-            </div>
-            <p className="text-sm font-medium text-foreground">{displayTargetName(run)}</p>
-            <p className="text-xs text-muted-foreground">
-              {t('evolution.run_timing', { created: fmt(run.created_at, locale), started: fmt(run.started_at, locale), artifacts: formatCount(run.artifact_count, locale) })}
-            </p>
-
-          </div>
-          <Button size="sm" variant="outline" asChild>
-            <Link to={`/runs/${run.run_id}`}>{t('evolution.open_run')}</Link>
-          </Button>
         </div>
       ))}
     </div>
@@ -395,17 +353,11 @@ export function EvolutionSelectorDecisionsList({ decisions }: { decisions: Evolu
         <div key={decision.id} className="py-3 first:pt-0 last:pb-0">
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="secondary">{decision.selected_strategy_key ?? 'no_strategy'}</Badge>
-            <span className="font-mono text-xs text-muted-foreground">{shortId(decision.id)}</span>
           </div>
           <p className="mt-2 text-sm text-muted-foreground">{decision.decision_reason ?? t('evolution.no_decision_reason')}</p>
           <p className="mt-1 text-xs text-muted-foreground">
             {t('evolution.decision_counts', { candidates: formatCount(decision.candidate_strategy_ids.length, locale), evidence: formatCount(decision.input_signal_ids.length, locale), date: fmt(decision.created_at, locale) })}
           </p>
-          {decision.run_id && (
-            <Link to={`/runs/${decision.run_id}`} className="mt-1 inline-block text-xs text-accent-foreground hover:underline">
-              {t('evolution.run_record', { id: shortId(decision.run_id) })}
-            </Link>
-          )}
         </div>
       ))}
     </div>

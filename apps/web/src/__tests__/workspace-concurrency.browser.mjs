@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
-import { run, turn } from '../modules/agent_work/fixtures.test-support.ts'
+import { run, turn, work, workRun, page as attentionPage } from '../modules/agent_work/fixtures.test-support.ts'
 
 const space = 'space-recovery', now = '2026-11-05T21:00:00Z'
 const project = { id: 'project-recovery', space_id: space, name: 'Recovery project', status: 'active', current_user_can_read: true, current_user_can_write: true, owner_user_id: 'user-recovery' }
@@ -77,6 +77,8 @@ async function fixtures(page, counts, recoveryRun = failed, blockedReason = null
       work_context_scope_id: null, enabled: false, preferred_domains: [], setup_version: null,
     }
     else if (path === '/personal-memory-grants') data = []
+    else if (path === '/queries/agent_data_read.list') data = { status: 'succeeded', data: { items: [], has_more: false } }
+    else if (path === '/queries/plugin_data_grant.list') data = { status: 'succeeded', data: { items: [], consentable: [] } }
     else if (path === '/agents') data = [agent]
     else if (path === `/agents/${agent.id}`) data = agent
     else if (path.endsWith('/members')) data = [{ agent_id: agent.id, agent_name: agent.name, status: 'active' }]
@@ -137,12 +139,25 @@ async function fixtures(page, counts, recoveryRun = failed, blockedReason = null
 
 // The conversation shows one default-collapsed summary per turn; open it to act.
 async function openSummary(page){const summary=page.getByTestId('turn-workspace-summary').first();await summary.waitFor();await summary.evaluate(element=>element.scrollIntoView({block:'start'}));assert.equal(await page.getByTestId('turn-workspace-summary').count(),1);if(!await summary.evaluate(element=>element.open))await summary.locator('summary').first().click();return summary}
+// The whole work's outputs: what the conversation list offers beside the same conversation.
+async function openOutputs(page,theme){
+ const item=work({title:session.title,space_id:space,project_id:project.id,identity:{kind:'session',source_id:session.id},read_states:[],runs:[workRun({run_id:failed.id,session_id:session.id,room_id:room.id})],operations:[{kind:'open_session',space_id:space,session_id:session.id,room_id:room.id,agent_id:agent.id}]}),list=attentionPage([item]);
+ await page.route('**/api/v1/me/agent-attention**',route=>{const path=new URL(route.request().url()).pathname;
+  return path.endsWith('/agent-attention')?route.fulfill({json:list}):path.endsWith('/item/results')?route.fulfill({json:{runs:item.runs,next_cursor:null}}):path.endsWith('/item')?route.fulfill({json:item})
+   :path.endsWith('/snapshot')?route.fulfill({json:{type:'attention.snapshot',seq:1,version:'outputs',unread_count:0,page:list,notices:[]}}):path.endsWith('/views')?route.fulfill({json:{read_count:0,read_states:[]}}):route.fallback()});
+ await page.goto(`${baseUrl}/agent-work`);
+ if(theme==='light')await page.evaluate(()=>document.documentElement.classList.add('theme-light'));
+ await page.locator('[data-work-row]').first().click();
+ const name=/^(Outputs and options|成果与选项)$/,direct=page.getByRole('button',{name});
+ if(!await direct.first().waitFor({timeout:3000}).then(()=>true,()=>false)){await page.getByRole('button',{name:/^(More|更多)/}).first().click();await page.getByRole('menuitem',{name}).click()}else await direct.first().click();
+ await page.getByRole('dialog').waitFor();
+}
 let server, browser, baseUrl=process.env.LAYOUT_BASE_URL
 before(async()=>{await mkdir(shots,{recursive:true});if(!baseUrl){server=await preview({configFile:false,preview:{host:'127.0.0.1',port:0}});baseUrl=`http://127.0.0.1:${server.httpServer.address().port}`}browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE})})
 after(async()=>{await browser?.close();if(server)await new Promise(resolve=>server.httpServer.close(resolve))})
 async function capture(page,name){await page.evaluate(()=>document.getAnimations().filter(a=>a.playState==='running'&&a.effect?.getTiming().iterations!==Infinity).forEach(a=>a.finish()));await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));const size=await page.evaluate(()=>({width:document.documentElement.clientWidth,content:document.documentElement.scrollWidth}));assert.ok(size.content<=size.width+1,JSON.stringify(size));await page.screenshot({path:`${shots}/${name}.png`,fullPage:true})}
 for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const width of [390,1280]){
- test(`workspace result entry, explicit completion and Run destination: ${locale}/${theme}/${width}`,async()=>{
+ test(`workspace result entry, explicit completion and outputs: ${locale}/${theme}/${width}`,async()=>{
   const context=await browser.newContext({viewport:{width,height:1000},serviceWorkers:'block'});await context.addInitScript(locale=>localStorage.setItem('rainver:locale',locale),locale)
   const page=await context.newPage(),counts={writes:0,logins:0},errors=[];page.setDefaultTimeout(10000);page.on('pageerror',e=>errors.push(e.message));
   try{
@@ -154,9 +169,8 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
    await page.getByRole('dialog').waitFor();await capture(page,`completion-${locale}-${theme}-${width}`)
    await page.getByRole('dialog').getByRole('button',{name:locale==='en'?'Confirm':'确认',exact:true}).click();await page.getByRole('dialog').waitFor({state:'hidden'});
    assert.equal(counts.commands,1);assert.equal(counts.commandBody.expected_revision,2)
-   await card.getByRole('link',{name:locale==='en'?'Run details':'运行详情',exact:true}).click();
-   await page.waitForURL(`**/runs/${failed.id}`);await page.getByRole('heading',{name:'Run Context',exact:true}).waitFor();await page.getByTestId(`workspace-changes-${failed.id}`).first().waitFor();
-   await page.getByTestId(`workspace-changes-${failed.id}`).first().scrollIntoViewIfNeeded();await capture(page,`destination-${locale}-${theme}-${width}`)
+   assert.equal(await page.locator('a[href*="/runs/"]').count(),0);
+   await openOutputs(page,theme);await page.getByTestId(`workspace-changes-${failed.id}`).first().scrollIntoViewIfNeeded();await capture(page,`destination-${locale}-${theme}-${width}`)
    assert.deepEqual(errors,[])
   }finally{await context.close()}
  })
@@ -185,9 +199,8 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
    await card.evaluate(element=>element.scrollIntoView({block:'start'}));
    await capture(page,`blocked-entry-${locale}-${theme}-${width}`);
    assert.equal(await card.getByRole('button',{name:locale==='en'?'Keep without merging':'保留成果，不合并',exact:true}).count(),0);
-   await card.getByRole('link',{name:locale==='en'?'Run details':'运行详情',exact:true}).click();
-   await page.waitForURL(`**/runs/${failed.id}`);
-   await page.getByRole('heading',{name:'Run Context',exact:true}).waitFor();
+   assert.equal(await page.locator('a[href*="/runs/"]').count(),0);
+   await openOutputs(page,theme);
    await page.getByTestId(`workspace-changes-${failed.id}`).first().evaluate(element=>element.scrollIntoView({block:'start'}));
    await capture(page,`blocked-destination-${locale}-${theme}-${width}`);
    assert.equal(counts.commands??0,0);
@@ -213,8 +226,8 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
    const kept=card.getByTestId(`workspace-retention-${change.workspace_id}`);await kept.waitFor();await card.evaluate(element=>element.scrollIntoView({block:'start'}));
    assert.match(await kept.innerText(),locale==='en'?/Branch kept[\s\S]*not integrated/:/分支已保留[\s\S]*尚未整合/);
    await capture(page,`retention-entry-${locale}-${theme}-${width}`);
-   await card.getByRole('link',{name:locale==='en'?'Run details':'运行详情',exact:true}).click();
-   await page.waitForURL(`**/runs/${failed.id}`);await page.getByRole('heading',{name:'Run Context',exact:true}).waitFor();
+   assert.equal(await page.locator('a[href*="/runs/"]').count(),0);
+   await openOutputs(page,theme);
    const detail=page.getByTestId(`workspace-changes-${failed.id}`).first(),merged=detail.getByTestId('workspace-retention-merged-workspace');
    await merged.waitFor();await merged.evaluate(element=>element.scrollIntoView({block:'center'}));
    await capture(page,`retention-destination-${locale}-${theme}-${width}`);
@@ -227,7 +240,7 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
 }
 
 for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const width of [390,1280]){
- test(`expired Run-history file preview entry and destination: ${locale}/${theme}/${width}`,async()=>{
+ test(`expired history file preview entry and destination: ${locale}/${theme}/${width}`,async()=>{
   const context=await browser.newContext({viewport:{width,height:1000},serviceWorkers:'block'});
   await context.addInitScript(locale=>localStorage.setItem('rainver:locale',locale),locale);
   const page=await context.newPage(),counts={writes:0,logins:0,writePaths:[]},errors=[],asked=[];page.setDefaultTimeout(10000);page.on('pageerror',e=>errors.push(e.message));

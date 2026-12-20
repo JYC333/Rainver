@@ -141,7 +141,8 @@ describe('ConversationRunControls', () => {
         run({ id: 'replacement', status: 'running', instructed_by_user_id: 'owner' }),
       ]} turns={{}} agentName={() => 'Assistant'} onChanged={changed} />
     </ConversationScope>)
-    fireEvent.click(screen.getAllByRole('button', { name: 'Stop' })[0]!)
+    // Both Assistant runs are shown with ordinals; each stop addresses only its own run.
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Assistant #1' }))
     await waitFor(() => expect(changed).toHaveBeenCalledWith(expect.objectContaining({ id: 'old-wait', status: 'cancelled' })))
     expect(runsApiMock.requestStop).toHaveBeenCalledTimes(1)
     expect(runsApiMock.requestStop).toHaveBeenCalledWith('old-wait', expect.objectContaining({ spaceId: 'space-1' }))
@@ -162,11 +163,11 @@ describe('ConversationRunControls', () => {
     const { rerender } = render(<ConversationScope spaceId="space-1" actionUserId="viewer">
       <ConversationActivity runs={[run({ status: 'queued', instructed_by_user_id: 'owner' })]} turns={{}} agentName={() => 'Claude'} />
     </ConversationScope>)
-    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Stop/ })).not.toBeInTheDocument()
     rerender(<ConversationScope spaceId="space-1" actionUserId="owner">
       <ConversationActivity runs={[run({ status: 'queued', instructed_by_user_id: 'owner' })]} turns={{}} agentName={() => 'Claude'} allowCommands={false} />
     </ConversationScope>)
-    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Stop/ })).not.toBeInTheDocument()
   })
 
   const quotaRun = (automatic = true) => run({ status: 'queued', owner_user_id: 'owner', output_json: {
@@ -213,7 +214,7 @@ describe('ConversationRunControls', () => {
       <ConversationActivity runs={[quotaRun()]} turns={{}} agentName={() => 'Claude'} />
     </ConversationScope></MemoryRouter>)
     expect(screen.queryByRole('button', { name: 'Cancel automatic continuation' })).not.toBeInTheDocument()
-    expect(screen.getByText(/Waiting for quota/)).toBeInTheDocument()
+    expect(screen.getByTestId('quota-recovery-run-1')).toHaveTextContent(/Waiting for quota/)
   })
 
   it('reports an admission race without claiming automatic continuation was cancelled', async () => {
@@ -403,7 +404,7 @@ describe('ConversationRunControls', () => {
     const changed = vi.fn()
     render(<MemoryRouter><ConversationRunControls spaceId="source-b" runId="run-1" run={run({ status: 'waiting_for_review', error_json: { supervisor_review: true } })} onChanged={changed} /></MemoryRouter>)
     expect(await screen.findByText(/Execution failed and is paused/)).toBeVisible()
-    fireEvent.click(await screen.findByRole('button', { name: 'Retry execution' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(changed).toHaveBeenCalledOnce())
     expect(runsApiMock.resume).toHaveBeenCalledWith('run-1', expect.objectContaining({ spaceId: 'source-b' }))
   })
@@ -411,17 +412,17 @@ describe('ConversationRunControls', () => {
     runsApiMock.authorizationRequests.mockRejectedValueOnce(new Error('temporary read failure')).mockResolvedValue([])
     render(<MemoryRouter><ConversationRunControls spaceId="source-b" runId="run-1" run={run({status:'waiting_for_review',error_json:{supervisor_review:true}})} /></MemoryRouter>)
     expect(await screen.findByRole('alert')).toHaveTextContent('Actions could not be loaded')
-    expect(screen.queryByRole('button',{name:'Retry execution'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('button',{name:'Try again'})).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button',{name:'Reload actions'}))
-    expect(await screen.findByRole('button',{name:'Retry execution'})).toBeVisible()
+    expect(await screen.findByRole('button',{name:'Try again'})).toBeVisible()
   })
 
   it('keeps a rejected supervisor retry visible in a background decision card',async()=>{
     runsApiMock.resume.mockRejectedValueOnce(new Error('repair still unavailable'))
     render(<MemoryRouter><ConversationScope spaceId="source-b" actionUserId="viewer" actionRole="owner"><ConversationRunControls spaceId="source-b" runId="run-1" reviewOnly run={run({status:'waiting_for_review',owner_user_id:'viewer',error_json:{supervisor_review:true}})} /></ConversationScope></MemoryRouter>)
-    fireEvent.click(await screen.findByRole('button',{name:'Retry execution'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Try again'}))
     expect(await screen.findByRole('alert')).toHaveTextContent('repair still unavailable')
-    expect(screen.getByRole('button',{name:'Abandon Run'})).toBeEnabled()
+    expect(screen.getByRole('button',{name:'Abandon this work'})).toBeEnabled()
   })
 
   it.each([
@@ -433,7 +434,7 @@ describe('ConversationRunControls', () => {
     render(<MemoryRouter><ConversationScope spaceId="source-b" actionUserId="viewer" actionRole={role}>
       <ConversationRunControls spaceId="source-b" runId="run-1" run={run({ status: 'waiting_for_review', owner_user_id: 'viewer', error_json: { risk_level: risk } })} />
     </ConversationScope></MemoryRouter>)
-    await screen.findByRole('button', { name: 'Abandon Run' })
+    await screen.findByRole('button', { name: 'Abandon this work' })
     if (allowed) {
       fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
       await waitFor(() => expect(runsApiMock.resume).toHaveBeenCalledWith('run-1', expect.objectContaining({ spaceId: 'source-b' })))
@@ -450,8 +451,8 @@ describe('ConversationRunControls', () => {
       <ConversationRunControls spaceId="source-b" runId="run-1" run={run({ status: 'waiting_for_review', owner_user_id: 'other', error_json: { risk_level: 'high' } })} />
     </ConversationScope></MemoryRouter>)
     expect(await screen.findByRole('button', { name: 'Resume' })).toBeVisible()
-    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Abandon Run' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Stop/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Abandon this work' })).not.toBeInTheDocument()
   })
 
   it.each([true, false])('uses the supplied retry callback independently of Run standing (available=%s)', async available => {
@@ -463,8 +464,8 @@ describe('ConversationRunControls', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Retry turn' }))
       await waitFor(() => expect(onRetry).toHaveBeenCalledWith('run-1'))
     } else expect(screen.queryByRole('button', { name: 'Retry turn' })).not.toBeInTheDocument()
-    expect(screen.queryByText(/Only the Run owner/)).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/Only the owner of this work/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Stop/ })).not.toBeInTheDocument()
   })
 
   it('does not flash a Run authority reason before loading or on a completed Run', async () => {
@@ -472,9 +473,9 @@ describe('ConversationRunControls', () => {
     render(<MemoryRouter><ConversationScope spaceId="source-b" actionUserId="viewer" actionRole="member">
       <ConversationRunControls runId="run-1" />
     </ConversationScope></MemoryRouter>)
-    expect(screen.queryByText(/Only the Run owner/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Only the owner of this work/)).not.toBeInTheDocument()
     await waitFor(() => expect(runsApiMock.get).toHaveBeenCalled())
-    expect(screen.queryByText(/Only the Run owner/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Only the owner of this work/)).not.toBeInTheDocument()
   })
 
 })

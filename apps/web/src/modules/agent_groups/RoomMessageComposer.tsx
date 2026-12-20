@@ -682,7 +682,7 @@ export function RoomMessageComposer({
       <div ref={suggestionAnchor} className="relative">
         {!hasEditorContent && (
           <div data-conversation-placeholder className={`pointer-events-none absolute left-3 z-10 text-sm text-muted-foreground ${embedded ? 'top-4' : 'top-2'}`}>
-            Message...
+            {t('conversation_ui.input.message_placeholder')}
           </div>
         )}
         <EditorContent editor={editor} className="[&_.tiptap]:max-h-[min(30dvh,10rem)] [&_.tiptap]:overflow-y-auto [&_.tiptap]:break-words" />

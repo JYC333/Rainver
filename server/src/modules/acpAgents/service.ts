@@ -65,7 +65,7 @@ export function acpAgentRuntimeAdapterSpec(agent: EnabledAcpAgent): RuntimeAdapt
       model_config_behavior: "uses_model",
     },
     permissions: { supports_permission_bypass: false },
-    usage: { usage_accuracy: "unknown", supports_usage_probe: false },
+    usage: { usage_accuracy: "unknown" },
     output: { patch_strategy: "git_diff", artifact_path_strategy: "none" },
   };
 }

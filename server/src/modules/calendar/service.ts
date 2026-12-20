@@ -54,7 +54,7 @@ export class CalendarService {
 
   // A service caller supplies a verified person and Space. Standing is checked
   // again in the same transaction as every read, write and receipt release.
-  private async access(db: Queryable, identity: SpaceUserIdentity, write = false, scope?: CalendarScope): Promise<void> {
+  async access(db: Queryable, identity: SpaceUserIdentity, write = false, scope?: CalendarScope): Promise<void> {
     const role = await lockSpaceRole(db, identity.spaceId, identity.userId);
     const space = (await db.query<{ type: string }>("SELECT type FROM spaces WHERE id = $1", [identity.spaceId])).rows[0];
     if (!isKnownSpaceRole(role) || !space

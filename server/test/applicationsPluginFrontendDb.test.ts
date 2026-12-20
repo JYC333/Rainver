@@ -83,7 +83,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
   // One application recorded beforehand, as an Agent or another tab would have, so the overview has content.
   const seeded = await post('actions/plugin.phd_application.application.create', {
     project_id: project, institution: 'ETH Zurich', program: 'PhD in Computer Science', department: 'Systems Group', intake: 'Fall 2027',
-    source: { label: 'Department call', url: 'https://example.edu/phd' }, deadlines: [{ kind: 'application', due_on: day(21) }, { kind: 'funding', due_on: day(45) }],
+    source: { label: 'Department call', url: 'https://example.edu/phd' }, items: [{ kind: 'application', due_on: day(21) }, { kind: 'funding', due_on: day(45) }],
   });
   const material = await post('actions/plugin.phd_application.material.add', {
     project_id: project, application_id: seeded.data.application_id, kind: 'other', required: false,
@@ -128,19 +128,35 @@ it('renders the Applications overview card, navigation entry and Area, and write
     const pulse = `${base}/spaces/${space}/projects/${project}`;
     const area = `${pulse}/plugins/phd_application/board`;
     const shoot = (name: string) => page.screenshot({ path: join(shots, `${name}.png`), fullPage: true, animations: 'disabled' });
-    // Do now: the same item can also be on the 7-day agenda, so actions are found in the Do now card.
-    const nowRegion = () => page.getByRole('region', {name: 'PhD overview', exact: true}).getByRole('region', {name: 'Do now', exact: true});
+    // Today shows the first few priorities; the whole list, what is waiting and reminders are its other tabs.
+    const prioritiesRegion = () => page.getByRole('region', {name: 'PhD overview', exact: true}).getByRole('region', {name: 'Priorities', exact: true});
+    const overviewList = async (name: 'Today' | 'All to do' | 'Waiting' | 'Unread reminders') => {
+      await page.getByRole('tab', {name: new RegExp(`^${name}`)}).click();
+      return page.getByRole('tabpanel', {name: new RegExp(`^${name}`)});
+    };
     const rowOf = (link: any) => link.locator('xpath=ancestor::*[self::li or self::section][1]');
-    const revealOverviewAction = async (name: string | RegExp) => {
-      const link = nowRegion().getByRole('link', {name, exact: true, includeHidden: true});
-      await link.waitFor({state: 'attached'});
-      if (!await link.isVisible()) await link.locator('xpath=ancestor::details[1]/summary').click();
+    /** Every row of a list: long lists hold the rest behind "N more". */
+    const expandRows = async (list: any) => {
+      await list.getByRole('listitem').first().waitFor();
+      const more = list.getByRole('button', {name: /^\d+ more$/});
+      while (await more.count()) await more.first().click();
+    };
+    const revealIn = async (list: any, name: string | RegExp) => {
+      const link = list.getByRole('link', {name, exact: true});
+      await expandRows(list);
+      await link.waitFor();
       return link;
+    };
+    const revealOverviewAction = async (name: string | RegExp) => revealIn(await overviewList('All to do'), name);
+    const disclose = async (name: string) => {
+      const button = page.getByRole('button', {name: new RegExp(`^${name}(\\s*\\d+)?$`)});
+      if (await button.getAttribute('aria-expanded') === 'false') await button.click();
+      return button.locator('..');
     };
     const noOverflow = async () => expect(await page.evaluate(() => (globalThis as any).document.documentElement.scrollWidth <= (globalThis as any).window.innerWidth)).toBe(true);
     await page.goto(pulse);
     for (const copy of [
-      {locale: 'en', theme: 'dark', width: 1280, deadline: /Application · ETH Zurich · PhD in Computer Science/, detail: 'Application history', change: 'Correspondence recorded', booleanChange: 'No → Yes'},
+      {locale: 'en', theme: 'dark', width: 1280, deadline: /Submit the application · ETH Zurich · PhD in Computer Science/, detail: 'Application history', change: 'Correspondence recorded', booleanChange: 'No → Yes'},
       {locale: 'zh-CN', theme: 'light', width: 390, deadline: /ETH Zurich · PhD in Computer Science/, detail: '申请历史', change: '已记录往来', booleanChange: '否 → 是'},
     ]) {
       await prefs(copy.locale, copy.theme);
@@ -171,7 +187,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await post('actions/official_plugin.project_binding.bind', {plugin_id: plugin.id, project_id: reminderProject});
     const reminders = await post('actions/plugin.phd_application.application.create', {
       project_id: reminderProject, institution: 'Example College', program: 'Reminder fixture',
-      deadlines: [{kind: 'interview', due_on: day(1)}],
+      items: [{kind: 'interview', due_on: day(1)}],
     });
     await scanPhdApplicationReminders(config, new Date(day(1) + 'T00:00:00Z'));
     const noticeLink = page.getByRole('link', {name: 'PhD interview coming up', exact: true});
@@ -256,7 +272,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     expect(await reminderStatus('Follow-up Task due')).toBe('raw');
 
 
-    const nav = (name: string) => page.getByRole('navigation', { name }).getByRole('link', { name: name === 'Project navigation' ? 'Applications' : '申请', exact: true });
+    const nav = (name: string) => page.getByRole('navigation', { name }).getByRole('link', { name: name === 'Project navigation' ? 'Applications' : '申请总表', exact: true });
 
     await post(`plugins/${plugin.id}/disable`, {});
     await page.goto(reminderInbox);
@@ -294,11 +310,12 @@ it('renders the Applications overview card, navigation entry and Area, and write
       await shoot(`creation-dialog-${locale}-${theme}-${width}`);
       if (locale === 'en' && theme === 'dark') {
         await dialog.getByRole('button', { name: 'Create project', exact: true }).click();
-        await page.getByRole('heading', { name: 'Do now', exact: true }).waitFor();
+        await page.getByRole('heading', { name: 'Priorities', exact: true }).waitFor();
         await page.getByText('Nothing needs handling right now.', { exact: true }).waitFor();
         await page.getByText('Nothing is scheduled in the next 7 days.', { exact: true }).waitFor();
         await page.getByText('No later dates are recorded.', { exact: true }).waitFor();
         // An empty week stays compact; a day chosen from the keyboard shows its own heading and empty state.
+        await disclose('By day, next 7 days');
         expect(await page.getByText('Nothing scheduled', { exact: true }).count()).toBe(0);
         const emptyDay = page.getByRole('group', { name: 'Next 7 days', exact: true }).getByRole('button').nth(3);
         await emptyDay.focus();
@@ -351,14 +368,17 @@ it('renders the Applications overview card, navigation entry and Area, and write
         ]);
         await page.goto(dedicatedBase);
         const dedicatedOverview = page.getByRole('region', {name: 'PhD overview', exact: true});
-        await dedicatedOverview.getByText('Strong match with a deadline in the next 7 days. Decide whether to apply.', {exact: true}).waitFor();
+        await prioritiesRegion().getByText(/Verified strong match/).waitFor();
         // The verified strong match closing within 7 days is promoted as the first thing to do; New opportunities keeps its own entry.
-        await dedicatedOverview.getByRole('region', {name: 'First to do', exact: true})
+        await prioritiesRegion().getByRole('listitem').first()
           .getByRole('link', {name: 'Decide whether to apply · Systems call', exact: true}).waitFor();
-        await dedicatedOverview.getByRole('region', {name: 'Coming up', exact: true})
-          .getByRole('link', {name: 'Decide whether to apply · Systems call', exact: true}).waitFor();
-        const headings = await dedicatedOverview.getByRole('heading').allTextContents();
-        expect(headings.indexOf('Do now')).toBeLessThan(headings.indexOf('New opportunities'));
+        // Coming up counts what Priorities already shows instead of repeating it; its day view keeps every date.
+        const comingUp = dedicatedOverview.getByRole('region', {name: 'Coming up', exact: true});
+        await comingUp.getByText(/1 more/).waitFor();
+        expect(await comingUp.getByRole('link', {name: /Systems call/}).count()).toBe(0);
+        await disclose('By day, next 7 days');
+        await comingUp.getByRole('link', {name: 'Decide whether to apply · Systems call', exact: true}).waitFor();
+        await disclose('New opportunities');
         expect(await dedicatedOverview.getByText('Recurring opportunity search is paused.').count()).toBe(0);
         await shoot('overview-urgent-first-desktop');
         await dedicatedOverview.getByRole('link', {name: 'Systems call', exact: true}).click();
@@ -680,7 +700,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await page.unroute(opportunityListQuery);
     await retryOverview.click();
     await overview.getByRole('link', {name: 'Distributed Systems PhD'}).waitFor();
-    await page.getByRole('link', { name: 'New opportunities', exact: true }).click();
+    await overview.getByRole('link', { name: 'View opportunities', exact: true }).click();
     await page.getByRole('button', {name: /^Needs verification \d+$/}).click();
     await page.getByText('Example University · Fall 2027').waitFor();
     await noOverflow();
@@ -706,13 +726,12 @@ it('renders the Applications overview card, navigation entry and Area, and write
 
     // Desktop, dark, English: the overview card in its parent Project surface, then the entry and destination.
     await page.goto(pulse);
-    await page.getByText('Do now', { exact: true }).waitFor();
-    await nowRegion().getByRole('link', { name: /Application · ETH Zurich · PhD in Computer Science/ }).waitFor();
+    await prioritiesRegion().getByRole('link', { name: /Submit the application · ETH Zurich · PhD in Computer Science/ }).waitFor();
     await nav('Project navigation').waitFor();
     await shoot('desktop-parent-dark-en');
-    // The overview card links straight to its Area.
-    expect(await page.getByRole('region', { name: 'PhD overview', exact: true }).getByRole('link', { name: 'Application progress', exact: true }).getAttribute('href')).toBe(new URL(area).pathname);
-    await page.getByRole('region', { name: 'PhD overview', exact: true }).getByRole('link', { name: 'Application progress', exact: true }).click();
+    // The Project navigation beside the overview opens its Area.
+    expect(await nav('Project navigation').getAttribute('href')).toBe(new URL(area).pathname);
+    await nav('Project navigation').click();
     await page.waitForURL(area);
     const selectDueDate = async (date: string) => {
       await page.getByRole('button', {name: 'Due date', exact: true}).first().click();
@@ -744,7 +763,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await page.getByRole('heading', { name: 'Materials', exact: false }).first().waitFor();
     const created = (await db.pool.query(`SELECT id,status,track FROM plugin_phd_application.applications WHERE space_id=$1 AND institution='Imperial College London'`, [space])).rows;
     expect(created).toEqual([expect.objectContaining({ status: 'planning', track: 'phd' })]);
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM tasks WHERE space_id=$1 AND project_id=$2 AND title LIKE 'Application deadline — Imperial%'`, [space, project])).rows[0].n).toBe(1);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM tasks WHERE space_id=$1 AND project_id=$2 AND title LIKE 'Submit application — Imperial%'`, [space, project])).rows[0].n).toBe(1);
     await shoot('desktop-detail-dark-en');
     const addDeadline = page.getByRole('region', {name: 'Deadlines', exact: true});
     expect(await addDeadline.getByRole('button', {name: 'Due date', exact: true}).count()).toBe(0);
@@ -783,14 +802,14 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await related.scrollIntoViewIfNeeded();
     await shoot('desktop-contacts-dark-en');
     const seededId = seeded.data.application_id as string;
-    // Edit a deadline in place: kind, label and date through deadline.update.
+    // Edit a deadline in place: kind, label and date through item.update.
     await page.getByRole('button', { name: 'Edit deadline Application', exact: true }).click();
     await page.getByLabel('Deadline label', { exact: true }).first().fill('Online portal closes');
     await selectDueDate(day(23));
     await shoot('desktop-deadline-edit-dark-en');
     await page.getByRole('button', { name: 'Save', exact: true }).first().click();
     await page.getByText('Online portal closes', { exact: false }).first().waitFor();
-    expect((await db.pool.query(`SELECT label,to_char(due_on,'YYYY-MM-DD') AS due_on FROM plugin_phd_application.application_deadlines WHERE application_id=$1 AND kind='application'`, [seededId])).rows).toEqual([{ label: 'Online portal closes', due_on: day(23) }]);
+    expect((await db.pool.query(`SELECT label,to_char(due_on,'YYYY-MM-DD') AS due_on FROM plugin_phd_application.application_items WHERE application_id=$1 AND kind='application'`, [seededId])).rows).toEqual([{ label: 'Online portal closes', due_on: day(23) }]);
 
     // Funding created for this application from its detail opens in the funding tab, pre-linked; the detail shows the same record.
     await page.getByRole('button', { name: 'New funding for this application', exact: true }).click();
@@ -975,8 +994,8 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await page.setViewportSize({ width: 390, height: 844 });
     await prefs('zh-CN', 'light');
     await page.goto(pulse);
-    await page.getByText('接下来', { exact: true }).waitFor();
-    await page.getByText('接下来', { exact: true }).scrollIntoViewIfNeeded();
+    await page.getByText('近期日程', { exact: true }).waitFor();
+    await page.getByText('近期日程', { exact: true }).scrollIntoViewIfNeeded();
     await shoot('phone-overview-light-zh');
     await noOverflow();
     await page.getByRole('button', { name: /^项目导航/ }).click();
@@ -1002,7 +1021,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     // The remaining theme/locale/width combinations.
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto(pulse);
-    await page.getByText('接下来', { exact: true }).waitFor();
+    await page.getByText('近期日程', { exact: true }).waitFor();
     await shoot('desktop-parent-light-zh');
     await page.goto(area);
     await page.getByRole('button', { name: '新建申请', exact: true }).waitFor();
@@ -1016,15 +1035,15 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await shoot('phone-detail-dark-en');
     await noOverflow();
     await page.goto(pulse);
-    await page.getByText('Do now', { exact: true }).waitFor();
-    await page.getByText('Do now', { exact: true }).scrollIntoViewIfNeeded();
+    await page.getByRole('heading', { name: 'Priorities', exact: true }).waitFor();
+    await page.getByRole('heading', { name: 'Priorities', exact: true }).scrollIntoViewIfNeeded();
     await shoot('phone-overview-dark-en');
     await noOverflow();
 
     // The offer card links the same Board Task that the response deadline created.
     const offer = await post('actions/plugin.phd_application.application.create', {
       project_id: project, institution: 'Offer University', program: 'Offer fixture',
-      deadlines: [{ kind: 'decision', due_on: day(28) }], create_tasks: true,
+      items: [{ kind: 'decision', due_on: day(28) }], create_tasks: true,
     });
     const offerId = offer.data.application_id;
     await post('actions/plugin.phd_application.application.update_status', { project_id: project, application_id: offerId, status: 'offer' });
@@ -1042,7 +1061,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await page.getByText('Confirmed result: Accepted', { exact: true }).waitFor();
     await page.getByText('Accepted on the institution portal', { exact: true }).waitFor();
     expect(await page.getByText('Offer awaiting your reply', { exact: true }).count()).toBe(0);
-    expect((await db.pool.query('SELECT task_id FROM plugin_phd_application.application_deadlines WHERE application_id=$1', [offerId])).rows)
+    expect((await db.pool.query(`SELECT task_id FROM plugin_phd_application.application_items WHERE application_id=$1 AND kind='offer_reply'`, [offerId])).rows)
       .toEqual([{ task_id: offerTaskId }]);
 
     // Disable and re-enable announced in this tab (as the Plugins page does): the Project entry follows
@@ -1167,7 +1186,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     const overviewTask = await revealOverviewAction(outreachTask);
     const taskPath = await overviewTask.getAttribute('href');
     expect(taskPath).toContain('/tasks/');
-    await rowOf(overviewTask).getByText('Inbox', {exact: true}).waitFor();
+    await rowOf(overviewTask).getByText(/Inbox/).waitFor();
     await page.getByRole('navigation', {name: 'Project navigation'}).getByRole('link', {name: 'Tasks', exact: true}).click();
     await page.getByText(outreachTask, {exact: true}).first().waitFor();
     const taskId = taskPath!.split('/').pop()!;
@@ -1189,16 +1208,33 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await outreachCard.locator('dl').scrollIntoViewIfNeeded();
     await shoot('outreach-official-deadline-changed');
     await page.goto(pulse);
-    const revisedDeadlineLink = await revealOverviewAction(/Official application deadline · Example University · Distributed Systems PhD/);
-    await revisedDeadlineLink.waitFor();
+    const revisedDeadlineLink = await revealOverviewAction(/Submit the application · Example University · Distributed Systems PhD/);
+    await rowOf(revisedDeadlineLink).getByText(/Official application deadline/).waitFor();
     await shoot('overview-official-deadline-changed');
     await revisedDeadlineLink.click();
     await outreachCard.locator('dl time[datetime="2099-01-05T02:30:00Z"]').waitFor();
+    const outreachId = new URL(page.url()).searchParams.get('record');
+    const submission = async () => (await db.pool.query(`SELECT id,revision,due_on,source_kind FROM plugin_phd_application.application_items
+      WHERE application_id=$1 AND identity_key='submission'`, [outreachId])).rows[0];
+    const primary = await submission();
+    await post('actions/plugin.phd_application.item.update', {project_id: project, application_id: outreachId,
+      item_id: primary.id, expected_revision: primary.revision, due_on: day(8)});
+    await page.reload();
+    await deadlinesOf().getByRole('button', {name: 'Edit deadline Application', exact: true}).click();
+    const followDate = deadlinesOf().getByRole('button', {name: /Follow official date/});
+    await followDate.scrollIntoViewIfNeeded();
+    await shoot('outreach-follow-official-date');
+    await followDate.click();
+    await expect.poll(submission).toMatchObject({due_on: null, source_kind: 'official'});
+    await followDate.waitFor({state: 'hidden'});
     await recordOpportunityStatus('closed', 1_000, 'The advertised position has been withdrawn');
     await outreachCard.getByText('The current opportunity is closed or withdrawn.', {exact: true}).waitFor();
     await outreachCard.getByRole('link', {name: outreachTask, exact: true}).waitFor();
     await outreachCard.getByText('The current opportunity is closed or withdrawn.', {exact: true}).scrollIntoViewIfNeeded();
     await shoot('outreach-current-closure-application');
+    await deadlinesOf().getByRole('button', {name: 'Edit deadline Application', exact: true}).click();
+    await deadlinesOf().getByRole('button', {name: 'Save', exact: true}).waitFor();
+    expect(await deadlinesOf().getByRole('button', {name: 'Reopen', exact: true}).count()).toBe(0);
 
     await page.goto(pulse);
     await (await revealOverviewAction('Confirm referee availability')).waitFor();
@@ -1206,17 +1242,18 @@ it('renders the Applications overview card, navigation entry and Area, and write
 
     const past = await post('actions/plugin.phd_application.application.create', {
       project_id: project, institution: 'Fixture University', program: 'Overdue programme',
-      deadlines: [{kind: 'application', due_on: day(-2)}],
+      items: [{kind: 'application', due_on: day(-2)}],
     });
     const rescheduled = await post('actions/plugin.phd_application.application.create', {
       project_id: project, institution: 'Fixture University', program: 'Rescheduled programme', checklist: 'empty',
     });
-    const linkedDeadline = await post('actions/plugin.phd_application.deadline.add', {
+    const linkedDeadline = await post('actions/plugin.phd_application.item.create', {
       project_id: project, application_id: rescheduled.data.application_id,
       kind: 'application', label: 'Send application', due_on: day(-3), create_task: true,
     });
-    await post('actions/plugin.phd_application.deadline.update', {
-      project_id: project, deadline_id: linkedDeadline.data.deadline_id, due_on: day(4),
+    await post('actions/plugin.phd_application.item.update', {
+      project_id: project, application_id: rescheduled.data.application_id, item_id: linkedDeadline.data.item_id,
+      expected_revision: linkedDeadline.data.revision, due_on: day(4),
     });
     await post('actions/task.create', {project_id: project, title: 'Send application — Fixture University, Rescheduled programme', due_at: day(4)});
     const interview = await post('actions/plugin.phd_application.application.create', {
@@ -1227,22 +1264,25 @@ it('renders the Applications overview card, navigation entry and Area, and write
     });
     const meeting = await post('actions/plugin.phd_application.application.create', {
       project_id: project, institution: 'Fixture University', program: 'Past meeting programme',
-      deadlines: [{kind: 'meeting', label: 'Panel meeting', due_on: day(-2)}], create_tasks: true,
+      items: [{kind: 'meeting', label: 'Panel meeting', due_on: day(-2)}], create_tasks: true,
     });
     await post('actions/plugin.phd_application.application.update_status', {
       project_id: project, application_id: meeting.data.application_id, status: 'interview',
     });
     const passive = await post('actions/plugin.phd_application.application.create', {
       project_id: project, institution: 'Fixture University', program: 'Waiting programme',
-      deadlines: [{kind: 'application', due_on: day(-3)}, {kind: 'references', due_on: day(3)}, {kind: 'decision', due_on: day(4)}],
+      items: [{kind: 'application', due_on: day(-3)}, {kind: 'references', due_on: day(3)}],
       create_tasks: true,
+    });
+    await post('actions/plugin.phd_application.item.create', {
+      project_id: project, application_id: passive.data.application_id, kind: 'decision', due_on: day(4), waiting: true, evidence: 'The institution will respond on this date.',
     });
     await post('actions/plugin.phd_application.application.record_submission', {
       project_id: project, application_id: passive.data.application_id, evidence: 'Fixture portal receipt',
     });
     const offerRecord = await post('actions/plugin.phd_application.application.create', {
       project_id: project, institution: 'Fixture University', program: 'Offer reply programme',
-      deadlines: [{kind: 'decision', label: 'Reply to the offer', due_on: day(2)}], create_tasks: true,
+      items: [{kind: 'decision', label: 'Reply to the offer', due_on: day(2)}], create_tasks: true,
     });
     await post('actions/plugin.phd_application.application.update_status', {
       project_id: project, application_id: offerRecord.data.application_id, status: 'offer',
@@ -1250,7 +1290,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     // The Board omits a cancelled Task; its deadline must not come back as open work.
     const cancelledRecord = await post('actions/plugin.phd_application.application.create', {
       project_id: project, institution: 'Fixture University', program: 'Cancelled programme', checklist: 'empty',
-      deadlines: [{kind: 'application', due_on: day(2)}], create_tasks: true,
+      items: [{kind: 'application', due_on: day(2)}], create_tasks: true,
     });
     await post('actions/task.set_status', {task_id: cancelledRecord.data.task_ids[0], status: 'cancelled'});
     // A cross-day Task checked on a fixed browser clock (below): midday in Los Angeles on the fixture date
@@ -1301,24 +1341,29 @@ it('renders the Applications overview card, navigation entry and Area, and write
       }] : []}});
     });
     const phd = page.getByRole('region', {name: 'PhD overview', exact: true});
-    const nowCard = nowRegion();
     const agenda = phd.getByRole('region', {name: 'Coming up', exact: true});
-    const waitingCard = phd.getByRole('region', {name: 'Waiting', exact: true});
+    // The day view holds every dated entry, Done ones and those already among Priorities included.
+    const byDay = agenda.locator('ol');
     await page.goto(pulse);
-    const overdue = await revealOverviewAction(/Application · Fixture University · Overdue programme/);
-    await rowOf(overdue).getByText('Overdue', {exact: true}).waitFor();
-    await rowOf(overdue).getByText(/Still open\./).waitFor();
-    await revealOverviewAction(/Reply to the offer — Fixture University, Offer reply programme/);
-    await revealOverviewAction(/Offer awaiting your reply · Fixture University · Offer reply programme/);
+    const nowCard = await overviewList('All to do');
+    const overdue = await revealOverviewAction(/Submit the application · Fixture University · Overdue programme/);
+    await rowOf(overdue).getByText(/^Overdue by \d+ days?$/).waitFor();
+    await rowOf(overdue).getByText(/was due/).waitFor();
+    const offerReply = await revealOverviewAction(/Offer awaiting your reply · Fixture University · Offer reply programme/);
+    await rowOf(offerReply).getByRole('link', {name: 'Open linked task', exact: true}).waitFor();
+    expect(await nowCard.getByRole('link', {name: /^Reply to the offer — Fixture University, Offer reply programme/}).count()).toBe(0);
     await phd.getByText('Gmail sync is interrupted.', {exact: false}).waitFor();
     const rescheduledRow = await revealOverviewAction(/Send application · Fixture University · Rescheduled programme/);
-    expect(await rowOf(rescheduledRow).getByText('Overdue', {exact: true}).count()).toBe(0);
+    expect(await rowOf(rescheduledRow).getByText(/^Overdue/).count()).toBe(0);
     await rowOf(rescheduledRow).getByRole('link', {name: 'Open linked task', exact: true}).waitFor();
-    const independent = await revealOverviewAction(/Send application — Fixture University, Rescheduled programme/);
-    expect(await nowCard.getByRole('link', {name: /Send application — Fixture University, Rescheduled programme/, includeHidden: true}).count()).toBe(1);
-    expect(await rowOf(independent).getByText('Overdue', {exact: true}).count()).toBe(0);
+    const independentName = /Send application — Fixture University, Rescheduled programme/;
+    const independent = await revealOverviewAction(independentName);
+    expect(await nowCard.getByRole('link', {name: independentName}).count()).toBe(1);
+    expect(await rowOf(independent).getByText(/^Overdue/).count()).toBe(0);
     // The rescheduled date is on the rolling 7-day agenda; the original overdue date is not shown anywhere.
-    const agendaRescheduled = agenda.getByRole('link', {name: /Send application · Fixture University · Rescheduled programme/});
+    await overviewList('Today');
+    await disclose('By day, next 7 days');
+    const agendaRescheduled = byDay.getByRole('link', {name: /Send application · Fixture University · Rescheduled programme/});
     await agendaRescheduled.waitFor();
     const days = agenda.getByRole('group', {name: 'Next 7 days', exact: true}).getByRole('button');
     expect(await days.count()).toBe(7);
@@ -1326,7 +1371,11 @@ it('renders the Applications overview card, navigation entry and Area, and write
     expect(await days.nth(5).getAttribute('aria-pressed')).toBe('true');
     await noOverflow();
     await shoot('overview-agenda-day-selected-desktop');
-    expect(await phd.getByRole('link', {name: /Cancelled programme/, includeHidden: true}).count()).toBe(0);
+    // Cancelling the Task removes work from every section but preserves the application's history.
+    const cancelledLinks = phd.getByRole('link', {name: /Cancelled programme/, includeHidden: true});
+    const history = await disclose('Recent application changes');
+    expect(await cancelledLinks.count()).toBe(1);
+    expect(await history.getByRole('link', {name: /Cancelled programme/}).getAttribute('href')).toContain('history=');
     // Keyboard on a phone: Enter on a day locates its section with a heading.
     await page.setViewportSize({width: 390, height: 844});
     const lastDay = days.nth(6);
@@ -1346,12 +1395,13 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await shoot('overview-agenda-keyboard-phone');
     await page.setViewportSize({width: 1280, height: 900});
     // An interview without a confirmed meeting date waits for it; it is not work to do now.
-    const candidate = waitingCard.getByRole('link', {name: 'Fixture University · Interview programme', exact: true});
+    const waitingList = await overviewList('Waiting');
+    const candidate = await revealIn(waitingList, 'Fixture University · Interview programme');
     await rowOf(candidate).getByText('Interview: meeting date not yet confirmed', {exact: false}).waitFor();
-    expect(await nowCard.getByRole('link', {name: /Interview programme/, includeHidden: true}).count()).toBe(0);
     const meetingRow = rowOf(await revealOverviewAction(/Panel meeting · Fixture University · Past meeting programme/));
+    expect(await nowCard.getByRole('link', {name: /Interview programme/}).count()).toBe(0);
     await meetingRow.getByText('Confirm attendance', {exact: true}).waitFor();
-    expect(await meetingRow.getByText('Overdue', {exact: true}).count()).toBe(0);
+    expect(await meetingRow.getByText(/^Overdue/).count()).toBe(0);
     await meetingRow.scrollIntoViewIfNeeded();
     await shoot('meeting-attendance-desktop');
     await page.setViewportSize({width: 390, height: 844});
@@ -1361,37 +1411,48 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await meetingRow.getByRole('button', {name: 'Mark attended'}).click();
     await page.setViewportSize({width: 1280, height: 900});
     await meetingRow.waitFor({state: 'hidden'});
+    // The list stays in the address, so a reload opens it again.
     await page.reload();
-    await candidate.waitFor();
-    expect(await phd.getByText(/Panel meeting.*Past meeting programme/).count()).toBe(0);
+    await expandRows(nowCard);
+    expect(await phd.getByRole('link', {name: /Panel meeting.*Past meeting programme/}).count()).toBe(0);
     await post('actions/task.set_status', {task_id: linkedDeadline.data.task_id, status: 'done'});
     await rescheduledRow.waitFor({state: 'hidden'});
-    // Completed work leaves Do now and stays on its agenda day marked done.
+    // The separate Task remains actionable.
+    await (await revealOverviewAction(independentName)).waitFor();
+    expect(await nowCard.getByRole('link', {name: /Submit the application · Fixture University · Waiting programme/}).count()).toBe(0);
+    // Completed work leaves the list and stays on its agenda day marked done.
+    await overviewList('Today');
+    await disclose('By day, next 7 days');
     await rowOf(agendaRescheduled).getByText('Done', {exact: true}).waitFor();
-    await independent.waitFor();
-    const waitingProgramme = rowOf(waitingCard.getByRole('link', {name: 'Fixture University · Waiting programme', exact: true}));
-    await waitingProgramme.getByText(/Submitted/).waitFor();
-    await waitingProgramme.getByText(/Follow-up .*: References/).waitFor();
+    await overviewList('Waiting');
+    await expandRows(waitingList);
+    await waitingList.getByRole('listitem').filter({hasText: /Waiting for a response · follow up/}).getByRole('link', {name: 'Decision · Fixture University · Waiting programme', exact: true}).waitFor();
+    await waitingList.getByRole('listitem').filter({hasText: /Submitted/}).filter({hasText: 'Waiting programme'}).waitFor();
     // Recorded reference and decision dates are on their agenda days.
-    const waitingDates = agenda.getByRole('link', {name: /Fixture University · Waiting programme$/});
+    await overviewList('Today');
+    await disclose('By day, next 7 days');
+    const waitingDates = byDay.getByRole('link', {name: /Fixture University · Waiting programme$/});
     await waitingDates.nth(1).waitFor();
     expect(await waitingDates.count()).toBe(2);
     const {rows: [referencesTask]} = await db.pool.query<{task_id: string}>(
-      `SELECT task_id FROM plugin_phd_application.application_deadlines WHERE application_id=$1 AND kind='references'`, [passive.data.application_id]);
+      `SELECT task_id FROM plugin_phd_application.application_items WHERE application_id=$1 AND kind='references'`, [passive.data.application_id]);
     await post('actions/task.set_status', {task_id: referencesTask!.task_id, status: 'cancelled'});
-    await waitingProgramme.getByText(/Follow-up .*: Decision/).waitFor();
+    await waitingDates.nth(1).waitFor({state: 'hidden'});
+    await waitingDates.filter({hasText: 'Decision'}).waitFor();
     expect(await waitingDates.count()).toBe(1);
-    expect(await phd.getByRole('link', {name: /Application · Fixture University · Waiting programme/}).count()).toBe(0);
+    await disclose('New opportunities');
     expect(await phd.getByRole('link', {name: 'Distributed Systems PhD', exact: true}).count()).toBe(0);
+    const recentReplies = await disclose('Recent replies');
     const replyLink = phd.getByRole('link', {name: 'Prof. Lin Fixture'});
     await replyLink.waitFor();
     await replyLink.locator('..').getByText('Reply received', {exact: false}).waitFor();
-    const adaWaiting = rowOf(waitingCard.getByRole('link', {name: 'Prof. Ada Example'}));
-    await adaWaiting.getByText('Awaiting reply', {exact: false}).waitFor();
-    await adaWaiting.getByText(/Last contact .* \(Email\) · No follow-up date recorded · Next step: Follow up in two weeks/).waitFor();
-    await waitingCard.scrollIntoViewIfNeeded();
+    await overviewList('Waiting');
+    const adaWaiting = rowOf(await revealIn(waitingList, 'Prof. Ada Example'));
+    await adaWaiting.getByText('Awaiting reply · no follow-up date recorded', {exact: true}).waitFor();
+    await adaWaiting.getByText(/Last contact .* \(Email\) · Next step: Follow up in two weeks/).waitFor();
     await shoot('overview-waiting-desktop');
-    const recentReplies = phd.getByRole('heading', {name: 'Recent replies', exact: true}).locator('../..');
+    await overviewList('Today');
+    await disclose('Recent replies');
     expect(await recentReplies.getByRole('listitem').count()).toBe(5);
     expect(await recentReplies.getByRole('link').first().textContent()).toBe('Prof. Lin Fixture');
     await shoot('overview-action-waiting-reply-desktop');
@@ -1413,13 +1474,13 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await phd.getByRole('link', {name: 'View Gmail sync', exact: true}).click();
     await page.locator('#gmail-application-updates').waitFor();
     await page.goBack();
-    await phd.getByRole('link', {name: 'Updates', exact: true}).click();
+    await page.getByRole('navigation', {name: 'Project navigation'}).getByRole('link', {name: 'Updates', exact: true}).click();
     await page.waitForURL(`${pulse}/updates`);
     await page.setViewportSize({width: 390, height: 844});
     await prefs('zh-CN', 'light');
     await page.goto(pulse);
     await page.getByText('Gmail 同步中断', {exact: false}).waitFor();
-    await page.getByText('已逾期', {exact: true}).first().waitFor();
+    await page.getByText(/^逾期 \d+ 天$/).first().waitFor();
     await noOverflow();
     await shoot('overview-action-mail-phone');
 
@@ -1434,7 +1495,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     mailState = 'historical';
     const readGmail = () => page.waitForResponse((response: any) => response.url().endsWith('/sources/gmail/digests'));
     await Promise.all([readGmail(), page.reload()]);
-    await phd.getByRole('heading', {name: 'Do now', exact: true}).waitFor();
+    await phd.getByRole('heading', {name: 'Priorities', exact: true}).waitFor();
     expect(await phd.getByRole('link', {name: 'View Gmail sync', exact: true}).count()).toBe(0);
     mailState = 'review';
     await page.reload();
@@ -1449,6 +1510,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await page.route('**/api/v1/me/spaces', (route: any) => route.fulfill({ json: [{ id: space, name: 'Test Space', type: 'personal', role: 'owner', status: 'active' }] }));
     await page.route('**/api/v1/calendar/events*', (route: any) => route.fulfill({ json: { items: [], next_offset: null, next_cursor: null } }));
     await page.goto(pulse);
+    await disclose('By day, next 7 days');
     const calendarDays = agenda.getByRole('group', {name: 'Next 7 days', exact: true}).getByRole('button');
     await calendarDays.nth(2).click();
     const calendarLink = agenda.getByRole('link', {name: 'Open in Calendar', exact: true});
@@ -1477,6 +1539,7 @@ it('renders the Applications overview card, navigation entry and Area, and write
       await clockPage.clock.install({time: fixedMidday});
       await clockPage.goto(pulse);
       const clockAgenda = clockPage.getByRole('region', {name: 'PhD overview', exact: true}).getByRole('region', {name: 'Coming up', exact: true});
+      await clockAgenda.getByRole('button', {name: 'By day, next 7 days', exact: true}).click();
       const clockDays = clockAgenda.getByRole('group', {name: 'Next 7 days', exact: true}).getByRole('button');
       const calendarDay = async () => (await clockAgenda.getByRole('link', {name: 'Open in Calendar', exact: true}).getAttribute('href'))!.split('date=')[1];
       const crossLink = clockPage.getByRole('link', {name: 'Cross-day draft', exact: true});
@@ -1548,9 +1611,10 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await prefs('en', 'dark');
     await page.setViewportSize({width: 1280, height: 900});
     await page.goto(pulse);
-    await page.getByRole('heading', {name: 'Do now', exact: true}).waitFor();
+    await page.getByRole('heading', {name: 'Priorities', exact: true}).waitFor();
     expect(await page.getByRole('button', {name: 'Find opportunities with the assistant'}).count()).toBe(0);
     await noOverflow();
+    await disclose('Recent replies');
     await phd.getByRole('link', {name: 'Prof. Lin Fixture'}).waitFor();
     expect(await phd.getByText('Gmail sync is interrupted.', {exact: false}).count()).toBe(0);
     await shoot('viewer-overview');
@@ -1616,8 +1680,8 @@ it('renders the Applications overview card, navigation entry and Area, and write
     await post('actions/official_plugin.project_binding.bind', {plugin_id: plugin.id, project_id: ordinary.data.id});
     await page.goto(`${base}/spaces/${space}/projects/${ordinary.data.id}`);
     await page.getByRole('link', {name: 'Applications', exact: true}).waitFor();
-    await page.getByRole('link', {name: 'Pulse', exact: true}).waitFor();
-    expect(await page.getByRole('heading', {name: 'Do now', exact: true}).count()).toBe(0);
+    await page.getByRole('heading', {name: 'Overview', exact: true}).waitFor();
+    expect(await page.getByRole('region', {name: 'PhD overview', exact: true}).count()).toBe(0);
     await noOverflow();
     await shoot('ordinary-bound-project');
 

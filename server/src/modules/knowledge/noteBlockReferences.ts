@@ -1,9 +1,13 @@
-import { NOTE_BLOCK_REFERENCE_NODE, NoteBlockReferenceSchema, NOTE_QUERY_NODE, NoteQueryDefinitionSchema } from "@rainver/protocol";
+import { NOTE_POINTER_NODE, NotePointerSchema, NOTE_BLOCK_REFERENCE_NODE, NoteBlockReferenceSchema, NOTE_QUERY_NODE, NoteQueryDefinitionSchema } from "@rainver/protocol";
 import { objectValue } from "../routeUtils/common.js";
 import { BLOCK_ID_ATTR, blockIds } from "./noteBlockIds.js";
 
 /** Keep only the declared attributes of Notes atoms. */
 export function stripNoteAtomPayloads(doc: Record<string, unknown>): Record<string, unknown> {
+  if (doc.type === NOTE_POINTER_NODE) {
+    const parsed = NotePointerSchema.safeParse(doc.attrs);
+    return { type: NOTE_POINTER_NODE, attrs: parsed.success ? parsed.data : {} };
+  }
   if (doc.type === NOTE_BLOCK_REFERENCE_NODE || doc.type === NOTE_QUERY_NODE) {
     const attrs = objectValue(doc.attrs);
     const definition = doc.type === NOTE_QUERY_NODE
@@ -21,9 +25,9 @@ export function stripNoteAtomPayloads(doc: Record<string, unknown>): Record<stri
   return { ...doc, content: doc.content.map(node => stripNoteAtomPayloads(objectValue(node))) };
 }
 
-function containsReference(value: unknown): boolean {
+export function containsReference(value: unknown): boolean {
   const node = objectValue(value);
-  return node.type === NOTE_BLOCK_REFERENCE_NODE
+  return node.type === NOTE_POINTER_NODE || node.type === NOTE_BLOCK_REFERENCE_NODE
     || (Array.isArray(node.content) && node.content.some(containsReference));
 }
 

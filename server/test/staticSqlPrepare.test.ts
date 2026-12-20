@@ -2,6 +2,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
+import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
+import { migrateOperationPlugin } from "../src/modules/plugins/operationMigrations.js";
 import { MIGRATION_CONVERSION_AUDIT_SQL } from "../src/db/migrationConversion.js";
 
 // Every static SQL string in server/src is PREPAREd against a migrated
@@ -124,6 +126,8 @@ describe("static SQL", () => {
     const statements = collectStaticStatements();
     expect(statements.length).toBeGreaterThan(500);
 
+    // The host runs the item schedule inside the plugin schema via withPluginDb.
+    await migrateOperationPlugin(db.pool, BUILT_IN_PLUGINS.find(plugin => plugin.id === "phd_application")!);
     const client = await db.pool.connect();
     const failures: string[] = [];
     try {
@@ -133,12 +137,18 @@ describe("static SQL", () => {
       let index = 0;
       for (const statement of statements) {
         index += 1;
+        // Mixed host/plugin files also issue core SQL on the default search path.
+        const itemSchedule = statement.file === "src/modules/plugins/phdItemSchedule.ts"
+          || (statement.file.startsWith("src/modules/plugins/phd") && statement.sql.includes("current_setting('rainver.space_id')"));
+        if (itemSchedule) await client.query("SET search_path = plugin_phd_application, pg_temp");
         try {
           await client.query(`PREPARE static_sql_${index} AS ${statement.sql}`);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           console.error(`[static-sql-prepare] ${statement.file}:${statement.line}\n${statement.sql}`);
           failures.push(`${statement.file}:${statement.line} — ${message}`);
+        } finally {
+          if (itemSchedule) await client.query("RESET search_path");
         }
       }
     } finally {

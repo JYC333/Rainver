@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ScheduleSpecSchema, type ScheduleSpec } from './schedules.js';
 const id = z.string().uuid();
 const bounded = (max: number) => z.number().int().min(1).max(max);
 export const MonitoringLimitsSchema = z.object({
@@ -8,12 +9,30 @@ export const MonitoringLimitsSchema = z.object({
   model_runs: bounded(20)
 }).strict();
 const localTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+/**
+ * When a confirmed monitoring collects. Either the original daily window (`collection_time`, new dispatches until
+ * `stop_time` the same local day) or `collection`: any rule (every N minutes, several times a day, weekdays, month
+ * days, cron; optional start/end; or one collection at a later time) whose every slot is one collection, each open
+ * until the next slot (at most one day); after its last slot nothing is due. `collection` keeps its own zone (a
+ * monitoring may collect on Tokyo time while another collects on New York time); the configuration's `timezone` is the
+ * Project's day boundary instead: the Project digest stays one complete local day of that zone delivered at
+ * `digest_time`, independent of how often or in which zone collections run, and the daily limits bound each such day's
+ * collections together. The daily window (`collection_time`, `stop_time`) is read in the configuration's `timezone`.
+ */
 export const MonitoringScheduleSchema = z.object({
   recent_window_candidates: bounded(10000),
-  collection_time: localTime,
-  stop_time: localTime,
+  collection_time: localTime.optional(),
+  stop_time: localTime.optional(),
   digest_time: localTime,
-}).strict().refine(v => v.collection_time < v.stop_time && v.digest_time < v.collection_time, {message: 'Collection must precede the same-day stop time'});
+  collection: ScheduleSpecSchema.optional(),
+}).strict().refine(v => v.collection
+  ? v.collection_time === undefined && v.stop_time === undefined
+  : v.collection_time !== undefined && v.stop_time !== undefined && v.collection_time < v.stop_time && v.digest_time < v.collection_time,
+{message: 'Give either a collection rule or a daily collection time that precedes the same-day stop time'});
+/** The rule a confirmed schedule collects on: its `collection`, or the daily window's collection time in the config's zone. */
+export function monitoringCollectionRule(schedule: z.infer<typeof MonitoringScheduleSchema>, timezone: string): ScheduleSpec {
+  return schedule.collection ?? { kind: 'calendar', times: [schedule.collection_time!], timezone };
+}
 export const ProjectMonitoringConfigSchema = z.object({
   objective: z.string().trim().min(1).max(2000),
   include: z.array(z.string().trim().min(1).max(200)).max(10),
@@ -44,17 +63,33 @@ export const ProjectMonitoringConfigSchema = z.object({
   message: 'from must precede to'
 });
 export type ProjectMonitoringConfig = z.infer<typeof ProjectMonitoringConfigSchema>;
+/**
+ * A Project may keep several independent monitorings (ADR 0039 §3). `monitoring_id` names the one a proposal changes
+ * (its `expected_active_version_id` is that monitoring's active version, or null while its first configuration
+ * waits); `create_new` (never with `monitoring_id`, with a null expected version) always drafts another one, also with the same configuration as an existing one. Naming
+ * neither changes the Project's only monitoring (or drafts the first); with several it is refused with candidates.
+ */
 export const ProposeProjectMonitoringSchema = z.object({
   expected_active_version_id: id.nullable(),
   idempotency_key: z.string().min(1).max(128),
+  monitoring_id: id.optional(),
+  create_new: z.literal(true).optional(),
   config: ProjectMonitoringConfigSchema
 }).strict();
+/**
+ * In-place changes a Project writer makes within what the Project owner approved (ADR 0039 §1): presentation, lower
+ * limits, and when an already scheduled monitoring collects (`schedule`: its collection rule, in any zone of its own,
+ * with the same digest time and no larger recent window). The daily limits bound a Project day's collections
+ * together, so a new timing spends nothing more; turning automatic collection on, another day zone or digest time, a
+ * higher limit, Source, scope or relevance still need the owner's approval (`project.monitoring.proposal.create`).
+ */
 export const MonitoringDetailsSchema = z.object({
   expected_version_id: id,
   recommendation_count: bounded(20).optional(),
   language: z.string().trim().min(1).max(64).optional(),
   batch: MonitoringLimitsSchema.optional(),
-  daily: MonitoringLimitsSchema.optional()
+  daily: MonitoringLimitsSchema.optional(),
+  schedule: MonitoringScheduleSchema.optional()
 }).strict();
 export const MonitoringRunRequestSchema = z.object({
   version_id: id,
@@ -98,8 +133,29 @@ export interface MonitoringOperation {
   status: string;
   progress: Record<string, unknown>;
 }
+/** One of the Project's monitorings, content-free apart from its objective (shown to Project readers). */
+export interface ProjectMonitoringSummary {
+  id: string;
+  objective: string | null;
+  status: 'active' | 'paused' | 'awaiting_confirmation';
+  active_version_id: string | null;
+  next_run_at: string | null;
+  rule: ScheduleSpec | null;
+  latest_run_status: string | null;
+  created_at: string;
+}
 export interface ProjectMonitoringState {
-  schedule?: { next_run_at: string | null; blocked_reason: string | null; confirmed: boolean };
+  /** The monitoring every other field describes (null when the Project has none yet). */
+  monitoring_id: string | null;
+  /** Every monitoring of the Project, oldest first. */
+  monitorings: ProjectMonitoringSummary[];
+  schedule?: {
+    next_run_at: string | null; blocked_reason: string | null; confirmed: boolean;
+    /** The confirmed collection rule and daily digest time (null when collections run only when started). */
+    rule?: ScheduleSpec | null; digest_time?: string | null;
+    /** A pending owner approval that would change when it collects; the confirmed rule runs until it is accepted. */
+    proposed?: { proposal_id: string; rule: ScheduleSpec | null; digest_time: string | null } | null;
+  };
   available_sources: Array<{
     id: string;
     name: string;
@@ -118,6 +174,11 @@ export interface ProjectMonitoringState {
     status: string;
   }>;
   latest_run: MonitoringOperation | null;
+  /**
+   * The reader's own pending request to the Source's owner about this monitoring (ADR 0039 §2): a retime, a resume or
+   * a new configuration beyond their offer. Nothing has changed until they approve it.
+   */
+  owner_request?: { request_id: string; action: 'retime' | 'resume' | 'configure' } | null;
   candidates: MonitoringCandidate[];
   candidates_next_offset?: number | null;
 }

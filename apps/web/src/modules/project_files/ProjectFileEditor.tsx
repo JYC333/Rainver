@@ -548,7 +548,7 @@ export const ProjectFileEditor = forwardRef<ProjectFileEditorHandle, ProjectFile
         </span>
       </div>
       {(hostConflict || draftConflict) && activeDraft && baseFile && (
-        <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/5 px-4 py-2 text-[11px] text-muted-foreground">
+        <div className="shrink-0 border-b border-warning/30 bg-warning/5 px-4 py-2 text-[11px] text-muted-foreground">
           <p className="mb-1">{hostConflict ? t('management_ui.file_editor.conflict_host') : t('management_ui.file_editor.conflict_tab')}</p>
           <div className="mb-2 h-40 min-h-0 overflow-hidden rounded border">
             <CodeMirrorMerge colorMode={colorMode} original={baseFile.content} current={draftContent} language={language} />
@@ -588,7 +588,7 @@ export const ProjectFileEditor = forwardRef<ProjectFileEditorHandle, ProjectFile
         <span>{formatBytes(new TextEncoder().encode(draftContent).byteLength)} · {language}</span>
         <span>· {lineMode === 'mixed' ? t('management_ui.file_editor.mixed_line_endings') : t('management_ui.file_editor.line_endings', { mode: lineMode.toUpperCase() })}</span>
         {baseFile?.encoding && <Badge variant="muted" className="px-1.5 text-[10px]">{converted ? t('management_ui.file_editor.utf8_converted') : baseFile.encoding}</Badge>}
-        {hostConflict && <span className="text-amber-600 dark:text-amber-400">{t('management_ui.file_editor.host_changed')}</span>}
+        {hostConflict && <span className="text-warning">{t('management_ui.file_editor.host_changed')}</span>}
         {!editable && onConvert && <Button type="button" size="sm" variant="outline" className="h-5 gap-1 px-2 text-[10px]" onClick={() => void convertFile()}><WandSparkles className="size-3" /> {t('management_ui.file_editor.convert_utf8')}</Button>}
       </div>
     </div>

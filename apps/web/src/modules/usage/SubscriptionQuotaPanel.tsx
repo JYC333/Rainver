@@ -1,6 +1,7 @@
+import { QuotaProgress, hostTiming, useQuotaClock, useResetCacheRead } from './QuotaProgress'
 import { waitsForClaudeRun } from './claudeUsage'
 import { useEffect, useRef, useState } from 'react'
-import type { SubscriptionQuotaPool } from '@rainver/protocol'
+import { subscriptionBillingName, type SubscriptionQuotaPool, type SubscriptionQuotaUnsupportedConnection } from '@rainver/protocol'
 import { Loader2, RefreshCw } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 import { ApiRequestError, hostsApi } from '../../api/client'
@@ -14,6 +15,7 @@ import { EmptyState } from '../../components/ui/empty-state'
 import { SpaceLink } from '../../core/spaceNav'
 import { errMsg } from '../../lib/utils'
 import { createLimiter, runLimited } from './limited'
+import { copyKey, type PlanLinks } from './copyKey'
 
 type Connection = SubscriptionQuotaPool['connections'][number]
 
@@ -27,9 +29,7 @@ const SUPERSEDED = Symbol('superseded')
  * logout or account switch the probe itself reports moves the copy to another
  * pool. Refresh state follows the copy, and a card shows its copies' state.
  */
-function connectionKey(connection: Pick<Connection, 'host_id' | 'runtime_key' | 'installation'>): string {
-  return JSON.stringify([connection.host_id, connection.runtime_key, connection.installation])
-}
+const connectionKey: (connection: Pick<Connection, 'host_id' | 'runtime_key' | 'installation'>) => string = copyKey
 const keysOf = (pool: SubscriptionQuotaPool) => pool.connections.map(connectionKey)
 const without = (record: Record<string, string>, keys: readonly string[]) => Object.fromEntries(Object.entries(record).filter(([key]) => !keys.includes(key)))
 
@@ -48,8 +48,9 @@ function refreshTarget(pool: SubscriptionQuotaPool, manual: boolean): Connection
   return usable.find(item => item.error !== 'not_logged_in') ?? (manual ? usable[0] : undefined)
 }
 
-export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }: { refreshKey?: number; onBusyChange?: (busy: boolean) => void }) {
+export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange, planLinks = {} }: { refreshKey?: number; onBusyChange?: (busy: boolean) => void; planLinks?: PlanLinks }) {
   const { t } = useAppTranslation()
+  const now = useQuotaClock()
   const { activeSpaceId } = useSpace()
   const [params] = useSearchParams()
   const scope = useRef(activeSpaceId)
@@ -60,7 +61,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
   const probing = useRef(new Set<string>())
   /** Automatic and manual probes share these slots. */
   const slots = useRef(createLimiter(PROBE_CONCURRENCY))
-  const [state, setState] = useState<{ scope: string | null; items: SubscriptionQuotaPool[]; error: string | null; loading: boolean }>({ scope: activeSpaceId, items: [], error: null, loading: true })
+  const [state, setState] = useState<{ scope: string | null; items: SubscriptionQuotaPool[]; unsupported: SubscriptionQuotaUnsupportedConnection[]; error: string | null; loading: boolean }>({ scope: activeSpaceId, items: [], unsupported: [], error: null, loading: true })
   /** Per-copy refresh failures of the current cycle; the card stays with its last reading. */
   const [failures, setFailures] = useState<Record<string, string>>({})
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set())
@@ -88,7 +89,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
       const result = await hostsApi.subscriptionUsage()
       if (read !== listRead.current) return SUPERSEDED
       if (!valid()) return null
-      setState({ scope: space, items: result.items, error: null, loading: false })
+      setState({ scope: space, items: result.items, unsupported: result.unsupported ?? [], error: null, loading: false })
       const listed = new Set(result.items.flatMap(keysOf))
       setFailures(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => listed.has(key))))
       return result.items
@@ -96,7 +97,10 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
       if (read !== listRead.current) return SUPERSEDED
       if (!valid()) return null
       if (accessLost(error)) setFailures({})
-      setState(previous => ({ scope: space, items: previous.scope === space && !accessLost(error) ? previous.items : [], error: errMsg(error), loading: false }))
+      setState(previous => {
+        const keep = previous.scope === space && !accessLost(error)
+        return { scope: space, items: keep ? previous.items : [], unsupported: keep ? previous.unsupported : [], error: errMsg(error), loading: false }
+      })
       if (error instanceof ApiRequestError && (error.status === 401 || error.status === 403)) endCycle()
       return null
     }
@@ -155,7 +159,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
     probing.current = new Set()
     setPending(new Set())
     setFailures({})
-    setState(previous => ({ ...previous, scope: space, items: previous.scope === space ? previous.items : [], error: null, loading: true }))
+    setState(previous => ({ ...previous, scope: space, items: previous.scope === space ? previous.items : [], unsupported: previous.scope === space ? previous.unsupported : [], error: null, loading: true }))
     const items = await readList(space, valid)
     if (!items) return
     await runLimited(items, PROBE_CONCURRENCY, async pool => {
@@ -173,6 +177,11 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
   useEffect(() => { onBusyChange?.(busy) }, [busy, onBusyChange])
   useEffect(() => () => onBusyChange?.(false), [onBusyChange])
   const items = state.scope === activeSpaceId ? state.items : []
+  useResetCacheRead(items.flatMap(pool => pool.windows), now, () => {
+    const mine = generation.current
+    void readList(activeSpaceId, () => mine === generation.current && scope.current === activeSpaceId)
+  })
+  const unsupported = state.scope === activeSpaceId ? state.unsupported : []
   const target = params.get('pool')
   const selected = items.find(item => item.id === target || item.connections.some(connection =>
     connection.host_id === params.get('host') && connection.runtime_key === params.get('runtime') && connection.installation === params.get('installation')))
@@ -193,7 +202,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
     {state.error && <Card role="alert"><p className="text-sm text-destructive">{state.error}</p>
       <Button className="mt-2" size="sm" variant="outline" disabled={busy} onClick={() => void load(true)}>{t('subscription_usage.retry')}</Button></Card>}
     {state.loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{t('subscription_usage.loading')}</p>}
-    {!state.loading && !state.error && !items.length && <EmptyState title={t('subscription_usage.empty')} />}
+    {!state.loading && !state.error && !items.length && !unsupported.length && <EmptyState title={t('subscription_usage.empty')} />}
     {target && !state.loading && items.length > 0 && !selected && <p role="status" className="text-sm text-muted-foreground">{t('subscription_usage.changed')}</p>}
     <div className="grid gap-4 lg:grid-cols-2">{items.map(pool => {
       let poolPending = false
@@ -207,7 +216,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
         if (poolPending && failure) break
       }
       return <Card key={pool.id} id={`quota-${pool.id}`} className={selectedId === pool.id ? 'ring-2 ring-primary' : ''}>
-      <div className="flex flex-wrap items-start justify-between gap-2"><CardTitle className="min-w-0 break-words text-sm normal-case tracking-normal [overflow-wrap:anywhere]">{pool.account_display ? [pool.account?.product === 'claude' ? 'Claude' : pool.account?.product === 'codex' ? 'Codex' : pool.account?.product === 'antigravity' ? 'Antigravity' : null, pool.account_display.email, pool.account_display.workspace_name].filter(Boolean).join(' · ') : pool.label}</CardTitle>
+      <div className="flex flex-wrap items-start justify-between gap-2"><CardTitle className="min-w-0 break-words text-sm normal-case tracking-normal [overflow-wrap:anywhere]">{pool.account_display ? [subscriptionBillingName(pool.account?.product), pool.account_display.email, pool.account_display.workspace_name].filter(Boolean).join(' · ') : pool.label}</CardTitle>
         <Button size="sm" variant="outline" disabled={state.loading || poolPending || !refreshTarget(pool, true)} onClick={() => refresh(pool)}>
           {poolPending ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}{t('subscription_usage.refresh')}
         </Button></div>
@@ -216,14 +225,12 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
       {!pool.account && <p className="mt-2 text-xs text-muted-foreground">{t('subscription_usage.unidentified')}</p>}
       {pool.account?.identity_kind === 'email' && <p className="mt-2 text-xs text-muted-foreground">{t('subscription_usage.email_identity')}</p>}
       <div className="my-4 space-y-4">{pool.windows.length ? pool.windows.map(window => {
-        const reset = window.resets?.replace(/^Resets\s+/i, '')
+        const timing = hostTiming(window, now)
         const percent = window.used_pct === null ? null : formatNumber(window.used_pct, { maximumFractionDigits: window.used_pct < 1 ? 1 : 0 })
         return <div key={window.id} className="space-y-1.5">
-          <div className="flex items-start justify-between gap-3 text-sm"><span className="min-w-0 break-words">{window.label === 'Session' ? t('subscription_usage.session') : window.label === 'Weekly' ? t('subscription_usage.week') : window.label}</span>
-            <span className="shrink-0 tabular-nums">{percent === null ? t('subscription_usage.unavailable') : t('subscription_usage.used', { percent })}</span></div>
-          {window.used_pct !== null && <div role="progressbar" aria-label={window.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, window.used_pct)} className="h-2 overflow-hidden rounded-full bg-muted">
-            <div className={`h-full ${window.used_pct >= 100 ? 'bg-destructive' : 'bg-primary'}`} style={{ width: `${Math.min(100, window.used_pct)}%` }} /></div>}
-          {reset && <p className="break-words text-xs text-muted-foreground">{t('subscription_usage.resets', { time: Number.isFinite(Date.parse(reset)) ? formatDateTime(reset) : reset })}</p>}
+          <div className="flex items-start justify-between gap-3 text-sm"><span className="min-w-0 break-words">{window.id === 'cursor_billing_cycle' ? t('subscription_usage.billing_cycle') : window.label === 'Session' ? t('subscription_usage.session') : window.label === 'Weekly' ? t('subscription_usage.week') : window.label}</span>
+            <span className="shrink-0 tabular-nums">{percent === null ? t('subscription_usage.unavailable') : t(timing?.remaining === 0 ? 'subscription_usage.previous_used' : 'subscription_usage.used', { percent })}</span></div>
+          <QuotaProgress label={window.label} used={timing?.remaining === 0 ? null : window.used_pct} timing={timing} />
           <p className="text-xs text-muted-foreground">{t('subscription_usage.checked', { time: formatDateTime(window.checked_at) })}</p>
         </div>
       }) : <p className="text-sm text-muted-foreground">{t('subscription_usage.no_measurement')}</p>}</div>
@@ -237,5 +244,21 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
       </details>
     </Card>
     })}</div>
+    {unsupported.length > 0 && <Card aria-labelledby="quota-unsupported-title">
+      <CardTitle id="quota-unsupported-title" className="text-sm normal-case tracking-normal">{t('subscription_usage.unsupported_title')}</CardTitle>
+      <p className="mt-1 text-xs text-muted-foreground">{t('subscription_usage.unsupported_description')}</p>
+      <ul className="mt-3 space-y-2">{unsupported.map(connection => <li key={connectionKey(connection)} className="flex flex-wrap items-center gap-2 text-xs">
+        <Button asChild variant="ghost" size="sm" className="h-auto min-w-0 whitespace-normal px-0 text-left"><SpaceLink to={`/command-center?host=${encodeURIComponent(connection.host_id)}&runtime=${encodeURIComponent(connection.runtime_key)}&installation=${encodeURIComponent(connection.installation)}`}>
+          {connection.host_name} · {connection.runtime_name} · {connection.installation}</SpaceLink></Button>
+        {(() => {
+          const key = connectionKey(connection)
+          if (!(key in planLinks)) return <Badge variant="outline">{t('subscription_usage.unsupported_badge')}</Badge>
+          const link = planLinks[key]
+          return link
+            ? <a href={`#api-plan-${link.provider_id}`} className="min-w-0 break-words text-primary underline-offset-2 hover:underline [overflow-wrap:anywhere]">{t('cli_plan_links.source', { name: link.name })}</a>
+            : <span className="text-destructive">{t('cli_plan_links.unavailable')}</span>
+        })()}
+      </li>)}</ul>
+    </Card>}
   </section>
 }

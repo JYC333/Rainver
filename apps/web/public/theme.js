@@ -8,6 +8,7 @@
 try {
   if (localStorage.getItem('rainver:theme') === 'light') {
     document.documentElement.classList.add('theme-light')
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#f3f3f5')
   }
 } catch (_) {
   /* private mode, or storage disabled: the default theme is correct enough */

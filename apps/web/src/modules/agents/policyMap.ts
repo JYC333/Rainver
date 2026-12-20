@@ -90,14 +90,14 @@ const INPUT_CONTEXT_LABELS: Record<string, string> = {
   ideas: 'Ideas',
   projects: 'Projects (current project if selected)',
   project_folder_metadata: 'Project Folder metadata',
-  recent_runs: 'Recent runs',
+  recent_runs: 'Recent Agent work',
   recent_proposals: 'Recent proposals',
   selected_project_folder: 'Selected Project Folder',
   selected_files: 'Selected files',
   git_diff: 'Git diff',
   agent_docs: 'Agent docs',
   architecture_docs: 'Architecture docs',
-  recent_run_artifacts: 'Recent run artifacts',
+  recent_run_artifacts: 'Artifacts from recent Agent work',
 }
 
 export function inputContextLabel(id: string): string {

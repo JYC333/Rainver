@@ -12,13 +12,15 @@ import { loadActionRegistry } from '../policy/actionRegistry.js';
 
 type EventSink = (event: 'action_invoked' | 'action_completed', call: CanonicalToolCall, metadata?: Record<string, unknown>) => Promise<void>;
 
-function applicationsProject(run: AgentRunRecord, definition: SystemActionDefinition): string | null {
-  return definition.id.startsWith('plugin.phd_application.') ? run.project_id : null;
+function defaultRunProject(run: AgentRunRecord, definition: SystemActionDefinition): string | null {
+  // Use the same default in the advertised tool and both transports. Never replace an explicit target.
+  const scoped = definition.id.startsWith('plugin.phd_application.') || definition.id === 'project.resource_grant.list';
+  return scoped ? run.project_id : null;
 }
 
 export function runOperationInputJsonSchema(run: AgentRunRecord, definition: SystemActionDefinition): Record<string, unknown> {
   const schema = systemActionInputJsonSchema(definition);
-  if (!applicationsProject(run, definition)) return schema;
+  if (!defaultRunProject(run, definition)) return schema;
   const required = Array.isArray(schema.required) ? schema.required.filter(key => key !== 'project_id') : [];
   const properties = schema.properties as Record<string, Record<string, unknown>>;
   return {
@@ -47,7 +49,7 @@ export async function dispatchRunOperation(
     await assertCurrentActor(db, actor);
     await assertOperationGrant(db, actor, call.name);
     if (!definition.allowed_actor_types.includes('agent') || !definition.visibility.has('agent_tool')) throw hidden();
-    const projectId = applicationsProject(run, definition);
+    const projectId = defaultRunProject(run, definition);
     const raw = call.arguments;
     const input = projectId && raw && typeof raw === 'object' && !Array.isArray(raw) && !Object.hasOwn(raw, 'project_id')
       ? { ...raw, project_id: projectId }

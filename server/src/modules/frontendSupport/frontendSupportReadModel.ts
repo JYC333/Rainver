@@ -39,9 +39,12 @@ export function proposalVisibleSelect(): string {
              AND run_for_instructed.space_id = p.space_id`;
 }
 
+/**
+ * What the person can do next. A Job that retries by itself is not theirs to
+ * act on: it stays in `job_queue_status` and the instance's Job Queue.
+ */
 export function suggestedActions(input: {
   pendingCount: number;
-  retryableJobs: number;
   missingModelProvider: boolean;
 }): HomeSummaryOut["suggested_actions"] {
   const actions: HomeSummaryOut["suggested_actions"] = [];
@@ -52,15 +55,6 @@ export function suggestedActions(input: {
       reason: `${input.pendingCount} proposal(s) are waiting for review.`,
       target_path: "/proposals?status=pending",
       priority: input.pendingCount >= 5 ? "high" : "normal",
-    });
-  }
-  if (input.retryableJobs > 0) {
-    actions.push({
-      id: "retry_failed_jobs",
-      label: "Review jobs awaiting retry",
-      reason: `${input.retryableJobs} job(s) failed an attempt and will be retried automatically.`,
-      target_path: "/jobs",
-      priority: "normal",
     });
   }
   if (input.missingModelProvider) {

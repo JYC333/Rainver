@@ -28,6 +28,7 @@ import {JobEffectLeaseLost,performJobEffect} from '../../jobs/effectAuthority.js
  * written to process env and never returned in responses.
  */
 
+import { miniMaxOfficialOrigin } from "../miniMaxEndpoints.js";
 import { createHash } from "node:crypto";
 import type {
   InvocationTarget,
@@ -2257,8 +2258,8 @@ function isNumberArray(value: unknown): value is number[] {
 /** Official regional endpoints only. Never send a key to a catalog on another origin. */
 function miniMaxModelsUrl(provider: ProviderInfo): string | null {
   if (provider.provider_type !== "minimax" || !provider.base_url) return null;
-  const match = /^https:\/\/(api\.(?:minimaxi\.com|minimax\.io))\/(?:anthropic|v1)\/?$/.exec(provider.base_url);
-  return match ? `https://${match[1]}/v1/models` : null;
+  const origin = miniMaxOfficialOrigin(provider.base_url);
+  return origin ? origin + "/v1/models" : null;
 }
 
 export async function listProviderModels(

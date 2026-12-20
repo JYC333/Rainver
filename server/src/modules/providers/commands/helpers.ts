@@ -1,5 +1,6 @@
 import { providerDeployment, SELF_HOSTABLE_PROVIDER_TYPES, type ProviderDeployment } from "../deployment.js";
 import type { mapProviderRowToDto } from "../dbReader.js";
+import { MINIMAX_LEGACY_ANTHROPIC } from "../miniMaxEndpoints.js";
 import { listProviderVendors, providerVendor } from "../vendors.js";
 import {
   ProviderCommandValidationError,
@@ -142,6 +143,11 @@ export function defaultBaseUrlFor(providerType: string): string | null {
   return providerVendor(providerType)?.defaultBaseUrl ?? null;
 }
 
+/** Keep the original credential destination when reading or editing a row saved before the domestic domain changed. */
+export function storedBaseUrl(providerType: string, value: string | null | undefined): string | null {
+  return providerType === "minimax" && !value?.trim() ? MINIMAX_LEGACY_ANTHROPIC : value ?? null;
+}
+
 export function normalizeBaseUrl(providerType: string, baseUrl: string | null | undefined): string {
   const trimmed = optionalTrimmedString(baseUrl);
   if (trimmed) return trimmed;
@@ -161,7 +167,7 @@ export function providerInfoFromRow(row: ProviderRow): ProviderInfo {
     owner_user_id: row.owner_user_id ?? null,
     name: row.name,
     provider_type: providerType,
-    base_url: normalizeBaseUrl(providerType, row.base_url),
+    base_url: normalizeBaseUrl(providerType, storedBaseUrl(providerType, row.base_url)),
     deployment: providerDeployment(row.config_json),
     network_profile_id: row.network_profile_id ?? null,
     claude_compatible_base_url: claudeCompatibleBaseUrlFromRow(row),

@@ -1526,6 +1526,9 @@ describe('Room conversation participant snapshots (real PostgreSQL)',()=>{
     const child=(await runs.getRun(SPACE,childId))!,delegated=await runActor(db.pool,child);
     expect(delegated.effective_origin).toBe('manual');expect(delegated.origin).toBe('delegated');
     expect(child.capabilities_json).not.toContain('room.defaults.save');
+    // Whose account pays is the person's own confirmation, never an Agent's.
+    const switched=await runtime.execute('conversation.session_config.save',{session_id:SESSION,agent_id:AGENT,runtime_profile_id:RUNTIME,adopt_backend:{backend_mode:'runtime_native',model_provider_id:null,model_name:null}},direct,randomUUID(),randomUUID());
+    expect(switched.http_status).toBe(404);
     const revision=(await db.pool.query('SELECT roster_revision::int revision FROM rooms WHERE id=$1',[room])).rows[0].revision;
     const writes=[['room.defaults.save',{room_id:room,expected_revision:revision,defaults:[]}],['conversation.execution.initialize',{session_id:SESSION,...request}],['conversation.session_config.save',{session_id:SESSION,agent_id:AGENT,runtime_profile_id:RUNTIME,session_config:[]}]] as const;
     // Simulate an older granted snapshot too: the authoritative gate must still refuse.

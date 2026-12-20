@@ -1,4 +1,3 @@
-import { BROWSER_PAGE_READ } from "@rainver/protocol";
 import type { ContentVisibility } from "../access/contentAccessTypes.js";
 
 interface ContextTaintInput {
@@ -70,8 +69,6 @@ export interface PluginReadTaint {
    * existed (`sensitiveConversationReads` resolves those conservatively).
    */
   owner_user_id?: string | null;
-  /** Direct prepare observation. This destination proof is never inherited by a later Run. */
-  browser_match?: { run_id: string; launch_id: string; share_id: string };
   /** Project consent verified at direct Gmail release. Inherited reads do not assert this provenance. */
   gmail_scope?: { project_id: string; grant_id: string };
 }
@@ -95,12 +92,14 @@ function narrowestVisibility(
   );
 }
 
-export function buildRunContextTaintSummary(input: {
+interface RunContextInputs {
   items: readonly ContextTaintInput[];
   instructingUserId: string | null;
   runVisibility: ContentVisibility;
   personalMemoryGrantIds?: readonly string[];
-}): RunContextTaintSummary {
+}
+
+export function buildRunContextTaintSummary(input: RunContextInputs): RunContextTaintSummary {
   const owners = sortedUnique(input.items.flatMap((item) => item.ownerUserId ? [item.ownerUserId] : []));
   const tainting = (items: readonly ContextTaintInput[]) => sortedUnique(items.flatMap((item) =>
     item.visibility !== "space_shared" && item.ownerUserId && item.ownerUserId !== input.instructingUserId ? [item.ownerUserId] : []
@@ -172,8 +171,8 @@ async function conversationAttachers(db: Queryable, spaceId: string, sessionId: 
 /**
  * Whether the Run's context holds restricted data besides its sensitive reads, weighed against the person it acts for:
  * a personal Memory grant (whoever's), another person's private content, or a non-sensitive plugin read of anybody
- * else's data (an unknown owner is somebody else's). The one predicate every outward gate that admits the instructing
- * person's own content asks.
+ * else's data (an unknown owner is somebody else's). The one predicate every gate protecting another person's content
+ * asks; a person's own reads never satisfy it.
  */
 export function holdsRestrictedOrdinarySource(taint: RunContextTaintSummary | null, userId: string | null): boolean {
   return !!taint && (taint.personal_memory_grant_ids.length > 0 || taint.non_instructing_owner_user_ids.length > 0
@@ -255,8 +254,8 @@ function emptyArray(value: unknown): boolean {
 }
 
 /**
- * The current Run's taint as its protections read it (outward writes, Memory,
- * materialization, and the merge when taint is persisted). `jsonType` is
+ * The current Run's taint as its protections read it (Memory, the audience of
+ * its outputs, and the merge when taint is persisted). `jsonType` is
  * `jsonb_typeof(context_taint_json)`: only SQL NULL — no row, or a Run whose
  * taint was never written — is the legal untainted state. Any other value
  * that does not parse (JSON null, an array, a string, a wrong schema or
@@ -299,8 +298,8 @@ export async function readRunContextTaint(
 
 /**
  * Malformed read metadata is never read as "no reads": a non-list or an
- * invalid entry counts as a Project-bound read of unknown owner, so outward
- * writes, Memory and materialization stay refused.
+ * invalid entry counts as a Project-bound read of unknown owner, so
+ * Memory stays refused and its history is not published.
  */
 function pluginReadsOf(value: unknown): { plugin_reads?: PluginReadTaint[] } {
   if (value === undefined || (Array.isArray(value) && value.length === 0)) return {};
@@ -313,11 +312,6 @@ function pluginReadsOf(value: unknown): { plugin_reads?: PluginReadTaint[] } {
 /** Sensitive provenance for Memory and output visibility protections. */
 export function hasSensitivePluginRead(taint: RunContextTaintSummary | null): boolean {
   return !!taint?.plugin_reads?.some((read) => read.data_class === "sensitive");
-}
-
-/** Ordinary tab inspections retain audit provenance. Direct interaction matches also restrict outward writes. */
-export function hasEgressRestrictedPluginRead(taint: RunContextTaintSummary | null): boolean {
-  return !!taint?.plugin_reads?.some((read) => read.data_class === "sensitive" && (read.plugin_id !== BROWSER_PAGE_READ || read.browser_match !== undefined));
 }
 
 /**
@@ -334,38 +328,26 @@ function mergePluginReads(values: readonly PluginReadTaint[]): PluginReadTaint[]
     if (!value || typeof value.plugin_id !== "string" || (value.data_class !== "personal" && value.data_class !== "sensitive")) continue;
     const owner = value.owner_user_id === undefined ? undefined : typeof value.owner_user_id === "string" ? value.owner_user_id : null;
     const scope = value.gmail_scope;
-    const match = value.browser_match;
     const key = JSON.stringify([value.plugin_id, value.data_class, owner === undefined, owner,
-      scope?.project_id, scope?.grant_id, match?.run_id, match?.launch_id, match?.share_id]);
+      scope?.project_id, scope?.grant_id]);
     seen.set(key, {
       plugin_id: value.plugin_id, data_class: value.data_class, ...(owner === undefined ? {} : { owner_user_id: owner }),
       ...(scope ? { gmail_scope: scope } : {}),
-      ...(match ? { browser_match: match } : {}),
     });
   }
   return [...seen.values()].sort((a, b) => a.plugin_id.localeCompare(b.plugin_id) || a.data_class.localeCompare(b.data_class)
     || String(a.owner_user_id ?? "").localeCompare(String(b.owner_user_id ?? "")));
 }
 
-export async function persistRunContextTaint(
-  db: Queryable,
-  input: {
-    runId: string;
-    spaceId: string;
-    instructingUserId: string | null;
-    runVisibility: ContentVisibility;
-    items: readonly ContextTaintInput[];
-    personalMemoryGrantIds?: readonly string[];
-    pluginReads?: readonly PluginReadTaint[];
-  },
-): Promise<RunContextTaintSummary> {
-  // A malformed stored summary merges as its conservative reading, so rewriting it never drops protection.
-  const previous = await readRunContextTaint(db, input.spaceId, input.runId, { forUpdate: true });
-  // An older summary's source owners are read against the trusted attachment history, then recorded as current.
-  const previousAttached = !!previous && needsAttachmentHistory(previous) && !!input.instructingUserId
-    && (await conversationAttachers(db, input.spaceId, (await db.query<{ session_id: string | null }>(
-      "SELECT session_id FROM runs WHERE id=$1 AND space_id=$2", [input.runId, input.spaceId])).rows[0]?.session_id ?? null))
-      .has(input.instructingUserId);
+interface TaintUpdate extends RunContextInputs {
+  pluginReads?: readonly PluginReadTaint[];
+}
+
+function mergedRunContextTaint(
+  input: TaintUpdate,
+  previous: RunContextTaintSummary | null,
+  previousAttached: boolean,
+): RunContextTaintSummary {
   const current = buildRunContextTaintSummary(input);
   const summary: RunContextTaintSummary = {
     schema_version: 1,
@@ -403,10 +385,35 @@ export async function persistRunContextTaint(
   };
   const pluginReads = mergePluginReads([...(previous?.plugin_reads ?? []), ...(input.pluginReads ?? [])]);
   if (pluginReads.length) summary.plugin_reads = pluginReads;
+  return summary;
+}
+
+/** A restricted Room child whose only input is its own instruction.
+ * Generate the exact stored shape through the same merge as a delivery.
+ * Compare the raw JSON in SQL so malformed or extra fields fail closed. */
+export function delegatedFramingSummary(userId: string): RunContextTaintSummary {
+  return mergedRunContextTaint({
+    instructingUserId: userId, runVisibility: "selected_users",
+    items: [{ ownerUserId: userId, visibility: "private", turnFraming: true }],
+  }, null, false);
+}
+
+export async function persistRunContextTaint(
+  db: Queryable,
+  input: TaintUpdate & { runId: string; spaceId: string },
+): Promise<RunContextTaintSummary> {
+  // A malformed stored summary merges as its conservative reading, so rewriting it never drops protection.
+  const previous = await readRunContextTaint(db, input.spaceId, input.runId, { forUpdate: true });
+  // An older summary's source owners are read against the trusted attachment history, then recorded as current.
+  const previousAttached = !!previous && needsAttachmentHistory(previous) && !!input.instructingUserId
+    && (await conversationAttachers(db, input.spaceId, (await db.query<{ session_id: string | null }>(
+      "SELECT session_id FROM runs WHERE id=$1 AND space_id=$2", [input.runId, input.spaceId])).rows[0]?.session_id ?? null))
+      .has(input.instructingUserId);
+  const summary = mergedRunContextTaint(input, previous, previousAttached);
   const hasTaint = summary.narrowest_visibility !== "space_shared"
     || summary.non_instructing_owner_user_ids.length > 0
     || summary.personal_memory_grant_ids.length > 0
-    || pluginReads.length > 0;
+    || Boolean(summary.plugin_reads?.length);
   await db.query(
     `UPDATE runs
         SET has_context_taint = $1,
@@ -444,8 +451,8 @@ export interface SensitiveConversationRead {
  * than a reference can carry, malformed read metadata, a reference chain
  * longer than the bound, or an old record that cannot be verified. Callers
  * then refuse what they would only allow on a complete answer (copying it on,
- * Memory, sharing), and a new Run inherits an unknown-owner Gmail read so its
- * outward writes stay refused.
+ * Memory, sharing), and a new Run inherits an unknown-owner Gmail read. It
+ * never refuses the person's other work.
  */
 export interface SensitiveConversationReads { reads: SensitiveConversationRead[]; complete: boolean }
 
@@ -707,9 +714,6 @@ const OWNER_LIST_FIELDS = [...REQUIRED_OWNER_LIST_FIELDS, "ordinary_owner_user_i
 function validPluginReadEntry(value: unknown): value is PluginReadTaint {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const entry = value as Record<string, unknown>;
-  const match = entry.browser_match as Partial<NonNullable<PluginReadTaint["browser_match"]>> | undefined;
-  if (match !== undefined && (!match || ![match.run_id, match.launch_id, match.share_id]
-    .every(id => typeof id === "string" && id.length > 0))) return false;
   const scope = entry.gmail_scope as Partial<PluginReadTaint["gmail_scope"] & object> | undefined;
   if (scope !== undefined && (!scope || typeof scope.project_id !== "string" || !scope.project_id ||
     typeof scope.grant_id !== "string" || !scope.grant_id)) return false;

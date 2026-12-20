@@ -143,6 +143,8 @@ export const ActionPreviewTurnPartSchema = z.object({
   scope: JsonObjectSchema.nullable(),
   /** Set when one named person decides this and nobody else may (ADR 0003 §5). */
   decidable_by_user_id: IdSchema.nullable(),
+  /** That person's own status panel (a status read where others read withheld their own kinds); shown only to them. */
+  owner_view: z.literal(true).optional(),
 }).strict();
 
 export const SubagentObservationSchema = z.object({

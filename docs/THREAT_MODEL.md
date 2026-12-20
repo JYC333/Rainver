@@ -40,31 +40,81 @@ over-permissive security UI.
 
 ## Threat 1: Cross-space memory leakage
 
-**Scenario**: A user or agent in space A obtains memories from space B.
+**Scenario**: A user or Agent in Space A obtains Memory from Space B without authorization.
 
 **Impact**: Privacy violation; exposure of family/team data to unauthorized users.
 
 **Mitigations**:
-- The content read gate and the Runtime Context Gateway refuse to resolve content without an explicit `space_id`; neither queries across spaces.
-- The `space_boundary` policy rule (`ruleSpaceBoundary`, `server/src/modules/policy/decisionCore.ts`) denies any action where requesting `space_id` differs from resource `space_id`.
-- Every server memory repository query includes `space_id` in its WHERE clause — no global query path exists.
-- `content_access_logs` records every cross-person registered-content read for
-  after-the-fact auditability; the resource owner can inspect those records.
+- Ordinary Memory reads use the viewer's request Space. Runtime Context
+  acquisition and Delivery check the Run against an explicit Space
+  ([B4–B5](../.agent/BOUNDARIES.md#data-boundaries)). The
+  [`space_boundary` rule](../server/src/modules/policy/decisionCore.ts)
+  denies a mismatch when both `space_id` and `resource_space_id` are present.
+- [Cross-Space exceptions](../.agent/architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#8-intentional-cross-space-exceptions)
+  have separate authority. For example, personal aggregated retrieval checks
+  each source Space independently. Publication import creates a private copy
+  from an authorized snapshot without granting live access to the source.
+- The instructing user can grant a specific Run in a target Space
+  [summary-only access](../.agent/architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#8d-personalmemorygrants)
+  to eligible private Memory in their Personal Space. [Runtime Context](../server/src/modules/runtimeContext/productionAcquisition.ts)
+  acquires the `PersonalMemoryGrant` summary only during execution. Delivery
+  requires a `local_runtime` destination whose sensitivity ceiling permits
+  `highly_restricted` data. The
+  [summary](../server/src/modules/runtimeContext/acquisitionRepository.ts)
+  contains only aggregate metadata (count, types and latest update date).
+  Only `normal` and `sensitive` entries outside Agent scope contribute.
+  The summary excludes raw Memory text.
+- Before Delivery, the [Gateway](../server/src/modules/runtimeContext/gateway.ts)
+  locks the grant and verifies that the viewer is the grantor. It rechecks
+  the target Space and Run, scope, mode, status and read expiry, and rejects
+  any mismatch in the grant ID or regenerated summary. The grant authorizes
+  neither external disclosure nor a derived write.
+  [Egress approval](../.agent/architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#8a-personal-memory-egress-approval)
+  is separate.
 
 ---
 
 ## Threat 2: User memory leakage within a space
 
-**Scenario**: Agent A reads memories belonging to user B in the same space.
+**Scenario**: An Agent exposes another member's Memory to an unauthorized audience in the same Space.
 
 **Impact**: User-level privacy breach inside a shared household or team space.
 
 **Mitigations**:
-- `Memory.visibility` defaults to `private`; private memories filter to `owner_user_id == user_id`.
-- Runtime Context acquisition always passes the instructing user as viewer; the content access predicate enforces visibility.
-- Agent's `memory_policy_json.readable_scopes` limits which scopes are fetched at all.
-- `content_access_logs` records the viewer and, when applicable, the agent and
-  Run responsible for every cross-person access.
+- [Memory creation proposals](../server/src/modules/memory/proposalRepository.ts)
+  default omitted visibility to `private`. The [schema](../server/src/db/schema/memory.ts)
+  requires an explicit visibility and defaults `access_level` to `full`.
+- After active Space membership and applicable Project checks, the
+  [content policy](../.agent/architecture/SHARED_SPACE_MEMORY_ISOLATION.md#access-model)
+  gives the owner full access. For other members, `private` gives no ordinary
+  access, `selected_users` uses the active grant's level, and `space_shared` sets
+  a base level that a grant can raise. Summary access withholds the body.
+- [Space oversight](../.agent/architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#space-oversight-modes)
+  can widen a Space owner's or admin's access even to private user or Project
+  Memory. `highly_restricted` entries must be private and require `full`
+  oversight for a non-owner. Agent scope must also be private. Its
+  [person-facing reads](../server/src/modules/memory/memoryReadAuth.ts)
+  remain limited to the Agent's owner even with oversight.
+- Runtime Context uses the request identity as viewer and checks that the
+  viewer owns the Run or instructed it. [Run invocation](../server/src/modules/runs/runtimeContextAttempts.ts)
+  uses `instructed_by_user_id`, falling back to `owner_user_id`. Delivery
+  revalidates retrieved Memory for that viewer against the live rows.
+- The [Memory retrieval adapter](../server/src/modules/memory/retrievalAdapter.ts)
+  excludes `agent` scope. The initial `memory_policy_json.readable_scopes`
+  value (`user`, `project`) does not filter retrieval. Separate
+  [Agent Memory delivery](../server/src/modules/memory/agentMemoryDelivery.ts)
+  checks note audiences at dispatch and restricts Room-to-Room delivery to
+  the same Project. See [Threat 3](#threat-3-prompt-injection-via-memory-content)
+  for persona and retained-Project isolation.
+- On paths that call [`recordReads`](../server/src/modules/contentAccess/audit.ts),
+  successful reads enter `content_access_logs` only for active registered
+  resources with a known owner other than the viewer. The owner can inspect
+  the viewer and any supplied Agent and Run IDs. For same-owner reads,
+  supplying Agent, Run and action IDs triggers separate attribution in
+  `agent_data_read_logs` under [B11](../.agent/BOUNDARIES.md#memory-boundaries).
+  [Room standing context](../server/src/modules/agentGroups/roomStandingContext.ts)
+  delivers Agent Memory through the [identity prompt](../server/src/modules/agentGroups/agentIdentityPrompt.ts)
+  without calling this audit service.
 
 ---
 
@@ -75,27 +125,50 @@ over-permissive security UI.
 **Impact**: Agent takes unintended actions; policy bypass; data exfiltration.
 
 **Mitigations**:
-- Memory content is injected as data in a structured context package, not as system-prompt instructions.
-- System prompt is set only from `Agent.system_prompt` (admin-controlled, not agent-writable).
-- All memory writes go through proposal acceptance, requiring user approval before activation.
-- Agents have no tool permission to modify their own `system_prompt`.
+- Runtime Context labels retrieved Memory as `reference_data`. This helps the
+  model distinguish data from instructions, but malicious text can still
+  influence its response.
+- The Room identity prompt is a separate path. It can include the current
+  `agents.role_instruction`, the Agent's persona and notes whose source
+  audience covers the current conversation's audience. These sections enter
+  the prompt directly, outside Runtime Context's `reference_data` labeling.
+  The renderer omits the role when the Agent's retained `access_project_id`
+  and the Room's Project are both set and differ. In that case, dispatch
+  also excludes the persona and admits only notes from this Room whose
+  source audience covers the current conversation's audience.
+- An Agent Run pins an `AgentVersion`. Runtime Context can include its nonblank
+  `system_prompt` as the Agent's work guide (`delegated_instruction`). Acquisition
+  omits the guide when the Agent's retained `access_project_id` and the execution
+  snapshot's Project are both set and differ. The Delivery gateway rechecks
+  isolation and verifies the guide's version and text against the Run.
+- The Run, the Project's active instruction version and selected Skills can
+  each supply additional instructions. [Threat 8](#threat-8-agent-self-modification--privilege-escalation)
+  covers who can change the work guide.
+- Creating or editing content through the Memory API and promoting Activity
+  or external Source candidates to Memory require proposal approval.
+  [ADR 0003](../.agent/decisions/0003-memory-proposal-flow.md)
+  limits direct Agent writes to attributable, versioned changes and sets
+  separate conditions for persona writes (§5).
 
 ---
 
 ## Threat 4: Malicious capability installation
 
-**Scenario**: An agent generates a capability that executes arbitrary shell code and silently installs it.
+**Scenario**: An Agent tries to gain execution authority through a catalog manifest or an imported Skill.
 
-**Impact**: Remote code execution; full system compromise.
+**Impact**: Unauthorized code execution or access to Host resources.
 
 **Mitigations**:
-- New capability code must flow through review-gated workspace changes.
-- The read-only `catalog` module reads manifests only from `catalog/capabilities/` (not agent-writable at runtime).
-- External Skills are immutable original packages, risk-scanned at import and
-  delivered only after review and scope-binding approval. Package declarations
-  of tools, hooks, scripts or MCP servers register nothing and grant no callable
-  authority; only the System Action registry and gateway can grant it. The old
-  capability tables and install/update/enable/disable appliers are removed.
+- The [read-only catalog](CAPABILITY_SYSTEM.md#diagnostic-catalog) reports
+  availability, counts, manifest summaries and Agent Roles. It grants no
+  authority and never executes manifests. The
+  [legacy capability lifecycle](../server/migrations/0004_remove_capability_layer.sql)
+  and its install, update, enable and disable appliers have been retired.
+- Rainver scans immutable [external Skill packages](CAPABILITY_SYSTEM.md#using-the-unified-skill-library)
+  for risk at import. Delivery requires a reviewed package and an enabled
+  binding for the effective scope. One Proposal can cover both. Import runs no
+  scripts and installs no dependencies. Tool, script, hook and MCP declarations
+  register nothing and confer no [System Action grants](#threat-5-unsafe-tool-execution).
 - These controls govern Rainver Skill delivery and Tool authority, not files an ACP
   runtime writes directly. A runtime can create scripts in a read-write
   workspace; the built-in Host's namespace and the paired Host's machine-owner
@@ -110,18 +183,49 @@ over-permissive security UI.
 **Impact**: Data loss; irreversible state changes.
 
 **Mitigations**:
-- `Agent.tool_permissions_json` whitelists allowed tools per agent.
-- The `tool_permission` policy rule (`ruleToolPermission`) denies any tool not in the whitelist.
-- Rainver System Actions are authorized against the Run's persisted tool grants
-  and the policy `enforce()` decision; prompt text cannot grant a tool.
-- System Action authorization covers Rainver's exposed application tools; it
-  does not authorize or intercept shell commands the runtime can execute on
-  its Host.
+- At [Run creation](../server/src/modules/runs/repository.ts), a supplied
+  `scenario_tool_allowance` replaces the selected
+  [AgentVersion](../server/src/db/schema/agents.ts)'s `tool_permissions_json.allowed_tools`.
+  The [grant builder](../server/src/modules/systemActions/runToolGrants.ts)
+  intersects the applicable allowance with Run declarations (`capabilities_json`)
+  and registered `agent_tool` actions open to Agent actors. Plugin enablement,
+  data consent and availability checks can narrow the set.
+- If any grant survives, the builder adds `authorization.request` when
+  registered, outside that intersection. It lets the Agent request review
+  of an eligible denial. Run-specific filters still apply before persistence in
+  `permission_snapshot_json.tool_grants`. For example, autonomous Runs
+  drop the request and all other side-effecting actions.
+- The [dispatcher](../server/src/modules/systemActions/systemActionDispatcher.ts)
+  rejects calls outside the Run's granted, exposed actions. Gateway and
+  Operation paths apply their respective policy and resource checks.
+  [Agent Operations](../server/src/modules/systemActions/operations/actor.ts)
+  also recheck the current actor, Run and persisted grant in the database.
+  Prompt text grants no authority.
+- In [`runtime.execute` requests](../.agent/modules/policy.md#wired-enforcement-points),
+  Run execution and automation preflight omit both `tool_name` and
+  `agent_tool_permissions`. For `agent.wait_for_results`, `agent.list_runs`
+  and `agent.cancel_run`, the Room dispatcher passes the System Action ID
+  as `tool_name` via `declared_resource` but omits `agent_tool_permissions`.
+  [`ruleToolPermission`](../.agent/modules/policy.md#stateless-engine-rules)
+  makes no decision on any of these paths. `agent.delegate` uses `run.spawn_child`.
+  System Actions neither authorize nor intercept direct Host shell commands.
 - The Run's resolved `required_sandbox_level` is carried to its execution Host.
   Do not treat `runtime_policy_json.sandbox_required` as an active control: it
   is not a supported Profile option.
-- Tool calls are recorded as Run events (`tool_call_started` / `tool_call_completed` /
-  `tool_call_failed`); System Action results carry their `policy_decision_record_id`.
+- [ACP normalization](../server/src/modules/runs/runtimeEventNormalization.ts)
+  maps reported tool updates to [runtime events](../packages/protocol/src/runOrchestration.ts)
+  (`tool_call_started`, `tool_call_completed`, `tool_call_failed`).
+  The [general Run event writer](../server/src/modules/runs/actionEvents.ts)
+  records System Action events (`action_invoked`, `action_completed`) on a
+  best-effort basis. The dispatcher can reject an ungranted call before
+  policy evaluation and emit only `action_completed`. For
+  [`project.reading.read_public`](../server/src/modules/sources/publicOriginalRead.ts)
+  and [`personal.account.read`](../server/src/modules/agents/personalAccountRead.ts),
+  the executors write their own attempt-bound `action_completed` receipts
+  before returning success. The dispatcher skips the duplicate success event.
+  [Policy audit](../server/src/modules/policy/service.ts)
+  depends on the decision and recording rules. Results may omit
+  `policy_decision_record_id` or return it as null.
 
 ---
 
@@ -168,16 +272,35 @@ over-permissive security UI.
 
 ## Threat 8: Agent self-modification / privilege escalation
 
-**Scenario**: An agent modifies its own `system_prompt`, `runtime_policy_json`, or `memory_policy_json` to escalate its permissions.
+**Scenario**: An Agent tries to change its work guide, memory policy or runtime settings to escalate its permissions.
 
 **Impact**: Policy bypass; privilege escalation.
 
 **Mitigations**:
-- Agent config update requires a human user API call — no agent tool reaches it.
-- Agents have no `agent.update` tool in `tool_permissions_json` by default.
-- System-managed Agents (no `owner_user_id`) can only be changed by a Space owner
-  or admin, and the Assistant (`agent_kind = system_assistant`) not through the
-  Agent mutation routes at all (`server/src/modules/agents/agentAccess.ts`).
+- For ordinary Agents, `agent.update` edits `name`, `description`,
+  `role_instruction` and `status` directly on the `agents` row. Edits limited
+  to these fields leave the version unchanged. Versioned configuration edits
+  through `agent.update` or `agent.config.update` and version restores append
+  an immutable `AgentVersion` containing `system_prompt` and `memory_policy_json`.
+  A separate mutable Runtime Profile holds deployment settings and
+  `runtime_policy_json`.
+- Pinning an `AgentVersion` fixes the Run's work guide. The Room identity
+  prompt can still draw on the current owner-set `role_instruction`, the
+  Agent's own persona and audience-restricted notes. [Threat 3](#threat-3-prompt-injection-via-memory-content)
+  distinguishes this prompt content from Memory retrieved as `reference_data`.
+- The public API reserves definition edits, restores and Runtime Profile
+  writes for human users. Agents cannot call these commands as tools.
+  For ordinary Agents, the owner can make these changes. For an unowned
+  ordinary Agent, only an active Space owner or admin can do so.
+- Managed Assistants (`system_assistant`) reject ordinary definition edits and
+  restores. Only the personal Space owner, shared Space creator or Project
+  owner can configure the corresponding Assistant's preferences, Runtime
+  Profiles and [autonomous resources](../.agent/modules/agents.md#editing-autonomous-resources).
+  `agent.assistant_settings.update` sets preferences without changing the
+  version. A resource-only `agent.config.update` requires a matching
+  `expected_current_version_id` and changes only validated `system_resources`
+  in a new version. These permissions do not allow changes to the Assistant's
+  core prompt or relaxation of hard policy.
 
 ---
 
@@ -188,7 +311,11 @@ over-permissive security UI.
 **Impact**: Incorrect data enters long-term memory; unsafe capability becomes active.
 
 **Mitigations**:
-- Proposal acceptance is the only write path to active `Memory` records.
+- The [Memory applier](../.agent/modules/memory.md#ownership-and-invariants)
+  alone writes active Memory. It applies proposed changes only on acceptance.
+  Direct paths are limited to bounded Agent writes under [B10](../.agent/BOUNDARIES.md#memory-boundaries),
+  permitted owner actions and manual imports of user Memory snapshots
+  published to the importing Space.
 - `proposals` review fields (`status`, `reviewed_by`, `reviewed_at`), `proposal_approvals`
   rows, and `proposal.apply` PolicyDecisionRecords provide the audit trail (who, what decision, when).
 - `required_approver_role` restricts who may approve high-risk proposals.
@@ -244,11 +371,11 @@ over-permissive security UI.
 
 | Layer | Mechanism |
 |---|---|
-| Space isolation | content read gate + Runtime Context Gateway + `space_boundary` policy rule |
-| User isolation | `Memory.visibility` + `owner_user_id` filtering |
-| Agent permissions | `tool_permissions_json` + `memory_policy_json` + policy engine rules |
+| Space isolation | [Space-scoped reads and separately authorized exceptions](#threat-1-cross-space-memory-leakage) |
+| User isolation | [Membership, Project scope, visibility, grants, oversight and sensitivity](#threat-2-user-memory-leakage-within-a-space) |
+| Agent permissions | [Persisted Run grants and call-time checks](#threat-5-unsafe-tool-execution), [viewer checks](#threat-2-user-memory-leakage-within-a-space) and [Agent Memory audience and Project limits](#threat-3-prompt-injection-via-memory-content) |
 | Write gating | Proposals module + Proposal + approval/apply gate |
 | File access | `validatePath()` (`@rainver/folder-read`) |
 | Credential access | `credentials.secret_ref` (no `CredentialAccessLog` table) |
-| Capability evolution | `draft → proposed → testing → available` lifecycle |
+| Capability and Skill controls | [Read-only catalog, external Skill review and scoped bindings](#threat-4-malicious-capability-installation) |
 | Audit trail | `content_access_logs`, `proposal_approvals`, `policy_decision_records`, Run tool-call events |

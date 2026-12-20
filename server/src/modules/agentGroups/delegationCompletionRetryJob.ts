@@ -1,5 +1,7 @@
+import { stageScopedPrompt } from "../agents/scopedNoteContext.js";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
+import { isChineseTitle } from "../proposals/continuationRegistry.js";
 import { JobDeferredError, type JobHandlerRegistry, type JobHandlerResult } from "../jobs/handlerRegistry.js";
 import { withDbTransaction } from "../routeUtils/common.js";
 import { isRetryableRoomPostError } from "../rooms/messageQueue.js";
@@ -66,8 +68,8 @@ export function registerRoomDelegationCompletionRetryHandler(
             kind: "agent_delegation_result",
             key: delegation.id,
             payload: {
-              instruction: delegation.instruction,
-              result_summary: delegation.result_summary ?? "",
+              instruction_is_chinese: isChineseTitle(delegation.instruction ?? ""),
+              result_summary: await stageScopedPrompt(client,group.space_id,childRunId,delegation.result_summary ?? ""),
               status: delegation.status,
             },
             ...await agentOriginContinuation(client, group.space_id, group.id, delegation.id),

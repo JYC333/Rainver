@@ -124,7 +124,7 @@ export function projectManagementRegistrations(definitions:ReadonlyMap<string,Re
     case 'decision.commitment.deliver':{const result=await decisions.createDeliveryFromCommitment(p,i.project_id,i.case_id!,i.commitment_id!,body);row={id:(result.task as {id:string}).id};break;}
     default:throw new Error('Unregistered Project management command');
    }
-   return {id:row.id,space_id:p.spaceId,project_id:id==='project.create'?row.id:i.project_id,...(row.pending_mailbox_approval===true?{pending_mailbox_approval:true}:{})};
+   return {id:row.id,space_id:p.spaceId,project_id:id==='project.create'?row.id:i.project_id};
   },
   classifyError(e){
     if((id==='project.public_summary.publish'||id==='project.public_summary.save'||id==='project.brief.create')&&e instanceof ProjectManagementMutationError)return markedRefusal(e,'projects');

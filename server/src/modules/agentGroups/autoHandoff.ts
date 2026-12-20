@@ -34,23 +34,26 @@ export async function prepareAutomaticHandoff(
     || thread.context_tokens === null || thread.context_window_tokens === null
     || thread.context_tokens <= Math.min(4096, thread.context_window_tokens / 4)
     || thread.context_tokens > Math.min(65_536, thread.context_window_tokens / 2)) return null;
-  const latest = (await db.query<{ source_model: string | null; is_mainline: boolean }>(
-    `SELECT run.model_override_json->>'runtime_reported_model' AS source_model, room.is_mainline
+  // A saved model selection also arrives on ordinary turns. Gate the
+  // history-wide audience check on an actual model change.
+  const latest = (await db.query<{ source_model: string | null }>(
+    `SELECT run.model_override_json->>'runtime_reported_model' AS source_model
        FROM runs run JOIN sessions session ON session.id = run.session_id AND session.space_id = run.space_id
        JOIN rooms room ON room.id = session.room_id AND room.space_id = session.space_id
       WHERE run.space_id = $1 AND run.id = $2 AND run.status = 'succeeded' AND run.host_task_thread_id = $4
-        AND NOT EXISTS (
+        AND CASE WHEN NOT room.is_mainline AND run.model_override_json->>'runtime_reported_model' <> $6
+        THEN NOT EXISTS (
           SELECT 1 FROM runs history CROSS JOIN unnest($3::text[]) reader(user_id)
            WHERE history.space_id = run.space_id AND history.host_task_thread_id = $4
              AND history.id IS DISTINCT FROM $5
              AND NOT COALESCE((${runReadSql("reader.user_id", "history", { includeOversight: false })}), false)
-        )`,
-    [thread.space_id, thread.last_run_id, audience, thread.id, unstartedRunId ?? null],
+        ) ELSE false END`,
+    [thread.space_id, thread.last_run_id, audience, thread.id, unstartedRunId ?? null, targetModel],
   )).rows[0];
   const model = latest?.source_model;
-  if (!model || latest.is_mainline || !/^claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}-\d{1,2}$/.test(model)
+  if (!model || !/^claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}-\d{1,2}$/.test(model)
     || !/^claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}-\d{1,2}$/.test(targetModel)
-    || model === targetModel || !modelSpec(model)) return null;
+    || !modelSpec(model)) return null;
   const budget = Math.min(4096, Math.floor(
     (target.contextWindowTokens - target.defaultOutputReserveTokens - target.providerOverheadTokens) / 4,
   ));

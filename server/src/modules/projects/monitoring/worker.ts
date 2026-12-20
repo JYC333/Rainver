@@ -11,6 +11,10 @@ import { withQueryableTransaction, type Queryable, type SpaceUserIdentity } from
 import { assertProjectWriter } from '../access.js';
 import { getVersion, versionOut } from './repository.js';
 import { requireMonitoringSource } from './service.js';
+import { SourceGrantRunsReached, admitSourceWorkRun } from '../../projectResources/sourceWork.js';
+import { PROJECT_MONITORING_OUTPUTS } from '@rainver/protocol';
+import { monitoringRunLock } from './lifecycle.js';
+import { projectDailyLimits } from './budget.js';
 import { SourceBackfillExecutionService } from '../../sources/sourceBackfillExecutionService.js';
 import { SourceExtractionWorker } from '../../sources/extractionWorker.js';
 import { SourceAnnotationService } from '../../sourceAnnotation/service.js';
@@ -41,7 +45,10 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
     spaceId,
     userId: op.created_by_user_id
   };
-  const lock = await tryWithDedicatedSessionAdvisoryLock(db, `monitoring-run:${spaceId}:${op.project_id}`, async () => {
+  const monitoringId = typeof op.progress_json.monitoring_id === 'string' ? op.progress_json.monitoring_id : null;
+  if (!monitoringId) return;
+  // One collection at a time per monitoring; the Project's other monitorings collect beside it.
+  const lock = await tryWithDedicatedSessionAdvisoryLock(db, monitoringRunLock(spaceId, monitoringId), async () => {
     const current = await db.query(`SELECT 1 FROM project_operations WHERE id=$1 AND space_id=$2 AND status='active'`, [operationId, spaceId]);
     if (!current.rows.length) return;
     let reason: string | null = null;
@@ -50,7 +57,11 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
       const version = await getVersion(db, spaceId, op.project_id, String(op.progress_json.version_id));
       const cfg = versionOut(version).config;
       let connectorKey = 'arxiv_api';
-      await checkMonitoringPermission(async () => {connectorKey = (await requireMonitoringSource(db, identity, op.project_id, version.source_channel_id, version.query_fingerprint)).connector_key;}, 'source_changed');
+      await checkMonitoringPermission(async () => {connectorKey = (await requireMonitoringSource(db, identity, op.project_id, version.source_channel_id, version.query_fingerprint, { kind: 'run', monitoringId })).connector_key;}, 'source_changed');
+      // A collection under the Source owner's offer takes one of its daily runs as it starts; used up, it waits.
+      const started = await withQueryableTransaction(db, (tx) => admitSourceWorkRun(tx, identity, { channelId: version.source_channel_id, projectId: op.project_id, purpose: 'project_monitoring', subjectId: monitoringId, outputs: PROJECT_MONITORING_OUTPUTS, start: true })
+        .then(() => true, (error) => { if (error instanceof SourceGrantRunsReached) return false; throw error; }));
+      if (!started) throw new MonitoringAdmissionError('budget');
       if (!(await phase(db, spaceId, operationId, 'acquiring'))) return;
       const backfill = new SourceBackfillExecutionService(db, operationId);
       const plans = (op.progress_json.run_kind === 'initial' && connectorKey === 'arxiv_api') ? [version.backfill_plan_id!] : await monitoringAcquisitionPlans(db, spaceId, version.source_channel_id, version.backfill_plan_id!);
@@ -125,7 +136,9 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
             spaceId,
             ruleId: version.rule_id!,
             itemIds: ready.rows.map(r => r.source_item_id),
-            monitoringOperationId: operationId
+            monitoringOperationId: operationId,
+            // The collection runs as the monitoring's person (ADR 0039 §1), so does its relevance rule.
+            actorUserId: identity.userId
           });
           if (result?.status !== 'succeeded') reason = 'analysis_pending';
         }
@@ -146,7 +159,8 @@ export async function executeMonitoringOperation(db: Queryable, config: ServerCo
         const total = await db.query<{
           consumed: string;
         }>(`SELECT COALESCE(sum(COALESCE((window_json->>'consumed_items')::int,0)),0)::text AS consumed FROM source_backfill_segments WHERE space_id=$1 AND plan_id=$2`, [spaceId, version.backfill_plan_id]);
-        reason = !remaining.rows.some(row=>row.plan_id!==version.backfill_plan_id) && Number(total.rows[0]?.consumed) >= cfg.total_candidates ? 'history_cap_reached' : (['candidates', 'pages', 'source_requests', 'model_runs'] as const).some(key => (used[key] ?? 0) >= cfg.batch[key] || (daily.rows[0]?.used[key] ?? 0) >= cfg.daily[key]) ? 'quota_paused' : 'coverage_partial';
+        const projectDaily = await projectDailyLimits(db, spaceId, op.project_id);
+        reason = !remaining.rows.some(row=>row.plan_id!==version.backfill_plan_id) && Number(total.rows[0]?.consumed) >= cfg.total_candidates ? 'history_cap_reached' : (['candidates', 'pages', 'source_requests', 'model_runs'] as const).some(key => (used[key] ?? 0) >= cfg.batch[key] || (daily.rows[0]?.used[key] ?? 0) >= Math.min(cfg.daily[key], projectDaily?.[key] ?? Infinity)) ? 'quota_paused' : 'coverage_partial';
       }
     } catch (error) {
       reason = error instanceof MonitoringAdmissionError ? monitoringAdmissionRunReason(error.reason) : 'processing_failed';

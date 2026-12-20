@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
+import { CONTENT_RETRIEVAL_JOB } from "@rainver/protocol";
 import {
   DuplicateJobHandlerError,
   JobDeferredError,
@@ -655,6 +656,14 @@ describe("jobs route visibility", () => {
     });
   });
 
+  it.each([
+    ["activity_upload", { payload: null, result: null, error: null }],
+    ["information_digest_backfill", { payload: null, result: { ok: true }, error: null }],
+    [CONTENT_RETRIEVAL_JOB, { payload: { run_id: "run-1" }, result: null, error: "stored error" }],
+  ])("preserves the public job fields for %s", (job_type, expected) => {
+    expect(jobToOut(makeJob({ job_type, result_json: { ok: true }, error: "stored error" }))).toMatchObject(expected);
+  });
+
   it("maps job event data and timestamps to the public event schema", () => {
     expect(jobEventToOut({
       id: "event-1",
@@ -959,6 +968,10 @@ describe("AutomationService policy preflight", () => {
     const repo = new FakeAutomationRepository(due, "member", [due]);
     const alerts = { emit: vi.fn(async () => undefined) };
     const service = new AutomationService(config, repo, alerts);
+    dbPoolMock.current = new MaintenanceAutomationFakePool();
+    vi.spyOn(AutomationService, "forFireAdmissionTransaction").mockReturnValue({
+      prepareFire: service.prepareFire.bind(service),
+    });
 
     await expect(service.scanAndFire()).resolves.toBe(0);
     expect(repo.advanceScheduleCalls).toBe(1);
@@ -975,16 +988,18 @@ describe("AutomationService policy preflight", () => {
   it("advances due maintenance automations once when scan execution fails", async () => {
     vi.mocked(enforce).mockResolvedValue({ status: "allow" });
     maintenanceScanMock.mockRejectedValue(new Error("scan failed"));
-    const fakePool = new MaintenanceAutomationFakePool();
-    dbPoolMock.current = fakePool;
+    const nextRunAt = "2026-06-16T09:00:00.000Z";
     const due = sampleAutomation({
       trigger_type: "schedule",
+      next_run_at: nextRunAt,
       config_json: {
         target_type: "knowledge_retrieval_maintenance",
         cron: "0 9 * * *",
         timezone: "UTC",
       },
     });
+    const fakePool = new MaintenanceAutomationFakePool(nextRunAt);
+    dbPoolMock.current = fakePool;
     const repo = new FakeAutomationRepository(due, "owner", [due]);
     // This test isolates target execution; real authority/transaction closure
     // is covered by automationsProjectDb, not by an SQL-interpreting test fake.
@@ -1212,6 +1227,16 @@ class FakeAutomationRepository {
     return true;
   }
 
+  async canManage(row: AutomationRow, userId: string): Promise<boolean> {
+    return row.project_id ? true : row.owner_user_id === userId;
+  }
+
+  async normalizeManagers(): Promise<string[] | null> {
+    return null;
+  }
+
+  async assertMayLeaveProject(): Promise<void> {}
+
   async projectInSpace(): Promise<boolean> {
     return true;
   }
@@ -1257,8 +1282,9 @@ class FakeAutomationRepository {
     return false;
   }
 
-  async advanceSchedule(): Promise<void> {
+  async advanceSchedule(): Promise<boolean> {
     this.advanceScheduleCalls += 1;
+    return true;
   }
 
   async recordFire(): Promise<void> {}
@@ -1268,6 +1294,10 @@ class MaintenanceAutomationFakePool implements Queryable {
   advanceScheduleCalls = 0;
   nativeTerminalStatuses: string[] = [];
   private schedulerTask: Record<string, unknown> | null = null;
+
+  constructor(nextRunAt?: string) {
+    if (nextRunAt) this.schedulerTask = { next_run_at: nextRunAt };
+  }
 
   async connect(): Promise<Queryable & { release(): void }> {
     return {
@@ -1590,6 +1620,7 @@ function sampleDailyReportSetting(): DailyReportSettingRow {
     space_id: "space-1",
     user_id: "user-1",
     enabled: false,
+    schedule: null,
     local_time: "09:00",
     timezone: "UTC",
     include_source_types_json: ["user_capture"],

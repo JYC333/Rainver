@@ -49,6 +49,9 @@ export const SourceMaterialSubmissionSchema=z.object({
   change:z.object({kind:z.enum(['new_publication','release','update']),evidence_url:SearchResultUrlSchema}).strict().nullish(),
   /** The collecting Agent's topic judgment for a followed goal (same Run and budget). */
   topic_judgment:z.object({importance:z.enum(['important','not_selected']),reason:z.string().trim().min(1).max(500)}).strict().nullish(),
+  /** The collecting Agent's judgment of how time-sensitive the material is for the person (Information Center alerts):
+   * high only for a stated deadline, closing window or breaking change that needs attention within days. */
+  urgency:z.object({level:z.enum(['high','normal']),reason:z.string().trim().min(1).max(300)}).strict().nullish().describe('high only when the material states a deadline, a closing window or a breaking change the person must act on within days; otherwise normal or omit.'),
  }).strict()).max(100),
  /** Topic judgment could not be completed in this Run; candidates are still kept. */
  judgment_failure:z.object({message:z.string().trim().min(1).max(500)}).strict().nullish(),

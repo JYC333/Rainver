@@ -21,6 +21,15 @@ export const NoteDraftSchema = z.object({
 }).strict();
 export const NoteEditSchema = z.object({
   ...content,
+  paragraph: z.object({
+    block_id: z.string().min(1).max(128).optional(),
+    position: z.enum(["before","after"]).optional(),
+    before: z.string().max(1200).optional(),
+    after: z.string().trim().min(1).max(1200).optional(),
+    cite_note_id: id.optional(),
+  }).strict().refine(p => p.position ? !!p.block_id && p.after !== undefined
+    : p.before !== undefined && (p.block_id || !p.before) &&
+      (p.after !== undefined || (!!p.cite_note_id && !!p.before))).optional(),
   status: z.enum(['active', 'archived', 'deleted']).optional(),
   project_role: z.string().nullable().optional(),
   expect_version: z.number().int().positive().nullable().optional()
@@ -36,6 +45,7 @@ export const CollectionEditSchema = CollectionDraftSchema.omit({
 }).partial().extend({
   is_hidden: z.boolean().optional()
 }).strict();
+const folderRevision = z.string().datetime().optional();
 const receipt = z.object({
   id,
   space_id: id,
@@ -45,7 +55,8 @@ export const NoteObjectReceiptSchema = receipt.extend({
   version: z.number().int().positive()
 }).strict();
 export const CollectionReceiptSchema = receipt.extend({
-  deleted: z.boolean()
+  deleted: z.boolean(),
+  updated_at: folderRevision
 }).strict();
 const order = z.number().int().min(0);
 export const NoteTreeSchema = z.discriminatedUnion('kind', [z.object({
@@ -83,15 +94,19 @@ export const NOTE_OBJECT_SCHEMAS = {
   'knowledge.collection.update': {
     input: z.object({
       collection_id: id,
-      changes: CollectionEditSchema
+      changes: CollectionEditSchema,
+      expect_updated_at: folderRevision
     }).strict(),
     output: CollectionReceiptSchema
   },
   'knowledge.collection.delete': {
     input: z.object({
-      collection_id: id
+      collection_id: id,
+      expect_updated_at: folderRevision
     }).strict(),
-    output: CollectionReceiptSchema
+    output: CollectionReceiptSchema.extend({
+      reparented: z.array(z.object({ id, before: z.string().datetime(), after: z.string().datetime() }).strict()).optional()
+    })
   },
   'knowledge.collection.ensure_project': {
     input: z.object({
@@ -131,7 +146,7 @@ export const NOTE_OBJECT_SCHEMAS = {
 } as const;
 
 export const NOTE_OBJECT_TITLES:Record<keyof typeof NOTE_OBJECT_SCHEMAS,string>={
- 'knowledge.note.create':'Create a working Note','knowledge.note.update':'Edit a working Note',
+ 'knowledge.note.create':'Create a working Note','knowledge.note.update':'Edit one plain paragraph. Supply changes.expect_version and changes.paragraph. For replacement, send block_id, exact before (empty for blank, omit trailing citation arrows), and after. Omit block_id only for an empty document with no blocks. For insertion, send block_id, position (before or after), and after. Omit before when inserting beside a long anchor. Each supplied before and after is limited to 1,200 characters. Existing citations survive replacement. Supply cite_note_id from a second note read this turn, omitting after for link only. Reread on conflict. Major edits need the person.',
  'knowledge.collection.create':'Create a Note folder','knowledge.collection.update':'Edit a Note folder','knowledge.collection.delete':'Delete a Note folder','knowledge.collection.ensure_project':'Open the Project Notes folder',
  'knowledge.note.placement.add':'Add a Note placement','knowledge.note.placement.remove':'Remove a Note placement','knowledge.note.share.revoke':'Revoke a Note Project share','knowledge.note.tree.reorder':'Reorder the Notes tree'
 };

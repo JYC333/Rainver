@@ -144,13 +144,33 @@ describe('Application tools in the Runs Rainver creates', () => {
     expect(tools.find(tool => tool.name === opId('application.list'))?.input_schema).toMatchObject({required: []});
     const publicCreate = await action(opId('application.create'), phd);
     expect(publicCreate.statusCode).toBe(422);
-    const create = {id: randomUUID(), name: opId('application.create'), arguments: {...phd, deadlines: [{kind: 'application', due_on: '2027-01-15'}]}};
+    const create = {id: randomUUID(), name: opId('application.create'), arguments: {...phd, items: [{kind: 'application', due_on: '2027-01-15'}]}};
     const created = await transport().call(run, create) as OperationToolResponse;
     expect(created.httpStatus, JSON.stringify(created.body)).toBe(200);
     const {application_id} = (created.body as {data: {application_id: string}}).data;
     const replay = await transport().call(run, {...create, arguments: {...create.arguments, project_id: projectA}}) as OperationToolResponse;
     expect(replay.body).toMatchObject({replayed: true, data: {application_id}});
     expect((await db.pool.query(`SELECT user_id,project_id FROM plugin_phd_application.applications WHERE id=$1`, [application_id])).rows).toEqual([{user_id: owner, project_id: projectA}]);
+    expect(await listed(run)).not.toContain(opId('item.confirm_attendance'));
+    const privateInput = await call(run, 'item.create', {application_id, kind: 'supplement', evidence: 'unverified'});
+    expect(privateInput).toMatchObject({httpStatus: 409, body: {error: {
+      retryable: false, message: expect.stringContaining('Project writer'), metadata: {reason: 'item_person_required'},
+    }}});
+    const added = await call(run, 'item.create', {application_id, kind: 'meeting', due_on: '2027-02-11'});
+    expect(added.httpStatus).toBe(200);
+    const {item_id, revision} = (added.body as {data: {item_id: string; revision: number}}).data;
+    const target = {application_id, item_id, expected_revision: revision};
+    for (const patch of [{transition: 'complete'}, {evidence: 'unverified'}, {link_task: true}, {due_on: null}]) {
+      expect((await call(run, 'item.update', {...target, ...patch})).httpStatus).toBe(409);
+    }
+    const moved = await call(run, 'item.update', {...target, due_on: '2027-02-12'});
+    expect(moved.body).toMatchObject({data: {item_id, revision: revision + 1}});
+    expect((await call(run, 'item.update', {...target, transition: 'cancel'})).httpStatus).toBe(409);
+    const cancelled = await call(run, 'item.update', {...target, expected_revision: revision + 1, transition: 'cancel'});
+    expect(cancelled.httpStatus).toBe(200);
+    expect((await call(run, 'application.get', {application_id})).body).toMatchObject({
+      data: {items: expect.arrayContaining([expect.objectContaining({id: item_id, due_on: '2027-02-12', state: 'cancelled'})])},
+    });
     const read = await call(run, 'application.list', {});
     expect((read.body as {data: {items: {id: string}[]}}).data.items.map(i => i.id)).toEqual([application_id]);
     const dispatcher = await SystemActionDispatcher.create(config, run, {actionEventSink: async () => {}});

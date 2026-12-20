@@ -23,6 +23,7 @@ import { createProductionRuntimeContextPlanningService } from "../src/modules/ru
 import { createProductionRuntimeContextInvocationGateway } from "../src/modules/runtimeContext/gateway.js";
 import { buildRunOrchestration } from "../src/modules/runs/orchestrationFactory.js";
 import { PgHostThreadRepository } from "../src/modules/hosts/threadRepository.js";
+import { hasPendingRoomPrompt } from "../src/modules/hosts/threadDispatchInputs.js";
 import { withDbTransaction, type Pool } from "../src/modules/routeUtils/common.js";
 import { ConversationInputService } from "../src/modules/sessions/conversationInputService.js";
 import { readRunContextTaint } from "../src/modules/runs/contextTaint.js";
@@ -127,7 +128,15 @@ async function sendAndPrepare(room: string, conversation: string, content: strin
     `UPDATE runs SET runtime_profile_id=$2,runtime_profile_selection_source='explicit',runtime_key=$3,model_provider_id=$4,runtime_profile_snapshot_json=$5::jsonb WHERE id=$1`,
     [runId, route.profile, route.runtimeKey, route.providerId, JSON.stringify({ backend_mode: route.backendMode, model_provider_id: route.providerId, model_name: route.providerId ? "llama3" : null })],
   );
-  const routed = (await w.runs().getRun(SPACE, runId))!;
+  let routed = (await w.runs().getRun(SPACE, runId))!;
+  // The worker assembles a resumed Room's increment under the execution claim.
+  if (hasPendingRoomPrompt(routed)) {
+    const claim = await w.runs().claimRunExecution({
+      space_id: SPACE, run_id: runId, started_at: new Date().toISOString(), pendingRoomPrompt: true,
+    });
+    expect(claim.outcome).toBe("started");
+    routed = (await w.runs().getRun(SPACE, runId))!;
+  }
   const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home });
   const orchestration = buildRunOrchestration(config).orchestration as unknown as { executionControlSnapshotWriter: (run: unknown, inputs: unknown) => Promise<{ id: string; work_context_setup_ref: { id: string } }> };
   const bindings = await new ExecutionControlSnapshotRepository(db.pool).resolveEffectiveBindingsForRun(routed);

@@ -32,6 +32,7 @@ import { PgRoomRepository } from "./repository.js";
 import { PgImportedSessionRepository } from "../importedSessions/repository.js";
 import { readImportedSessionForViewer } from "../importedSessions/read.js";
 import { conversationSourceFacts, recordedSourceFacts, SENSITIVE_READS_VERSION, SOURCE_FACTS_VERSION, sensitiveConversationReads } from "../runs/contextTaint.js";
+import { runNotice } from "@rainver/protocol";
 import type {
   ThreadReferencePick,
   ThreadReferenceProvenance,
@@ -357,6 +358,15 @@ async function resolveConversationPick(
     // first, so naming one message twice is not read as one going missing.
     if (messages.rows.length !== new Set(ids).size) {
       throw new HttpError(404, "Referenced message not found in that conversation", SOURCE_UNAVAILABLE);
+    }
+    // The server's own failure or pause text is a record, not something
+    // anybody said, and it carries the raw error. The whole pick is refused:
+    // dropping just the notice would quietly change what the person chose.
+    if (messages.rows.some((message) => runNotice(message, message.run_error_code))) {
+      throw new HttpError(404, "A picked message is an Agent's status notice", {
+        ...SOURCE_UNAVAILABLE,
+        detail: "One of the picked messages only reports that an Agent failed or is waiting for approval, so it cannot be copied. Pick the messages again without it.",
+      });
     }
     const body = messages.rows
       .map((message) => `${message.role}:\n${message.content}`)

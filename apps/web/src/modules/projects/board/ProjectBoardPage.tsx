@@ -320,7 +320,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
     <div className="flex h-full min-h-0 flex-col gap-4 p-4 sm:p-6">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Board</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{t('project_ui.nav.board')}</h1>
           <p className="text-sm text-muted-foreground">{board.project.name}</p>
         </div>
         <div className="flex flex-wrap items-center gap-1">

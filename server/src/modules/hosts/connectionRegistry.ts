@@ -1,8 +1,10 @@
+import {BrowserLifecycle} from './browserLifecycle.js';
+import type { BrowserRequest, BrowserReply } from "@rainver/protocol";
 import {performJobEffect,bindJobEffectAuthority,hasJobEffectAuthority} from '../jobs/effectAuthority.js';
 import type { ManagedWorkspaceErrorCode, OrdinaryAccountResult, OrdinaryAccountSessionEvent, OrdinaryToolAction, OrdinaryToolId, OrdinaryToolResult, SourceExecution, SourceExecutionResult, SourceRequest, SourceResponse } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import type { FileContent, FileNode, GitDiff, GitStatus } from "@rainver/folder-read";
-import type { FolderWriteDaemonError, HostDaemonFrameOf, HostLaunchFrame, HostLaunchPayload, HostServerFrame, HostServerFrameOf, HostUsageQuota } from "@rainver/protocol";
+import type { FolderWriteDaemonError, GuidedLoginOutcome, GuidedLoginPrompt, HostDaemonFrameOf, HostLaunchFrame, HostLaunchPayload, HostServerFrame, HostServerFrameOf, HostUsageQuota } from "@rainver/protocol";
 
 /** A request frame's payload: everything but the tag and the id the registry assigns. */
 /** The daemon's answer to one journaled Host command send. `outcome: null`: no receipt reached this process. */
@@ -234,7 +236,8 @@ interface HostWorkspaceRegistration {
 type LoginSessionEvent =
   | { type: "output"; data: string }
   | { type: "callback_wanted"; port: number; authorize_url: string }
-  | { type: "exit"; exit_code: number; logged_in: boolean | null };
+  | { type: "prompt"; prompt: GuidedLoginPrompt }
+  | { type: "exit"; exit_code: number; logged_in: boolean | null; outcome?: GuidedLoginOutcome; detail?: string | null };
 
 interface PendingLogin {
   hostId: string;
@@ -333,6 +336,48 @@ export class HostConnectionRegistry {
     timer: ReturnType<typeof setTimeout>;
   }>();
 
+  readonly browserPages=new BrowserLifecycle();
+  private readonly browserCalls = new Map<string, {host: string; finish: (result: BrowserReply) => void}>();
+
+  browser(request: BrowserRequest, signal?: AbortSignal, timeoutMs = 35_000): Promise<BrowserReply> {
+    const sink = this.connections.get(request.host)?.sink;
+    if (!sink || signal?.aborted) return Promise.resolve({status:"waiting_for_browser"});
+    const id = randomUUID();
+    return new Promise(resolve => {
+      const cancel = (status: "disconnected" | "timed_out") => {
+        if (!this.browserCalls.has(id)) return;
+        finish({status});
+        if(request.kind==='execute') void this.browser({kind:'pause',host:request.host,grant:request.grant,
+          task:request.task,launch:request.launch,revision:request.revision}, undefined, 4500);
+      };
+      const abort = () => cancel("disconnected");
+      const timer = setTimeout(() => cancel("timed_out"), timeoutMs);
+      const finish = (result: BrowserReply) => {
+        clearTimeout(timer);
+        if(!this.browserCalls.delete(id)) return;
+        if(request.kind==='stop' && !request.task && result.status==='released')
+          this.browserPages.forget(request.host,request.grant);
+        signal?.removeEventListener("abort", abort);
+        resolve(result);
+      };
+      this.browserCalls.set(id, {host:request.host, finish});
+      signal?.addEventListener("abort", abort, {once:true});
+      try {
+        if(request.kind==='execute') {
+          this.browserPages.track(request);
+          if (request.parent_grant) this.browserPages.track({...request, grant:request.parent_grant});
+        }
+        sink.send({type:"browser_request", request_id:id, request});
+      }
+      catch { abort(); }
+    });
+  }
+
+  browserReply(host: string, id: string, result: BrowserReply) {
+    const call = this.browserCalls.get(id);
+    if (call?.host === host) call.finish(result);
+  }
+
   /**
    * Settles everything waiting on a host that has gone.
    *
@@ -342,6 +387,7 @@ export class HostConnectionRegistry {
    * a hang, not patience.
    */
   private failPendingRequests(hostId: string): void {
+    for (const call of this.browserCalls.values()) if (call.host === hostId) call.finish({status:"disconnected"});
     for (const pending of this.sourceExecutions.values()) {
       if (pending.hostId === hostId) pending.settle({ status: "failed", output_json: null, error: "source_host_disconnected" });
     }

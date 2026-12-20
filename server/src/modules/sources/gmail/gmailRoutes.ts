@@ -46,7 +46,7 @@ import { withQueryableTransaction } from "../../routeUtils/common.js";
 import { listGmailMonitors, requestGmailMailboxSync } from "./gmailMonitors.js";
 import { gmailSyncWantedSql } from "./gmailSyncRequests.js";
 import { listGmailDigests } from "./gmailDigests.js";
-import { GMAIL_PUSH_BODY_LIMIT, gmailPushMailbox, verifyGmailPushToken } from "./gmailPush.js";
+import { GMAIL_PUSH_BODY_LIMIT, gmailPushNotice, verifyGmailPushToken } from "./gmailPush.js";
 import type { ModuleContext } from "../../../gateway/routeRegistry.js";
 import { resolveRequestId } from "../../../gateway/requestContext.js";
 import { introspectIdentity, introspectPersonIdentity } from "../../auth/identity.js";
@@ -129,7 +129,7 @@ export function registerGmailRoutes(app: FastifyInstance, context: ModuleContext
     if (!identity) return reply;
     const reviewProjectId = (request.query as { application_review_project_id?: unknown } | undefined)?.application_review_project_id;
     if (reviewProjectId !== undefined && (typeof reviewProjectId !== "string" || !ID.test(reviewProjectId))) return invalid(reply, requestId);
-    return reply.send(GmailDigestListSchema.parse(await listGmailDigests(dbPool(config), identity, reviewProjectId)));
+    return reply.send(GmailDigestListSchema.parse(await listGmailDigests(dbPool(config), config, identity, reviewProjectId)));
   });
 
   // Pub/Sub push: a Google-signed wake-up for the named mailbox, never content and never a cursor.
@@ -141,16 +141,16 @@ export function registerGmailRoutes(app: FastifyInstance, context: ModuleContext
     if (!(await verifyGmailPushToken(push, request.headers.authorization))) {
       return reply.code(401).send({ error: { code: "gmail_push_unauthenticated", request_id: requestId } });
     }
-    let mailbox: string | null = null;
-    try { mailbox = gmailPushMailbox(push, request.body === undefined ? null : jsonBody(request)); } catch { mailbox = null; }
-    if (mailbox) {
+    let notice: ReturnType<typeof gmailPushNotice> = null;
+    try { notice = gmailPushNotice(push, request.body === undefined ? null : jsonBody(request)); } catch { notice = null; }
+    if (notice) {
       const pool = dbPool(config);
       const targets = (await pool.query<{ id: string }>(
         `SELECT c.id FROM gmail_connections c JOIN gmail_mailbox_sync_states s ON s.gmail_connection_id=c.id
           WHERE lower(c.mailbox_email)=$1 AND c.status='active'
             AND ${gmailSyncWantedSql("c.id")}
-          ORDER BY c.id LIMIT 20`, [mailbox])).rows;
-      for (const target of targets) await withQueryableTransaction(pool, (tx) => requestGmailMailboxSync(tx, target.id, "push"));
+          ORDER BY c.id LIMIT 20`, [notice.mailbox])).rows;
+      for (const target of targets) await withQueryableTransaction(pool, (tx) => requestGmailMailboxSync(tx, target.id, "push", notice));
     }
     // Acknowledged whatever it named: a redelivery could only repeat the same wake-up.
     return reply.code(204).send();

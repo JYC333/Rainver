@@ -247,14 +247,20 @@ describe("note placements (real Postgres)", () => {
     const projectFolder = await ensureProjectNotesFolder(db.pool, SPACE, projectId);
     const doomed = await repository.createNoteCollection(identity, { name: "Doomed", parent_id: projectFolder }) as { id: string };
     const note = await repository.createNote(identity, { title: "Trashed", primary_project_id: projectId, collection_id: doomed.id }) as { id: string };
+    const other = await repository.createNoteCollection(identity, { name: "Keep" }) as { id: string };
+    await repository.addNotePlacement(identity, note.id, other.id);
     await repository.updateNote(identity, note.id, { status: "deleted" });
     // A deleted note holds no folder back, so its only folder can go.
     expect((await app!.inject({ method: "DELETE", headers:{"idempotency-key":randomUUID()}, url: `/api/v1/notes/collections/${doomed.id}` })).statusCode).toBe(200);
 
     await expect(repository.updateNote(identity, note.id, { status: "active" }))
       .rejects.toMatchObject({ statusCode: 422, responseBody: expect.objectContaining({ code: "note_owning_entry_required", note_id: note.id }) });
+    await expect(repository.updateNote(identity, note.id, { status: "active", collection_id: other.id }))
+      .rejects.toMatchObject({ statusCode: 422 });
+    await expect(repository.updateNote(identity, note.id, { status: "active", primary_project_id: null }))
+      .rejects.toMatchObject({ statusCode: 422 });
     const restored = await repository.updateNote(identity, note.id, { status: "active", collection_id: projectFolder });
-    expect(placements(restored)).toEqual([{ collection_id: projectFolder, sort_order: 0 }]);
+    expect(placements(restored).map(row => row.collection_id).sort()).toEqual([projectFolder, other.id].sort());
   });
 
   it("restores a note outside every Project without a folder, since it may be unfiled", async () => {

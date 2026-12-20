@@ -37,7 +37,6 @@ import {
   reindexExtractedEvidenceAndParentForRetrieval,
   reindexSourceItemAndEvidenceForRetrieval,
 } from "./retrievalIndexing.js";
-import { computeNextCheckAt } from "./sourceScanCadence.js";
 import {
   fetchSourceConnection,
   SourceFetchFailure,
@@ -51,7 +50,7 @@ import {
 } from "./sourceBackfillPageFetch.js";
 import {
   getSourceChannelScanTask,
-  upsertSourceChannelScanTask,
+  recordChannelScanState,
 } from "./sourceConnectionScheduler.js";
 import {
   enforceSourceRetentionPolicy,
@@ -64,6 +63,9 @@ import { sourceConnectorRegistry, type SourceConnectorHandler, type NormalizedSo
 import { ProjectResearchPipelineService } from "../projectResearch/pipeline/researchPipelineService.js";
 import { CustomSourceCredentialService } from "./customSources/customSourceCredentialService.js";
 import { upsertCanonicalEvidence } from "./evidenceIdentity.js";
+import { retainCollectedItems, retainSafely } from "../informationCenter/library/intake.js";
+import { queueChannelLinkAlertsSafely } from "../informationCenter/alerts/queue.js";
+import { sourceCaptureEvidence } from "./captureEvidence.js";
 
 export interface SourceSnapshotInput {
     spaceId: string;
@@ -255,6 +257,12 @@ export class SourceExtractionWorker {
         });
       } else {
         await this.finishJob(jobId, spaceId, "succeeded", null, null);
+      }
+      // A newly captured original body enters its eligible owners' Information Library (never fails the job).
+      // Only body extraction qualifies: a `manual_url` item has no collecting Source or follow, so it never could.
+      const capturedItemId = job.source_item_id;
+      if (capturedItemId && (job.job_type === "extract_text" || job.job_type === "snapshot")) {
+        await retainSafely(this.db, (tx) => retainCollectedItems(tx, { spaceId, itemIds: [capturedItemId] }));
       }
       runChildrenAfterSuccess = job.job_type === "connection_scan";
     } catch (error) {
@@ -482,7 +490,7 @@ export class SourceExtractionWorker {
     const completedAt = new Date().toISOString();
     if (response.notModified) {
       await this.queueFailedFollowUpsForConnection(job, connection, completedAt);
-      if (!isBackfillJob(job)) await this.updateConnectionAfterScan(connection, cursor, completedAt, this.isManualScan(job));
+      if (!isBackfillJob(job)) await this.updateConnectionAfterScan(connection, cursor, completedAt);
       await this.updateJobStats(job, { seen: 0, created: 0, updated: 0, metadata: { not_modified: true } });
       if (!isBackfillJob(job)) {
         await this.notifyResearchScanCompleted(
@@ -521,7 +529,7 @@ export class SourceExtractionWorker {
       await this.updateConnectionAfterScan(connection, {
         ...nextCursor,
         ...result.cursor,
-      }, completedAt, this.isManualScan(job));
+      }, completedAt);
     }
     await this.updateJobStats(job, {
       seen: result.seen,
@@ -979,12 +987,21 @@ export class SourceExtractionWorker {
     });
     const channelId = input.connection.channel_id ?? stringValue(record(input.job.metadata_json).source_channel_id);
     if (channelId) {
-      await this.db.query(
+      const link = await this.db.query<{ inserted: boolean }>(
         `INSERT INTO source_channel_item_links (id, space_id, source_channel_id, source_item_id, status, matched_at, match_reason, created_at, updated_at)
          VALUES ($1,$2,$3,$4,'active',$5,$6,$5,$5)
-         ON CONFLICT (source_channel_id, source_item_id) DO UPDATE SET status='active', matched_at=EXCLUDED.matched_at, match_reason=EXCLUDED.match_reason, updated_at=EXCLUDED.updated_at`,
+         ON CONFLICT (source_channel_id, source_item_id) DO UPDATE SET status='active', matched_at=EXCLUDED.matched_at, match_reason=EXCLUDED.match_reason, updated_at=EXCLUDED.updated_at
+         RETURNING (xmax = 0) AS inserted`,
         [randomUUID(), input.job.space_id, channelId, itemId, now, input.sourceExternalId ? `external_id:${input.sourceExternalId}` : "canonical_uri"],
       );
+      // A first link on an ordinary scan is a Channel topic's new collection: Information Center alerts are queued in
+      // this transaction (never on a backfill, the Channel's first scan or a rescan; never failing the scan).
+      if (link.rows[0]?.inserted && !isBackfillJob(input.job)) {
+        await queueChannelLinkAlertsSafely(this.db, { spaceId: input.job.space_id, channelId, sourceItemId: itemId });
+      }
+      // A scan that links an item whose original was already extracted queues no new extraction, so its Channel
+      // topic owners' Information Library takes it here (a no-op without a provable body; never fails the scan).
+      await retainSafely(this.db, (tx) => retainCollectedItems(tx, { spaceId: input.job.space_id, itemIds: [itemId] }));
     }
     await projectSourceRoutingHook().routeMaterializedItem(this.db, {
       spaceId: input.job.space_id,
@@ -1033,6 +1050,8 @@ export class SourceExtractionWorker {
     if (!item?.source_uri) throw new HttpError(422, "Source item is missing source_uri");
     await this.enforceItemRetentionPolicy(job.space_id, item, "full_text");
 
+    // The Source's state governing this fetch is recorded on the snapshot, so later readers prove it, not assume it.
+    const sourceCapture = await sourceCaptureEvidence(this.db, job.space_id, item.connection_id);
     const resolved = await this.fetchItemSourceContent(job.space_id, item.source_uri);
     const response = resolved.response;
     let rawSnapshotId: string | null = null;
@@ -1063,7 +1082,7 @@ export class SourceExtractionWorker {
     const text = readerContent.plain_text;
     const evidenceExtractionMethod = response.isPdf ? "pdf_text_v1" : "full_text";
     const now = new Date().toISOString();
-    const {artifactId,snapshotId:sourceSnapshotId,contentHash}=await saveSourceReadingDocument(this.db,{spaceId:job.space_id,itemId:item.id,document:readerContent,metadata:{job_id:job.id,...(rawSnapshotId?{raw_source_snapshot_id:rawSnapshotId}:{}),...resolved.contentMeta}});
+    const {artifactId,snapshotId:sourceSnapshotId,contentHash}=await saveSourceReadingDocument(this.db,{spaceId:job.space_id,itemId:item.id,document:readerContent,metadata:{job_id:job.id,...(rawSnapshotId?{raw_source_snapshot_id:rawSnapshotId}:{}),...resolved.contentMeta,...(sourceCapture?{source_capture:sourceCapture}:{})}});
     if(rawArtifactId)await this.db.query('UPDATE source_items SET raw_artifact_id=$3 WHERE id=$1 AND space_id=$2',[item.id,job.space_id,rawArtifactId]);
     const access = await this.db.query<{ owner_user_id: string | null; access_level: string }>(
       `SELECT owner_user_id, access_level FROM source_items WHERE space_id=$1 AND id=$2`,
@@ -1121,6 +1140,7 @@ export class SourceExtractionWorker {
     if (!item?.source_uri) throw new HttpError(422, "Source item is missing source_uri");
     await this.enforceItemRetentionPolicy(job.space_id, item, "full_snapshot");
 
+    const sourceCapture = await sourceCaptureEvidence(this.db, job.space_id, item.connection_id);
     const resolved = await this.fetchItemSourceContent(job.space_id, item.source_uri);
     const response = resolved.response;
     const rawContent = this.rawContentFromFetched(response);
@@ -1162,7 +1182,7 @@ export class SourceExtractionWorker {
           item.id,
           item.title ?? readerContent.title ?? "extracted",
           readerContent,
-          resolved.contentMeta,
+          { job_id: job.id, ...resolved.contentMeta },
         );
         await this.createSourceSnapshot({
           spaceId: job.space_id,
@@ -1175,7 +1195,7 @@ export class SourceExtractionWorker {
           captureMethod: "snapshot",
           trustLevel: "normal",
           sourceVisibility: item.visibility,
-          metadata: { job_id: job.id, raw_source_snapshot_id: rawSnapshotId, ...resolved.contentMeta },
+          metadata: { job_id: job.id, raw_source_snapshot_id: rawSnapshotId, ...resolved.contentMeta, ...(sourceCapture ? { source_capture: sourceCapture } : {}) },
           capturedAt: now,
         });
         await this.db.query(
@@ -1529,37 +1549,23 @@ export class SourceExtractionWorker {
     return row;
   }
 
+  /**
+   * Records the scan's cursor, watermark and last run. The next collection is
+   * not set here: a channel topic's tick moved on when its scan was admitted
+   * (`goals/channelTopics.ts`), and a scan now never moves it.
+   */
   private async updateConnectionAfterScan(
     connection: ConnectionWithConnectorRow,
     cursor: ScanCursor,
     completedAt: string,
-    manualRun: boolean,
+    succeeded = true,
   ): Promise<void> {
     if (!connection.channel_id) return;
-    // From the channel as it is now, not the snapshot the scan started from
-    // (as rescheduleSourceChannelScanAfterRun does): a pause, archive, or
-    // change of frequency or rule made while the scan ran is kept.
-    const current = await this.db.query<{ status: string; fetch_frequency: string; schedule_rule_json: unknown }>(
-      `SELECT ch.status, ch.fetch_frequency, ch.schedule_rule_json FROM source_channels ch WHERE ch.id = $1`,
-      [connection.channel_id],
-    );
-    const channel = current.rows[0] ?? {
-      status: connection.status,
-      fetch_frequency: connection.fetch_frequency,
-      schedule_rule_json: connection.schedule_rule_json,
-    };
-    const scheduleTask = await getSourceChannelScanTask(this.db, connection.channel_id);
-    const nextCheckAt = channel.status === "active"
-      ? computeNextCheckAt(channel.fetch_frequency, completedAt, {
-        manualRun,
-        existingNextCheckAt: scheduleTask?.next_run_at,
-        scheduleRule: channel.schedule_rule_json,
-      })
-      : null;
-    await upsertSourceChannelScanTask(this.db, {
-      channel: { id: connection.channel_id, space_id: connection.space_id, owner_user_id: connection.owner_user_id, status: channel.status, fetch_frequency: channel.fetch_frequency },
-      nextRunAt: nextCheckAt,
+    await recordChannelScanState(this.db, {
+      channel: { id: connection.channel_id, space_id: connection.space_id, owner_user_id: connection.owner_user_id },
       lastRunAt: completedAt,
+      // Only a successful scan ends the Channel's baseline (`channelScanSucceededSql`).
+      ...(succeeded ? { succeededAt: completedAt } : {}),
       cursor: compactCursor(cursor) as Record<string, unknown>,
       ...(cursor.last_published_at ? { watermark: { value: cursor.last_published_at } } : {}),
       updatedAt: completedAt,
@@ -1574,7 +1580,7 @@ export class SourceExtractionWorker {
         connection,
         scanCursor((await getSourceChannelScanTask(this.db, connection.channel_id ?? ""))?.metadata_json),
         new Date().toISOString(),
-        this.isManualScan(job),
+        false,
       );
     } catch {
       // Preserve the original extraction job failure.

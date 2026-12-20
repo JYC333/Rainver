@@ -3,12 +3,15 @@ import {MemoryRouter,Routes,Route} from 'react-router-dom'
 import {beforeEach,it,expect,vi} from 'vitest'
 import ProjectReadingPage from './ProjectReadingPage'
 import {readingReturnTo} from '../../library/readingLinks'
-import {projectReadingApi,sourceGoalsApi,informationDigestsApi,projectsApi} from '../../../api/client'
+import {projectReadingApi,sourceGoalsApi,informationDigestsApi,projectsApi,notesApi} from '../../../api/client'
+import {informationCenterApi} from '../../../api/informationCenter'
 import {useReadingResource} from './useReadingResource'
 import {clearSessionResidue} from '../../../lib/sessionResidue'
+import {ApiRequestError} from '../../../api/transport'
 vi.mock('../../../contexts/SpaceContext',()=>({useSpace:()=>({activeSpaceId:'space',userId:'reader'})}))
 vi.mock('../../../core/spaceNav',async()=>({SpaceLink:(await import('react-router-dom')).Link}))
-vi.mock('../../../api/client',()=>({projectsApi:{get:vi.fn()},projectReadingApi:{archivedTheme:vi.fn(),retryComposition:vi.fn(),composition:vi.fn(),operations:vi.fn(),favorite:vi.fn(),favoriteStatus:vi.fn(),records:vi.fn(),record:vi.fn(),purposes:vi.fn(),start:vi.fn(),cancel:vi.fn(),cancelEligibility:vi.fn()},sourceGoalsApi:{list:vi.fn()},informationDigestsApi:{reading:vi.fn(),readingState:vi.fn()}}))
+vi.mock('../../../api/client',()=>({projectsApi:{get:vi.fn()},projectReadingApi:{archivedTheme:vi.fn(),retryComposition:vi.fn(),composition:vi.fn(),operations:vi.fn(),favorite:vi.fn(),favoriteStatus:vi.fn(),records:vi.fn(),record:vi.fn(),purposes:vi.fn(),start:vi.fn(),cancel:vi.fn(),cancelEligibility:vi.fn()},sourceGoalsApi:{list:vi.fn()},informationDigestsApi:{reading:vi.fn(),readingState:vi.fn()},notesApi:{jot:vi.fn()}}))
+vi.mock('../../../api/informationCenter',()=>({informationCenterApi:{projectSupply:vi.fn(async()=>({items:[],truncated:false,supplies:[]}))}}))
 vi.mock('../../sources/topics/TopicMaterialFeedback', () => ({
  TopicMaterialFeedback: ({onSaved}: {onSaved: () => void}) => <button onMouseDown={event => {
    event.currentTarget.onclick = onSaved
@@ -932,4 +935,70 @@ it('historical topic sections never inherit a current failed run or unanalysed g
  vi.mocked(sourceGoalsApi.list).mockResolvedValue({goals:[goal]} as never)
  vi.mocked(projectReadingApi.composition).mockResolvedValue({...composition,latest:{...composition.latest,sections:[section('two')]},rounds:[]} as never)
  page('?composition=old');await screen.findByText('Summary for two');expect(screen.queryByRole('heading',{name:'Robot learning'})).toBeNull();expect(screen.queryByText(/did not pass format/)).toBeNull()
+})
+
+it('REPORTED: never says no check happened on a day a Channel topic was checked, and shows each Channel topic’s real last check', async () => {
+ const channel={...goal,id:'ch',display:{version_id:null,title:'arXiv — Monitor',summary:null},active_version_id:null,compatibility_json:{collector:'channel'},
+  follow_state:{collector:'channel',intent:'following',results:{last_checked_at:'2026-01-01T09:30:00Z'}}}
+ vi.mocked(sourceGoalsApi.list).mockResolvedValue({goals:[channel]} as never)
+ vi.mocked(projectReadingApi.composition).mockResolvedValue({...composition,composition_status:'complete'} as never)
+ const view=page()
+ expect(await screen.findByText(/Topics collected by a Source monitor check on that Source's schedule/)).toBeInTheDocument()
+ expect(screen.queryByText(/No collection check has completed for this day/)).toBeNull()
+ expect(view.container.querySelector('[data-channel-last-check]')?.textContent).toMatch(/^Last check: /)
+ view.unmount()
+ // Last checked before that day: then no check happened on it, and a never-checked topic says so.
+ vi.mocked(sourceGoalsApi.list).mockResolvedValue({goals:[{...channel,follow_state:{collector:'channel',intent:'following',results:{last_checked_at:null}}}]} as never)
+ const again=page()
+ expect(await screen.findByText(/No collection check has completed for this day/)).toBeInTheDocument()
+ expect(again.container.querySelector('[data-channel-last-check]')?.textContent).toBe('No check finished yet')
+})
+
+it('one material list: says why each item is here, filters by it, keeps topic failure apart from nothing new, and saves only chosen items to the Project note', async () => {
+ const supplied={...item,key:'s',source_item_id:'s',source_item_ids:['s'],title:'Supplied paper',source_uri:'https://paper.test/s',topics:[],material_links:[],contributions:[{delivery_id:'supply:g1',source_item_id:'s',kind:'project_supply',project_id:'p',project_name:'P',digest_id:null,digest_date:null,timezone:null,available_at:'2026-01-01T08:00:00Z',position:0,section:null,summary:null,rationale:null,supplied_by:'Owner'}]}
+ const privateOnly={...item,key:'b',source_item_id:'b',title:'My own link',topics:[],contributions:[],material_links:[{kind:'private_link',reference_id:'l',source_item_id:'b',project_id:'p'}]}
+ vi.mocked(projectsApi.get).mockResolvedValue({current_user_can_write:true} as never)
+ vi.mocked(informationDigestsApi.reading).mockResolvedValue({items:[supplied,privateOnly],total:2,next_cursor:null} as never)
+ vi.mocked(informationCenterApi.projectSupply).mockResolvedValue({items:[],truncated:false,supplies:[{grant_id:'g1',supplied_by:'Owner',selection:'important',state:'paused_access',supplied_count:0}]})
+ vi.mocked(notesApi.jot).mockResolvedValue({} as never)
+ vi.mocked(sourceGoalsApi.list).mockResolvedValue({goals:[{...goal,follow_state:{intent:'following',results:{last_outcome:'failed',last_new_items:0,last_checked_at:'2026-01-01T09:00:00Z'}}}]} as never)
+ const view=page('?tab=materials&origin=supply&topic=g')
+ expect(await screen.findByText('Supplied paper')).toBeInTheDocument()
+ // The server filters by origin; the request says so.
+ expect(informationDigestsApi.reading).toHaveBeenLastCalledWith('space',expect.objectContaining({origin:'supply',topic:'g'}),'p',expect.anything())
+ const why=view.container.querySelectorAll('[data-why-here]')
+ expect(why[0]?.textContent).toContain('Supplied by Owner')
+ expect(why[1]?.textContent).toContain('Your private link (only you)')
+ // A failed check is not "nothing new"; the supply's own state shows here.
+ expect(view.container.querySelector('[data-topic-outcome]')?.textContent).toMatch(/^Last check failed · last check /)
+ expect(await screen.findByText(/From Owner · paused/)).toBeInTheDocument()
+ // A private link never goes into a Project-wide note; a supplied item can, only when chosen.
+ const rows=screen.getAllByRole('listitem').filter(li=>within(li).queryByText(/Supplied paper|My own link/))
+ expect(within(rows.find(r=>within(r).queryByText('My own link'))!).queryByRole('button',{name:'Add to note'})).toBeNull()
+ expect(notesApi.jot).not.toHaveBeenCalled()
+ fireEvent.click(within(rows.find(r=>within(r).queryByText('Supplied paper'))!).getByRole('button',{name:'Add to note'}))
+ fireEvent.click(screen.getByRole('button',{name:'Save 1 to the Project note'}))
+ await waitFor(()=>expect(notesApi.jot).toHaveBeenCalledTimes(1))
+ const [body]=vi.mocked(notesApi.jot).mock.calls[0]!
+ // Only the chosen references and the person's labels go up; the server writes each title, address and why itself.
+ expect(body).toEqual({project_id:'p',link_type:'references',text:'From Project Reading',reading_materials:{items:[{source_item_ids:['s']}],
+  labels:{project_material:'Project material',project_topic:'Project topic',project_digest:'Project recommendation',supplied:'Supplied by {by}'}}})
+ expect(JSON.stringify(body)).not.toMatch(/Supplied paper|paper\.test/)
+ expect(await screen.findByText('Saved to the Project note with a link to each original.')).toBeInTheDocument()
+ // A choice the server no longer accepts (supply stopped, access lost) saves nothing, refreshes and clears it once gone.
+ fireEvent.click(within(screen.getAllByRole('listitem').find(r=>within(r).queryByText('Supplied paper'))!).getByRole('button',{name:'Add to note'}))
+ vi.mocked(notesApi.jot).mockRejectedValueOnce(new ApiRequestError('stale',409,'operation_conflict',{error:{metadata:{reason:'project_material_unavailable',unavailable_items:[0]}}}))
+ vi.mocked(informationDigestsApi.reading).mockResolvedValue({items:[privateOnly],total:1,next_cursor:null} as never)
+ fireEvent.click(screen.getByRole('button',{name:'Save 1 to the Project note'}))
+ expect(await screen.findByText(/can no longer be shared in this Project/)).toBeInTheDocument()
+ await waitFor(()=>expect(screen.queryByText('Supplied paper')).toBeNull())
+ expect(screen.getByRole('button',{name:'Save 0 to the Project note'})).toBeDisabled()
+})
+
+it('a host page with its own view parameter reads the material filter from another parameter', async () => {
+ const {ProjectMaterials}=await import('./ProjectMaterials')
+ vi.mocked(projectsApi.get).mockResolvedValue({current_user_can_write:false} as never)
+ vi.mocked(informationDigestsApi.reading).mockResolvedValue({items:[],total:0,next_cursor:null})
+ render(<MemoryRouter initialEntries={['/x?view=reading&read=pending']}><Routes><Route path="/x" element={<ProjectMaterials space="space" project="p" user="u" goals={[]} readParam="read"/>}/></Routes></MemoryRouter>)
+ await waitFor(()=>expect(informationDigestsApi.reading).toHaveBeenLastCalledWith('space',expect.objectContaining({view:'pending'}),'p',expect.anything()))
 })

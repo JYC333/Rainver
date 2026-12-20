@@ -96,10 +96,7 @@ async function fixtures(page, state, { spaceless = false } = {}) {
     else if (/^\/agents\/[^/]+\/versions$/.test(path)) data = [version(path.split('/')[2])]
     // The Space's active Agent list (Runs filter): a stopped Agent is not in it.
     else if (path === '/agents') data = agents.filter(a => a.status === 'active' && a.space_id === home).map(a => detail(a.agent_id)).filter(a => !(a.id === 'a-own' && state.status === 'disabled'))
-    else if (path === '/runs') { (state.runQueries ??= []).push(url.search); data = [{ id: 'run-own', agent_id: 'a-own', space_id: home, status: 'succeeded', mode: 'live', run_type: 'agent', execution_kind: 'agent', visibility: 'private', instruction: 'Review the chapter 2 draft', created_at: now, started_at: now, ended_at: now }] }
     else if (path === '/projects') data = { items: [], total: 0, limit: 200, offset: 0 }
-    // A Run on the read-only Agent: its Overview status card is laid out with real content at 390px.
-    else if (path === '/agents/a-busy/runs') data = [{ id: 'run-busy', agent_id: 'a-busy', space_id: team, status: 'succeeded', created_at: now, started_at: now, ended_at: now }]
     else if (/^\/agents\/[^/]+\/(runs|runtime-profiles|proposals)$/.test(path)) data = []
     // A paired Host with a long, unbroken name that is offline: header and Runtime card must wrap it at 390px.
     else if (path === '/hosts') data = { items: state.longHost ? [{ id: 'host-server', name: LONG_HOST, kind: 'remote', owner_user_id: me, status: 'offline' }] : [] }
@@ -124,8 +121,8 @@ async function capture(page, name) {
   await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true })
 }
 const L = {
-  en: { overview: 'Overview', advanced: 'Advanced settings', versions: 'Version history', runtime: 'Runtime environment', model: 'Default model', edit: 'Edit', guideEdit: 'Edit work guide', history: 'Work history', nav: 'Agents', more: 'More', title: 'My agents', many: 'Available in 3 Rooms', none: 'No Room available', one: 'Room: Thesis · Weekly check-in', unbound: 'Thesis: plugin unbound from this Project', details: 'Details', stop: 'Stop', kept: 'history are kept', stopped: 'This agent is stopped', restore: 'Restore', readOnly: 'View only. Only its owner can edit or manage it.', manage: 'Management', manageable: 'I can manage', viewConfig: 'View config', host: 'Execution host', prefs: 'Assistant preferences', prefsSave: 'Save preferences', openChat: 'Open chat', profiles: 'Runtime Profiles', unlistedHost: 'Saved execution host (not in your available list)', hostPicker: 'Execution host', prefsUnread: 'Preferences saved, but they could not be read back', retry: 'Retry', wiki: 'Wiki' },
-  'zh-CN': { overview: '概览', advanced: '高级配置', versions: '版本历史', runtime: '运行环境', model: '默认模型', edit: '编辑', guideEdit: '编辑工作指南', history: '工作记录', nav: '智能体', more: '更多', title: '我的智能体', many: '可在 3 个房间使用', none: '暂无可用房间', one: '房间：Thesis · Weekly check-in', unbound: 'Thesis：插件已从此项目解绑', details: '详情', stop: '停用', kept: '历史都会保留', stopped: '此智能体已停用', restore: '恢复', readOnly: '仅可查看。只有它的所有者可以编辑和管理。', manage: '管理权限', manageable: '我可管理', viewConfig: '查看配置', host: '运行主机', prefs: '助手偏好', prefsSave: '保存偏好', openChat: '打开对话', profiles: 'Runtime Profiles', unlistedHost: '已保存的运行主机（不在你的可用列表中）', hostPicker: 'Execution host', prefsUnread: '偏好已保存，但无法读回', retry: '重试', wiki: '知识库' },
+  en: { overview: 'Overview', advanced: 'Advanced settings', versions: 'Version history', runtime: 'Runtime environment', model: 'Default model', edit: 'Edit', guideEdit: 'Edit work guide', nav: 'Agents', more: 'More', title: 'My agents', many: 'Available in 3 Rooms', none: 'No Room available', one: 'Room: Thesis · Weekly check-in', unbound: 'Thesis: plugin unbound from this Project', details: 'Details', stop: 'Stop', kept: 'history are kept', stopped: 'This agent is stopped', restore: 'Restore', readOnly: 'View only. Only its owner can edit or manage it.', manage: 'Management', manageable: 'I can manage', viewConfig: 'View config', host: 'Execution host', prefs: 'Assistant preferences', prefsSave: 'Save preferences', openChat: 'Open chat', profiles: 'Runtime Profiles', unlistedHost: 'Saved execution host (not in your available list)', hostPicker: 'Execution host', prefsUnread: 'Preferences saved, but they could not be read back', retry: 'Retry', wiki: 'Wiki' },
+  'zh-CN': { overview: '概览', advanced: '高级配置', versions: '版本历史', runtime: '运行环境', model: '默认模型', edit: '编辑', guideEdit: '编辑工作指南', nav: '智能体', more: '更多', title: '我的智能体', many: '可在 3 个房间使用', none: '暂无可用房间', one: '房间：Thesis · Weekly check-in', unbound: 'Thesis：插件已从此项目解绑', details: '详情', stop: '停用', kept: '历史都会保留', stopped: '此智能体已停用', restore: '恢复', readOnly: '仅可查看。只有它的所有者可以编辑和管理。', manage: '管理权限', manageable: '我可管理', viewConfig: '查看配置', host: '运行主机', prefs: '助手偏好', prefsSave: '保存偏好', openChat: '打开对话', profiles: 'Runtime Profiles', unlistedHost: '已保存的运行主机（不在你的可用列表中）', hostPicker: 'Execution host', prefsUnread: '偏好已保存，但无法读回', retry: '重试', wiki: '知识库' },
 }
 
 for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for (const width of [390, 1280]) {
@@ -136,7 +133,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
     page.setDefaultTimeout(10000)
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
-    const state = { writes: [], queries: [], status: null, spaceHeaders: [], profileBodies: [], model: null, runQueries: [] }
+    const state = { writes: [], queries: [], status: null, spaceHeaders: [], profileBodies: [], model: null }
     await fixtures(page, state)
     const light = async () => { if (theme === 'light') await page.evaluate(() => document.documentElement.classList.add('theme-light')) }
     const t = L[locale]
@@ -153,7 +150,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       const skills = page.locator('a[href$="/skills"]:visible')
       assert.equal(await skills.count(), 1, 'Agents scene navigation is shown on My Agents')
       assert.equal(await skills.getAttribute('href'), `/spaces/${home}/skills`)
-      assert.equal(await page.locator('a[href$="/runs"]:visible').count(), 1)
+      assert.equal(await page.locator('a[href$="/runs"]').count(), 0, 'Single executions have no navigation entry')
       await capture(page, `direct-${locale}-${theme}-${width}`)
 
       await page.goto(`${baseUrl}/settings`)
@@ -224,18 +221,6 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await capture(page, `stopped-${locale}-${theme}-${width}`)
       assert.equal(state.status, 'disabled')
 
-      // Work history of the stopped Agent: the Space Runs page names it although the active list omits it.
-      await page.getByRole('link', { name: t.history }).click()
-      await page.waitForURL(new RegExp(`/spaces/${home}/runs\\?agent_id=a-own$`))
-      await page.getByRole('button', { name: 'Writing coach' }).waitFor()
-      await page.getByText('Writing coach · created', { exact: false }).waitFor()
-      assert.equal(await page.getByText('a-own', { exact: true }).count(), 0, 'No raw Agent id')
-      assert.ok(state.runQueries.some(query => query.includes('agent_id=a-own')), JSON.stringify(state.runQueries))
-      await capture(page, `work-history-runs-${locale}-${theme}-${width}`)
-      await page.goBack()
-      await page.waitForURL(new RegExp(`/spaces/${home}/agents/a-own$`))
-      await page.getByRole('button', { name: t.restore }).waitFor()
-
       // An Agent the person does not manage: read-only, with who does.
       await page.goto(`${baseUrl}/spaces/${team}/agents/a-busy`)
       await light()
@@ -252,11 +237,8 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.getByText('"system_prompt": "Be concise and specific."').waitFor()
       await page.getByRole('tab', { name: t.overview }).click()
       assert.equal(await page.getByRole('button', { name: t.edit, exact: true }).isDisabled(), true)
-      // Its work history: the long name the active list omits fits the filter at 390px.
-      await page.getByRole('link', { name: t.history }).click()
-      await page.waitForURL(new RegExp(`/spaces/${team}/runs\\?agent_id=a-busy$`))
-      await page.getByRole('button', { name: LONG }).waitFor()
-      await capture(page, `work-history-long-${locale}-${theme}-${width}`)
+      // Its work is read where it was asked for, not as a list of executions.
+      assert.equal(await page.getByText(locale === 'en' ? /Work history|Recent runs/ : /工作历史|最近运行/).count(), 0)
       assert.deepEqual(state.writes, ['/actions/agent.runtime_profile.update', '/actions/agent.update'])
       assert.deepEqual(errors, [], 'No uncaught browser errors')
     } catch (error) {

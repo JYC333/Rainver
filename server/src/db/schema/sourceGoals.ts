@@ -1,4 +1,4 @@
-import {pgTable,varchar,integer,jsonb,timestamp,date,text,unique,foreignKey,index,check} from 'drizzle-orm/pg-core';
+import {pgTable,varchar,integer,jsonb,timestamp,date,text,unique,foreignKey,index,check,bigserial} from 'drizzle-orm/pg-core';
 import {sql} from 'drizzle-orm';
 import {spaces} from './spaces.js';
 import {users} from './auth.js';
@@ -84,3 +84,22 @@ export const sourceGoalChangeUserStates=pgTable('source_goal_change_user_states'
  spaceId:varchar('space_id',{length:36}).notNull(),changeId:varchar('change_id',{length:36}).notNull(),userId:varchar('user_id',{length:36}).notNull().references(()=>users.id),
  readStatus:varchar('read_status',{length:24}).notNull().default('unread'),dismissed:integer('dismissed').notNull().default(0),updatedAt:at('updated_at'),
 },t=>[unique('uq_source_goal_change_user').on(t.changeId,t.userId),foreignKey({columns:[t.spaceId,t.changeId],foreignColumns:[sourceGoalItemChanges.spaceId,sourceGoalItemChanges.id]}),check('ck_source_goal_change_read',sql`${t.readStatus} IN ('unread','skimmed','read','discussed')`),check('ck_source_goal_change_dismissed',sql`${t.dismissed} IN (0,1)`)]);
+
+/** Append-only history of one follow's Source choices (`goals/sourcePreferences.ts`).
+ * The latest row per goal and Source is its current choice: `pinned` (the owner
+ * wants it collected first and no Agent may drop it), `excluded` (never
+ * collected for this follow) or `none`. A person's choice outranks an Agent's;
+ * an undo is a new row naming the change it reverses, allowed only while that
+ * change is still the latest for its Source, so it never overwrites a later one. */
+export const sourceGoalSourceChanges=pgTable('source_goal_source_changes',{
+ id:id(),seq:bigserial('seq',{mode:'number'}).notNull(),spaceId:varchar('space_id',{length:36}).notNull(),goalId:varchar('goal_id',{length:36}).notNull(),
+ sourceConnectionId:varchar('source_connection_id',{length:36}).notNull(),
+ preference:varchar({length:16}).notNull(),previousPreference:varchar('previous_preference',{length:16}).notNull(),
+ actorKind:varchar('actor_kind',{length:16}).notNull(),actorUserId:varchar('actor_user_id',{length:36}).notNull().references(()=>users.id),runId:varchar('run_id',{length:36}),
+ reason:text().notNull(),undoOfChangeId:varchar('undo_of_change_id',{length:36}),undoneAt:timestamp('undone_at',{withTimezone:true,mode:'string'}),
+ createdAt:at('created_at'),
+},t=>[unique('uq_source_goal_source_changes_space_id').on(t.spaceId,t.id),index('ix_source_goal_source_changes_goal').on(t.goalId,t.sourceConnectionId,t.seq),
+ foreignKey({columns:[t.spaceId,t.goalId],foreignColumns:[sourceGoals.spaceId,sourceGoals.id]}),foreignKey({columns:[t.sourceConnectionId,t.spaceId],foreignColumns:[sourceConnections.id,sourceConnections.spaceId]}),
+ check('ck_source_goal_source_changes_preference',sql`${t.preference} IN ('pinned','excluded','none') AND ${t.previousPreference} IN ('pinned','excluded','none')`),
+ check('ck_source_goal_source_changes_actor',sql`(${t.actorKind}='person' AND ${t.runId} IS NULL) OR (${t.actorKind}='agent' AND ${t.runId} IS NOT NULL)`),
+ check('ck_source_goal_source_changes_reason',sql`char_length(${t.reason}) BETWEEN 1 AND 500`)]);

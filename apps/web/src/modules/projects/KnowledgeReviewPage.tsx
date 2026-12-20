@@ -171,7 +171,7 @@ export default function KnowledgeReviewPage({ embedded = false }: { embedded?: b
         source_kind: extractKind,
         source_id: extractSourceId,
         agent_id: extractAgentId,
-      }).then(result => toast.success(`Extraction Run ${result.run_id} queued`)).catch(error => toast.error(message(error)))}>Extract with AI</Button>
+      }).then(() => toast.success('Extraction started. Candidates appear here for review when it finishes.')).catch(error => toast.error(message(error)))}>Extract with AI</Button>
     </Card>
     <div className="flex gap-2">
       <Button size="sm" variant={status === 'pending' ? 'default' : 'outline'} onClick={() => setStatus('pending')}>Needs review</Button>

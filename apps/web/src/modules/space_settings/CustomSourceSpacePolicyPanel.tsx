@@ -192,7 +192,7 @@ export function CustomSourceSpacePolicyPanel() {
       </div>
 
       {!canManage && (
-        <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+        <p className="mt-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
           Updating Custom Source policy requires space owner or admin role.
         </p>
       )}

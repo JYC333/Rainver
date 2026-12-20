@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { prepareClaudeLogin } from "../src/claudeLogin.js";
+import { holdClaudeAccess, prepareClaudeLogin } from "../src/claudeLogin.js";
 
 describe.runIf(process.platform !== "win32")("Claude native login preparation", () => {
   let root: string;
@@ -75,6 +75,25 @@ console.log(JSON.stringify({ loggedIn: true }));
     expect(JSON.parse(await readFile(credential, "utf8")).claudeAiOauth.accessToken).toBe("fixture-rotated");
     await expect(prepareClaudeLogin(storage, executable)).resolves.toBe("ready");
     expect(await readFile(invocations, "utf8")).toBe("auth status\n");
+  });
+
+  it.runIf(process.platform === "linux")("rotates access during overlapping sandbox runs and releases the last mount", async () => {
+    await installFixture("rotate");
+    await saveLogin(301_000);
+    const acquire = () => holdClaudeAccess(storage, executable, () => {});
+    const [first, second] = await Promise.all([acquire(), acquire()]);
+    const file = join(second.directory, ".credentials.json");
+    const access = async () => JSON.parse(await readFile(file, "utf8")).claudeAiOauth;
+    await first.release();
+    try {
+      expect(await access()).toEqual({ accessToken: "fixture-access", expiresAt: expect.any(Number) });
+      await vi.waitFor(async () => expect((await access()).accessToken).toBe("fixture-rotated"), { timeout: 5000 });
+      expect(await readFile(invocations, "utf8")).toBe("auth status\n");
+      expect(JSON.parse(await readFile(credential, "utf8")).claudeAiOauth.refreshToken).toBe("fixture-refresh");
+    } finally {
+      await second.release();
+    }
+    await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("renews before expiry so a sandbox can start on the new inode", async () => {

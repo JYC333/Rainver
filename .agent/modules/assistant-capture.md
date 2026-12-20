@@ -54,7 +54,8 @@ URL and `user_capture` otherwise.
 The floating composer and the Capture page's text form both use
 `POST /api/v1/actions/capture.create`. The dedicated page saves text and
 links to the personal inbox and opens the record named by the receipt.
-Its file and voice uploads still queue processing in the Activity Inbox.
+After a file or voice upload is queued, the page shows **Upload queued for
+Activity Inbox** and opens the Personal Space's [Activity Inbox](activity-inbox.md).
 Outside a Project the only destination is the personal inbox; inside one there
 are three, plus `object_marginalia` when the composer has a target object. Ownership and pipeline are separate axes (ADR 0013 decision 4):
 
@@ -64,6 +65,10 @@ are three, plus `object_marginalia` when the composer has a target object. Owner
 | `project_marginalia` | the Project | `private` | projected into a note |
 | `project_raw` | the Project | `space_shared` | stays `raw` |
 | `personal_inbox` | none | `private` | stays `raw` |
+
+A link the person asks their Web personal Assistant to save does not go
+through capture: the Agent uses `library.link.save`, which files it as their
+private Library reading item (see [Library](library.md#saving-links-from-a-conversation)).
 
 The default is inferred from **where the text came from**, not what it says: a
 paste event or a URL defaults to Project raw material, hand-typed text to
@@ -97,8 +102,14 @@ Consolidation and proposal creation are owned by the activity / memory
 modules, not by this capture entry.
 The View action follows the capture receipt to its note or exact Activity record.
 The dedicated Capture page uploads a recording only after Stop & save.
-If an upload cannot be confirmed, the page offers a retry with the same
-file or recording and request key until the user leaves or dismisses it.
+When an upload is pending retry, the page names the file whose upload could
+not be confirmed and disables **Capture**, **Attach file**, and **Record voice**.
+**Retry upload** uses the same file or recording and request key. Leaving the
+page or choosing **Dismiss retry** clears the pending retry. After dismissal,
+the buttons follow their usual availability rules. The Personal Space must be
+available and the page must be idle (no submission, upload, microphone request,
+or recording in progress). The text **Capture** button also requires text that
+is non-empty after trimming whitespace.
 
 ## Invariants
 - Capture always creates an ActivityRecord first — never writes directly to
@@ -172,7 +183,7 @@ all drafts and fence late responses. Today links to Diary when the optional
 module is enabled and visible. Diary entries and reflections retain their
 existing owner-only surface.
 
-From Project Pulse, open **This week’s review**, then **Choose a personal
+From the Project Overview, open **This week’s review**, then **Choose a personal
 capture**. The picker shows the current caller’s raw, private text captures
 from the local week. The confirmation shows an excerpt of the selected row.
 Confirming shares that capture’s full text as a Project Note through personal filing. The original remains in

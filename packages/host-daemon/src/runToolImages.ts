@@ -24,7 +24,7 @@ export function runToolImageFiles(): (response: ToolResponse, files: PrivateBrid
     const refused = { ...body, data: { status: "capture_refused", reason: "capture_failed" } };
     const parsed = BrowserPageResultSchema.safeParse(data);
     if (!parsed.success || parsed.data.status !== "image") return { status: response.status, text: JSON.stringify(refused) };
-    const { image, masked } = parsed.data;
+    const { image, masked, capture_id } = parsed.data;
     const bytes = Buffer.from(image.data, "base64");
     if (bytes.toString("base64") !== image.data || rasterImageMime(bytes) !== image.mime_type) {
       return { status: response.status, text: JSON.stringify(refused) };
@@ -38,6 +38,6 @@ export function runToolImageFiles(): (response: ToolResponse, files: PrivateBrid
     kept.push(path);
     while (kept.length > KEPT_CAPTURES) await files.remove(kept.shift()!);
     const image_file = BrowserCaptureFileSchema.parse({ path, mime_type: image.mime_type, width: image.width, height: image.height });
-    return { status: response.status, text: JSON.stringify({ ...body, data: { status: "image", image_file, masked } }) };
+    return { status: response.status, text: JSON.stringify({ ...body, data: { status: "image", image_file, masked, capture_id } }) };
   };
 }

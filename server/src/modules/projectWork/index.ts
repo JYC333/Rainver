@@ -33,7 +33,7 @@ export {
 export const projectWorkModule: ServerModule = {
   name: "projectWork",
   registerRoutes: (app, context) => {
-    registerProjectWorkRunFinalizationReconciler();
+    registerProjectWorkRunFinalizationReconciler(context.config);
     registerRoutes(app, context);
   },
 };

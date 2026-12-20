@@ -1,3 +1,4 @@
+import { AgentNotesCard } from './AgentNotesCard'
 import { AutonomousResources, readResourceSelection } from './AutonomousResources'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
@@ -8,6 +9,7 @@ import { agentsApi, hostsApi } from '../../api/client'
 import { committedProfileId, committedVersionId } from '../../api/agents'
 import { AgentDetailWritesContext, accessDenied, useAgentDetailWrites, type LaneState, type SaveDefinition, type SaveProfile } from './agentDetailWrites'
 import RetryReadButton from './RetryReadButton'
+import RuntimeTrialPanel from './RuntimeTrialPanel'
 import type { AgentOut, AgentRuntimeProfileOut, AgentRuntimeProfileUpdateBody, AgentVersionOut, Host, HostRuntimeDefinitionOption, Run, Proposal } from '../../types/api'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useAppTranslation } from '../../i18n'
@@ -31,6 +33,7 @@ import {
 } from './ScheduleEditor'
 import AssistantSettingsPanel from './AssistantSettingsPanel'
 import ProviderSelector from '../providers/ProviderSelector'
+import { nativeSourceText, type NativeSourceCopy } from '../providers/nativeSource'
 import {
   RetrievalToolDomainControls,
   mergeRetrievalToolDomains,
@@ -97,8 +100,8 @@ function AgentDetailContent() {
   // A failed version read is not "no version": the panels that need one say so and offer Retry.
   const [versionsFailed, setVersionsFailed] = useState(false)
   const [searchParams] = useSearchParams()
-  // The old `?tab=runs` work-history link now opens the Space Runs page for this Agent.
-  const redirectToRuns = searchParams.get('tab') === 'runs'
+  // The old `?tab=runs` work-history link now opens the person's conversations and work.
+  const redirectToWork = searchParams.get('tab') === 'runs'
   /**
    * Access was withdrawn (a 403/404 from any read of this Agent, even beside
    * a detail that still answered, or a command's own read back): nothing read
@@ -134,10 +137,10 @@ function AgentDetailContent() {
   agentRef.current = agent
 
   useEffect(() => {
-    if (agentId && redirectToRuns) {
-      navigate(`/runs?agent_id=${encodeURIComponent(agentId)}`, { replace: true })
+    if (agentId && redirectToWork) {
+      navigate('/agent-work', { replace: true })
     }
-  }, [agentId, redirectToRuns, navigate])
+  }, [agentId, redirectToWork, navigate])
 
   useEffect(() => {
     setAgent(null)
@@ -267,7 +270,7 @@ function AgentDetailContent() {
 
   useEffect(() => {
     // A redirecting old link does not load the page it is leaving.
-    if (redirectToRuns) return
+    if (redirectToWork) return
     let live = true
     setLoading(true)
     setLoadError(null)
@@ -275,7 +278,7 @@ function AgentDetailContent() {
       .catch(err => { if (live) setLoadError(err) })
       .finally(() => { if (live) setLoading(false) })
     return () => { live = false }
-  }, [reload, redirectToRuns, loadAttempt])
+  }, [reload, redirectToWork, loadAttempt])
 
   /**
    * A read-only retry for what the caller is waiting for: it says so only
@@ -423,9 +426,6 @@ function AgentDetailContent() {
           </h1>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button asChild size="sm" variant="outline">
-            <Link to={`/runs?agent_id=${encodeURIComponent(agent.id)}`}>{t('collab_ui.agents.work_history')}</Link>
-          </Button>
           {/* A managed Assistant has no content Access of its own (it follows its Project or Space). */}
           {!isAssistant && <ContentAccessControl resourceType="agent" resourceId={agent.id} ownerUserId={agent.created_by_user_id} />}
           {/* Direct chat is offered only where it can start a turn: a stopped
@@ -554,6 +554,20 @@ function AgentDetailContent() {
             <AgentEditable.Provider value={{ permitted: canManage, open: canManage && definitionLane === null }}>
               <TabsContent value="tools">
                 {version ? <div className="space-y-4">
+                  {agent.note_grant && userId === agent.created_by_user_id && <AgentNotesCard
+                    key={agent.id + ':' + agent.note_grant.revision} grant={agent.note_grant}
+                    disabled={!!statusLane || !!definitionLane || !canManage}
+                    save={async grant => {
+                      await run('status', {
+                        write: beforeRead => agentsApi.update(agent.id, { note_grant: grant }, undefined, beforeRead),
+                        messages: { saved: t('my_agents_ui.notes.saved'), unread: t('my_agents_ui.detail.status_unread') },
+                        settle: async (updated, own) => {
+                          if (updated && isCurrent(own)) setAgent(previous => ({ ...updated, can_manage: previous?.can_manage }))
+                          await settleDetail()
+                          return Boolean(updated)
+                        },
+                      })
+                    }} />}
                   <ToolsTab agentId={agent.id} version={version} saveDefinition={saveDefinition} />
                   <AgentEditable.Provider value={{
                     permitted: isAssistant ? canConfigureRuntime : canManage,
@@ -625,7 +639,7 @@ function ToolsTab({ agentId, version, saveDefinition }: {
   return (
     <Card className="space-y-4">
       <div>
-        <CardTitle>Managed-run retrieval tools</CardTitle>
+        <CardTitle>Retrieval tools for managed Agent work</CardTitle>
         <p className="mt-1 text-xs text-muted-foreground">
           These Agent permissions are immutable version policy shared by all selected Runtime Profiles. Runtime configuration cannot grant itself additional tools.
         </p>
@@ -810,11 +824,12 @@ function ModelTab({
   )
   // The Profile's provider binding is its own authority (`provider_binding`),
   // not something re-derived here from backend_mode plus a model string.
-  const [model, setModel] = useState(selectedProfile?.provider_binding?.model ?? '')
   const [providerSelection, setProviderSelection] = useState<{ provider_id: string; model: string } | null>(
     providerSelectionFromBinding(selectedProfile),
   )
-  const [backendMode, setBackendMode] = useState<'runtime_native' | 'model_provider'>(selectedProfile?.backend_mode ?? 'runtime_native')
+  // One choice: a model service with its model, or the chosen copy's own account.
+  const backendMode: 'runtime_native' | 'model_provider' = providerSelection ? 'model_provider' : 'runtime_native'
+  const [copy, setCopy] = useState<NativeSourceCopy | null>(null)
   const [enabled, setEnabled] = useState(selectedProfile?.enabled ?? true)
   const [isDefault, setIsDefault] = useState(selectedProfile?.is_default ?? profiles.length === 0)
   const [showAdvanced, setShowAdvanced] = useState(false)
@@ -849,7 +864,8 @@ function ModelTab({
   // may not be is *unbound* — the complete execution target below is what
   // admission actually requires.
   const canUseModelProvider = supportsModelProvider
-  const supportsProviderSelection = backendMode === 'model_provider' && canUseModelProvider
+  const runtimeName = adapter?.display_name ?? runtimeKey
+  const nativeSource = nativeSourceText(t, copy?.runtimeKey === runtimeKey ? copy : null)
   const requireClaudeCompatible = adapter?.provider_api === 'claude_compatible'
   const requireOpenAiCompatible = adapter?.provider_api === 'openai_compatible'
   const requireVendorCompatible = adapter?.provider_api === 'vendor'
@@ -873,8 +889,6 @@ function ModelTab({
     const execution = hostExecutionSelection(composingNew ? defaultProfile : selectedProfile)
     setName(selectedProfile?.name ?? (composingNew ? 'New runtime profile' : 'Default'))
     setRuntimeKey(selectedProfile?.runtime_key ?? execution?.runtime_key ?? 'opencode')
-    setBackendMode(selectedProfile?.backend_mode ?? 'runtime_native')
-    setModel(selectedProfile?.provider_binding?.model ?? '')
     setProviderSelection(providerSelectionFromBinding(selectedProfile))
     setProviderModeNotice(null)
     setEnabled(selectedProfile?.enabled ?? true)
@@ -889,7 +903,7 @@ function ModelTab({
     setHostExecution(current => current ? { ...current, runtime_key: nextRuntimeKey } : current)
     const nextAdapter = cliAdapters.find(candidate => candidate.runtime_key === nextRuntimeKey)
     if (nextAdapter && !nextAdapter.supports_model_provider) {
-      resetToRuntimeNative(`${nextAdapter.display_name} runs on its own account; this Profile was switched back to runtime-native mode.`)
+      resetToRuntimeNative(t('model_source.switched_to_native', { runtime: nextAdapter.display_name }))
     }
   }
 
@@ -897,9 +911,7 @@ function ModelTab({
   function resetToRuntimeNative(reason: string) {
     if (backendMode === 'runtime_native') return
     setProviderModeNotice(reason)
-    setBackendMode('runtime_native')
     setProviderSelection(null)
-    setModel('')
   }
 
   function changeExecutionTarget(next: HostExecutionSelection | null) {
@@ -909,36 +921,20 @@ function ModelTab({
     changeRuntime(next.runtime_key)
   }
 
-  function changeBackendMode(nextMode: 'runtime_native' | 'model_provider') {
-    setBackendMode(nextMode)
-    setProviderModeNotice(null)
-    if (nextMode === 'runtime_native') {
-      setProviderSelection(null)
-      setModel('')
-    }
-  }
-
-  function changeProviderSelection(next: { provider_id: string; model: string } | null) {
+  const changeModelSource = useCallback((next: { provider_id: string; model: string } | null) => {
     setProviderSelection(next)
-    if (next?.model) setModel(next.model)
-    if (!next) setModel('')
-  }
-
-  /** The Model field and the provider selection name one model; save reads the selection first. */
-  function changeModel(next: string) {
-    setModel(next)
-    setProviderSelection(current => current ? { ...current, model: next } : current)
-  }
+    setProviderModeNotice(null)
+  }, [])
 
   async function save() {
     if (!editable || blocked) return
-    const selectedModel = providerSelection?.model || model.trim()
+    const selectedModel = providerSelection?.model.trim() ?? ''
     if (!hostExecution) {
       toast.error('Choose an available Host, runtime and installation before saving this Profile')
       return
     }
     if (backendMode === 'model_provider' && (!canUseModelProvider || !providerSelection?.provider_id || !selectedModel)) {
-      toast.error('ModelProvider mode requires a runtime that supports it and an explicit ModelProvider and model')
+      toast.error(t('model_source.space_incomplete'))
       return
     }
     setSaving(true)
@@ -1076,6 +1072,7 @@ function ModelTab({
           value={permitted ? hostExecution : savedExecution}
           onChange={changeExecutionTarget}
           onRuntimeChange={changeRuntime}
+          onCopyChange={setCopy}
           disabled={saving}
         />
       </div>
@@ -1088,37 +1085,9 @@ function ModelTab({
       )}
       <WriteGroup>
       {providerModeNotice && (
-        <p role="status" className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs">{providerModeNotice}</p>
+        <p role="status" className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs">{providerModeNotice}</p>
       )}
-      {/* Kept on screen whenever the Profile still claims provider mode, even
-          when the runtime or Host cannot support it — otherwise the only
-          control that can undo that claim disappears with it. */}
-      {(supportsModelProvider || backendMode === 'model_provider') && (
-        <label className="block space-y-1.5">
-          <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Backend mode</span>
-          <Select
-            ariaLabel="Backend mode"
-            value={backendMode}
-            onChange={value => changeBackendMode(value as 'runtime_native' | 'model_provider')}
-            options={[
-              { value: 'runtime_native', label: 'Runtime native account' },
-              { value: 'model_provider', label: 'Rainver ModelProvider proxy', disabled: !catalogLoading && !canUseModelProvider },
-            ]}
-          />
-          <p className="text-xs text-muted-foreground">
-            Native mode uses the selected runtime copy&apos;s own login. Provider mode sends requests through Rainver&apos;s short-lived proxy lease; the upstream key never reaches the runtime process.
-          </p>
-          {backendMode === 'model_provider' && !canUseModelProvider && !catalogLoading && (
-            <p role="alert" className="text-xs text-destructive">
-              {catalogError
-                ? 'Backend-mode support cannot be confirmed while the runtime catalog is unavailable.'
-                : `${adapter?.display_name ?? runtimeKey} does not support a Rainver ModelProvider binding.`}
-              {' '}Switch this Profile back to the runtime native account to save it.
-            </p>
-          )}
-        </label>
-      )}
-      {selectedProfile && (
+      {selectedProfile && !editable && (
         <p className="min-w-0 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">
           {/* The Provider by name; its id is not a label. */}
           {selectedProfile.provider_binding?.state === 'bound'
@@ -1130,27 +1099,38 @@ function ModelTab({
         </p>
       )}
       {/* A viewer who cannot change it reads the saved binding above, without a catalog read. */}
-      {supportsProviderSelection && editable && (
-        <ProviderSelector
-          value={providerSelection}
-          onChange={changeProviderSelection}
-          required={false}
-          requireClaudeCompatible={requireClaudeCompatible}
-          requireOpenAiCompatible={requireOpenAiCompatible}
-          requireVendorCompatible={requireVendorCompatible}
-          emptyLabel={adapter ? `${adapter.display_name} default` : 'Agent/space default provider'}
-        />
+      {editable && (
+        <section className="space-y-2" aria-label={t('model_source.source_label')}>
+          <ProviderSelector
+            // A reseeded form starts this control over as well: its half-typed model or open dialog belonged to the previous one.
+            key={executionSeed}
+            value={providerSelection}
+            onChange={changeModelSource}
+            disabled={saving}
+            native={{ label: nativeSource.label, hint: nativeSource.hint }}
+            // Only a catalog that answered can say a runtime takes no service.
+            servicesUnsupported={!catalogLoading && !catalogError && !canUseModelProvider
+              ? t('model_source.services_unsupported', { runtime: runtimeName }) : null}
+            requireClaudeCompatible={requireClaudeCompatible}
+            requireOpenAiCompatible={requireOpenAiCompatible}
+            requireVendorCompatible={requireVendorCompatible}
+          />
+          {adapter && !canUseModelProvider && !providerSelection && (
+            <p className="text-xs text-muted-foreground">{t('model_source.runtime_only_native', { runtime: runtimeName })}</p>
+          )}
+          <p className="text-xs text-muted-foreground">{t('model_source.scope_agent')}</p>
+          <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">{t('runtime_trial.title')}</p>
+          <RuntimeTrialPanel
+            key={`trial:${executionSeed}`}
+            agentId={agentId}
+            draft={hostExecution && (backendMode === 'runtime_native' || providerSelection?.model.trim()) ? {
+              execution_host_id: hostExecution.host_id, runtime_key: runtimeKey, runtime_installation: hostExecution.installation,
+              model_provider_id: providerSelection?.provider_id ?? null, model: providerSelection?.model.trim() ?? null,
+            } : null}
+            disabled={saving}
+          />
+        </section>
       )}
-      {backendMode === 'model_provider' && <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Model</label>
-        <Input
-          value={model}
-          onChange={e => changeModel(e.target.value)}
-          placeholder={providerSelection?.provider_id ? 'claude-sonnet-4-6' : 'Provider default'}
-          className="font-mono"
-          disabled={supportsProviderSelection && !providerSelection?.provider_id}
-        />
-      </div>}
       </WriteGroup>
       <div>
         <button type="button" onClick={() => setShowAdvanced(s => !s)} className="text-xs text-muted-foreground underline">
@@ -1199,10 +1179,14 @@ export function runtimeProfileBasis(profile: AgentRuntimeProfileOut): NonNullabl
   }
 }
 
-/** A Profile's provider binding is the authority for what it is bound to. */
+/**
+ * A Profile's provider binding is the authority for what it is bound to. One
+ * set to a service but bound to none stays an open choice, never the Host's account.
+ */
 function providerSelectionFromBinding(profile: AgentRuntimeProfileOut | null): { provider_id: string; model: string } | null {
-  const binding = profile?.provider_binding
-  if (!binding || binding.state !== 'bound' || !binding.provider_id) return null
+  if (profile?.backend_mode !== 'model_provider') return null
+  const binding = profile.provider_binding
+  if (binding?.state !== 'bound' || !binding.provider_id) return { provider_id: '', model: '' }
   return { provider_id: binding.provider_id, model: binding.model ?? '' }
 }
 

@@ -24,6 +24,7 @@ const {
 
 vi.mock('../api/client', () => ({
   agentsApi: {
+    checkRuntimeTrial: () => new Promise(() => {}),
     get: getMock,
     update: updateMock,
     updateConfig: updateConfigMock,
@@ -36,6 +37,7 @@ vi.mock('../api/client', () => ({
     list: listHostsMock,
     listRuntimeDefinitions: vi.fn(async () => ({ items: [] })),
   },
+  providersApi: { usable: vi.fn(async () => []), vendors: vi.fn(async () => []) },
 }))
 
 vi.mock('../contexts/SpaceContext', () => ({
@@ -85,10 +87,11 @@ describe('AgentDetailPage — disable/enable toggle', () => {
     updateConfigMock.mockResolvedValue(agent())
   })
 
-  it('links to the dedicated Runs page for this agent', async () => {
+  it('offers no execution list for this agent', async () => {
     getMock.mockResolvedValue(agent())
     render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
-    expect(await screen.findByRole('link', { name: 'Work history' })).toHaveAttribute('href', '/runs?agent_id=a1')
+    expect(await screen.findByRole('button', { name: /^stop$/i })).toBeInTheDocument()
+    expect(document.querySelector('a[href*="/runs"]')).toBeNull()
     expect(screen.queryByRole('tab', { name: 'Runs' })).not.toBeInTheDocument()
   })
 

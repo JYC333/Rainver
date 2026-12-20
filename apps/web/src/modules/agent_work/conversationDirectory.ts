@@ -295,8 +295,8 @@ export function usePagedNode<T extends { id: string }>(
     if (!enabled) return
     read(started.current ? 'reload' : 'first')
     started.current = true
+    return () => { request.current?.controller.abort(); request.current = null }
   }, [enabled, refreshToken, read])
-  useEffect(() => () => request.current?.controller.abort(), [])
   const loadMore = useCallback(() => read('more'), [read])
   const retry = useCallback(() => { if (!request.current) read(committed.current ? 'reload' : 'first') }, [read])
   return { ...state, loadMore, retry }

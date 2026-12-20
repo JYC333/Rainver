@@ -15,6 +15,8 @@ export function HistoryChange({ctx, event, compact = false}: {ctx: Ctx; event: H
       return t(k(`material_kind.${item}`), {defaultValue: item});
     }
     if (area === 'deadline' && field === 'kind') return t(k(`deadline_kind.${item}`), {defaultValue: item});
+    if (area === 'deadline' && field === 'state') return t(k(`item_state.${item}`), {defaultValue: item});
+    if (area === 'deadline' && field === 'source') return t(k(`application_history.date_source.${item}`), {defaultValue: item});
     if (area === 'contact') return t(k(`role.${item}`), {defaultValue: item});
     return item;
   };

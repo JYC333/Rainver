@@ -47,9 +47,11 @@ begins there. A skipped midnight uses PostgreSQL's forward resolution. A
 range whose boundaries resolve to the same instant contains no timed events.
 The page reads civil dates directly from FullCalendar’s range strings, so a
 skipped local date can still display that date’s all-day events. The week view
-keeps the selected civil date in the URL while it is in range. Week headers,
-the date picker and all-day cell clicks also preserve that date. Today uses
-the browser’s local date, and timed slots use local instants.
+keeps the selected civil date in the URL while it is in range. Clicking a week
+header opens the Day view for the clicked civil date. The date picker navigates
+to the chosen civil date, and clicking an all-day cell uses that cell’s civil
+date for the event. Today uses the browser’s local date, and timed slots use
+local instants.
 Events that span a boundary appear in each range they overlap. Results are
 ordered by start instant and then event ID, with PostgreSQL's local-midnight
 conversion providing the sort key for all-day starts. The web client sends
@@ -170,16 +172,24 @@ absolute instants and PostgreSQL date-boundary contract.
 
 Other surfaces link to a day with `/spaces/:spaceId/calendar?date=YYYY-MM-DD`
 only where the Calendar navigation entry is offered (`calendarSpaceAvailable`).
-The PhD Overview does this from its seven-day agenda; it creates and matches
-no events.
+The PhD Overview does this from its seven-day agenda.
+
+The signed-in time-grid views also request `GET /calendar/application-tasks`.
+The projection checks Calendar access, plugin enablement, active Project
+binding and the Task's content permissions. An eligible application Task
+appears once at its canonical due date and opens that Task when selected.
+The Household creator view groups Calendar events. Waiting and independent
+application events stay on the plugin agenda.
 
 Writers see a dismissible tip explaining that an Agent in the current Space can
 add events directly. Dismissal is remembered per user in the current browser.
 
 The built-in Calendar module opens at `/spaces/:spaceId/calendar` from the
 desktop rail and the mobile More menu for Personal and Household Spaces.
-Desktop starts with a TimeGrid week. Phones start with a TimeGrid day and can
-switch to a horizontally scrollable week. The date picker, period navigation
+Calendar uses a valid `view` query parameter as its initial view. Otherwise,
+it starts in TimeGrid day at viewport widths up to 639 CSS pixels and in
+TimeGrid week at wider widths. The week scrolls horizontally at narrow widths.
+The date picker, period navigation
 and editor are shared across views. Reads paginate through the selected
 Space's visible range. After a write succeeds, the page rereads that range
 from the gateway. Reloading the browser keeps the date and view from the URL and reads the
@@ -187,8 +197,12 @@ calendar from the gateway. If the event list, member list, or a write is
 denied, the page clears its events, member columns and open editor. Reload
 checks current membership and fetches fresh data. An edit or delete returning
 404 triggers a fresh event read and authorized Space reads before restoring
-the calendar and reporting a deleted event. Ordinary read errors offer
-Reload, and a failed save can be retried in the editor.
+the calendar and reporting a deleted event. An ordinary event or member list
+read error clears displayed events and member columns and closes the editor.
+The in-page **Reload** button keeps the current date and view, rereads events
+for the range then visible, and also rereads the member list in **By creator**.
+Events and member columns return after the required reads succeed. A failed
+save can be retried in the editor.
 
 Household calendars offer a one-day view with a column per active member.
 Columns use event creator provenance, with a fallback for missing creators

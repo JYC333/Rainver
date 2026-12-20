@@ -23,7 +23,10 @@ export function projectIngressRegistrations(definitions:ReadonlyMap<string,Regis
   async authorizeResult(db,raw,a){const out=raw as {id:string;space_id:string;project_id:string};if(out.space_id!==a.space_id)throw hidden();await assertProjectWriterForMutation(db,a.space_id,out.project_id,a.on_behalf_of_user_id!);if(!(await db.query('SELECT id FROM project_information_monitoring_versions WHERE id=$1 AND space_id=$2 AND project_id=$3',[out.id,a.space_id,out.project_id])).rows.length)throw hidden();},
   async execute(db,raw,a){const i=raw as Input,service=new ProjectMonitoringService(db,config),person={spaceId:a.space_id,userId:a.on_behalf_of_user_id!};
    const body={...raw as Record<string,unknown>};delete body.project_id;
-   const row=id==='project.monitoring.details.update'?await service.details(person,i.project_id,body):await service.setPaused(person,i.project_id,i.expected_version_id,i.paused);
+   const actor={runId:a.run_id??null,agentId:a.agent_id??null};
+   const row=id==='project.monitoring.details.update'?await service.details(person,i.project_id,body,actor):await service.setPaused(person,i.project_id,i.expected_version_id,i.paused,actor);
+   // Beyond the Source owner's offer nothing changed: the request to them is reported as waiting, never as done.
+   if('state' in row&&row.state==='requested')return {id:i.expected_version_id,space_id:a.space_id,project_id:i.project_id,state:'requested' as const,request_id:row.request_id,exceeded:row.exceeded,explanation:row.explanation};
    return {id:'id' in row?row.id:i.expected_version_id,space_id:a.space_id,project_id:i.project_id};
   },
   classifyError(e){if(e instanceof MonitoringControlError||e instanceof ProjectArchivedMutationError)return new OperationBusinessError(e.statusCode===409?'operation_conflict':'operation_invalid_input',e.statusCode===409?409:422,'projects');return undefined;},

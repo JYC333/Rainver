@@ -130,7 +130,7 @@ export function OperationsSettingsPanel() {
           <section className="space-y-3 border-t border-border pt-4">
             <div>
               <h3 className="text-sm font-semibold">Built-in Host network</h3>
-              <p className="text-xs text-muted-foreground">Controls how Managed Runs and verified built-in Host runtime downloads reach public services. Changes apply to the next Run or install request; no container restart is needed.</p>
+              <p className="text-xs text-muted-foreground">Controls how managed Agent work and verified built-in Host runtime downloads reach public services. Changes apply to the next Agent work or install request; no container restart is needed.</p>
             </div>
             <div className="max-w-md">
               <Label htmlFor="managed-host-egress-mode">Public network route</Label>

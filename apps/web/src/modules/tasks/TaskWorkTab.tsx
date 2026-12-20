@@ -5,6 +5,8 @@ import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Bot, User } from 'lucide-react'
 import { tasksApi } from '../../api/client'
+import { useSpace } from '../../contexts/SpaceContext'
+import { WorkProgress } from '../agent_work/WorkProgress'
 import { sessionEpoch } from '../../lib/sessionResidue'
 import { errMsg } from '../../lib/utils'
 import type { ResponsibleActor, TaskWorkView } from '../../types/api'
@@ -60,13 +62,15 @@ function eventSummary(kind: string, data: Record<string, unknown>): string {
       ? `Accepted, overriding ${data.overridden.length} requirement${data.overridden.length === 1 ? '' : 's'}`
       : 'Accepted the result'
     case 'task.responsibility_changed': return 'Changed who is responsible'
-    case 'task.run_settled': return `A Run settled: ${str('reason') ?? str('run_status') ?? '—'}`
     case 'task.merged': return `Merged into ${str('main_branch') ?? 'the main branch'}`
     case 'task.merge_blocked': return mergeBlockedSummary(str('reason'), data)
     case 'task.reported': return str('summary') ?? 'Reported on the work'
-    default: return kind
+    default: return 'Updated the Task'
   }
 }
+
+/** Each execution that ended is progress, shown above as the Task's current state; it is not somebody's decision. */
+const EXECUTION_EVENT = 'task.run_settled'
 
 export default function TaskWorkTab({ taskId, refreshToken = 0 }: {
   taskId: string
@@ -74,6 +78,7 @@ export default function TaskWorkTab({ taskId, refreshToken = 0 }: {
   refreshToken?: number
 }) {
   const {t}=useAppTranslation()
+  const { activeSpaceId } = useSpace()
   const [view, setView] = useState<TaskWorkView | null>(null)
   const [loading, setLoading] = useState(true)
   useEffect(() => {
@@ -96,8 +101,14 @@ export default function TaskWorkTab({ taskId, refreshToken = 0 }: {
   if (loading) return <Skeleton className="h-64 w-full" />
   if (!view) return null
 
+  const events = view.events.filter(event => event.event_kind !== EXECUTION_EVENT)
   return (
     <div className="space-y-4">
+      {activeSpaceId && <Card className="p-4 space-y-3" data-task-progress>
+        <Label className="text-xs text-muted-foreground">{t('work_ui.task.progress')}</Label>
+        <WorkProgress spaceId={activeSpaceId} kind="task" sourceId={taskId} refreshToken={refreshToken}
+          empty={t('work_ui.task.not_started')} hint={view.task.status === 'done' ? undefined : t('work_ui.task.accept_hint')} />
+      </Card>}
       <Card className="p-4 space-y-4">
         <div className="flex items-center justify-between">
           <Label className="text-xs text-muted-foreground">Responsible</Label>
@@ -132,7 +143,7 @@ export default function TaskWorkTab({ taskId, refreshToken = 0 }: {
         )}
         {view.evaluation && (
           <p className="text-xs text-muted-foreground">
-            Latest execution evaluation: {view.evaluation.recommendation ?? 'no recommendation'}
+            Latest evaluation: {view.evaluation.recommendation ?? 'no recommendation'}
             {view.evaluation.summary ? ` — ${view.evaluation.summary}` : ''}
           </p>
         )}
@@ -148,7 +159,7 @@ export default function TaskWorkTab({ taskId, refreshToken = 0 }: {
                 {link.entity_type.replace(/_/g, ' ')}{' '}
                 {link.entity_type === 'inquiry_thread' && view.task.project_id ? (
                   <Link className="text-primary underline underline-offset-4" to={`/projects/${encodeURIComponent(view.task.project_id)}/inquiry?thread=${encodeURIComponent(link.entity_id)}`}>Open question</Link>
-                ) : <span className="font-mono text-[11px]">{link.entity_id.slice(0, 8)}</span>}
+                ) : null}
               </li>
             ))}
           </ul>
@@ -157,11 +168,11 @@ export default function TaskWorkTab({ taskId, refreshToken = 0 }: {
 
       <Card className="p-4 space-y-3">
         <Label className="text-xs text-muted-foreground">Responsibility timeline</Label>
-        {view.events.length === 0 ? (
+        {events.length === 0 ? (
           <p className="text-sm text-muted-foreground">Nothing has been recorded for this Task yet.</p>
         ) : (
           <ol className="space-y-2">
-            {view.events.map(event => (
+            {events.map(event => (
               <li key={event.id} className="flex gap-2 text-sm">
                 <span className="w-40 shrink-0 text-xs text-muted-foreground">
                   {formatDateTime(event.occurred_at, { timeStyle: 'medium' })}

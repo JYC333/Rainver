@@ -1,3 +1,7 @@
+import { recallNote } from '../src/modules/agents/noteRecall.js'
+import { withTransaction } from '../src/db/tx.js'
+import { PgKnowledgeRepository } from '../src/modules/knowledge/repository.js'
+import { updateSpaceRetrievalSettings } from '../src/modules/retrieval/settings.js'
 import { PgProjectAgentRepository } from "../src/modules/projects/projectAgents.js";
 import { seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
 import {randomUUID} from 'node:crypto';
@@ -20,6 +24,70 @@ const db=useTestDatabase(import.meta.filename,{max:6});
 let space:string,owner:string,project:string,agent:string,hostId:string,app:ReturnType<typeof buildModuleServer>;
 const send=(payload:Record<string,unknown>,key:string=randomUUID(),agentId=agent)=>app.inject({method:'POST',url:`/api/v1/agents/${agentId}/chat`,payload,headers:{'idempotency-key':key}});
 const count=async(table:string)=>(await db.pool.query(`SELECT count(*)::int AS n FROM ${table} WHERE space_id=$1`,[space])).rows[0].n as number;
+
+it('grants scoped note tools in an owned private chat without account access',async()=>{
+ await db.pool.query('UPDATE spaces SET created_by_user_id=$1 WHERE id=$2',[owner,space])
+ await db.pool.query("UPDATE agents SET visibility='private',note_access='write' WHERE id=$1",[agent])
+ const started=await send({message:'Find my notes'})
+ expect(started.statusCode,started.body).toBeLessThan(300)
+ const row=(await db.pool.query('SELECT permission_snapshot_json,model_override_json FROM runs WHERE id=$1',[started.json().data.run_id])).rows[0]
+ expect(row.model_override_json.note_grant_revision).toBe(0)
+ const tools=row.permission_snapshot_json.tool_grants.map((g:{action_id:string})=>g.action_id)
+ expect(tools).toEqual(expect.arrayContaining(['conversation.notes.read','knowledge.note.create','knowledge.note.update']))
+ expect(tools).not.toContain('personal.account.read')
+})
+
+it.each(['off','read'])('continues an unread %s chat and retires only an exposed pointer',async mode=>{
+ await db.pool.query('UPDATE spaces SET created_by_user_id=$1 WHERE id=$2',[owner,space])
+ await db.pool.query("UPDATE agents SET visibility='private',note_access=$2 WHERE id=$1",[agent,mode])
+ const started=await send({message:'Hello',restore_workspace:mode==='off'})
+ expect(started.statusCode,started.body).toBe(202)
+ const {session_id,run_id}=started.json().data
+ const settle=async(id:string,vendor='clean')=>{
+  await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1",[id])
+  await db.pool.query(`UPDATE host_threads SET dispatch_lock_id=NULL,vendor_session_id=$3,
+   last_session_id=$1,status='active' WHERE id=(SELECT host_task_thread_id FROM runs WHERE id=$2)`,
+   [session_id,id,vendor])
+ }
+ await settle(run_id)
+ const next=async()=>{
+  const sent=await send({session_id,message:'Continue'})
+  expect(sent.statusCode,sent.body).toBe(202)
+  return (await db.pool.query('SELECT id,model_override_json AS model FROM runs WHERE id=$1',[sent.json().data.run_id])).rows[0]
+ }
+ const second=await next()
+ expect(second.model.workspace.container.kind).toBe(mode==='off'?'direct':'conversation')
+ expect(second.model.host_thread.runtime_session_id).toBe('clean')
+ if(mode==='read'){
+  await updateSpaceRetrievalSettings(db.pool,space,{external_egress_enabled:true})
+  await new PgKnowledgeRepository(db.pool).createNote({spaceId:space,userId:owner},{
+   title:'Orchard',visibility:'private',plain_text:'Pear harvest',
+  })
+  const launchId=randomUUID()
+  const queued=(await new PgRunRepository(db.pool).getAgentRun(space,second.id))!
+  await new PgRouteDecisionRepository(db.pool).routeRun(queued)
+  await db.pool.query("UPDATE runs SET status='running' WHERE id=$1",[second.id])
+  await db.pool.query("UPDATE run_attempts SET status='running',launch_id=$2 WHERE run_id=$1 AND attempt_number=1",
+   [second.id,launchId])
+  const row=(await new PgRunRepository(db.pool).getAgentRun(space,second.id))!
+  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri})
+  const recalled=await withTransaction(db.pool,tx=>recallNote(tx,{...row,model_override_json:{
+   ...second.model,chat_turn:{assigned_task:'Orchard'},
+  }},config,{launchId,providerId:null},()=>true))
+  expect(recalled).toContain('Pear harvest')
+  await settle(second.id)
+  const entitled=await next()
+  expect(entitled.model.host_thread).toMatchObject({fresh:false,runtime_session_id:'clean'})
+  await settle(entitled.id)
+  await db.pool.query("UPDATE agents SET note_access='off',note_grant_revision=note_grant_revision+1 WHERE id=$1",[agent])
+  const disabled=await next()
+  expect(disabled.model.workspace.container.kind).toBe('direct')
+  expect(disabled.model.host_thread.runtime_session_id).toBeNull()
+  await settle(disabled.id,'ordinary')
+  await db.pool.query("UPDATE agents SET note_access='read',note_grant_revision=note_grant_revision+1 WHERE id=$1",[agent])
+  expect((await next()).model.host_thread).toMatchObject({fresh:true,runtime_session_id:null})
+ }
+})
 
 beforeEach(async()=>{
  await resetTables(db.pool,['spaces','users','hosts','machines','jobs'],{cascade:true});

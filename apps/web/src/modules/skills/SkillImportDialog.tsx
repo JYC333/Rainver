@@ -110,7 +110,7 @@ export function SkillImportDialog({ spaceId, onClose, onImported }: { spaceId: s
   return <Dialog open={!closed} onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto" showClose={!busy}>
       <DialogHeader><DialogTitle>{t('skill_packages.import_title')}</DialogTitle><DialogDescription>{t('skill_packages.import_description')}</DialogDescription></DialogHeader>
-      {imported ? <p role="alert" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">{imported.notice}</p> : <Tabs value={tab} onValueChange={value => { if (!busy) { setTab(value); setUrl(''); setFilename(''); setDragging(false); dragDepth.current = 0; changeSource(null) } }}>
+      {imported ? <p role="alert" className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">{imported.notice}</p> : <Tabs value={tab} onValueChange={value => { if (!busy) { setTab(value); setUrl(''); setFilename(''); setDragging(false); dragDepth.current = 0; changeSource(null) } }}>
         <TabsList className="grid h-auto w-full grid-cols-3">
           <TabsTrigger value="local" disabled={busy}><HardDrive className="mr-1.5 size-4" />{t('skill_packages.local_cli')}</TabsTrigger>
           <TabsTrigger value="github" disabled={busy}><GitBranch className="mr-1.5 size-4" />GitHub</TabsTrigger>

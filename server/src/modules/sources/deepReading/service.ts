@@ -1,9 +1,10 @@
 import {lockSpaceRole} from '../../spaces/writers.js';
 import {lockReadingMutation} from '../readingMutationAccess.js';
+import {SourceItemUserStateStore} from '../readingState.js';
 import {withQueryableTransaction,type Queryable} from '../../routeUtils/common.js';
 import {explicitRunTimeLimit} from '../../runs/runTimeLimit.js';
 import {goalCollectionReadableSql} from '../goals/itemVisibility.js';
-import {randomUUID} from 'node:crypto';
+import {retainExplicitly,retainSafely} from '../../informationCenter/library/intake.js';
 import {PROJECT_DEEP_READING_LIMITS,ProjectDeepReadRequestSchema} from '@rainver/protocol';
 import type {ServerConfig} from '../../../config.js';
 import {HttpError,type Pool,type SpaceUserIdentity} from '../../routeUtils/common.js';
@@ -13,26 +14,30 @@ import {projectMaterialRowsSql} from '../readingMaterial.js';
 import {sourceItemFullContentReadClause,sourceDerivedArtifactReadableClause} from '../sourceItemAccess.js';
 import {DeepReadPurposeUnavailable,deepReadOf,assertDeepReadingAccess} from './contract.js';
 import {PgRunRepository} from '../../runs/repository.js';
-export async function assertFavoriteMaterial(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string){
+/** `privateLinks` (default true, the person's own HTTP view) admits their private Project links; an Agent's request passes false. */
+export async function assertFavoriteMaterial(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string,options:{privateLinks?:boolean}={}){
  await readingProjectContext(db,identity,projectId);
  if(!(await db.query(`SELECT i.id FROM source_items i WHERE i.space_id=$1 AND i.id=$2 AND i.deleted_at IS NULL AND ${sourceItemFullContentReadClause('i','$3')}`,[identity.spaceId,itemId,identity.userId])).rows.length)throw new HttpError(404,'Project material not found');
- if(!(await db.query(`SELECT 1 FROM (${projectMaterialRowsSql('$1','$2')} UNION ALL SELECT gi.source_item_id,'following',gi.id,g.project_id FROM source_goal_items gi JOIN source_goals g ON g.id=gi.goal_id AND g.space_id=gi.space_id WHERE gi.space_id=$1 AND g.project_id=$2 AND g.status<>'deleted' AND gi.selection_status<>'not_selected' AND ${goalCollectionReadableSql('gi','$4','gi.associated_at')}) membership WHERE source_item_id=$3 LIMIT 1`,[identity.spaceId,projectId,itemId,identity.userId])).rows.length)throw new HttpError(404,'Project material not found');
+ if(!(await db.query(`SELECT 1 FROM (${projectMaterialRowsSql('$1','$2',options.privateLinks===false?undefined:'$4')} UNION ALL SELECT gi.source_item_id,'following',gi.id,g.project_id FROM source_goal_items gi JOIN source_goals g ON g.id=gi.goal_id AND g.space_id=gi.space_id WHERE gi.space_id=$1 AND g.project_id=$2 AND g.status<>'deleted' AND gi.selection_status<>'not_selected' AND ${goalCollectionReadableSql('gi','$4','gi.associated_at')}) membership WHERE source_item_id=$3 LIMIT 1`,[identity.spaceId,projectId,itemId,identity.userId])).rows.length)throw new HttpError(404,'Project material not found');
 }
 export async function favoriteStatus(db:Pool,identity:SpaceUserIdentity,projectId:string,itemId:string){
  await assertFavoriteMaterial(db,identity,projectId,itemId);return {item_id:itemId,favorite:(await db.query<{favorite:boolean}>('SELECT favorite FROM source_item_user_states WHERE space_id=$1 AND source_item_id=$2 AND user_id=$3',[identity.spaceId,itemId,identity.userId])).rows[0]?.favorite??false};
 }
-export async function favoriteMaterial(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string,favorite:boolean){
+export async function favoriteMaterial(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string,favorite:boolean,options:{privateLinks?:boolean}={}){
  return withQueryableTransaction(db,async tx=>{
- await assertFavoriteMaterial(tx,identity,projectId,itemId);
+ await assertFavoriteMaterial(tx,identity,projectId,itemId,options);
  await lockReadingMutation(tx,identity,itemId,projectId);
- await assertFavoriteMaterial(tx,identity,projectId,itemId);
- await tx.query(`INSERT INTO source_item_user_states(id,space_id,source_item_id,user_id,favorite,created_at,updated_at) VALUES($1,$2,$3,$4,$5,now(),now()) ON CONFLICT(space_id,source_item_id,user_id) DO UPDATE SET favorite=excluded.favorite,updated_at=now()`,[randomUUID(),identity.spaceId,itemId,identity.userId,favorite]);return {item_id:itemId,favorite};
+ await assertFavoriteMaterial(tx,identity,projectId,itemId,options);
+ await new SourceItemUserStateStore(tx).setFavorite(identity,itemId,favorite);
+ // Starring a public original keeps the person's own copy in their Information Library (unstarring keeps it).
+ if(favorite)await retainSafely(tx,t=>retainExplicitly(t,{spaceId:identity.spaceId,userId:identity.userId,itemId,basis:'favorite',projectId,strict:false}));
+ return {item_id:itemId,favorite};
  });
 }
 export async function favoriteList(db:Pool,identity:SpaceUserIdentity,projectId:string,offset=0){
  await readingProjectContext(db,identity,projectId);
  if(!Number.isInteger(offset)||offset<0||offset>10000)throw new HttpError(422,'Invalid offset');
- const rows=(await db.query(`SELECT i.id AS item_id,i.title,i.source_uri FROM source_item_user_states s JOIN source_items i ON i.id=s.source_item_id AND i.space_id=s.space_id WHERE s.space_id=$1 AND s.user_id=$2 AND s.favorite AND i.deleted_at IS NULL AND ${sourceItemFullContentReadClause('i','$2')} AND (EXISTS(SELECT 1 FROM (${projectMaterialRowsSql('$1','$3')}) membership WHERE membership.source_item_id=i.id) OR EXISTS(SELECT 1 FROM source_goal_items gi JOIN source_goals g ON g.id=gi.goal_id AND g.space_id=gi.space_id WHERE gi.space_id=i.space_id AND gi.source_item_id=i.id AND g.project_id=$3 AND g.status<>'deleted' AND gi.selection_status<>'not_selected' AND ${goalCollectionReadableSql('gi','$2','gi.associated_at')})) ORDER BY s.updated_at DESC,i.id LIMIT 26 OFFSET $4`,[identity.spaceId,identity.userId,projectId,offset])).rows;
+ const rows=(await db.query(`SELECT i.id AS item_id,i.title,i.source_uri FROM source_item_user_states s JOIN source_items i ON i.id=s.source_item_id AND i.space_id=s.space_id WHERE s.space_id=$1 AND s.user_id=$2 AND s.favorite AND i.deleted_at IS NULL AND ${sourceItemFullContentReadClause('i','$2')} AND (EXISTS(SELECT 1 FROM (${projectMaterialRowsSql('$1','$3','$2')}) membership WHERE membership.source_item_id=i.id) OR EXISTS(SELECT 1 FROM source_goal_items gi JOIN source_goals g ON g.id=gi.goal_id AND g.space_id=gi.space_id WHERE gi.space_id=i.space_id AND gi.source_item_id=i.id AND g.project_id=$3 AND g.status<>'deleted' AND gi.selection_status<>'not_selected' AND ${goalCollectionReadableSql('gi','$2','gi.associated_at')})) ORDER BY s.updated_at DESC,i.id LIMIT 26 OFFSET $4`,[identity.spaceId,identity.userId,projectId,offset])).rows;
  return {items:rows.slice(0,25),next_offset:rows.length>25&&offset+25<=10000?offset+25:null};
 }
 export async function startDeepReadingIn(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string,raw:unknown){

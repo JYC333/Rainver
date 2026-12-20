@@ -87,7 +87,7 @@ it('lets its owner generate, then follows the new version to its briefing', asyn
   api.generate.mockResolvedValue({ created: true, briefing: queued })
   render(panel())
   fireEvent.click(await screen.findByRole('button', { name: /Generate briefing/ }))
-  expect(await screen.findByText('Synthesizing… (Run running)')).toBeInTheDocument()
+  expect(await screen.findByText('Synthesizing…')).toBeInTheDocument()
   expect(api.generate).toHaveBeenCalledWith('s')
   await act(async () => { await vi.advanceTimersByTimeAsync(4100) })
   expect(await screen.findByText('Your topics and one Project point the same way.')).toBeInTheDocument()

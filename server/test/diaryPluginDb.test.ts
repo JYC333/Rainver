@@ -209,7 +209,9 @@ describe('Diary package (Plan 7)', () => {
     expect((await db.pool.query('SELECT data_class FROM agent_data_read_logs WHERE run_id=$1', [runId])).rows.map(r => r.data_class)).toContain('sensitive');
 
     await consent(runId, 'write');
-    expect((await agentCall(runId, 'entry.propose_append', {date: '2026-11-19', text: 'Agent note'})).httpStatus).toBe(404);
+    // Having read the diary does not stop the consented write; it is still only a Proposal.
+    expect((await agentCall(runId, 'entry.propose_append', {date: '2026-11-19', text: 'Noted after reading'})).httpStatus).toBe(202);
+    expect((await get('2026-11-19')).entry.content).toBe('Written by me.');
 
     // A fresh Run needs separate consent to submit a Proposal for the person.
     const proposalRunId = await agentRun(snapshot);

@@ -13,7 +13,7 @@ export async function* readServerSentEvents(
   // Callers refuse an unopened response first (`streamRefusal`), so
   // its 401 reaches the session; this is only the type narrowing.
   if (!response.ok || !response.body) {
-    throw new ApiRequestError(`Run turn stream failed (${response.status})`, response.status)
+    throw new ApiRequestError('Live progress could not be read.', response.status)
   }
   const reader = response.body.getReader()
   const decoder = new TextDecoder()

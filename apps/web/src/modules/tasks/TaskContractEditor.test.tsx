@@ -47,7 +47,7 @@ describe('TaskContractEditor', () => {
 
     expect(screen.queryByText('Acceptance criteria JSON')).not.toBeInTheDocument()
     expect(screen.queryByText('Parent task ID')).not.toBeInTheDocument()
-    expect(screen.queryByLabelText('Max runs')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Max attempts')).not.toBeInTheDocument()
   })
   it('clears a stored time limit with an explicit null and leaves an unset one untouched', async () => {
     const user = userEvent.setup({ delay: null })
@@ -68,7 +68,7 @@ describe('TaskContractEditor', () => {
     const { unmount } = render(<TaskContractEditor task={{ ...base, max_duration_seconds: 3600 } as unknown as Task} boards={[]} agents={[]} submitLabel="Save contract" onSubmit={onSubmit} />)
     await user.click(screen.getByRole('button', { name: /Advanced execution limits/ }))
     await user.clear(screen.getByLabelText('Max duration (seconds)'))
-    await user.clear(screen.getByLabelText('Max runs'))
+    await user.clear(screen.getByLabelText('Max attempts'))
     await user.clear(screen.getByLabelText('Max cost'))
     await user.click(screen.getByRole('button', { name: 'Save contract' }))
     // The update API keeps an omitted field, so clearing a stored limit must send null.

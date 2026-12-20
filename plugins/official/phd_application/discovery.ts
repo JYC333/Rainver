@@ -56,6 +56,7 @@ export const evidenceTimesSchema = z.object({
 
 const savedCandidateSchema = candidateSchema.extend({
   evidence_times: evidenceTimesSchema.optional(),
+  review_by: z.string().datetime({offset:true}).optional(),
   unconfirmed_conflict: z.literal(true).optional(),
 });
 

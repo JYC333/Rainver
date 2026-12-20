@@ -15,10 +15,12 @@ import { isModuleLoadFailure, ModuleLoadFailurePanel } from '../../core/ModuleLo
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
 import { Textarea } from '../../components/ui/textarea';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../components/ui/dialog';
 import { DatePicker } from '../../components/ui/date-picker';
 import { Select } from '../../components/ui/select';
 import { Badge } from '../../components/ui/badge';
 import { formatDate, formatDateTime } from '../../i18n/format';
+import { scheduleRuleText } from '../../i18n/scheduleRuleText';
 import { Card, CardHeader, CardTitle, CardContent } from '../../components/ui/card';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '../../components/ui/tabs';
 import { bundledPlugin, bundledOperationPlugins } from './manifestCatalog';
@@ -29,9 +31,11 @@ import { onProjectPluginBindingsChanged, readProjectPluginBindings } from './use
 import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh';
 import { onPluginStateChanged } from './pluginStateEvents';
 import type { ProjectAreaOutletContext } from '../projects/ProjectAreaLayout';
+import { ScheduleRow, WorkDisclosure, WorkList, WorkRow, WorkSection } from '../projects/overview/WorkList';
 import { projectTaskHref } from '../projects/taskHref';
 import { projectDocuments, textUploadState } from './projectDocuments';
 import { PluginAgentSetup } from './PluginAgentSetup';
+import { PluginProjectReading } from '../projects/reading/PluginProjectReading';
 type Placement = 'navigation' | 'project.area' | 'project.overview.card';
 export function PluginSlot({
   pluginId,
@@ -130,7 +134,11 @@ function ScopedSlot({
     [version, setVersion] = useState(0);
   const [catalog, setCatalog] = useState<OfficialPluginListItem | null>(null);
   const [projectCanWrite, setProjectCanWrite] = useState<boolean>();
+  // Retain an unsent editor only across transient catalog failures in this
+  // keyed slot. Access loss, account changes and navigation drop the draft.
+  const overviewDraft = useRef<unknown>(undefined);
   const denied = useCallback(() => {
+    overviewDraft.current = undefined;
     ++lifetime.current.generation;
     lifetime.current.controller.abort();
     setView(null);
@@ -183,13 +191,12 @@ function ScopedSlot({
         setState('enabled');
       } catch (error) {
         if (!live || epoch !== sessionEpoch() || current !== sequence) return;
+        if ([401,403,404].includes(Number((error as {status?:number}).status))) return denied();
         ++lifetime.current.generation;
         lifetime.current.controller.abort();
         setCatalog(null);
         setView(null);
-        setState([401, 403, 404].includes(Number((error as {
-          status?: number;
-        }).status)) ? 'disabled' : isModuleLoadFailure(error) ? 'module-error' : 'error');
+        setState(isModuleLoadFailure(error) ? 'module-error' : 'error');
       }
     };
     ++lifetime.current.generation;
@@ -320,6 +327,10 @@ function ScopedSlot({
         Textarea,
         Select,
         DatePicker,
+        Dialog,
+        DialogContent,
+        DialogTitle,
+        DialogDescription,
         Badge,
         Card,
         CardHeader,
@@ -329,14 +340,18 @@ function ScopedSlot({
         TabsList,
         TabsTrigger,
         TabsContent,
+        WorkSection, WorkList, WorkRow, ScheduleRow, WorkDisclosure,
         t, locale,
         // A stored calendar day stays that day in every time zone.
         formatDay: day => formatDate(`${day}T00:00:00Z`, { timeZone: 'UTC' }),
+        formatSchedule: spec => scheduleRuleText(spec, t),
         ProposalLink: ({
           id
         }) => <Button className="max-md:min-h-[44px]" asChild variant="outline" size="sm"><Link to={spacePath(spaceId, `/proposals/${encodeURIComponent(id)}`)}>{t('plugin_ui.review')}</Link></Button>,
         projectDocuments: documents?.notes,
         projectMaterialFiles: entry?.project_documents === 'materials' ? documents?.files : undefined,
+        // A stable component (state survives address changes); only on the Materials entry of a Project.
+        ProjectReading: documents && entry?.project_documents === 'materials' ? PluginProjectReading : undefined,
         ProjectFilesLink: ({ folderId, path, children }) => {
           if (!projectId) return null;
           const params = new URLSearchParams();
@@ -351,9 +366,41 @@ function ScopedSlot({
           children
         }) => <Button className="max-md:min-h-[44px]" asChild variant="outline" size="sm"><Link to={spacePath(spaceId, `/knowledge/notes/${encodeURIComponent(noteId)}`)}>{children}</Link></Button>,
         loadProjectTasks,
+        overviewDraft: placement === 'project.overview.card' ? overviewDraft : undefined,
+        completeProjectTask: projectId && placement === 'project.overview.card' && projectCanWrite ? async id => {
+          const options = await projectAccess(true);
+          const cards = await loadProjectTasks();
+          if (!cards.some(card => card.id === id)) throw new Error('Unavailable task');
+          await commandReceipt('task.set_status',{task_id:id,status:'done'},crypto.randomUUID(),options);
+        } : undefined,
+        loadReminders: projectId && placement === 'project.overview.card' && bundle?.projectLayout?.gmailUpdates ? async () => {
+          const options = await projectAccess();
+          const rows = await activityApi.list({project_id:projectId,status:'raw',source_type:'operational_alert',limit:100},options);
+          const board = projectAreaPath(bundle.projectLayout!.gmailUpdates!.entry);
+          const opportunities = projectAreaPath('opportunities');
+          return rows.flatMap(row => {
+            const kind = row.metadata_json?.alert_kind;
+            if (!row.target_path || row.project_id !== projectId ||
+              (kind !== 'phd_application_reminder' && kind !== 'phd_opportunity_update')) return [];
+            const target = spacePath(spaceId,row.target_path);
+            const search = opportunities && target === opportunities ? '?view=search'
+              : opportunities && target.startsWith(opportunities+'?batch=') ? target.slice(opportunities.length) : undefined;
+            const related = search && row.metadata_json?.related_application_id;
+            const application = board && target.startsWith(board+'?record=') ? new URLSearchParams(target.split('?')[1]).get('record')
+              : typeof related === 'string' ? related : null;
+            const task = row.source_task_id && target === spacePath(spaceId,`/projects/${projectId}/tasks/${row.source_task_id}`) ? row.source_task_id : null;
+            if (!task && !application && !search) return [];
+            const key = crypto.randomUUID();
+            return [{id:row.id,title:row.title ?? '',at:row.updated_at,search,task,application,markRead:async () => {
+              await commandReceipt('activity.archive',{activity_id:row.id},key,await projectAccess());
+              notifyReviewAttentionChanged();
+            }}];
+          });
+        } : undefined,
         formatInstant: formatDateTime,
-        TaskLink: ({ id, children }) => <Link className="inline-flex items-center max-md:min-h-[44px] underline-offset-4 hover:underline focus-visible:underline" to={spacePath(spaceId, projectTaskHref(projectId ?? '', id))}>{children}</Link>,
-        ProjectUpdatesLink: placement === 'project.overview.card' && projectId ? () =>
+        TaskLink: ({ id, className, children }) => <Link className={className ?? 'inline-flex items-center max-md:min-h-[44px] underline-offset-4 hover:underline focus-visible:underline'} to={spacePath(spaceId, projectTaskHref(projectId ?? '', id))}>{children}</Link>,
+        // Inside the Project the navigation already has Updates; the standalone entry's does not.
+        ProjectUpdatesLink: entryPath && placement === 'project.overview.card' && projectId ? () =>
           <Link className="inline-flex items-center max-md:min-h-[44px] hover:underline underline-offset-4"
             to={spacePath(spaceId, `/projects/${encodeURIComponent(projectId)}/updates`)}>{t('collab_ui.nav.updates')}</Link> : undefined,
         renderOverviewGmailNotice: placement === 'project.overview.card' && projectId && bundle?.projectLayout?.gmailUpdates ? () => {
@@ -362,7 +409,7 @@ function ScopedSlot({
             overviewHref={`${href}#gmail-application-updates`} />;
         } : undefined,
         hasProjectOverview: Boolean(activeOverview),
-        CalendarDayLink: placement === 'project.overview.card' && calendarAvailable ? ({ day, children }) =>
+        CalendarDayLink: !entryPath && placement === 'project.overview.card' && calendarAvailable ? ({ day, children }) =>
           <Link className="inline-flex items-center max-md:min-h-[44px] hover:underline focus-visible:underline underline-offset-4"
             to={{ pathname: spacePath(spaceId, '/calendar'), search: `?date=${encodeURIComponent(day)}` }}>{children}</Link> : undefined,
         renderAgentSetup: (shortcut, options) => projectId && !entryPath && <PluginAgentSetup
@@ -406,9 +453,11 @@ function ScopedSlot({
           };
         } : undefined,
         entrySearch: search,
-        setEntrySearch: value => navigate({search: value}),
+        // A tab reports one click twice, on press and on focus, before the address reaches it
+        // again; the second report must not leave Back an identical entry to step through.
+        setEntrySearch: value => { if (value !== window.location.search) navigate({search: value}); },
         EntryLink: ({
-          entry: target, search: targetSearch, action,
+          entry: target, search: targetSearch, action, className,
           children
         }) => {
           const pathname = areaPath(target);
@@ -422,7 +471,7 @@ function ScopedSlot({
           </Button>;
           return action
             ? <Button asChild size="sm" variant="secondary" className="max-md:min-h-[44px]"><Link to={to}>{children}</Link></Button>
-            : <Link className="inline-flex max-md:min-h-[44px] items-center hover:underline focus-visible:underline underline-offset-4" to={to}>{children}</Link>;
+            : <Link className={className ?? 'inline-flex max-md:min-h-[44px] items-center hover:underline focus-visible:underline underline-offset-4'} to={to}>{children}</Link>;
         }
       }
     };

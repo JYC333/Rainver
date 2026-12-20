@@ -553,8 +553,9 @@ A directly addressed PhD companion in its Project Room and an admitted
 scheduled PhD search Run can use `project.reading.read_public` to fetch public
 HTTP(S) originals without creating a Source or a Reading item. It reuses Sources'
 credential-free guarded fetch, byte and redirect limits, and HTML, text and
-PDF extraction. The action uses the Project Run grant and policy gateway,
-including the sensitive-read egress gate. It rechecks the live access,
+PDF extraction. The action uses the Project Run grant and policy gateway. A
+Run holding another person's private content or a personal Memory grant is
+refused; its own reads are no restriction. It rechecks the live access,
 companion admission and Run attempt before every request and before delivery.
 The tool accepts public posting and filter parameters. URL credentials and
 recognized credential, session and signed-link query parameters are refused

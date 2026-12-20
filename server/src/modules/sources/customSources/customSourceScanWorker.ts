@@ -17,7 +17,7 @@ import { enqueueItemsForAnnotation } from "../../sourceAnnotation/index.js";
 import { fetchCustomSourceEndpointHtml } from "./customSourceEndpointFetch.js";
 import type { OutboundGuard } from "../outboundUrlSafety.js";
 import { CustomSourceCredentialService } from "./customSourceCredentialService.js";
-import { rescheduleSourceChannelScanAfterRun } from "../sourceConnectionScheduler.js";
+import { recordChannelScanCompletion } from "../sourceConnectionScheduler.js";
 
 interface QueuedRunRow {
   id: string;
@@ -61,7 +61,7 @@ export async function reconcileTerminalCustomSourceScans(
          FROM stranded s WHERE ej.id=s.extraction_job_id RETURNING s.*`, target ? [limit, target.jobId, target.spaceId] : [limit]);
     for (const row of repaired.rows) {
       if (row.failure_class === SUPERSEDED_SCAN_CODE) continue;
-      await rescheduleSourceChannelScanAfterRun(tx, { channelId: row.source_channel_id, completedAt: new Date(row.completed_at).toISOString() });
+      await recordChannelScanCompletion(tx, { channelId: row.source_channel_id, completedAt: new Date(row.completed_at).toISOString() });
       if (row.status !== "succeeded" || row.items_created === 0) continue;
       const input = { spaceId: row.space_id, sourceChannelId: row.source_channel_id, sourceConnectionId: row.source_connection_id, newItemCount: row.items_created };
       await emitSourcePostProcessingEvent(tx, input);
@@ -326,7 +326,7 @@ async function runOne(db: Queryable, config: ServerConfig, run: QueuedRunRow, gu
       ],
     );
     await updateRepairStatusAfterRun(db, run);
-    await rescheduleSourceChannelScanAfterRun(db, { channelId: run.source_channel_id, completedAt });
+    await recordChannelScanCompletion(db, { channelId: run.source_channel_id, completedAt });
   }
   return true;
 }

@@ -70,6 +70,7 @@ export interface ExecutionHostRow {
   last_heartbeat_at: string | null;
   managed_workspaces_json: unknown;
   capabilities_json: unknown;
+  provider_proxy_base_url: string | null;
 }
 
 export interface ExecutionLocationRow {
@@ -102,6 +103,10 @@ export interface RuntimeProfileRow {
   workspace_location_id: string | null;
   enabled: boolean;
   is_default: boolean;
+  /** A Provider-bound runtime needs no account of its own on the Host. */
+  backend_mode: "runtime_native" | "model_provider";
+  model_provider_id: string | null;
+  model_name: string | null;
 }
 
 interface ConversationRuntimeThreadRow {
@@ -148,7 +153,8 @@ export class PgConversationExecutionContextRepository {
         WHERE s.id = $1
           AND s.space_id = $2
           AND s.status = 'active'
-          AND (NOT $4::boolean OR s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb)
+          AND (NOT $4::boolean OR (s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
+              AND s.metadata_json->'private_participant' IS DISTINCT FROM 'true'::jsonb))
           AND (
             (s.room_id IS NULL AND s.user_id = $3)
             OR (s.room_id IS NOT NULL AND EXISTS (
@@ -280,7 +286,8 @@ export class PgConversationExecutionContextRepository {
 
   async listHosts(userId: string): Promise<ExecutionHostRow[]> {
     const result = await this.db.query<ExecutionHostRow>(
-      `SELECT id, name, kind, status, owner_user_id, last_heartbeat_at, managed_workspaces_json, capabilities_json
+      `SELECT id, name, kind, status, owner_user_id, last_heartbeat_at, managed_workspaces_json, capabilities_json,
+              provider_proxy_base_url
          FROM hosts
         WHERE kind = 'server' OR (owner_user_id = $1 AND status <> 'revoked')
         ORDER BY (kind = 'server') DESC, created_at ASC, id ASC`,
@@ -338,7 +345,8 @@ export class PgConversationExecutionContextRepository {
       `SELECT profile.id, profile.agent_id, agent.name AS agent_name,
               profile.runtime_key, profile.runtime_installation,
               profile.execution_host_id, profile.workspace_mode,
-              profile.workspace_location_id, profile.enabled, profile.is_default
+              profile.workspace_location_id, profile.enabled, profile.is_default, profile.backend_mode,
+              profile.model_provider_id, profile.model_name
          FROM agent_runtime_profiles profile
          JOIN agents agent ON agent.id = profile.agent_id AND agent.space_id = profile.space_id
         WHERE profile.space_id = $1 AND profile.agent_id = $2 AND profile.id = $3
@@ -398,7 +406,8 @@ export class PgConversationExecutionContextRepository {
               profile.runtime_key, profile.runtime_installation,
               profile.name AS profile_name,
               profile.execution_host_id, profile.workspace_mode,
-              profile.workspace_location_id, profile.enabled, profile.is_default
+              profile.workspace_location_id, profile.enabled, profile.is_default, profile.backend_mode,
+              profile.model_provider_id, profile.model_name
          FROM agent_runtime_profiles profile
          JOIN agents agent ON agent.id = profile.agent_id AND agent.space_id = profile.space_id
          LEFT JOIN workspace_locations location ON location.id = profile.workspace_location_id AND location.space_id = profile.space_id
@@ -435,7 +444,7 @@ export class PgConversationExecutionContextRepository {
   }
 
   async participationSnapshot(session: ExecutionSessionRow): Promise<{participant_agent_ids:string[];participants_revision:string}> {
-    const result=await this.db.query<{revision:string}>(`SELECT md5(COALESCE((SELECT string_agg(agent_id || ':' || participating::text || ':' || updated_at::text, ',' ORDER BY agent_id) FROM session_conversation_backends WHERE space_id=$1 AND session_id=$2),'') || ':' || COALESCE((SELECT roster_revision::text FROM rooms WHERE space_id=$1 AND id=$3),'')) AS revision`,[session.space_id,session.id,session.room_id]);
+    const result=await this.db.query<{revision:string}>(`SELECT md5(COALESCE((SELECT string_agg(agent_id || ':' || participating::text || ':' || updated_at::text, ',' ORDER BY agent_id) FROM session_conversation_backends WHERE space_id=$1 AND session_id=$2),'') || ':' || COALESCE((SELECT roster_revision::text FROM rooms WHERE space_id=$1 AND id=$3),'') || ':' || COALESCE((SELECT metadata_json->>'chair_agent_id' FROM sessions WHERE id=$2 AND space_id=$1),'')) AS revision`,[session.space_id,session.id,session.room_id]);
     return {participant_agent_ids:await this.listConversationParticipantAgentIds(session),participants_revision:result.rows[0]!.revision};
   }
 
@@ -455,9 +464,13 @@ export class PgConversationExecutionContextRepository {
   async listBindings(spaceId: string, sessionId: string): Promise<Array<{
     agent_id: string;
     runtime_profile_id: string;
+    backend_mode: "runtime_native" | "model_provider";
+    model_provider_id: string | null;
+    model_name: string | null;
   }>> {
-    const result = await this.db.query<{ agent_id: string; runtime_profile_id: string }>(
-      `SELECT agent_id, runtime_profile_id
+    const result = await this.db.query<{ agent_id: string; runtime_profile_id: string; backend_mode: "runtime_native" | "model_provider"; model_provider_id: string | null; model_name: string | null }>(
+      `SELECT agent_id, runtime_profile_id, backend_mode_snapshot AS backend_mode,
+              model_provider_id_snapshot AS model_provider_id, model_name_snapshot AS model_name
          FROM session_conversation_backends
         WHERE space_id = $1 AND session_id = $2 AND participating
           AND EXISTS (SELECT 1 FROM sessions s WHERE s.space_id=$1 AND s.id=$2

@@ -42,7 +42,7 @@ export function GraphToolbar({
         ]}
         className="w-28"
       />
-      {warning && <div className="ml-auto truncate text-xs text-amber-600 dark:text-amber-300">{warning}</div>}
+      {warning && <div className="ml-auto truncate text-xs text-warning">{warning}</div>}
     </div>
   )
 }

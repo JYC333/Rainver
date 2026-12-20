@@ -1,3 +1,4 @@
+import { NoteCitationPicker } from './NoteCitationPicker'
 import { EditorSnapshotPendingContext } from './useFileSnapshotRequest'
 import { ConversationVoiceInput } from './ConversationVoiceInput'
 import { useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
@@ -9,7 +10,8 @@ import type { ConversationInputPart, RuntimePromptCapabilities } from '@rainver/
 import { ConversationInputSendGuardContext, useConversationInputDraft, type ConversationInputFileSource } from './ConversationInputComposer'
 
 /** One composer frame for direct chat, Rooms, and the Project sidecar. */
-export function ConversationComposer({ submitForm = false, editor, pastedText, onPastedTextChange, textAttachmentLimit, controls, note, sending, inputDisabled = sending, sendDisabled, voiceSendDisabled = sendDisabled, onSend, attachments, renderInputReferences = true, inputAttachmentsEnabled = true, inputParts, onInputPartsChange, projectId, projectFolderId, fileSources, sessionId, inputResetToken, inputCapabilities, inputCapabilityMessage, voiceDestination, onTranscript, onVoiceSend, onPaste, onDragOver, onDrop }: {
+export function ConversationComposer({ accountNotes, submitForm = false, editor, pastedText, onPastedTextChange, textAttachmentLimit, controls, note, sending, inputDisabled = sending, sendDisabled, voiceSendDisabled = sendDisabled, onSend, attachments, renderInputReferences = true, inputAttachmentsEnabled = true, inputParts, onInputPartsChange, projectId, projectFolderId, fileSources, sessionId, inputResetToken, inputCapabilities, inputCapabilityMessage, voiceDestination, onTranscript, onVoiceSend, onPaste, onDragOver, onDrop }: {
+  accountNotes?: boolean
   submitForm?: boolean
   editor: ReactNode
   pastedText?: string
@@ -132,6 +134,7 @@ export function ConversationComposer({ submitForm = false, editor, pastedText, o
                 onClick={() => textFileRef.current?.click()}><Paperclip className="size-4" /></Button>
             </div>}
             {textFileError && <span role="alert" className="text-xs text-destructive">{t('conversation_ui.input.text_file_invalid')}</span>}
+            {onTranscript && <NoteCitationPicker account={accountNotes} insert={onTranscript} projectId={projectId} disabled={inputDisabled} />}
             {onTranscript && <ConversationVoiceInput key={voiceDestination ?? sessionId ?? 'draft'}
               disabled={inputDisabled} sendDisabled={!onVoiceSend || voiceSendDisabled || !draftCanSend}
               onTranscript={(text, send) => {

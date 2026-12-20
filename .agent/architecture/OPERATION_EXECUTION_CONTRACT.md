@@ -573,7 +573,8 @@ with explicit registration when implemented, not arbitrary exception strings.
 | Code | HTTP | Retryable | Cached request failure? |
 |---|---|---|---|
 | `authentication_required` | 401 | false | no |
-| `operation_not_found` | 404 | false | no; uniform for unknown op, hidden actor/surface, cross-Space/resource access, denied policy or result visibility |
+| `operation_not_found` | 404 | false | no; uniform for unknown op, hidden actor/surface, cross-Space/resource access, a policy rule whose existence is private, or result visibility |
+| `operation_policy_denied` | 403 | false | no; only after `authorize` proved the caller may use the target. Carries `metadata.code = policy_denied` and `policy_rule_id`, never target content |
 | `operation_version_unsupported` | 409 | false | no new record; preserve old key binding |
 | `operation_invalid_input` | 422 | false | no |
 | `idempotency_key_required` | 422 | false | no |

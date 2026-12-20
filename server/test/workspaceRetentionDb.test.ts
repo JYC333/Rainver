@@ -1205,6 +1205,7 @@ describe('isolated source retention',()=>{
  it('releases more refs than one frame or Host page holds, page by page, and only then reports reclaimed',async ctx=>{
   if(!db.available)return ctx.skip();
   const {w}=await settled('integrated');
+  await db.pool.query(`UPDATE execution_workspaces SET retention_json=jsonb_build_object('proof_refused_reason','unmerged_source','proof_refused_tip',$2::text,'proof_refused_at',now()-interval '2 hours') WHERE id=$1`,[w.workspace.id,B]);
   const sha=(i:number)=>i.toString(16).padStart(40,'e');
   const owned=Array.from({length:450},(_,i)=>({ref:`refs/rainver/native-preimages/${w.workspace.id}/g1/${randomUUID()}`,commit:sha(i)})).sort((a,b)=>a.ref<b.ref?-1:1);
   let live=new Set(owned.map(o=>o.ref));const releasedNames:string[]=[];
@@ -1239,6 +1240,7 @@ describe('isolated source retention',()=>{
   expect(truncatedOnce).toBe(true);expect(pageFrames).toBeGreaterThanOrEqual(2);
   // The last page records the real outcome, never a lingering `releasing_refs`.
   expect(await workspace(w.workspace.id)).toMatchObject({retention_json:{state:'reclaimed',reason:'merged',retained_refs:0}});
+  expect((await workspace(w.workspace.id)).retention_json).not.toHaveProperty('proof_refused_reason');
   expect((await resource(w.workspace.id,key)).attempts).toBeLessThanOrEqual(1);
  });
 
@@ -2285,6 +2287,55 @@ it('rolls back the release epoch when durable plan persistence is interrupted, t
 
 
 describe('cleanup attention recovery',()=>{
+ it('forgets an expired refusal after successful release without waiting for target movement',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const {row}=await settled('no_changes',20,A),hosts=confirmingHosts();
+  let refused=true;
+  hosts.requestTaskBranch=async(_h,_t,frame):Promise<any>=>(frame as any).action==='inspect'
+   ?{ok:true,commit:A,inventory:inventory()}
+   :{ok:true,cleanup_state:'cleaned',inventory:cleaned(refused?{branch:true,branch_retained_reason:'workspace_reclaim_unproven'}:{})};
+  const release=async()=>advanceWorkspaceCleanup(db.pool,row.id,'source-g1',(await queued(row.id,A)).operation_id,OWNER,hosts);
+  await release();
+  expect((await workspace(row.id)).retention_json).toMatchObject({state:'retained',proof_refused_reason:'unmerged_source',proof_refused_tip:A});
+  await db.pool.query("UPDATE execution_workspaces SET retention_json=retention_json||jsonb_build_object('proof_refused_at',now()-interval '2 hours') WHERE id=$1",[row.id]);
+  refused=false;
+  await release();
+  const after=await workspace(row.id);
+  expect(after).toMatchObject({cleanup_state:'cleaned',retention_json:{state:'reclaimed',reason:'no_changes'}});
+  for(const key of ['proof_refused_reason','proof_refused_tip','proof_refused_at'])expect(after.retention_json).not.toHaveProperty(key);
+ });
+
+ it('recovers retired cleanup attention after a fresh absence report even when the parent branch is gone',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const {row}=await settled('no_changes',20,A),hosts=confirmingHosts();
+  const source={...await queued(row.id,A),state:'cleaned',retain_branch:false,release_epoch:0};
+  await db.pool.query(`UPDATE execution_workspaces SET state='retired',materialization_epoch=1,cleanup_state='blocked',
+   cleanup_json=jsonb_build_object('source-g1',$2::jsonb),inventory_json='{"reconciliation_error":"workspace_reconciliation_failed","reconciliation_failed_at":"2026-01-01T00:00:00Z"}',
+   retention_json=jsonb_build_object('state','reclaimed','reason','no_changes','proof_refused_reason','unmerged_source','proof_refused_tip',$3::text,'proof_refused_at',now()-interval '2 hours') WHERE id=$1`,[row.id,JSON.stringify(source),A]);
+  const reconcile=async()=>expect((await reconcileExecutionWorkspaces(db.pool,'/',{hostId:HOST,hosts})).failures).toEqual([]);
+  hosts.isOnline=()=>false;
+  await reconcile();
+  const offline=await workspace(row.id);
+  expect(offline.cleanup_state).toBe('blocked');
+  expect(offline.retention_json).not.toHaveProperty('proof_refused_reason');
+  expect(offline.retention_json).not.toHaveProperty('proof_probe_at');
+  hosts.isOnline=()=>true;
+  let observed=cleaned();
+  hosts.requestTaskBranch=async():Promise<any>=>({ok:true,commit:null,inventory:observed});
+  for(const unsafe of [{worktree:true},{quarantined_whole:1},{active:true},{registration:undefined},{materialization_epoch:0}]){
+   observed=cleaned(unsafe);
+   await reconcile();
+   expect((await workspace(row.id)).cleanup_state).toBe('blocked');
+  }
+  observed=cleaned({target_commit:null,materialization_epoch:1});
+  await reconcile();
+  const after=await workspace(row.id);
+  expect(after).toMatchObject({state:'retired',cleanup_state:'cleaned',retention_json:{state:'reclaimed',reason:'no_changes'}});
+  expect(after.cleanup_json).toEqual(offline.cleanup_json);
+  expect(after.inventory_json).not.toHaveProperty('reconciliation_error');
+  expect(after.inventory_json).not.toHaveProperty('reconciliation_failed_at');
+ });
+
  it.for(['ready','retired'] as const)('does not advertise a cleanup retry for quarantine-only attention, and clears it after a fresh %s inspection',async(ownerState,ctx)=>{
   if(!db.available)return ctx.skip();
   const {refreshCleanupSummary}=await import('../src/modules/hosts/workspaceCleanup.js');

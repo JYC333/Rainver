@@ -1,4 +1,6 @@
 import i18n from '../../i18n'
+import { scheduleRuleText } from '../../i18n/scheduleRuleText'
+import type { ScheduleSpec } from '@rainver/protocol'
 import type { SourceChannel, SourceItem, SourceCapturePolicy, SourceScheduleRule } from '../../types/api'
 
 export type ItemFilter = 'open' | 'new' | 'triaged' | 'selected' | 'ignored'
@@ -16,7 +18,13 @@ export const FREQUENCIES = [
   { value: 'weekly', label: 'Weekly' },
 ]
 
-export function monitorFrequencyLabel(frequency: SourceChannel['fetch_frequency']): string {
+/**
+ * How often a monitor is collected: its own time rule when it has one (`schedule_rule.schedule`, e.g. every 17 minutes —
+ * its `fetch_frequency` is then only the nearest label), else its frequency.
+ */
+export function monitorFrequencyLabel(frequency: SourceChannel['fetch_frequency'], scheduleRule?: SourceChannel['schedule_rule']): string {
+  const rule = scheduleRule?.schedule as ScheduleSpec | undefined
+  if (frequency !== 'manual' && rule && typeof rule === 'object' && 'kind' in rule) return `${i18n.t('schedule_rule.label')}: ${scheduleRuleText(rule, i18n.t.bind(i18n) as Parameters<typeof scheduleRuleText>[1])}`
   return frequency === 'manual' ? 'Manual updates' : `Updates ${frequency}`
 }
 

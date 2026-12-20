@@ -4,7 +4,7 @@ import { assertProjectWriter, canWriteProject } from "../projects/access.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import type { AgentRunGroupRecord } from "./repository.js";
 import {
-  consecutiveFailures, containerResults, countContainerDelegations, personAuthorizedRoot, type ContainerResult,
+  consecutiveFailures, containerProgress, containerResults, FAILURE_STREAK_LIMIT, countContainerDelegations, personAuthorizedRoot, type ContainerResult,
 } from "../rooms/delegationBudget.js";
 export { consecutiveFailures } from "../rooms/delegationBudget.js";
 import { AgentGroupRefusal } from "./hostDispatchErrors.js";
@@ -146,7 +146,7 @@ export async function collaborationStopReason(
   if (!config) return "stopped";
   if (container.status === "paused") return "paused";
   if (["cancelled", "failed"].includes(container.status)) return "stopped";
-  if (results && consecutiveFailures(results) >= 3) return "repeated_failures";
+  if (results && consecutiveFailures(results) >= FAILURE_STREAK_LIMIT) return "repeated_failures";
   if (!container.project_id || !await canWriteProject(db, container.space_id, container.project_id, container.manager_user_id)) return "project_access_lost";
   const task = await collaborationTask(db, container, config.task_id, container.manager_user_id, lock);
   if (!task) return "task_unavailable";
@@ -162,14 +162,14 @@ export async function collaborationStopReason(
  * unattributed, with no fan-out).
  */
 export async function collaborationContinuation(db: Queryable, container: Container): Promise<CollaborationStopReason | null> {
-  return collaborationStopReason(db, container, await collaborationResults(db, container));
+  return collaborationStopReason(db, container, (await collaborationProgress(db, container)).recent);
 }
 
 export type CollaborationResult = ContainerResult;
 
-/** This declaration's admitted delegations, newest first. */
-export function collaborationResults(db: Queryable, container: Container) {
-  return containerResults(db, container.space_id, container.id, container.collaboration?.delegations_offset ?? 0);
+/** Keep the count and the stop decision on the same declaration and database snapshot. */
+export function collaborationProgress(db: Queryable, container: Container) {
+  return containerProgress(db, container.space_id, container.id, container.collaboration?.delegations_offset ?? 0);
 }
 
 export async function collaborationLimits(db: Queryable, group: AgentRunGroupRecord, input: Request, persist = false) {
@@ -220,17 +220,18 @@ export async function collaborationLimits(db: Queryable, group: AgentRunGroupRec
   }
   if (!container?.collaboration) return null;
   const config = container.collaboration;
-  const results = await collaborationResults(db, container);
+  const {count, recent} = await collaborationProgress(db, container);
   const permitted = input.requesting_agent_id === config.coordinator_agent_id
     && config.participant_agent_ids.includes(input.target_agent_id)
-    && await collaborationStopReason(db, container, results) === null;
-  const delegations = results.length + 1;
+    && await collaborationStopReason(db, container, recent) === null;
+  const delegations = count + 1;
   if (persist && permitted) {
     const history = container.budget_json?.collaboration_history;
     const epoch = (Array.isArray(history) ? history.length : 0) + (newDeclaration && previous ? 1 : 0);
     const through = await postWorkReminder(db, container, {
       kind: "collaboration", key: `${container.id}:collaboration:${epoch}`, count: delegations,
-      notifiedThrough: config.reminder_notified_through, results, since: config.declared_at,
+      notifiedThrough: config.reminder_notified_through, since: config.declared_at,
+      results: () => containerResults(db, group.space_id, container.id, config.delegations_offset),
       turnsOffset: config.turns_offset, taskId: config.task_id,
     });
     const next: Collaboration = through === null ? config : { ...config, reminder_notified_through: through };

@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { pgTable, primaryKey, varchar, timestamp, jsonb, boolean, integer, uniqueIndex, index, check } from "drizzle-orm/pg-core";
+import { pgTable, primaryKey, varchar, timestamp, jsonb, boolean, integer, bigint, customType, uniqueIndex, index, check } from "drizzle-orm/pg-core";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
 
@@ -36,4 +36,16 @@ export const agentAttentionSourceRevisions = pgTable("agent_attention_source_rev
   scopeKey: varchar("scope_key", { length: 80 }).default("global").notNull(),
   backendSlot: integer("backend_slot").notNull(),
   transactionId: varchar("transaction_id", { length: 20 }).notNull(),
+  previousTransactionId: varchar("previous_transaction_id", { length: 20 }),
+  changedRunId: varchar("changed_run_id", { length: 36 }),
 }, t => [primaryKey({ name: "agent_attention_source_revisions_pkey", columns: [t.scopeKey, t.backendSlot] })]);
+
+// One replaceable, compressed current-work summary per viewer. No Run bodies or authority.
+const binary = customType<{ data: Uint8Array }>({ dataType: () => "bytea" });
+export const agentAttentionWorkSummaries = pgTable("agent_attention_work_summaries", {
+  userId: varchar("user_id", { length: 36 }).primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  revision: varchar("revision", { length: 64 }).notNull(),
+  readAtUs: bigint("read_at_us", { mode: "bigint" }).notNull(),
+  validUntil: timestamp("valid_until", { withTimezone: true, mode: "string" }).notNull(),
+  summary: binary("summary").notNull(),
+});

@@ -51,7 +51,7 @@ function GapBadges({ summary }: { summary: AskSpaceResponse['gap_summary'] }) {
   return (
     <div className="flex flex-wrap gap-2">
       {active.map(([label, value]) => (
-        <Badge key={label} variant="outline" className="text-amber-700 dark:text-amber-300">{label}: {value}</Badge>
+        <Badge key={label} variant="outline" className="text-warning">{label}: {value}</Badge>
       ))}
       {summary.low_coverage_domains.map(domain => (
         <Badge key={domain} variant="outline">low coverage: {DOMAIN_LABELS[domain]}</Badge>
@@ -75,12 +75,12 @@ function ReviewableGaps({ gap }: { gap: NonNullable<AskSpaceDomainSection['brief
   return (
     <div className="mt-3 border-t border-border pt-3">
       <div className="mb-1 text-[11px] uppercase tracking-wide text-muted-foreground">Reviewable gaps</div>
-      {gap.low_coverage && <p className="mb-1 text-xs text-amber-700 dark:text-amber-300">Low coverage — few sources matched this question.</p>}
+      {gap.low_coverage && <p className="mb-1 text-xs text-warning">Low coverage — few sources matched this question.</p>}
       {sourceGaps.length > 0 && (
         <ul className="space-y-1 text-xs">
           {sourceGaps.map(item => (
             <li key={`${item.kind}:${item.object_type}:${item.object_id}`} className="flex items-start gap-2">
-              <Badge variant="outline" className="text-[10px] text-amber-700 dark:text-amber-300">{item.kind}</Badge>
+              <Badge variant="outline" className="text-[10px] text-warning">{item.kind}</Badge>
               <span className="min-w-0"><span className="truncate font-medium">{item.title}</span> — <span className="text-muted-foreground">{item.reason}</span></span>
             </li>
           ))}
@@ -121,7 +121,7 @@ function DomainSection({ section }: { section: AskSpaceDomainSection }) {
         </div>
       </div>
       {section.error_code ? (
-        <p className="text-sm text-destructive">This domain could not be answered ({section.error_code}).</p>
+        <p className="text-sm text-destructive">This domain could not be answered.</p>
       ) : brief?.answer ? (
         <p className="whitespace-pre-wrap text-sm text-foreground">{brief.answer}</p>
       ) : (
@@ -145,7 +145,7 @@ function DomainSection({ section }: { section: AskSpaceDomainSection }) {
       )}
       {brief && <ReviewableGaps gap={brief.gap_analysis} />}
       {section.artifact_error && (
-        <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">Brief was not saved ({section.artifact_error}).</p>
+        <p className="mt-2 text-[11px] text-warning">Brief was not saved ({section.artifact_error}).</p>
       )}
     </Card>
   )
@@ -380,7 +380,7 @@ function AskSpaceEntry({ entryKey, activeSpaceId }: { entryKey: string; activeSp
                 </div>
                 <GapBadges summary={result.gap_summary} />
                 {result.session_artifact_error && (
-                  <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">Session not saved ({result.session_artifact_error}).</p>
+                  <p className="mt-2 text-[11px] text-warning">Session not saved ({result.session_artifact_error}).</p>
                 )}
                 <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3">
                   {result.follow_ups.map(followUp => (

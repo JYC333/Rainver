@@ -8,6 +8,7 @@
  * Messages labelled draft, sent, spam, trash or chat never match.
  */
 import { GmailMonitorCriteriaSchema, type GmailMonitorCriteria } from "@rainver/protocol";
+import type { Queryable } from "../../routeUtils/common.js";
 import { GMAIL_NON_INBOUND_LABELS } from "./gmailSyncContract.js";
 
 export interface GmailMessageHeaders {
@@ -48,4 +49,23 @@ export function gmailMonitorMatches(criteria: GmailMonitorCriteria, message: Gma
   }
   if (criteria.label_any.length && !criteria.label_any.some((label) => message.labelIds.includes(label))) return false;
   return criteria.from_any.length + criteria.subject_any.length + criteria.label_any.length > 0;
+}
+
+/** Criteria as one comparable value: each field's values sorted and deduplicated. */
+export function normalizedGmailMonitorCriteria(criteria: GmailMonitorCriteria): GmailMonitorCriteria {
+  const sorted = (values: readonly string[]) => [...new Set(values)].sort();
+  return { from_any: sorted(criteria.from_any), subject_any: sorted(criteria.subject_any), label_any: sorted(criteria.label_any) };
+}
+
+/** The owner's monitor on this connection with exactly these criteria, if any (an active one first). */
+export async function identicalGmailMonitor(db: Queryable, input: { spaceId: string; ownerUserId: string; connectionId: string; criteria: GmailMonitorCriteria; lock?: boolean }) {
+  const wanted = JSON.stringify(normalizedGmailMonitorCriteria(input.criteria));
+  const rows = (await db.query<{ id: string; status: "active" | "paused"; criteria: unknown }>(
+    `SELECT id,status,criteria FROM gmail_monitor_rules WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3 AND status<>'retired'
+      ORDER BY (status='active') DESC,created_at,id${input.lock ? " FOR UPDATE" : ""}`,
+    [input.spaceId, input.ownerUserId, input.connectionId])).rows;
+  return rows.find((row) => {
+    const parsed = GmailMonitorCriteriaSchema.safeParse(row.criteria);
+    return parsed.success && JSON.stringify(normalizedGmailMonitorCriteria(parsed.data)) === wanted;
+  }) ?? null;
 }

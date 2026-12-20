@@ -1,3 +1,5 @@
+import { readTransferMessage } from "./transferMessage.js";
+import { RoomMutationError } from "./roomMutationError.js";
 import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { withQueryableTransaction } from "../routeUtils/common.js";
@@ -27,6 +29,21 @@ const PLACEHOLDER_TITLE_SQL = `lower(btrim(COALESCE(session_row.title, ''))) IN 
 
 function isPlaceholderTitle(value: string): boolean {
   return (PLACEHOLDER_TITLES as readonly string[]).includes(value.trim().toLowerCase());
+}
+
+interface TitleSource {
+  content: string;
+  shared_from: string | null;
+}
+
+function titleInput(message: TitleSource): string | null {
+  if (message.shared_from !== "private_assistant_excerpt") return message.content;
+  try {
+    return readTransferMessage(message.content).content;
+  } catch (error) {
+    if (error instanceof RoomMutationError) return null;
+    throw error;
+  }
 }
 
 interface RoomConversationTitleDependencies {
@@ -195,8 +212,8 @@ export class RoomConversationTitleService {
     sourceMessageId: string;
     sourceUserId: string;
   }): Promise<string | null> {
-    const source = await this.db.query<{ content: string }>(
-      `SELECT message.content
+    const source = await this.db.query<TitleSource>(
+      `SELECT message.content, message.metadata_json->>'shared_from' AS shared_from
          FROM messages message
          JOIN sessions session_row
            ON session_row.id=message.session_id AND session_row.space_id=message.space_id
@@ -212,22 +229,22 @@ export class RoomConversationTitleService {
         LIMIT 1`,
       [input.spaceId, input.roomId, input.sessionId, input.sourceMessageId, input.sourceUserId],
     );
-    return source.rows[0]?.content ?? null;
+    return source.rows[0] ? titleInput(source.rows[0]) : null;
   }
 
   /** Titles conversations that still have a placeholder title, without waiting for another message. */
   async reconcilePending(limit = 100): Promise<number> {
-    const rows = await this.db.query<{
+    const rows = await this.db.query<TitleSource & {
       space_id: string;
       room_id: string;
       session_id: string;
       message_id: string;
       user_id: string;
-      content: string;
     }>(
       `SELECT DISTINCT ON (session_row.id)
               session_row.space_id,session_row.room_id,session_row.id AS session_id,
-              message.id AS message_id,message.user_id,message.content
+              message.id AS message_id,message.user_id,message.content,
+              message.metadata_json->>'shared_from' AS shared_from
          FROM sessions session_row
          JOIN rooms room
            ON room.id=session_row.room_id AND room.space_id=session_row.space_id
@@ -243,13 +260,15 @@ export class RoomConversationTitleService {
     );
     let updated = 0;
     for (const row of rows.rows) {
+      const content = titleInput(row);
+      if (content === null) continue;
       const result = await requestRoomConversationTitle(this.db, {
         spaceId: row.space_id,
         roomId: row.room_id,
         sessionId: row.session_id,
         sourceMessageId: row.message_id,
         sourceUserId: row.user_id,
-        content: row.content,
+        content,
       });
       if (result) updated += 1;
     }

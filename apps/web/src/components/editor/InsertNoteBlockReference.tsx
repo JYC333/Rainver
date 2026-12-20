@@ -1,6 +1,6 @@
 import { useContext, useId, useState } from 'react'
 import type { Editor } from '@tiptap/core'
-import { NOTE_BLOCK_REFERENCE_NODE, NoteBlockReferenceSchema } from '@rainver/protocol'
+import { NOTE_POINTER_NODE, NOTE_BLOCK_REFERENCE_NODE, NoteBlockReferenceSchema } from '@rainver/protocol'
 import { PanelsTopLeft } from 'lucide-react'
 import { Button } from '../ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, DialogTrigger } from '../ui/dialog'
@@ -8,7 +8,7 @@ import { Input } from '../ui/input'
 import { Label } from '../ui/label'
 import { useAppTranslation } from '../../i18n'
 import { NoteBlockReferenceScope } from './NoteBlockReference'
-import { parseNoteBlockLink } from './noteBlockReferenceLinks'
+import { parseNoteBlockLink, personalBlockLink } from './noteBlockReferenceLinks'
 
 export function InsertNoteBlockReference({ editor }: { editor: Editor }) {
   const { t } = useAppTranslation()
@@ -39,7 +39,9 @@ export function InsertNoteBlockReference({ editor }: { editor: Editor }) {
       <form noValidate className="mt-4" onSubmit={event => {
         event.preventDefault()
         if (!isCurrent()) return
-        const pointer = parseNoteBlockLink(url.trim(), new URL(window.location.href), spaceId)
+        const location = new URL(window.location.href)
+        const personal = scope.personal && personalBlockLink(url.trim(), location)
+        const pointer = personal || parseNoteBlockLink(url.trim(), location, spaceId)
         if (!pointer) {
           setInvalid('link')
           return
@@ -49,6 +51,10 @@ export function InsertNoteBlockReference({ editor }: { editor: Editor }) {
         })
         if ((version && !/^\d+$/.test(version)) || !parsed.success) {
           setInvalid('version')
+          return
+        }
+        if (personal && personal.spaceId !== spaceId) {
+          if (editor.commands.insertContent({ type: NOTE_POINTER_NODE, attrs: { ...parsed.data, spaceId: personal.spaceId } })) setOpen(false)
           return
         }
         const { $from } = editor.state.selection

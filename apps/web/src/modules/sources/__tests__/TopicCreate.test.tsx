@@ -5,7 +5,7 @@ import {it,expect,vi,beforeEach,afterEach} from 'vitest'
 import SourceGoalPage from '../SourceGoalPage'
 import {sourceGoalsApi,agentsApi} from '../../../api/client'
 vi.mock('../../../contexts/SpaceContext',()=>({useSpace:()=>({activeSpaceId:'s',userId:'u'})}))
-vi.mock('../../../api/client',()=>({agentsApi:{list:vi.fn(),listRuntimeProfiles:vi.fn(),conversationBackends:vi.fn(),saveConversationSessionConfig:vi.fn()},sourceGoalsApi:{follow:vi.fn(),nativeAvailability:vi.fn(async()=>({supported:true})),read:vi.fn(),begin:vi.fn(),message:vi.fn(),action:vi.fn(),findLegacy:vi.fn(),legacy:vi.fn(),findCreation:vi.fn()},informationDigestsApi:{reading:vi.fn()},runsApi:{streamTurn:vi.fn()},proposalsApi:{get:vi.fn()}}))
+vi.mock('../../../api/client',()=>({agentsApi:{list:vi.fn(),listRuntimeProfiles:vi.fn(),conversationBackends:vi.fn(),saveConversationSessionConfig:vi.fn()},sourceGoalsApi:{follow:vi.fn(),nativeAvailability:vi.fn(async()=>({supported:true})),read:vi.fn(),begin:vi.fn(),message:vi.fn(),action:vi.fn(),findLegacy:vi.fn(),findCreation:vi.fn()},informationDigestsApi:{reading:vi.fn()},runsApi:{streamTurn:vi.fn()},proposalsApi:{get:vi.fn()}}))
 vi.mock('../topics/TopicDetail',()=>({TopicDetail:({id}:{id:string})=><p>Topic page {id}</p>}))
 function Where(){return <p data-testid="where">{useLocation().pathname}</p>}
 function show(path='/library/reading/goals/new'){return render(<MemoryRouter initialEntries={[path]}><Routes><Route path="/library/reading/goals/:goalId" element={<SourceGoalPage/>}/><Route path="/projects/:projectId/sources/goals/:goalId" element={<SourceGoalPage/>}/><Route path="*" element={<Where/>}/></Routes></MemoryRouter>)}
@@ -84,24 +84,12 @@ it('binds explicitly chosen model and mode with the same creation request',async
  describe('Robotics');fireEvent.click(screen.getByRole('button',{name:'Start following'}))
  await waitFor(()=>expect(sourceGoalsApi.begin).toHaveBeenCalledWith(expect.objectContaining({agent_id:'a',runtime_profile_id:'rp',session_config:expect.arrayContaining([{id:'model',type:'select',category:'model',value:'chosen'},{id:'mode',type:'select',category:'mode',value:'plan'}])}),{spaceId:'s'}))
 })
-it('legacy: an interrupted follow after the topic message committed is continued on return, once',async()=>{
- vi.mocked(sourceGoalsApi.legacy).mockResolvedValue({id:'channel',space_id:'s',goal_id:'legacy-goal',created:true,dry_run:false});vi.mocked(sourceGoalsApi.message).mockResolvedValue({id:'legacy-goal',space_id:'s',run_id:'r',session_id:'x'});vi.mocked(sourceGoalsApi.follow).mockRejectedValueOnce(new Error('connection lost before follow persisted'))
- const first=show('/library/reading/goals/new?channel_id=channel');await waitFor(()=>expect(screen.getByRole('button',{name:'Start following'})).toBeDisabled());describe('Robotics feed');await waitFor(()=>expect(screen.getByRole('button',{name:'Start following'})).toBeEnabled());fireEvent.click(screen.getByRole('button',{name:'Start following'}))
- await screen.findByRole('alert');expect(sourceGoalsApi.follow).toHaveBeenCalledTimes(1);const key=vi.mocked(sourceGoalsApi.message).mock.calls[0][2];first.unmount()
- vi.mocked(sourceGoalsApi.findLegacy).mockResolvedValue({goal_id:'legacy-goal'});vi.mocked(sourceGoalsApi.read).mockResolvedValue({messages:[{id:'m',role:'user',content:'Robotics feed',metadata_json:{source_goal_message_key:key}}]} as never);vi.mocked(sourceGoalsApi.follow).mockResolvedValue({} as never)
- show('/library/reading/goals/new?channel_id=channel');expect(await screen.findByTestId('where')).toHaveTextContent('/spaces/s/library/reading/goals/legacy-goal')
- expect(sourceGoalsApi.follow).toHaveBeenCalledTimes(2);expect(vi.mocked(sourceGoalsApi.follow).mock.calls[1][1]).toEqual(vi.mocked(sourceGoalsApi.follow).mock.calls[0][1]);expect(sourceGoalsApi.message).toHaveBeenCalledTimes(1);expect(sourceGoalsApi.legacy).toHaveBeenCalledTimes(1)
-})
-it('legacy: if the topic message never committed, return restores the form instead of following the mapped Source',async()=>{
- sessionStorage.setItem('source-topic-create:s::channel',JSON.stringify({key:'k2',choice:{interval_seconds:86400,effort:'standard'},search_path:'api',execution:{agent_id:'',runtime_profile_id:''},legacy_goal_id:'legacy-goal'}));vi.mocked(sourceGoalsApi.findLegacy).mockResolvedValue({goal_id:'legacy-goal'})
- show('/library/reading/goals/new?channel_id=channel');expect(await screen.findByText(/did not reach the server/)).toBeInTheDocument();expect(sourceGoalsApi.follow).not.toHaveBeenCalled();expect(screen.queryByTestId('where')).not.toBeInTheDocument()
-})
 it('opens an existing legacy mapping through a read-only lookup without creating anything',async()=>{
- vi.mocked(sourceGoalsApi.findLegacy).mockResolvedValueOnce({goal_id:'mapped'});show('/library/reading/goals/new?channel_id=channel');expect(await screen.findByTestId('where')).toHaveTextContent('/spaces/s/library/reading/goals/mapped');expect(sourceGoalsApi.begin).not.toHaveBeenCalled();expect(sourceGoalsApi.legacy).not.toHaveBeenCalled()
+ vi.mocked(sourceGoalsApi.findLegacy).mockResolvedValueOnce({goal_id:'mapped'});show('/library/reading/goals/new?channel_id=channel');expect(await screen.findByTestId('where')).toHaveTextContent('/spaces/s/library/reading/goals/mapped');expect(sourceGoalsApi.begin).not.toHaveBeenCalled()
 })
-it('maps an unmapped legacy Source with the described topic, then follows it',async()=>{
- vi.mocked(sourceGoalsApi.legacy).mockResolvedValue({id:'channel',space_id:'s',goal_id:'legacy-goal',created:true,dry_run:false});vi.mocked(sourceGoalsApi.message).mockResolvedValue({id:'legacy-goal',space_id:'s',run_id:'r',session_id:'x'});show('/library/reading/goals/new?channel_id=channel');await waitFor(()=>expect(screen.getByRole('button',{name:'Start following'})).toBeDisabled());describe('Robotics feed');await waitFor(()=>expect(screen.getByRole('button',{name:'Start following'})).toBeEnabled());fireEvent.click(screen.getByRole('button',{name:'Start following'}))
- await waitFor(()=>expect(sourceGoalsApi.follow).toHaveBeenCalledWith('legacy-goal',expect.objectContaining({interval_seconds:86400,requests_per_run:8}),{spaceId:'s'}));expect(sourceGoalsApi.message).toHaveBeenCalledWith('legacy-goal','Robotics feed',expect.any(String),{spaceId:'s'},{search_path:'agent'});expect(sourceGoalsApi.begin).not.toHaveBeenCalled()
+it('an old Source link without a topic starts an ordinary new topic and maps nothing',async()=>{
+ show('/library/reading/goals/new?channel_id=channel');await waitFor(()=>expect(sourceGoalsApi.findLegacy).toHaveBeenCalledWith('channel',expect.objectContaining({spaceId:'s'})));describe('Robotics feed');await waitFor(()=>expect(screen.getByRole('button',{name:'Start following'})).toBeEnabled());fireEvent.click(screen.getByRole('button',{name:'Start following'}))
+ await waitFor(()=>expect(sourceGoalsApi.begin).toHaveBeenCalledWith(expect.objectContaining({intent:'Robotics feed'}),{spaceId:'s'}));expect(sourceGoalsApi.message).not.toHaveBeenCalled()
 })
 it('renders the create journey in Chinese',async()=>{
  await i18n.changeLanguage('zh-CN');show();expect(await screen.findByRole('heading',{name:'关注一个主题'})).toBeInTheDocument();expect(screen.getByRole('button',{name:'开始关注'})).toBeDisabled();expect(screen.getByText(/确认之前不会采集任何内容/)).toBeInTheDocument()

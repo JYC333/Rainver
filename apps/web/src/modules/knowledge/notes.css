@@ -1,0 +1,137 @@
+/* Fit the working column before adding any side surface. */
+[data-notes-workspace] { container-type: inline-size; }
+.note-layout { container: note-layout / inline-size; }
+.note-title {
+  field-sizing: content;
+  resize: none;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+.note-source { width: min(22rem,100%); overflow-wrap:anywhere; }
+@container note-layout (width < 924px) {
+  .note-source { position: absolute; inset: 0 0 0 auto; z-index: 35; box-shadow: var(--shadow-lg); }
+}
+@container (width < 890px) {
+  .notes-assistant { position:absolute; inset:0 0 0 auto; z-index:35; box-shadow: var(--shadow-lg); }
+}
+@container (width < 1148px) {
+  .notes-columns:has(.notes-assistant.flex) .note-folders { display:flex; }
+  .notes-columns:has(.notes-assistant.flex) > aside[aria-label="Notes organization"] { display:none; }
+}
+@container (width < 810px) {
+  .notes-columns > aside[aria-label="Notes organization"] { display:none; }
+  .note-folders { display:flex; }
+  .notes-columns [data-desktop-results] { position: absolute; inset:0 auto 0 0; z-index:32; background:var(--card); }
+  .notes-heading > div { flex-wrap:wrap; gap:4px; }
+}
+@container (width < 660px) {
+  .notes-heading > div { padding-bottom:4px; }
+  .notes-heading > div > div:first-child:has(svg) { display:none; }
+  .notes-heading > div > div:nth-child(2):has([aria-label="Switch Knowledge section"]) { min-width: 8rem; }
+  .notes-heading p { display:none; }
+  .notes-heading > div > div:last-child { flex: 0 1 auto; }
+  .notes-heading button { padding-inline:6px; }
+  .notes-heading > div > div:only-child { display:flex; }
+}
+@media (min-width:1024px) {
+  .project-area-layout:has([data-writing]):is(:has(.note-source),:has(.notes-assistant.flex),:has(.project-chat-safe-overlay)) {
+    grid-template-columns:minmax(0,1fr);
+    grid-template-rows:auto minmax(0,1fr);
+    & [data-project-navigation] { padding:4px 10px; max-height:35vh; }
+    & [data-project-navigation] > div:first-child { margin:0; }
+    & [aria-controls="project-navigation-items"] { display:block; }
+    & #project-navigation-items.hidden { display:none; }
+  }
+}
+[data-note-scroll-pane] .rich-text-page .rich-text-editor-surface {
+  font-size: 16px;
+  line-height: 1.75;
+}
+[data-note-scroll-pane] .rich-text-editor-surface li > p { margin-block:0; }
+
+/* Fade only the jump marker. The editor removes the decoration after 3s. */
+@keyframes note-block-fade {
+  to { opacity: 0; }
+}
+[data-note-scroll-pane] .rich-text-editor-surface > .note-block-highlight {
+  position: relative;
+  isolation: isolate;
+
+  &::before, &::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    pointer-events: none;
+    @media (prefers-reduced-motion: no-preference) {
+      animation: note-block-fade 1.5s ease-out 1.5s forwards;
+    }
+  }
+  &::before {
+    inset: 3px auto 3px -6px;
+    width: 3px;
+    border-radius: 3px;
+    background: var(--primary);
+  }
+  /* Code blocks clip their gutter for horizontal scrolling. */
+  &:is(pre)::before { left: 0; }
+  &::after {
+    inset: 0;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--primary) 19%, transparent), transparent 86%);
+  }
+}
+
+[data-caret-menu]:has([data-note-insert-options]) {
+  width: 17rem;
+  padding: 4px;
+  overscroll-behavior: contain;
+}
+[data-note-insert-options] {
+  & button > svg:last-child { visibility: hidden; }
+  &:not(:has(button:hover, button:focus-visible)) button[data-default],
+  & button:focus-visible {
+    background-color: var(--accent);
+    & > svg:last-child { visibility: visible; }
+  }
+}
+[data-note-tools] { row-gap: 2px; }
+body:has([data-writing]) {
+  & [data-floating-launcher] { width:32px; height:32px; bottom:4px; right:calc(8px + var(--project-content-right-inset,0px)); }
+  & [data-floating-launcher="personal"] { right:calc(46px + var(--project-content-right-inset,0px)); }
+  & [data-project-chat-trigger] { bottom:4px; right:86px; left:auto; height:32px; }
+  & .note-status { padding-right:178px; min-height:40px; }
+  & .notes-assistant, & .note-source { padding-bottom:3.5rem; }
+  & [data-note-tools] { color:var(--muted-foreground); }
+  & [data-note-tools] button { font-size:13px; }
+  & [data-note-scroll-pane] .rich-text-editor-surface > h2 { font-size:1.28em; margin-top:.5rem; }
+  & [data-note-scroll-pane] .rich-text-editor-surface > h3 { font-size:1.13em; }
+  & [data-note-scroll-pane] .rich-text-editor-surface > p { text-wrap:pretty; }
+}
+@media (max-width:767px) {
+  [data-writing] .notes-heading { padding:4px 10px; }
+  [data-writing] .notes-heading > div { align-items:center; }
+  [data-writing] .notes-heading > div > div:last-child > div { gap:3px; }
+  .project-area-layout:has([data-writing]) [data-project-navigation] { padding:5px; }
+  [data-writing] .note-folders { padding-block:3px; }
+  [data-writing] [data-note-tools] {
+    order: 1; top: auto; bottom:0; border-top:1px solid var(--border);
+    flex-wrap:nowrap; overflow-x:auto;
+  }
+  [data-writing] [data-note-tools] .reading-touch { flex-wrap:nowrap; }
+  [data-writing] [data-note-outline] { top:auto; bottom:100%; }
+  [data-writing] [data-note-scroll-pane] { scroll-padding-bottom:5rem; }
+  [data-writing] [data-note-tools]:has([aria-expanded=true]:not([data-note-insert-control])) { overflow:visible; flex-wrap:wrap; }
+  [data-writing] .note-title { font-size:23px; }
+  body:has([data-writing]) {
+    & [data-floating-launcher], & [data-project-chat-trigger] { bottom:calc(4.5rem + var(--app-safe-bottom)); }
+    /* Finger-sized, in the strip the workspace keeps free under its toolbar. */
+    & [data-floating-launcher] { width:44px; height:44px; }
+    & [data-floating-launcher="personal"] { right:58px; }
+    & [data-project-chat-trigger] { left:10px; right:auto; height:44px; }
+    & .note-status { padding:2px 5px; }
+    & [data-notes-workspace] { padding-bottom:54px; }
+  }
+}
+
+[data-note-scroll-pane] .note-folded > :not(:first-child),
+[data-note-scroll-pane] .note-branch-hidden { display:none; }
+[data-note-scroll-pane] .note-folded > p:first-child::after { content:' …'; color:var(--muted-foreground); }

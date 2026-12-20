@@ -1,5 +1,5 @@
 import { seedSpaceMember } from "./support/domainSeeds.js";
-import { countDueSourceConnections } from "../src/modules/sources/sourceConnectionScheduler.js";
+import { countDueSourceConnections, retireLegacyChannelSchedules } from "../src/modules/sources/sourceConnectionScheduler.js";
 import type { CustomSourcePipelineDefinition } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import { customSourcePolicyEnvelope, CUSTOM_SOURCE_LIST_PIPELINE } from "./support/customSourceFixtures.js";
@@ -11,12 +11,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { loadConfig, type ServerConfig } from "../src/config.js";
-import { enqueueChannelScanIfDue, enqueueDueSourceChannelScans } from "../src/modules/sources/scanSchedule.js";
-import { enqueueDueSourceRecipeScans } from "../src/modules/sources/sourceRecipes/recipeScanWorker.js";
-import {
-  enqueueDueCustomSourceHandlerRuns,
-  reclaimStuckCustomSourceHandlerRuns,
-} from "../src/modules/sources/customSources/customSourceScanSchedule.js";
+import { enqueueDueSourceGoals } from "../src/modules/sources/goals/worker.js";
+import { reclaimStuckCustomSourceHandlerRuns } from "../src/modules/sources/customSources/customSourceScanSchedule.js";
 import { runPendingCustomSourceHandlerRuns } from "../src/modules/sources/customSources/customSourceScanWorker.js";
 import { fixtureServerGuard } from "./support/outboundGuard.js";
 import { sha256 } from "../src/modules/sources/sourceRepositoryMappers.js";
@@ -68,7 +64,7 @@ beforeEach(async () => {
   if (!db.available) return;
   await resetTables(
     db.pool,
-    ["jobs", "retrieval_edges", "retrieval_chunks", "retrieval_aliases", "retrieval_objects", "source_handler_runs", "source_handler_versions", "source_recipe_versions", "source_channel_item_links", "source_channel_user_subscriptions", "source_channels", "source_connections", "source_provider_connectors", "source_providers", "source_connectors", "scheduler_tasks", "settings", "artifacts", "extraction_jobs", "source_items", "source_snapshots", "extracted_evidence", "space_memberships", "users", "spaces"],
+    ["source_goals", "jobs", "retrieval_edges", "retrieval_chunks", "retrieval_aliases", "retrieval_objects", "source_handler_runs", "source_handler_versions", "source_recipe_versions", "source_channel_item_links", "source_channel_user_subscriptions", "source_channels", "source_connections", "source_provider_connectors", "source_providers", "source_connectors", "scheduler_tasks", "settings", "artifacts", "extraction_jobs", "source_items", "source_snapshots", "extracted_evidence", "space_memberships", "users", "spaces"],
     { cascade: true },
   );
   // The real schema enforces space_memberships -> spaces -> users. Do not
@@ -221,6 +217,8 @@ it("counts only readable connections with a runnable due channel", async (ctx) =
   await db.pool.query("UPDATE source_connections SET visibility = 'space_shared' WHERE id = ANY($1)", [
     ["due-source", "future-source", "manual-source"],
   ]);
+  // The stock migration moves each due time onto its channel topic's tick unchanged; the count reads those ticks.
+  expect(await retireLegacyChannelSchedules(db.pool)).toBe(4);
   expect(await countDueSourceConnections(db.pool, { spaceId: SPACE_A, userId: "scan-viewer" })).toBe(1);
   expect(await countDueSourceConnections(db.pool, { spaceId: SPACE_A, userId: "user-1" })).toBe(2);
 });
@@ -252,23 +250,131 @@ async function insertActiveHandlerVersion(
   return versionId;
 }
 
-describe("enqueueDueSourceConnectionScans (built_in only)", () => {
-  it("does not enqueue a generated_custom connection", async () => {
-    if (!db.available) return;
-    const connId = randomUUID();
-    await insertConnection({ id: connId, handlerKind: "generated_custom" });
-    const count = await enqueueDueSourceChannelScans(db.pool, 25);
-    expect(count).toBe(0);
-    const jobs = await db.pool.query(`SELECT * FROM extraction_jobs WHERE connection_id = $1`, [connId]);
-    expect(jobs.rows).toHaveLength(0);
-  });
+/** One pass of the one collection scheduler (it also migrates the legacy per-Channel rows inserted above). */
+async function collectDue(): Promise<void> {
+  await enqueueDueSourceGoals(db.pool, config!);
+}
+/** Handler runs one scheduler pass queued. */
+async function enqueueCustom(): Promise<number> {
+  const count = async () => (await db.pool.query<{ n: number }>("SELECT count(*)::int n FROM source_handler_runs")).rows[0]!.n;
+  const before = await count();
+  await collectDue();
+  return (await count()) - before;
+}
+/** The Channel's collection tick (its channel topic's). */
+async function channelTick(channelId: string) {
+  return (await db.pool.query<{ status: string; next_run_at: Date | null; last_run_at: Date | null }>(
+    `SELECT t.status, t.next_run_at, t.last_run_at FROM scheduler_tasks t JOIN source_goals g ON g.id = t.task_key
+      WHERE t.task_type = 'source_goal_tick' AND g.legacy_channel_id = $1`, [channelId])).rows[0];
+}
+/** The connector's scan state row (cursor and last run only). */
+async function scanState(channelId: string) {
+  return (await db.pool.query<{ status: string; next_run_at: Date | null; last_run_at: Date | null }>(
+    `SELECT status, next_run_at, last_run_at FROM scheduler_tasks WHERE task_type = 'source_channel_scan' AND task_key = $1`, [channelId])).rows[0];
+}
+async function makeDue(channelId: string): Promise<void> {
+  await db.pool.query(
+    `UPDATE scheduler_tasks t SET next_run_at = $2 FROM source_goals g
+      WHERE t.task_type = 'source_goal_tick' AND t.task_key = g.id AND g.legacy_channel_id = $1`, [channelId, new Date(0).toISOString()]);
+}
+async function scanJobs(connectionId: string) {
+  return (await db.pool.query<{ id: string; metadata_json: Record<string, unknown> }>(
+    `SELECT id, metadata_json FROM extraction_jobs WHERE connection_id = $1 AND job_type = 'connection_scan' ORDER BY created_at`, [connectionId])).rows;
+}
 
-  it("still enqueues a built_in connection", async () => {
-    if (!db.available) return;
+describe("scheduled Channel collection through the goal scheduler", () => {
+  it("queues a built-in Channel's due scan once, as its channel topic, with no Agent bound", async () => {
+    if (!db.available || !config) return;
     const connId = randomUUID();
     await insertConnection({ id: connId, handlerKind: "built_in" });
-    const count = await enqueueDueSourceChannelScans(db.pool, 25);
-    expect(count).toBe(1);
+    await collectDue();
+    const jobs = await scanJobs(connId);
+    expect(jobs).toHaveLength(1);
+    const topic = (await db.pool.query(`SELECT id, agent_id, runtime_profile_id, status FROM source_goals WHERE legacy_channel_id = $1`, [connId])).rows[0];
+    expect(topic).toMatchObject({ agent_id: null, runtime_profile_id: null, status: "running" });
+    expect(jobs[0]!.metadata_json).toMatchObject({ created_by: "source_goal_schedule", source_channel_id: connId, source_goal_id: topic.id });
+    // The retired row is cursor state only; the topic's tick moved past now.
+    const legacy = (await db.pool.query(`SELECT status, next_run_at FROM scheduler_tasks WHERE task_type = 'source_channel_scan' AND task_key = $1`, [connId])).rows[0];
+    expect(legacy).toMatchObject({ status: "archived", next_run_at: null });
+    const tick = (await db.pool.query<{ next_run_at: Date }>(`SELECT next_run_at FROM scheduler_tasks WHERE task_type = 'source_goal_tick' AND task_key = $1`, [topic.id])).rows[0];
+    expect(tick!.next_run_at.getTime()).toBeGreaterThan(Date.now());
+    await collectDue();
+    expect(await scanJobs(connId)).toHaveLength(1);
+  });
+
+  it("leaves a Custom Source Channel with no active handler version, or one whose repair is disabled, unscanned", async () => {
+    if (!db.available || !config) return;
+    const noVersion = randomUUID();
+    const disabled = randomUUID();
+    await insertConnection({ id: noVersion, handlerKind: "generated_custom" });
+    await db.pool.query(`UPDATE source_connections SET name = 'Unversioned source' WHERE id = $1`, [noVersion]);
+    await insertConnection({ id: disabled, handlerKind: "generated_custom", repairStatus: "disabled" });
+    await insertActiveHandlerVersion(disabled);
+    await collectDue();
+    expect(await scanJobs(noVersion)).toHaveLength(0);
+    expect(await scanJobs(disabled)).toHaveLength(0);
+    const reasons = (await db.pool.query<{ reason: string }>(
+      `SELECT t.metadata_json->>'blocked_reason' AS reason FROM scheduler_tasks t JOIN source_goals g ON g.id = t.task_key
+        WHERE t.task_type = 'source_goal_tick' AND g.legacy_channel_id = ANY($1) ORDER BY g.legacy_channel_id = $2 DESC`, [[noVersion, disabled], disabled])).rows;
+    expect(reasons.map((r) => r.reason)).toEqual(["source_repair_disabled", "source_channel_not_scannable"]);
+  });
+
+  it("queues an eligible Custom Source Channel with a paired extraction_job + source_handler_run, never twice while queued", async () => {
+    if (!db.available || !config) return;
+    const connId = randomUUID();
+    await insertConnection({ id: connId, handlerKind: "generated_custom" });
+    const versionId = await insertActiveHandlerVersion(connId);
+    await collectDue();
+
+    const runs = await db.pool.query<{ status: string; handler_version_id: string; extraction_job_id: string }>(
+      `SELECT status, handler_version_id, extraction_job_id FROM source_handler_runs WHERE source_connection_id = $1`,
+      [connId],
+    );
+    expect(runs.rows).toHaveLength(1);
+    expect(runs.rows[0]).toMatchObject({ status: "queued", handler_version_id: versionId });
+    const job = await db.pool.query(`SELECT job_type, status FROM extraction_jobs WHERE id = $1`, [runs.rows[0]?.extraction_job_id]);
+    expect(job.rows[0]?.job_type).toBe("connection_scan");
+
+    // Due again while its scan is still queued: that scan is this slot's collection.
+    await db.pool.query(`UPDATE scheduler_tasks SET next_run_at = now() - interval '1 minute' WHERE task_type = 'source_goal_tick'`);
+    await collectDue();
+    expect((await db.pool.query(`SELECT 1 FROM source_handler_runs WHERE source_connection_id = $1`, [connId])).rows).toHaveLength(1);
+  });
+
+  it("reclaims a stale running handler run so the Channel can be scheduled again", async () => {
+    if (!db.available || !config) return;
+    const connId = randomUUID();
+    await insertConnection({ id: connId, handlerKind: "generated_custom" });
+    await insertActiveHandlerVersion(connId);
+    await collectDue();
+
+    const startedAt = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    await db.pool.query(
+      `UPDATE source_handler_runs SET status = 'running', started_at = $2 WHERE source_connection_id = $1`,
+      [connId, startedAt],
+    );
+    await db.pool.query(`UPDATE extraction_jobs SET status = 'running' WHERE connection_id = $1`, [connId]);
+    expect(await reclaimStuckCustomSourceHandlerRuns(db.pool, 600)).toBe(1);
+
+    const reclaimed = await db.pool.query<{ status: string; failure_class: string | null }>(
+      `SELECT status, failure_class FROM source_handler_runs WHERE source_connection_id = $1`,
+      [connId],
+    );
+    expect(reclaimed.rows[0]).toMatchObject({ status: "failed", failure_class: "stuck_reclaimed" });
+    const job = await db.pool.query<{ status: string; error_code: string | null }>(
+      `SELECT status, error_code FROM extraction_jobs WHERE connection_id = $1`,
+      [connId],
+    );
+    expect(job.rows[0]).toMatchObject({ status: "failed", error_code: "stuck_reclaimed" });
+
+    // An interruption in the older two-statement reaper left this mismatch.
+    await db.pool.query(`UPDATE extraction_jobs SET status = 'running' WHERE connection_id = $1`, [connId]);
+    expect(await reclaimStuckCustomSourceHandlerRuns(db.pool, 600)).toBe(0);
+    await db.pool.query(`UPDATE extraction_jobs SET status = 'failed' WHERE connection_id = $1`, [connId]);
+
+    await db.pool.query(`UPDATE scheduler_tasks SET next_run_at = now() - interval '1 minute' WHERE task_type = 'source_goal_tick'`);
+    await collectDue();
+    expect((await db.pool.query(`SELECT 1 FROM source_handler_runs WHERE source_connection_id = $1`, [connId])).rows).toHaveLength(2);
   });
 });
 
@@ -292,104 +398,12 @@ describe("Source channel schedule rule", () => {
   });
 });
 
-describe("enqueueDueCustomSourceHandlerRuns", () => {
-  it("excludes built_in connections", async () => {
-    if (!db.available) return;
-    const connId = randomUUID();
-    await insertConnection({ id: connId, handlerKind: "built_in" });
-    const count = await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
-    expect(count).toBe(0);
-  });
-
-  it("excludes a connection with no active_handler_version_id", async () => {
-    if (!db.available) return;
-    const connId = randomUUID();
-    await insertConnection({ id: connId, handlerKind: "generated_custom" });
-    const count = await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
-    expect(count).toBe(0);
-  });
-
-  it("excludes a repair_status='disabled' connection", async () => {
-    if (!db.available) return;
-    const connId = randomUUID();
-    await insertConnection({ id: connId, handlerKind: "generated_custom", repairStatus: "disabled" });
-    await insertActiveHandlerVersion(connId);
-    const count = await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
-    expect(count).toBe(0);
-  });
-
-  it("enqueues an eligible generated_custom connection with a paired extraction_job + source_handler_run", async () => {
-    if (!db.available) return;
-    const connId = randomUUID();
-    await insertConnection({ id: connId, handlerKind: "generated_custom" });
-    const versionId = await insertActiveHandlerVersion(connId);
-    const count = await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
-    expect(count).toBe(1);
-
-    const runs = await db.pool.query<{ status: string; handler_version_id: string; extraction_job_id: string }>(
-      `SELECT status, handler_version_id, extraction_job_id FROM source_handler_runs WHERE source_connection_id = $1`,
-      [connId],
-    );
-    expect(runs.rows).toHaveLength(1);
-    expect(runs.rows[0]?.status).toBe("queued");
-    expect(runs.rows[0]?.handler_version_id).toBe(versionId);
-    const job = await db.pool.query(`SELECT job_type, status FROM extraction_jobs WHERE id = $1`, [
-      runs.rows[0]?.extraction_job_id,
-    ]);
-    expect(job.rows[0]?.job_type).toBe("connection_scan");
-  });
-
-  it("does not double-enqueue while a run is already queued", async () => {
-    if (!db.available) return;
-    const connId = randomUUID();
-    await insertConnection({ id: connId, handlerKind: "generated_custom" });
-    await insertActiveHandlerVersion(connId);
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
-    const second = await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
-    expect(second).toBe(0);
-  });
-
-  it("reclaims a stale running handler run so the connection can be scheduled again", async () => {
-    if (!db.available) return;
-    const connId = randomUUID();
-    await insertConnection({ id: connId, handlerKind: "generated_custom" });
-    await insertActiveHandlerVersion(connId);
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
-
-    const startedAt = new Date(Date.now() - 15 * 60 * 1000).toISOString();
-    await db.pool.query(
-      `UPDATE source_handler_runs SET status = 'running', started_at = $2 WHERE source_connection_id = $1`,
-      [connId, startedAt],
-    );
-    await db.pool.query(`UPDATE extraction_jobs SET status = 'running' WHERE connection_id = $1`, [connId]);
-
-    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(0);
-    expect(await reclaimStuckCustomSourceHandlerRuns(db.pool, 600)).toBe(1);
-
-    const reclaimed = await db.pool.query<{ status: string; failure_class: string | null }>(
-      `SELECT status, failure_class FROM source_handler_runs WHERE source_connection_id = $1`,
-      [connId],
-    );
-    expect(reclaimed.rows[0]).toMatchObject({ status: "failed", failure_class: "stuck_reclaimed" });
-    const job = await db.pool.query<{ status: string; error_code: string | null }>(
-      `SELECT status, error_code FROM extraction_jobs WHERE connection_id = $1`,
-      [connId],
-    );
-    expect(job.rows[0]).toMatchObject({ status: "failed", error_code: "stuck_reclaimed" });
-
-    // An interruption in the older two-statement reaper left this mismatch.
-    await db.pool.query(`UPDATE extraction_jobs SET status = 'running' WHERE connection_id = $1`, [connId]);
-    expect(await reclaimStuckCustomSourceHandlerRuns(db.pool, 600)).toBe(0);
-    expect((await db.pool.query(`SELECT status FROM extraction_jobs WHERE connection_id = $1`, [connId])).rows[0])
-      .toMatchObject({ status: "failed" });
-
-    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
-  });
-
+describe("Custom Source scan now", () => {
   it("manual scan for a generated_custom connection creates and runs the paired handler run", async () => {
     if (!db.available || !config) return;
     const connId = randomUUID();
-    await insertConnection({ id: connId, handlerKind: "generated_custom" });
+    const slot = new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000 + 3 * 3_600_000).toISOString();
+    await insertConnection({ id: connId, handlerKind: "generated_custom", nextCheckAt: slot });
     const versionId = await insertActiveHandlerVersion(connId);
     const repo = new PgSourcesRepository(db.pool, config, fixtureServerGuard);
 
@@ -418,6 +432,11 @@ describe("enqueueDueCustomSourceHandlerRuns", () => {
       [job.id],
     );
     expect(completedRun.rows[0]?.status).toBe("succeeded");
+    // The manual scan leaves the scheduled collection still ahead where it was.
+    await collectDue();
+    const task = await db.pool.query<{ next_run_at: Date }>(
+      `SELECT t.next_run_at FROM scheduler_tasks t JOIN source_goals g ON g.id = t.task_key WHERE t.task_type = 'source_goal_tick' AND g.legacy_channel_id = $1`, [connId]);
+    expect(task.rows[0]?.next_run_at.toISOString()).toBe(slot);
   });
 });
 
@@ -430,7 +449,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     const repo = new PgSourcesRepository(db.pool, config, fixtureServerGuard);
     const identity = { spaceId: SPACE_A, userId: "user-1" };
     const manualJob = mode === "manual" ? await repo.scanChannel(identity, connection) : null;
-    if (!manualJob) expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    if (!manualJob) expect(await enqueueCustom()).toBe(1);
     const sends = fetchCount;
 
     const realQuery = db.pool.query.bind(db.pool);
@@ -464,7 +483,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     const connection = randomUUID();
     await insertConnection({ id: connection, handlerKind: "generated_custom" });
     await insertActiveHandlerVersion(connection);
-    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    expect(await enqueueCustom()).toBe(1);
     const handler = (await db.pool.query<{ extraction_job_id: string }>(
       `UPDATE source_handler_runs SET status='succeeded',completed_at=now()-interval '2 minutes',
               validation_result_json='{"items_created":2,"items_updated":1}'
@@ -486,7 +505,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     const versionId = await insertActiveHandlerVersion(connId, { legacy: true });
     const artifactsBefore = (await db.pool.query("SELECT count(*)::int n FROM artifacts")).rows[0].n;
     if (mode === "scheduled") {
-      expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+      expect(await enqueueCustom()).toBe(1);
       expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
     } else {
       const repo = new PgSourcesRepository(db.pool, config, fixtureServerGuard);
@@ -509,7 +528,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     const connId = randomUUID();
     await insertConnection({ id: connId, handlerKind: "generated_custom", nextCheckAt: new Date(0).toISOString() });
     await insertActiveHandlerVersion(connId);
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
 
     const processed = await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard);
     expect(processed).toBe(1);
@@ -531,14 +550,9 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     expect(items.rows).toHaveLength(1);
     expect(items.rows[0]?.title).toBe("First Title");
 
-    const scheduleTask = await db.pool.query<{ next_run_at: string | null; last_run_at: string | null }>(
-      `SELECT next_run_at, last_run_at
-         FROM scheduler_tasks
-        WHERE task_type = 'source_channel_scan' AND task_key = $1`,
-      [connId],
-    );
-    expect(scheduleTask.rows[0]?.last_run_at).not.toBeNull();
-    expect(new Date(scheduleTask.rows[0]!.next_run_at!).getTime()).toBeGreaterThan(Date.now());
+    // The scan records its last run; the next collection moved on when it was admitted.
+    expect((await scanState(connId))?.last_run_at).not.toBeNull();
+    expect((await channelTick(connId))!.next_run_at!.getTime()).toBeGreaterThan(Date.now());
   });
 
   it("advances the scheduler task even when the fetch fails, avoiding a tight retry loop", async () => {
@@ -552,7 +566,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
       nextCheckAt: new Date(0).toISOString(),
     });
     await insertActiveHandlerVersion(connId);
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
 
     const processed = await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard);
     expect(processed).toBe(1);
@@ -572,16 +586,10 @@ describe("runPendingCustomSourceHandlerRuns", () => {
       error_message: "Custom Source scan failed (endpoint_fetch_failed).",
     });
 
-    const scheduleTask = await db.pool.query<{ next_run_at: string | null }>(
-      `SELECT next_run_at
-         FROM scheduler_tasks
-        WHERE task_type = 'source_channel_scan' AND task_key = $1`,
-      [connId],
-    );
-    expect(new Date(scheduleTask.rows[0]!.next_run_at!).getTime()).toBeGreaterThan(Date.now());
+    expect((await channelTick(connId))!.next_run_at!.getTime()).toBeGreaterThan(Date.now());
 
     // Not re-enqueued immediately after failure (next_run_at moved into the future).
-    const reEnqueued = await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    const reEnqueued = await enqueueCustom();
     expect(reEnqueued).toBe(0);
   });
 
@@ -596,7 +604,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
         credential_ref: "missing-credential",
       },
     });
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
 
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard)).toBe(1);
 
@@ -605,12 +613,8 @@ describe("runPendingCustomSourceHandlerRuns", () => {
       [connId],
     );
     expect(run.rows.map((row) => row.status)).toEqual(["failed"]);
-    const scheduleTask = await db.pool.query<{ next_run_at: string | null }>(
-      `SELECT next_run_at FROM scheduler_tasks WHERE task_type = 'source_channel_scan' AND task_key = $1`,
-      [connId],
-    );
-    expect(new Date(scheduleTask.rows[0]!.next_run_at!).getTime()).toBeGreaterThan(Date.now());
-    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(0);
+    expect((await channelTick(connId))!.next_run_at!.getTime()).toBeGreaterThan(Date.now());
+    expect(await enqueueCustom()).toBe(0);
   });
 
   it("keeps a pause made while the scan was running", async () => {
@@ -618,7 +622,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     const connId = randomUUID();
     await insertConnection({ id: connId, handlerKind: "generated_custom", nextCheckAt: new Date(0).toISOString() });
     await insertActiveHandlerVersion(connId);
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
     const channels = new SourceChannelService(db.pool, config);
     duringFetch = async () => {
       await channels.update({ spaceId: SPACE_A, userId: "user-1" }, connId, { status: "paused" });
@@ -626,12 +630,8 @@ describe("runPendingCustomSourceHandlerRuns", () => {
 
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
 
-    const scheduleTask = await db.pool.query<{ status: string; next_run_at: string | null; last_run_at: string | null }>(
-      `SELECT status, next_run_at, last_run_at FROM scheduler_tasks WHERE task_type = 'source_channel_scan' AND task_key = $1`,
-      [connId],
-    );
-    expect(scheduleTask.rows[0]).toMatchObject({ status: "paused", next_run_at: null });
-    expect(scheduleTask.rows[0]?.last_run_at).not.toBeNull();
+    expect(await channelTick(connId)).toMatchObject({ status: "paused", next_run_at: null });
+    expect((await scanState(connId))?.last_run_at).not.toBeNull();
   });
 
   it("records a blocked handler run and fails the paired extraction_job", async () => {
@@ -645,7 +645,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
         browser_automation_enabled: true,
       },
     });
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
 
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard)).toBe(1);
 
@@ -681,7 +681,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     );
     await insertConnection({ id: connId, handlerKind: "generated_custom", nextCheckAt: new Date(0).toISOString() });
     await insertActiveHandlerVersion(connId);
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
 
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard)).toBe(1);
 
@@ -704,7 +704,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     await insertActiveHandlerVersion(connId, {
       pipeline: { ...PIPELINE, output: { items_var: "unbound_items" } },
     });
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
 
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard)).toBe(1);
 
@@ -736,7 +736,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
     vi.spyOn(Date, "now").mockImplementation(() => realNow() + elapsed);
     // Advance the interpreter clock during its live request, after the worker prefetch.
     duringFetch = async () => { duringFetch = async () => { elapsed = 1000; }; };
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
 
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
 
@@ -755,10 +755,7 @@ describe("runPendingCustomSourceHandlerRuns", () => {
 
 describe("automatic Custom Source repair status transitions", () => {
   async function resetForNextRun(connId: string): Promise<void> {
-    await db.pool.query(
-      `UPDATE scheduler_tasks SET next_run_at = $2 WHERE task_type = 'source_channel_scan' AND task_key = $1`,
-      [connId, new Date(0).toISOString()],
-    );
+    await makeDue(connId);
   }
 
   it.for(["running", "failed"] as const)("does not count unpaired %s Handler runs toward repair", async (status, ctx) => {
@@ -768,7 +765,7 @@ describe("automatic Custom Source repair status transitions", () => {
       id: connection, handlerKind: "generated_custom", endpointUrl: "http://127.0.0.1:1",
     });
     const version = await insertActiveHandlerVersion(connection);
-    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    expect(await enqueueCustom()).toBe(1);
     await db.pool.query(
       `INSERT INTO source_handler_runs (id, space_id, source_connection_id, handler_version_id, status, created_at, started_at)
        SELECT gen_random_uuid()::text, $1, $2, $3, $4, now() + interval '1 second', now()
@@ -786,14 +783,12 @@ describe("automatic Custom Source repair status transitions", () => {
     const connection = randomUUID();
     await insertConnection({ id: connection, handlerKind: "generated_custom" });
     const version = await insertActiveHandlerVersion(connection);
-    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    expect(await enqueueCustom()).toBe(1);
     await db.pool.query(
       "UPDATE source_handler_runs SET created_at = created_at - interval '1 day' WHERE handler_version_id = $1",
       [version],
     );
-    const schedule = () => db.pool.query(
-      "SELECT next_run_at FROM scheduler_tasks WHERE task_type = 'source_channel_scan' AND task_key = $1", [connection],
-    );
+    const schedule = () => channelTick(connection);
     const before = await schedule();
     const sends = fetchCount;
     if (mode === "reconcile") {
@@ -806,10 +801,12 @@ describe("automatic Custom Source repair status transitions", () => {
     expect((await db.pool.query("SELECT status FROM source_handler_runs WHERE handler_version_id = $1", [version])).rows)
       .toEqual([{ status: "blocked" }]);
     expect(fetchCount).toBe(sends);
-    expect((await schedule()).rows).toEqual(before.rows);
+    expect(await schedule()).toEqual(before);
     expect((await db.pool.query("SELECT status, error_code FROM extraction_jobs WHERE connection_id = $1", [connection])).rows)
       .toEqual([{ status: "skipped", error_code: "handler_activation_changed" }]);
-    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    // Its next due collection queues the current activation.
+    await makeDue(connection);
+    expect(await enqueueCustom()).toBe(1);
   });
 
   it("starts a new repair failure window when the same version is reactivated", async (ctx) => {
@@ -819,14 +816,14 @@ describe("automatic Custom Source repair status transitions", () => {
     const version = await insertActiveHandlerVersion(connection);
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+      expect(await enqueueCustom()).toBe(1);
       expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
       await resetForNextRun(connection);
     }
 
     // Reactivation preserves history but starts a fresh failure window.
     await db.pool.query("UPDATE source_handler_versions SET activated_at = $2 WHERE id = $1", [version, new Date().toISOString()]);
-    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    expect(await enqueueCustom()).toBe(1);
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
 
     const source = await db.pool.query("SELECT repair_status FROM source_connections WHERE id = $1", [connection]);
@@ -846,7 +843,7 @@ describe("automatic Custom Source repair status transitions", () => {
     await insertActiveHandlerVersion(connId);
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+      await enqueueCustom();
       expect(await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard)).toBe(1);
       if (attempt < 2) await resetForNextRun(connId);
     }
@@ -863,7 +860,7 @@ describe("automatic Custom Source repair status transitions", () => {
       `http://127.0.0.1:${serverPort}/feed`,
     ]);
     await resetForNextRun(connId);
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard)).toBe(1);
 
     const afterSuccess = await db.pool.query<{ repair_status: string }>(
@@ -885,7 +882,7 @@ describe("automatic Custom Source repair status transitions", () => {
     });
     await insertActiveHandlerVersion(connId);
 
-    await enqueueDueCustomSourceHandlerRuns(db.pool, 25);
+    await enqueueCustom();
     expect(await runPendingCustomSourceHandlerRuns(db.pool, config!, 10, fixtureServerGuard)).toBe(1);
 
     const after = await db.pool.query<{ repair_status: string }>(
@@ -896,10 +893,9 @@ describe("automatic Custom Source repair status transitions", () => {
   });
 });
 
-describe("due scan task batch", () => {
-
-  it("does not let a due task no scheduler can run hold the batch's place", async () => {
-    if (!db.available) return;
+describe("one collection scheduler for Channels", () => {
+  it("skips the slot of a Channel whose connection is inactive, without holding a place", async () => {
+    if (!db.available || !config) return;
     // An active channel whose connection still awaits activation.
     const blocked = randomUUID();
     await insertConnection({ id: blocked, handlerKind: "built_in", status: "paused" });
@@ -912,31 +908,31 @@ describe("due scan task batch", () => {
     const runnable = randomUUID();
     await insertConnection({ id: runnable, handlerKind: "built_in", nextCheckAt: new Date(1000).toISOString() });
 
-    expect(await enqueueDueSourceChannelScans(db.pool, 1)).toBe(1);
+    await collectDue();
     const jobs = await db.pool.query(`SELECT connection_id FROM extraction_jobs`);
     expect(jobs.rows).toEqual([{ connection_id: runnable }]);
+    // Its slot is skipped, not held: the next one comes from its rule, and resuming the connection needs no write.
+    const tick = await channelTick(blocked);
+    expect(tick?.status).toBe("active");
+    expect(tick!.next_run_at!.getTime()).toBeGreaterThan(Date.now());
   });
-});
 
-describe("locked Channel scan enqueue shared by built-in, Custom Source and recipe schedulers", () => {
-  const sum = (counts: number[]) => counts.reduce((total, count) => total + count, 0);
-
-  it("overlapping Custom Source ticks queue one scan, always with its handler run", async () => {
+  it("overlapping scheduler passes queue one Custom Source scan, always with its handler run", async () => {
     if (!db.available) return;
     const connId = randomUUID();
     await insertConnection({ id: connId, handlerKind: "generated_custom" });
     await insertActiveHandlerVersion(connId);
 
-    const counts = await Promise.all(Array.from({ length: 4 }, () => enqueueDueCustomSourceHandlerRuns(db.pool, 25)));
+    await Promise.all(Array.from({ length: 4 }, () => collectDue()));
+    await collectDue();
 
-    expect(sum(counts)).toBe(1);
     const jobs = await db.pool.query<{ id: string }>(`SELECT id FROM extraction_jobs WHERE connection_id = $1`, [connId]);
     const runs = await db.pool.query<{ extraction_job_id: string }>(`SELECT extraction_job_id FROM source_handler_runs WHERE source_connection_id = $1`, [connId]);
     expect(jobs.rows).toHaveLength(1);
     expect(runs.rows).toEqual([{ extraction_job_id: jobs.rows[0]!.id }]);
   });
 
-  it("overlapping recipe and built-in ticks queue one recipe scan", async () => {
+  it("overlapping scheduler passes queue one recipe scan with its active recipe version", async () => {
     if (!db.available) return;
     const connId = randomUUID();
     await insertConnection({ id: connId, handlerKind: "generated_custom" });
@@ -951,34 +947,17 @@ describe("locked Channel scan enqueue shared by built-in, Custom Source and reci
       [connId, recipeVersion],
     );
 
-    const counts = await Promise.all([
-      enqueueDueSourceRecipeScans(db.pool, 25), enqueueDueSourceRecipeScans(db.pool, 25),
-      enqueueDueSourceChannelScans(db.pool, 25), enqueueDueCustomSourceHandlerRuns(db.pool, 25),
-    ]);
+    await Promise.all(Array.from({ length: 4 }, () => collectDue()));
 
-    expect(counts).toEqual([expect.any(Number), expect.any(Number), 0, 0]);
-    expect(sum(counts)).toBe(1);
     const jobs = await db.pool.query<{ metadata_json: Record<string, unknown> }>(`SELECT metadata_json FROM extraction_jobs WHERE connection_id = $1`, [connId]);
-    expect(jobs.rows).toEqual([{ metadata_json: expect.objectContaining({ implementation: "recipe", recipe_version_id: recipeVersion, source_channel_id: connId }) }]);
+    expect(jobs.rows).toEqual([{ metadata_json: expect.objectContaining({ implementation: "recipe", recipe_version_id: recipeVersion, source_channel_id: connId, created_by: "source_goal_schedule" }) }]);
+    expect((await db.pool.query(`SELECT 1 FROM source_handler_runs WHERE source_connection_id = $1`, [connId])).rows).toEqual([]);
   });
 
-  it("re-checks a stale batch entry's due time and Goal ownership under the Channel lock", async () => {
+  it("never schedules a Channel a confirmed plan owns, and takes it back only once that plan is stopped", async () => {
     if (!db.available) return;
     const connId = randomUUID();
     await insertConnection({ id: connId, handlerKind: "built_in" });
-    const task = { space_id: SPACE_A, task_key: connId };
-    const builtIn = {
-      conditions: `sc.handler_kind = 'built_in'`,
-      metadata: () => ({ created_by: "scheduler", source_channel_id: connId }),
-    };
-    const now = new Date().toISOString();
-
-    // Another tick already rescheduled the task after the batch was read.
-    await db.pool.query(`UPDATE scheduler_tasks SET next_run_at = now() + interval '1 hour' WHERE task_key = $1`, [connId]);
-    await expect(enqueueChannelScanIfDue(db.pool, task, now, builtIn)).resolves.toBe(false);
-
-    // Still due, but an active Source Goal took the Channel over.
-    await db.pool.query(`UPDATE scheduler_tasks SET next_run_at = $2 WHERE task_key = $1`, [connId, new Date(0).toISOString()]);
     const goal = randomUUID();
     const version = randomUUID();
     await db.pool.query(
@@ -995,12 +974,15 @@ describe("locked Channel scan enqueue shared by built-in, Custom Source and reci
       [version, SPACE_A, goal],
     );
     await db.pool.query(`UPDATE source_goals SET active_version_id = $2, current_version_id = $2 WHERE id = $1`, [goal, version]);
-    await expect(enqueueChannelScanIfDue(db.pool, task, now, builtIn)).resolves.toBe(false);
+    await collectDue();
+    expect(await scanJobs(connId)).toEqual([]);
+    // The plan's takeover snapshot covers this row: it is left exactly as it was.
+    expect(await scanState(connId)).toMatchObject({ status: "active" });
+    expect((await db.pool.query(`SELECT 1 FROM source_goals WHERE legacy_channel_id = $1`, [connId])).rows).toEqual([]);
 
     await db.pool.query(`UPDATE source_goals SET status = 'deleted' WHERE id = $1`, [goal]);
-    await expect(enqueueChannelScanIfDue(db.pool, task, now, builtIn)).resolves.toBe(true);
-    await expect(enqueueChannelScanIfDue(db.pool, task, now, builtIn)).resolves.toBe(false);
-    const jobs = await db.pool.query(`SELECT id FROM extraction_jobs WHERE connection_id = $1`, [connId]);
-    expect(jobs.rows).toHaveLength(1);
+    await collectDue();
+    await collectDue();
+    expect(await scanJobs(connId)).toHaveLength(1);
   });
 });

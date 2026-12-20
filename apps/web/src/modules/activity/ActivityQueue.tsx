@@ -15,7 +15,7 @@ import { ScopeBadge } from '../../components/ScopeBadge'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { ActivityRecordBadges } from './ActivityRecordBadges'
-import { activityDestination, hasOperationalAlertTarget, isActivityPointer, readActivityPointers } from './activityPointers'
+import { activityDestination, activityText, hasOperationalAlertTarget, isActivityPointer, readActivityPointers } from './activityPointers'
 
 type StatusFilter = ActivityStatus | 'all'
 const STATUS_FILTERS: StatusFilter[] = ['all', 'raw', 'proposals_generated', 'processed', 'failed', 'archived']
@@ -197,16 +197,17 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
             : isActivityPointer(r) || r.status !== 'raw' ? 'activity_ui.queue.open_record'
               : 'activity_ui.queue.generate_proposals',
         }
+        const text = activityText(r, t)
         return (
           <Card key={r.id}>
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 mb-3">
               <div>
                 <span className="font-medium text-sm">
                   <Link to={destination.path} className="text-accent-foreground hover:underline">
-                    {r.title ?? r.content.slice(0, 80)}
+                    {text.title ?? text.content.slice(0, 80)}
                   </Link>
                 </span>
-                {r.title && <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">{r.content}</p>}
+                {text.title && <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">{text.content}</p>}
                 {briefing && (
                   <div className="flex gap-1.5 flex-wrap mt-2">
                     <Badge variant="default">{t('activity_ui.queue.relevant', { count: briefing.counts.relevant })}</Badge>

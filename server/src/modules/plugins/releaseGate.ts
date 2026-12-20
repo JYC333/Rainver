@@ -181,7 +181,7 @@ export async function releasePluginResult(db: Queryable, config: ServerConfig, m
   const referenceTaint = references.length ? await releaseReferences(db, actor, references, readers, run, facts?.project_id) : [];
   // The owner's ledger of what their mail recorded (ADR 0034) is their mail's: released only while the Run is
   // still in their own private conversation of that Project (rechecked here, under the Run lock), and held
-  // by the Run as a read of that mail, so its outward writes are refused also when it never read Gmail.
+  // by the Run as a read of that mail, so its outputs stay private also when it never read Gmail.
   const gmailDerived = op.id === GMAIL_APPLICATION_FACTS_LIST_ACTION;
   if (gmailDerived) {
     const {gmailApplicationFactsAudienceAdmitted} = await import('../sources/gmail/gmailApplicationUpdates.js');

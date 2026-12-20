@@ -11,7 +11,7 @@ type ScrollPoint = { pane: HTMLElement; top: number }
 export function NoteReadingTools({ editor, reading, onReadingChange, insert, onOutlineOpen }: {
   editor: Editor
   reading: boolean
-  onReadingChange: (reading: boolean) => void
+  onReadingChange?: (reading: boolean) => void
   insert?: { open: boolean; toggle: () => void }
   onOutlineOpen: () => void
 }) {
@@ -58,11 +58,11 @@ export function NoteReadingTools({ editor, reading, onReadingChange, insert, onO
           setOpen(false)
           insert.toggle()
         }}>{t('knowledge_ui.note_input.insert')}</Button>}
-      <Button type="button" size="sm" variant="ghost" aria-pressed={reading}
+      {onReadingChange && <Button type="button" size="sm" variant="ghost" aria-pressed={reading}
         onClick={() => onReadingChange(!reading)}>
         {reading ? <Pencil className="size-4" /> : <BookOpen className="size-4" />}
         {t(reading ? 'knowledge_ui.note_input.edit' : 'knowledge_ui.note_input.read')}
-      </Button>
+      </Button>}
       <Button ref={toggleRef} type="button" size="sm" variant="ghost" aria-expanded={open}
         onClick={() => { if (!open) onOutlineOpen(); setOpen(!open) }}>
         <ListTree className="size-4" />{t('reading.outline')}
@@ -75,7 +75,7 @@ export function NoteReadingTools({ editor, reading, onReadingChange, insert, onO
         <ArrowUpLeft className="size-4" />{t('knowledge_ui.note_input.jump_back')}
       </Button>}
     </div>
-    {open && <div className="absolute left-0 top-full z-10 max-h-[45vh] w-max max-w-full overflow-auto rounded-b-md border border-border bg-background shadow-lg"
+    {open && <div data-note-outline="" className="absolute left-0 top-full z-10 max-h-[45vh] w-max max-w-full overflow-auto rounded-b-md border border-border bg-background shadow-lg"
       onKeyDown={event => {
         if (event.key !== 'Escape') return
         event.stopPropagation()

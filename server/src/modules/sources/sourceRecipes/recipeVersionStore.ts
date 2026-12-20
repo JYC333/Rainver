@@ -5,7 +5,7 @@ import type {
   SourceRecipeDryRunResult,
 } from "@rainver/protocol";
 import { isUniqueViolation, dateIso, HttpError, type Queryable } from "../../routeUtils/common.js";
-import { getSourceChannelScanTask, upsertSourceChannelScanTask } from "../sourceConnectionScheduler.js";
+import { getChannelCollectionTask, syncChannelCollectionSchedule } from "../sourceConnectionScheduler.js";
 import { resolveRequestedSourceSchedule } from "../sourceScheduleInput.js";
 
 /**
@@ -198,7 +198,7 @@ export async function activateSourceRecipeVersionTx(
   );
   const channelId = existingScheduleTask.rows[0]?.id;
   if (!channelId) throw new Error("Source recipe connection has no active channel");
-  const scheduleTask = await getSourceChannelScanTask(db, channelId);
+  const scheduleTask = await getChannelCollectionTask(db, channelId);
   const currentConnection = await db.query<{
     id: string;
     space_id: string;
@@ -259,17 +259,7 @@ export async function activateSourceRecipeVersionTx(
       `UPDATE source_channels SET status='active', fetch_frequency=$3, schedule_rule_json=$4::jsonb, updated_at=$5 WHERE id=$1 AND space_id=$2`,
       [channelId, input.spaceId, current?.fetch_frequency ?? "daily", JSON.stringify(schedule.scheduleRule ?? null), now],
     );
-    await upsertSourceChannelScanTask(db, {
-      channel: {
-        id: channelId,
-        space_id: input.spaceId,
-        owner_user_id: connection.owner_user_id,
-        status: "active",
-        fetch_frequency: current?.fetch_frequency ?? "daily",
-      },
-      nextRunAt: schedule.nextRunAt,
-      updatedAt: now,
-    });
+    await syncChannelCollectionSchedule(db, channelId, { nextRunAt: schedule.nextRunAt, resume: true });
   }
   return now;
 }

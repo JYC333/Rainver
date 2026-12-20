@@ -27,6 +27,9 @@ import { isPersonalAssistantWebRun, lockPersonalAssistant } from "./personalAssi
 import { TASK_INQUIRY_LINK_BESIDE_READS, TASK_INQUIRY_LINK_CARRYING_READS } from "../inquiry/taskLinkReleaseGate.js";
 import { entryDelivery, fitted, personalAlertDelivery, selectorWithheld, type Delivery, type SourceGate } from "./personalAccountDelivery.js";
 import { MODEL_PAGE_TOKEN_QUERY } from "./personalModelPageToken.js";
+import { effectiveRunTrigger } from "../systemActions/effectiveRunTrigger.js";
+import { recordScopedNotes } from "./scopedNoteContext.js";
+import { conversationNoteInputs, lockNoteAudienceRows, noteAudience, noteSelector, scopedNoteProof } from "./conversationNotes.js";
 import { notesSearchDelivery, notesSearchScope } from "./personalNotesSearch.js";
 import {
   ACTIVITY_PROJECTION, NOTE_BODY_PROJECTION, NOTE_BODY_READS, NOTIFICATIONS_PROJECTION, READER_ANNOTATION_PROJECTION, READER_BODY_PROJECTION, READER_DISCUSSION_PROJECTION, READER_POSITION_PROJECTION, REVIEW_SUMMARY_PROJECTION, SOURCE_LINK_PROJECTION, RESEARCH_CARRYING_READS, RESEARCH_INPUT_PROJECTION, TASK_EVALUATION_PROJECTION, TASK_EVENT_LINK_PROJECTION, TASK_GATE_PROJECTION, TASK_GATED_READS, TASK_INQUIRY_LINK_PROJECTION, TASK_WORK_PROJECTION, launchDestinationFor, personalSourceRelease, recordedLaunchRun, type SourceDependencies, type SourceDependencyCollector,
@@ -154,10 +157,11 @@ function recordedRead(result: PersonalAccountReadResult): boolean {
  * model egress setting, judged live. Other rows stay on the person's card.
  * A Space-scoped refusal carries no row but still follows the Space gate.
  */
-async function modelDelivery(
+export async function modelDelivery(
   tx: Queryable, run: AgentRunRecord, userId: string, result: PersonalAccountReadResult, notify: Map<string, boolean>,
   sources: SourceDependencyCollector, destinationFor: (spaceId: string) => Promise<RetrievalEgressDestination | null>,
   config: ServerConfig,
+  noteCandidates?: (ids: string[]) => Promise<Set<string>>,
 ): Promise<Delivery> {
   // Neither carries a row: `count` stays zero, so no read is logged and the Session keeps WeChat.
   if (result.kind === "catalog") return { delivered: true, result, count: 0, withheld: 0, sources: new Map() };
@@ -183,7 +187,7 @@ async function modelDelivery(
   };
   switch (result.kind) {
     case "entry":
-      return entryDelivery(tx, userId, result, gate, personalSourceRelease(tx, run, userId, sources, destinationFor, config), config, personal);
+      return entryDelivery(tx, userId, result, gate, personalSourceRelease(tx, run, userId, sources, destinationFor, config), config, personal, { noteCandidates });
     case "notes_search": {
       // Each searched Space as its own Notes read, under one release, so a Note judged once is not walked again; the
       // search's size is judged on its whole batch (`unsized`).
@@ -278,13 +282,23 @@ const ACTIVITY_READS: ReadonlySet<string> = new Set(["activity.list", "activity.
  * snapshot, the Run and the attempt are held `FOR SHARE` (a stop committed after the snapshot fails it with 40001);
  * without, the same judgement on the pool, before any work prepared outside the transaction.
  */
-async function launchReads(
-  db: Queryable, run: AgentRunRecord, caller: { launchId?: string | null; signal?: AbortSignal }, lock: boolean,
+export async function launchReads(
+  db: Queryable, run: AgentRunRecord, caller: { launchId?: string | null; signal?: AbortSignal }, lock: boolean, notesOnly = false,
 ): Promise<number | null> {
   const share = lock ? " FOR SHARE" : "";
+  // Later Room recipients have a parent. Inherit only an attended root in
+  // this exact conversation. Personal reads never inherit across Runs.
+  const child = notesOnly && run.project_id && run.session_id && run.parent_run_id;
+  if (child) {
+    const root = await effectiveRunTrigger(db, run);
+    if (root.origin !== 'manual' || root.continuationHops || root.instructedByUserId !== run.instructed_by_user_id ||
+        !(await db.query(`SELECT 1 FROM runs r JOIN sessions s ON s.space_id=r.space_id AND s.id=r.session_id
+          WHERE r.id=$1 AND r.space_id=$2 AND r.project_id=$3 AND r.session_id=$4 AND s.room_id IS NOT NULL${share}`,
+          [root.rootRunId,run.space_id,run.project_id,run.session_id])).rows.length) return null;
+  }
   const active = await db.query(
     `SELECT id FROM runs WHERE space_id=$1 AND id=$2 AND status='running'
-       AND trigger_origin='manual' AND parent_run_id IS NULL${share}`,
+       ${child ? '' : "AND trigger_origin='manual' AND parent_run_id IS NULL"}${share}`,
     [run.space_id, run.id],
   );
   const { rows: [attempt] } = await db.query<{
@@ -295,7 +309,7 @@ async function launchReads(
     [run.space_id, run.id],
   );
   return active.rows.length && attempt && attempt.launch_id === caller.launchId && attempt.status === "running"
-    && !attempt.cancel_requested_at && await isPersonalAssistantWebRun(db, run) && !caller.signal?.aborted ? attempt.attempt_number : null;
+    && !attempt.cancel_requested_at && (notesOnly || await isPersonalAssistantWebRun(db, run)) && !caller.signal?.aborted ? attempt.attempt_number : null;
 }
 
 export function registerPersonalAccountReadExecutor(
@@ -303,10 +317,11 @@ export function registerPersonalAccountReadExecutor(
   config: ServerConfig,
   run: AgentRunRecord,
 ): void {
-  executors.set(PERSONAL_ACCOUNT_READ_ACTION, async (rawInput, context) => {
+  for (const tool of [PERSONAL_ACCOUNT_READ_ACTION, "conversation.notes.read"] as const) executors.set(tool, async (rawInput, context) => {
+    const notesOnly = tool === "conversation.notes.read";
     // The selector as it is read, keyed and kept: a param its route does not name is dropped, a credential-shaped
     // query name refused (`admittedSelection`), so no name the caller made up reaches the receipt, card or model.
-    const input = admittedSelection(PersonalAccountReadRequestSchema.parse(rawInput));
+    const input = admittedSelection(PersonalAccountReadRequestSchema.parse(notesOnly ? noteSelector(run, rawInput) : rawInput));
     const caller = runToolRequest();
     const userId = run.instructed_by_user_id;
     if (!userId || !caller?.launchId || caller.signal?.aborted) {
@@ -377,13 +392,14 @@ export function registerPersonalAccountReadExecutor(
     } : undefined;
     const delivery = await withRepeatableRead(dbPool(config), async (tx, attempt, fenced) => {
       await lockPersonalAssistant(tx, userId);
+      if (notesOnly) await lockNoteAudienceRows(tx, run);
       await tx.query("SELECT id FROM users WHERE id=$1 FOR SHARE", [userId]);
       const readable = (await listReadableSpaces(tx, userId)).map(space => space.id);
       // A Space joined after the fences were listed needs a fresh fenced snapshot.
       for (const id of readable) if (!fenced.has(egressSettingsFence(id))) throw new SnapshotFenceMissed(egressSettingsFence(id));
       await lockSourceSpaces(tx, userId, readable);
       await tx.query("SELECT id FROM sessions WHERE id=$1 FOR UPDATE", [run.session_id]);
-      const attemptNumber = await launchReads(tx, run, caller, true);
+      const attemptNumber = await launchReads(tx, run, caller, true, notesOnly);
       if (attemptNumber === null) throw new HttpError(403, "The account query launch is no longer authorized.");
 
       // Where this launch's model call goes: the lease minted for this very launch and its live grant
@@ -407,6 +423,7 @@ export function registerPersonalAccountReadExecutor(
         ? await notesSearchScope(tx, userId, run.space_id, [run.space_id, ...readable.filter(id => id !== run.space_id)])
         : undefined;
       // Read for the model: an entry it reads by its own page alone is not read for the browser here (`model`).
+      const scope = notesOnly ? await noteAudience(tx, run, userId, input) : null;
       const result = fixed ? null : await readAccount(tx, { userId, config, model: true, ...(recordedRows && { recordedRows }), ...(notesSearch && { notesSearch }), ...(prepared !== undefined && { prepared }) }, input);
       const notify = new Map<string, boolean>();
       // The Source lineage of every row let through, by Space: what the retained context is judged by on resume.
@@ -414,7 +431,11 @@ export function registerPersonalAccountReadExecutor(
       // The launch's Provider and every upstream reading Run's Provider, in every Space the rows came from, are held
       // together once the release is judged, in the global phased order (`withProviderRouteHold`).
       const delivery: Delivery = !result ? { delivered: false, reason: fixed! }
-        : await withProviderRouteHold(tx, () => modelDelivery(tx, run, userId, result, notify, sourceDependencies, destinationFor, config));
+        : await withProviderRouteHold(tx, () => modelDelivery(tx, run, userId, result, notify, sourceDependencies, destinationFor, config, scope?.candidates));
+      if (scope) await scope.verify(delivery, async reader => {
+        const other = await readAccount(tx, { userId: reader, config, model: true }, input);
+        return withProviderRouteHold(tx, () => modelDelivery(tx, run, reader, other, new Map(), new Map(), destinationFor, config, scope.candidates));
+      });
       // Withheld as unverifiable only because this attempt's preparation did not hold what its snapshot shows — skipped by
       // a gate since opened, or a body pointer moved after it was sealed: prepared and read again while attempts remain.
       if (prepare && attempt < ACCOUNT_READ_ATTEMPTS && !delivery.delivered && delivery.reason === "unverifiable_source"
@@ -434,12 +455,16 @@ export function registerPersonalAccountReadExecutor(
       }
       caller.signal?.throwIfAborted();
       const agentId = await resolveAgentActorId(tx, run.space_id, run.agent_id);
+      // Pin the version actually delivered, including a text passage. Reading
+      // an earlier body never authorizes editing a guessed later revision.
+      const body = delivery.delivered && input.kind === "entry" && input.read === "notes.get"
+        ? (delivery.result as {result?: {version?: number; text_version?: string}})?.result : undefined;
       const event = await new PgRunRepository(tx).appendRunEvent({
         run_id: run.id, space_id: run.space_id, attempt_number: attemptNumber,
         event_type: "action_completed", status: "succeeded",
         actor_id: agentId,
         metadata_json: {
-          action_id: PERSONAL_ACCOUNT_READ_ACTION,
+          action_id: tool,
           action_version: 1,
           tool_call_id: context.idempotency_key,
           policy_decision_record_id: context.policy_decision?.policy_decision_record_id,
@@ -448,6 +473,10 @@ export function registerPersonalAccountReadExecutor(
           // Selector and counts only; rows are re-read for display and never stored here. The selector is stored as
           // evidence (redacted where secret-shaped); the card and its deduplication go by its key (`SELECTOR_KEY`).
           account_read: input,
+          ...(input.kind === "notes_search" || (input.kind === "entry" && input.read.startsWith("notes."))
+            ? await conversationNoteInputs(tx,run.space_id,delivery) : {}),
+          ...(scope && delivery.delivered && delivery.count > 0 && {scoped_note_proof:await scopedNoteProof(tx,run,scope,sourceDependencies)}),
+          ...(body && { note_read_version: body.version ?? body.text_version }),
           [SELECTOR_KEY]: selectorKey,
           // The Activity projection the model received (`legacyActivityReadsDelivered` judges older receipts).
           ...(input.kind === "entry" && ACTIVITY_READS.has(input.read) && { activity_projection: ACTIVITY_PROJECTION }),
@@ -558,7 +587,7 @@ export function registerPersonalAccountReadExecutor(
         // The owner's log, one row set per canonical type (each id keeps its own type), of the content carried.
         for (const [type, ids] of byType(carried([...delivery.sources.values()].flat()))) await recordAgentDataRead(tx, {
           spaceId: run.space_id, ownerUserId: userId, runId: run.id, agentId: run.agent_id,
-          actionId: PERSONAL_ACCOUNT_READ_ACTION, resourceType: type,
+          actionId: tool, resourceType: type,
           resourceIds: ids, dataClass: "personal", grantId: null, launchId: caller.launchId,
         });
       }
@@ -574,7 +603,11 @@ export function registerPersonalAccountReadExecutor(
         // A withholding's Space whose rows no Source dependency can be stated for (`dependsOn` null) is recorded as
         // unverifiable: the context holding it is never resumed and the Run's replies are not given back.
         for (const [space, pointers] of delivery.delivered ? [] : delivery.dependsOn ?? []) if (pointers === null) recorded.set(space, null);
-        await recordModelContextSources(tx, { sessionId: run.session_id!, runId: run.id }, consulted, authority, recorded);
+        // The Assistant has its own retained-context proof. A scoped Note read
+        // cannot use that proof for a different Agent or a changing Room.
+        if (notesOnly) {
+          if (delivery.delivered && delivery.count > 0) await recordScopedNotes(tx,run.session_id!,run.space_id,run.id);
+        } else await recordModelContextSources(tx, { sessionId: run.session_id!, runId: run.id }, consulted, authority, recorded);
       }
       return delivery;
     }, {
@@ -591,20 +624,20 @@ export function registerPersonalAccountReadExecutor(
     });
     const modelResult = delivery.delivered
       ? {
-        ok: true, tool: PERSONAL_ACCOUNT_READ_ACTION, display_requested: true, delivered: true,
+        ok: true, tool, display_requested: !notesOnly, delivered: true,
         // Rows the page left out — how many and why — are on the receipt for the person's card alone: the model's page
         // reads as one that never had them (its position counts only rows it may receive, `releasablePage`).
         result: delivery.result,
       }
       : {
-        ok: true, tool: PERSONAL_ACCOUNT_READ_ACTION, display_requested: true, delivered: false, withheld_reason: delivery.reason,
+        ok: true, tool, display_requested: !notesOnly, delivered: false, withheld_reason: delivery.reason,
         ...(delivery.retryLimit && { retry_with: input.kind === "notes_search" ? { limit: delivery.retryLimit } : { query: { limit: String(delivery.retryLimit) } } }),
         // A single result too large to give whole, offered as passages (a long Note's `text_offset`).
         ...(!delivery.retryLimit && delivery.retryQuery && { retry_with: { query: delivery.retryQuery } }),
       };
     return {
       modelResult,
-      summary: { ok: true, tool_name: PERSONAL_ACCOUNT_READ_ACTION },
+      summary: { ok: true, tool_name: tool },
     };
   });
 }
@@ -635,6 +668,7 @@ export async function readPersonalAccountResults(
       WHERE r.space_id=$1 AND r.session_id=$2 AND r.owner_user_id=$3 AND r.instructed_by_user_id=$3
         AND r.visibility='private' AND r.project_id IS NULL AND r.id=ANY($4::varchar[])
         AND e.event_type='action_completed' AND e.status='succeeded' AND e.metadata_json->>'action_id'=$5
+        AND e.metadata_json->'automatic_note_recall' IS DISTINCT FROM 'true'::jsonb
         AND e.attempt_number=(SELECT max(a.attempt_number) FROM run_attempts a
           WHERE a.space_id=r.space_id AND a.run_id=r.id)
       ORDER BY e.run_id,e.metadata_json->'account_read',e.event_index`,

@@ -184,7 +184,6 @@ export default function ResearchReportPage() {
         {report.status === 'awaiting_review' && <div className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2">{t('research_report.awaiting_review_notice')} <Link className="font-medium underline" to={`/projects/${projectId}#research-checkpoints`}>{t('research_report.return_to_review')}</Link></div>}
         <details><summary className="cursor-pointer font-medium">{t('research_report.advanced')}</summary>
           <div className="mt-2 flex flex-wrap gap-3 text-muted-foreground">
-            <Link to={`/runs/${report.synthesis_run_id}`}>{t('research_report.synthesis_run')}</Link>
             {report.archive_descriptors?.map(item => <Link key={`${item.kind}:${item.artifact_id}`} to={`/artifacts/${item.artifact_id}`}>{t('research_report.export', { kind: formatKind(item.kind) })} <ExternalLink className="inline size-3"/></Link>)}
             <button disabled={checkingIntegrity} onClick={() => void checkIntegrity()} className="disabled:opacity-50"><ShieldCheck className="mr-1 inline size-3"/>{checkingIntegrity ? t('research_report.checking_integrity') : t('research_report.run_integrity')}</button>
           </div>

@@ -16,6 +16,9 @@ export const agents = pgTable("agents", {
 	// Content ACL and Project-local Agent policy scope, independent of execution.
 	accessProjectId: varchar("access_project_id", { length: 36 }),
 	ownerUserId: varchar("owner_user_id", { length: 36 }),
+	noteAccess: varchar("note_access", { length: 12 }),
+	noteFolderId: varchar("note_folder_id", { length: 36 }),
+	noteGrantRevision: integer("note_grant_revision").default(0).notNull(),
 	name: varchar({ length: 256 }).notNull(),
 	description: text(),
 	roleInstruction: text("role_instruction"),
@@ -31,6 +34,7 @@ export const agents = pgTable("agents", {
 	sourceRoleId: varchar("source_role_id", { length: 128 }),
 	sourceRoleVersionId: varchar("source_role_version_id", { length: 128 }),
 }, (table): PgTableExtraConfigValue[] => [
+	check("ck_agents_note_access", sql`note_access IN ('off', 'read', 'write')`),
 	check("ck_agents_source_role_pair", sql`(source_role_id IS NULL) = (source_role_version_id IS NULL)`),
 	index("ix_agents_agent_kind").using("btree", table.agentKind.asc().nullsLast()),
 	index("ix_agents_current_version_id").using("btree", table.currentVersionId.asc().nullsLast()),

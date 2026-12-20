@@ -1,11 +1,40 @@
+import type { ScheduleSpec } from "@rainver/protocol";
 import { HttpError, objectValue, optionalString } from "../routeUtils/common.js";
+import { InvalidScheduleError, nextScheduleSlot, normalizeScheduleSpec, parseScheduleSpec, upcomingScheduleSlots } from "../scheduler/scheduleSpec.js";
 
 const SCHEDULED_FETCH_FREQUENCIES = new Set(["hourly", "daily", "weekly"]);
 
 export type SourceScheduleRule =
   | { frequency: "hourly"; minute: number }
   | { frequency: "daily"; hour: number; minute: number }
-  | { frequency: "weekly"; weekday: number; hour: number; minute: number };
+  | { frequency: "weekly"; weekday: number; hour: number; minute: number }
+  /** Any time rule (schedule control); `frequency` is the nearest scan label, the slots come from `schedule`. */
+  | { frequency: "hourly" | "daily" | "weekly"; schedule: ScheduleSpec };
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * A requested rule a Source may be collected on: any time rule with an upcoming slot — recurring with any gap (every 17
+ * minutes as well as monthly), with a start or end, or one collection at a later time (`once`, distinct from a scan
+ * now). After its last slot nothing is due: the channel stays on with no next scan until a new rule, a scan now or a
+ * resume within the rule. There is no floor of our own: what bounds collection is checked when a scan runs — at most
+ * one pending scan per channel (`enqueueChannelScanIfDue`), the provider's request quota windows
+ * (`sourceRequestQuota.ts`, a refused send waits for its window) and the Source's own runner limits. Returned with the
+ * scan label it is nearest to.
+ */
+export function sourceScheduleRuleFromSpec(raw: unknown): Extract<SourceScheduleRule, { schedule: ScheduleSpec }> {
+  let spec: ScheduleSpec;
+  // Normalized as stored (an interval anchored); a stored rule normalizes to itself.
+  try { spec = normalizeScheduleSpec(raw); } catch (error) {
+    throw new HttpError(422, error instanceof InvalidScheduleError ? error.message : "schedule_rule.schedule is invalid");
+  }
+  const slots = upcomingScheduleSlots(spec, new Date(), 49);
+  if (!slots.length) throw new HttpError(422, "This rule has no upcoming run.");
+  let gap = Number.POSITIVE_INFINITY;
+  for (let i = 1; i < slots.length; i++) gap = Math.min(gap, slots[i]!.getTime() - slots[i - 1]!.getTime());
+  if (spec.kind === "interval") gap = spec.every_minutes * 60_000;
+  return { frequency: gap < 24 * HOUR_MS ? "hourly" : gap < 7 * 24 * HOUR_MS ? "daily" : "weekly", schedule: spec };
+}
 
 interface ResolvedSourceSchedule {
   nextRunAt: string | null;
@@ -90,14 +119,16 @@ function parseRequestedScheduleRule(body: Record<string, unknown>): SourceSchedu
 export function parseSourceScheduleRule(value: unknown): SourceScheduleRule | null {
   if (!value || typeof value !== "object") return null;
   try {
-    return requiredScheduleRule(value);
+    return requiredScheduleRule(value, true);
   } catch {
     return null;
   }
 }
 
-export function computeNextRunAtFromScheduleRule(rule: SourceScheduleRule, from: Date | string = new Date()): string {
+/** The rule's next scan after `from`; null once a time rule has no slot left (a one-time or ended rule): nothing is due. */
+export function computeNextRunAtFromScheduleRule(rule: SourceScheduleRule, from: Date | string = new Date()): string | null {
   const base = dateValue(from) ?? new Date();
+  if ("schedule" in rule) return nextScheduleSlot(rule.schedule, base)?.toISOString() ?? null;
   const candidate = new Date(base);
   candidate.setUTCSeconds(0, 0);
   if (rule.frequency === "hourly") {
@@ -142,8 +173,18 @@ function parseRequestedNextCheckAt(body: Record<string, unknown>): string | null
   return parsed.toISOString();
 }
 
-function requiredScheduleRule(value: unknown): SourceScheduleRule {
+function requiredScheduleRule(value: unknown, stored = false): SourceScheduleRule {
   const raw = objectValue(value);
+  // A stored time rule stays readable after its last slot (its label as stored), so a one-time or ended rule leaves
+  // nothing due rather than falling back to its label's interval.
+  if (stored && raw.schedule !== undefined && raw.schedule !== null && SCHEDULED_FETCH_FREQUENCIES.has(String(raw.frequency))) {
+    return { frequency: raw.frequency as "hourly" | "daily" | "weekly", schedule: parseScheduleSpec(raw.schedule) };
+  }
+  if (raw.schedule !== undefined && raw.schedule !== null) {
+    const rule = sourceScheduleRuleFromSpec(raw.schedule);
+    if (raw.frequency !== undefined && raw.frequency !== rule.frequency) throw new HttpError(422, `schedule_rule.frequency must be ${rule.frequency} for this rule`);
+    return rule;
+  }
   const frequency = optionalString(raw.frequency);
   if (frequency === "hourly") {
     return { frequency, minute: boundedInteger(raw.minute, "schedule_rule.minute", 0, 59) };
@@ -175,6 +216,7 @@ function boundedInteger(value: unknown, field: string, min: number, max: number)
 }
 
 function ensureScheduleFrequency(rule: SourceScheduleRule, fetchFrequency: string): void {
+  if ("schedule" in rule) return;
   if (rule.frequency !== fetchFrequency) {
     throw new HttpError(422, "schedule_rule.frequency must match fetch_frequency");
   }

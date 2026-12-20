@@ -6,7 +6,7 @@ import type { Queryable } from '../routeUtils/common.js';
 import { canWriteProject } from '../projects/access.js';
 import { hidden } from '../systemActions/operations/errors.js';
 import type { OperationRegistration } from '../systemActions/operations/types.js';
-import { collaborationResults, collaborationStopReason, collaborationTask, parseStoredCollaboration, type Container } from './collaborationBudgetRepository.js';
+import { collaborationProgress, collaborationStopReason, collaborationTask, parseStoredCollaboration, type Container } from './collaborationBudgetRepository.js';
 import { PgAgentGroupRepository, type AgentRunGroupRecord } from './repository.js';
 
 type GetInput = OperationInput<'room.collaboration.get'>;
@@ -41,7 +41,7 @@ export function collaborationReadRegistration(definitions: ReadonlyMap<string, R
       const collaboration = parseStoredCollaboration(row.budget_json?.collaboration);
       if (!collaboration) return { collaboration: null, invalid: true };
       const container: Container = { ...row, collaboration };
-      const results = await collaborationResults(db, container);
+      const {count, recent} = await collaborationProgress(db, container);
       const turns = Number(row.budget_json?.container_turns_used ?? 0);
       // Task content only under the reader's current Task access, in this
       // Project, while the Project is active; otherwise it is hidden and the
@@ -50,12 +50,12 @@ export function collaborationReadRegistration(definitions: ReadonlyMap<string, R
       const writer = row.project_id ? await canWriteProject(db, actor.space_id, row.project_id, actor.principal.id) : false;
       // The admission projection itself, without row locks; admission
       // rechecks it under the container lock.
-      const stopReason = await collaborationStopReason(db, container, results, false);
+      const stopReason = await collaborationStopReason(db, container, recent, false);
       return { invalid: false, collaboration: {
         group_id: row.id, group_status: row.status, task_id: collaboration.task_id,
         task_title: task?.title ?? null, task_status: task?.status ?? null,
-        delegations_used: results.length, turns_used: Math.max(0, turns - collaboration.turns_offset),
-        next_reminder_at: collaborationNextReminder(results.length),
+        delegations_used: count, turns_used: Math.max(0, turns - collaboration.turns_offset),
+        next_reminder_at: collaborationNextReminder(count),
         participant_agent_ids: collaboration.participant_agent_ids, active: stopReason === null, stop_reason: stopReason,
         can_manage: writer,
       } };

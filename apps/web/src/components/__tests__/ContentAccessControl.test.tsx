@@ -80,7 +80,7 @@ describe('ContentAccessControl', () => {
       access_level: 'summary',
       project_id: null,
       grants: [{ user_id: 'user-2', access_level: 'full' }],
-    }))
+    }, undefined, { spaceId: 'space-1' }))
 
     fireEvent.click(screen.getByLabelText('Target space'))
     fireEvent.click(screen.getByRole('button', { name: 'Publish snapshot' }))
@@ -88,7 +88,7 @@ describe('ContentAccessControl', () => {
       resource_type: 'artifact',
       resource_id: 'artifact-1',
       target_space_ids: ['space-2'],
-    }))
+    }, undefined, { spaceId: 'space-1' }))
   })
 
   it('offers nothing to save when the policy could not be reloaded, rather than an abandoned edit', async () => {
@@ -156,7 +156,7 @@ describe('ContentAccessControl', () => {
       access_level: 'summary',
       project_id: null,
       grants: [{ user_id: 'user-2', access_level: 'full' }],
-    }))
+    }, undefined, { spaceId: 'space-1' }))
   })
 
   it('hides the member picker for space_shared at a full base — grants can never downgrade below it', async () => {
@@ -203,6 +203,16 @@ describe('ContentAccessControl', () => {
     expect(screen.queryByText(/Space admins can view this content/)).not.toBeInTheDocument()
   })
 
+  it('names the scope in words, never by its stored ids', async () => {
+    getPolicy.mockResolvedValue({ ...policy, project_id: 'project-raw-id', project_folder_id: 'folder-raw-id' })
+    members.mockResolvedValue([])
+    render(<ContentAccessControl resourceType="artifact" resourceId="artifact-1" ownerUserId="user-1" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Access' }))
+    expect(await screen.findByText('Project Folder')).toBeInTheDocument()
+    expect(screen.getByText('Project')).toBeInTheDocument()
+    expect(document.body.textContent).not.toMatch(/raw-id/)
+  })
+
   it('maps the visible ladder to Project scope and whole-Space scope', async () => {
     getPolicy.mockResolvedValue({ ...policy, project_id: 'project-1', visibility: 'space_shared' })
     updatePolicy.mockImplementation(async (_type, _id, body) => ({ ...policy, ...body }))
@@ -220,10 +230,10 @@ describe('ContentAccessControl', () => {
       access_level: 'full',
       project_id: null,
       grants: [],
-    }))
+    }, undefined, { spaceId: 'space-1' }))
   })
 
-  it('shows readers, consuming Runs, and still-shared outputs before confirming a demotion', async () => {
+  it('shows readers, the Agent work that used it, and still-shared outputs before confirming a demotion', async () => {
     getPolicy.mockResolvedValue({ ...policy, visibility: 'space_shared' })
     members.mockResolvedValue([])
     discloseDemotion.mockResolvedValue({
@@ -247,7 +257,7 @@ describe('ContentAccessControl', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save access' }))
 
     expect(await screen.findByText('Reader (2 reads)')).toBeInTheDocument()
-    expect(screen.getByText('Research run (succeeded)')).toBeInTheDocument()
+    expect(screen.getByText('Research run')).toBeInTheDocument()
     expect(screen.getByText('Shared report (space_shared)')).toBeInTheDocument()
     expect(updatePolicy).not.toHaveBeenCalled()
 
@@ -258,6 +268,6 @@ describe('ContentAccessControl', () => {
       project_id: null,
       grants: [],
       demotion_confirmation_id: 'confirmation-1',
-    }))
+    }, undefined, { spaceId: 'space-1' }))
   })
 })

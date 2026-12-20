@@ -389,7 +389,7 @@ describe("conversation audience on invitation", () => {
     let lateId = "";
     try {
       await writer.query("BEGIN");
-      // A send or draft creation holds the Room the way `lockRoomForTurn` does.
+      // Draft creation holds the Room the way `lockRoomForTurn` does.
       await writer.query("SELECT id FROM rooms WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE", [SPACE, roomId]);
       const pid = (await writer.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
       let settled = false;

@@ -15,6 +15,7 @@ export type {GoalRow} from './goals/access.js';
 export {assertGoalAnalysisManagement} from './goals/access.js';
 
 export {nativeProfileFingerprint} from './goals/nativeRoute.js';
+export {bindingIncludedSql,goalSourcePreferenceSql} from './goals/sourcePreferences.js';
 
 export {deepReadOf,deepReadingContext,assertDeepReadingAccess} from './deepReading/contract.js';
 

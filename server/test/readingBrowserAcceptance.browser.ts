@@ -284,7 +284,8 @@ it.each([['en',1440,1000],['zh-CN',390,844]] as const)('walks built Reading with
       await db.pool.query(`UPDATE source_connections SET consent_json=COALESCE(consent_json,'{}'::jsonb)||'{"allow_external_model_egress":true}'::jsonb,policy_json=COALESCE(policy_json,'{}'::jsonb)||'{"source_egress_configured":true,"source_egress_class":"external_provider_allowed"}'::jsonb WHERE id=$1`,[consentConnection]);
       await prepare.click();await page.getByText(en?'Queued':'排队中',{exact:true}).waitFor();
       expect(await materialCounts()).toEqual({runs:beforeConsent.runs+1,jobs:beforeConsent.jobs+1});
-      await page.getByRole('link',{name:en?'View execution':'查看执行',exact:true}).waitFor();
+      // Progress and its stop stay with the item; no link to a page of one execution.
+      expect(await page.locator('a[href*="/runs/"]').count()).toBe(0);
       await page.screenshot({path:`${shotDir}/${locale}-material-queued.png`,fullPage:true});
       // Cancelling stops that Run and keeps existing content; preparing again is explicit.
       await page.getByRole('button',{name:en?'Cancel':'取消',exact:true}).click();

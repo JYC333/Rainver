@@ -28,7 +28,11 @@ MemoryEntry (active)
   + ProvenanceLink rows (source_type=activity, source_type=proposal)
 ```
 
-Memory writes are **proposal-first**. The public memory write API returns `ProposalOut` (HTTP 202). `PgMemoryApplyRepository.applyOnly`, reached from `PgProposalApplyService.accept`, is the only path that creates active `MemoryEntry` from a proposal.
+Activity consolidation and promotion of Source or evidence candidates require
+proposal review before activation. A person's `POST /memory` and
+`PATCH /memory/{id}` also create pending proposals, even for the owner.
+HTTP 202 acknowledges the command with `data.space_id` and the proposal ID
+in `data.id`. Approval is a separate decision.
 
 ## Source and Provenance Field Mapping
 
@@ -142,19 +146,29 @@ Activity-first capture with `source_type=user_capture` resolves to `user_confirm
 
 ## Memory Write Boundary
 
-Active `MemoryEntry` rows are written only by `PgMemoryApplyRepository`
-(`server/src/modules/memory/memoryApplyRepository.ts`), by the routes
-[B10](../BOUNDARIES.md) and [`modules/memory.md`](../modules/memory.md) name: the
-proposal-approval path (`PgProposalApplyService` → `applyOnly` →
-`applyCreate`/`applyUpdate`), an Agent's own bounded write (`applyDirect`), a
-person importing a published user-memory snapshot (`applyPublicationImport`:
-private, normal-sensitivity, attributed to the importer, carrying the
-publisher's trust), and the owner changing who may read their own entry
-(`applyOwnerAccessChange`, reached from the content-access API: a new version
-with the same content and provenance under the new reach). No adapter, job or
-route inserts around it.
+Only `PgMemoryApplyRepository` (`server/src/modules/memory/memoryApplyRepository.ts`)
+writes active Memory. No adapter, job or route may bypass it, and callers
+cannot supply a generic bypass reason. The [Memory module](../modules/memory.md#ownership-and-invariants)
+distinguishes four paths.
 
-Approved proposal apply uses proposal-validated writer methods. Ordinary callers cannot pass a generic bypass reason string.
+- **Approved proposals.** `PgProposalApplyService.accept` checks `proposal.apply`
+  before dispatching to `applyOnly` for `applyCreate`, `applyUpdate` or `applyArchive`.
+- **Bounded Agent writes.** `applyDirect` records a private, normal-sensitivity
+  version with Run provenance under [B10](../BOUNDARIES.md#memory-boundaries).
+  `requires_proposal` rules out direct Agent writes. Direct Agent writes to
+  non-persona entries require a `manual` origin. Persona creation and
+  revision can apply directly only within retained-Project isolation
+  on unattended work for which the Agent's
+  owner is responsible, as determined from the root Run. Only that owner
+  can approve a persona proposal ([ADR 0003](../decisions/0003-memory-proposal-flow.md) §5).
+- **Owner actions.** Permitted archive, restore and revert operations change
+  the status of existing versions directly. The content-access API uses
+  `applyOwnerAccessChange` to version access changes while preserving
+  content and provenance.
+- **Manual publication imports.** `applyPublicationImport` copies a user
+  Memory snapshot published to the target Space into the importer's private
+  `user` scope at normal sensitivity. Provenance attributes the import to
+  that person and preserves source trust without confirming the content.
 
 ## Sources/Evidence — Candidate-Only Rule
 

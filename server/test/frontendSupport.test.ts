@@ -6,7 +6,7 @@ import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { __setFrontendSupportServiceFactoryForTests } from "../src/modules/frontendSupport/routes.js";
 import { RUN_STATUS_VALUES, TASK_STATUSES } from "@rainver/protocol";
-import { ACTIVE_RUN_STATUSES, REVIEW_TASK_STATUSES } from "../src/modules/frontendSupport/frontendSupportReadModel.js";
+import { ACTIVE_RUN_STATUSES, REVIEW_TASK_STATUSES, suggestedActions } from "../src/modules/frontendSupport/frontendSupportReadModel.js";
 
 let app: FastifyInstance;
 
@@ -17,6 +17,14 @@ afterEach(async () => {
 });
 
 describe("frontend-support read models", () => {
+  it("suggests what a person can do, never a Job that retries by itself", () => {
+    const actions = suggestedActions({ pendingCount: 6, missingModelProvider: true });
+    expect(actions.map((action) => action.id)).toEqual(expect.arrayContaining(["configure_model_provider"]));
+    expect(actions[0]).toMatchObject({ target_path: expect.stringContaining("/proposals"), priority: "high" });
+    expect(actions.some((action) => action.target_path.startsWith("/jobs"))).toBe(false);
+    expect(suggestedActions({ pendingCount: 0, missingModelProvider: false })).toEqual([]);
+  });
+
   it("counts review and active work with the statuses the protocol actually uses", () => {
     // A status the protocol never produces counts nothing. Do not omit
     // `waiting_for_review`. needs_review_count would stay 0 while Tasks

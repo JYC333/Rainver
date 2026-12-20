@@ -47,7 +47,7 @@ function total(counts: ContextOpsCountMap): number {
 }
 
 function MiniMetric({ label, value, tone = 'default' }: { label: string; value: number | string; tone?: 'default' | 'warn' | 'ok' }) {
-  const toneClass = tone === 'warn' ? 'text-amber-700 dark:text-amber-300' : tone === 'ok' ? 'text-emerald-700 dark:text-emerald-300' : 'text-foreground'
+  const toneClass = tone === 'warn' ? 'text-warning' : tone === 'ok' ? 'text-success' : 'text-foreground'
   return (
     <div className="min-w-[8rem] rounded-md border border-border bg-background p-3">
       <div className="text-[11px] text-muted-foreground">{label}</div>

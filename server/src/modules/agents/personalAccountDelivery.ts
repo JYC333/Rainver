@@ -284,7 +284,7 @@ export async function entryDelivery(
    * `unsized`: the caller judges the size of the whole it gives this result in (`notesSearchDelivery`), so this read is
    * not withheld for its own size here.
    */
-  options: { unsized?: true } = {},
+  options: { unsized?: true; noteCandidates?: (ids: string[]) => Promise<Set<string>> } = {},
 ): Promise<Delivery> {
   const scope = PERSON_READ_CATALOG.find(item => item.id === result.read)!.scope;
   const entry = personReads()[result.read];
@@ -351,12 +351,15 @@ export async function entryDelivery(
     const refusals = new Map<unknown, WithheldReason>();
     const chosen = await entry.modelPage(entry.deps(db, config), { spaceId: requestSpace, userId }, input, async candidates => {
       const found = candidates.map(row => rowPointers(entry, row, input));
+      // Choose the bounded first page *inside* the conversation scope.
+      const eligible = result.read === 'notes.list' && options.noteCandidates
+        ? await options.noteCandidates(found.flatMap(group => group?.map(pointer => pointer.id) ?? [])) : null;
       const links = candidates.map(row => linkOf(entry, row, input));
       const verdicts = await release(candidates.map((row, index) => ({
         space: requestSpace, pointers: found[index] ?? [], gates: entry.sourceGates?.(row) ?? [], ...(links[index] && { links: links[index] }),
       })));
       return verdicts.map((verdict, index) => {
-        const reason = found[index] === null || links[index] === null ? "unverifiable_source" : verdict;
+        const reason = found[index] === null || links[index] === null || (eligible && !found[index]?.every(p => eligible.has(p.id))) ? "unverifiable_source" : verdict;
         if (reason) refusals.set(candidates[index], reason);
         return reason === null;
       });

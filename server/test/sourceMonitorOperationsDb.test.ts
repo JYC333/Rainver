@@ -48,7 +48,7 @@ it('uses the default rule when only the monitor frequency changes', async () => 
  expect((await snapshot()).scheduler[0]?.next_run_at).not.toBeNull();
 });
 it('preserves the canonical archived Monitor behavior and scheduler pause',async()=>{
- const result=await update({status:'archived'});expect(result.statusCode,result.body).toBe(200);expect(result.json().data.status).toBe('archived');expect((await snapshot()).scheduler[0]?.next_run_at).toBeNull();
+ const result=await update({status:'archived'});expect(result.statusCode,result.body).toBe(200);expect(result.json().data.status).toBe('archived');expect((await snapshot()).scheduler.filter(task=>task.status==='active'||task.next_run_at!==null)).toEqual([]);
 });
 it('returns a 202 durable enqueue receipt and never repeats external scan work for a replayed key',async()=>{
  const key=randomUUID(),result=await scan(key);expect(result.statusCode,result.body).toBe(202);expect(result.json()).toMatchObject({status:'succeeded',data:{connection_id:connection,job_type:'connection_scan',status:'pending',metadata_json:{source_channel_id:channel,created_by:'manual_scan'}}});

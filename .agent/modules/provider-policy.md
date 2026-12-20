@@ -2,10 +2,11 @@
 
 ## Current Approach (Personal/Family Use)
 
-Provider configuration is database-backed and user-owned through
-`ModelProvider` rows. API keys are encrypted server-side into user-owned
-`Credential` rows, linked by `model_providers.credential_id`, and exposed
-through APIs only as `has_api_key`.
+The server encrypts API keys in user-owned `Credential` rows. A user-owned
+`ModelProvider` has an optional primary credential (`model_providers.credential_id`
+can be `NULL`). `has_api_key` and `has_subscription` report whether its type is
+`api_key` or `subscription_oauth`, respectively. Without a primary credential,
+both flags are `false`. Neither flag establishes call eligibility.
 
 Opening the Provider editor initializes all fields from the latest saved configuration.
 Cancelling discards the draft, including any replacement key. The network picker
@@ -14,41 +15,76 @@ Selecting Direct explicitly clears the binding. The Space runtime
 default can be edited and saved once its read (including a retry) succeeds for the current
 Space. A successful empty result selects the native backend.
 
-Provider use in a space is explicit through `model_provider_space_grants`.
-Creating a provider auto-grants it to the active space. Granting a provider to
-another space lets eligible members of that space use it in runs, but only the
-provider owner can edit provider metadata or replace secret material. Active
-space default selection and provider `network_profile_id` are grant-level
-fields. Editing a Provider's other fields leaves the network binding intact.
-An explicit network change updates the current Space's grant. A grant naming no profile falls back to the Provider's own profile only
-in the Space that profile belongs to (`providerNetworkBinding`,
-`personalLaunchContextDb` "routes a Provider's sends in another Space").
-`GET /api/v1/providers` lists a disabled provider (or a disabled grant) only
-to the provider's owner, so they can enable it again; nobody else sees it, a
-run never resolves it, and pickers use the client's `providersApi.usable()`,
-which keeps only enabled providers with an enabled grant.
+Creating a Provider adds an enabled grant in `model_provider_space_grants`
+for the active Space. Only the Provider owner can set a grant, and only
+with active membership in the target Space. Either the `managed_subscription_oauth`
+channel or a primary `subscription_oauth` credential restricts grants to the
+Provider's home Space. The Provider owner or a target Space owner/admin can
+revoke an enabled grant. Revocation disables the row and clears its default flag.
 
-Auxiliary system tasks can bind to provider/model chains through
-`provider_task_policies` (`GET /api/v1/providers/task-policies`, which every member
-reads, is shared with the personal Assistant as `providers.task_policies`: the same
-rows, each attributed to the Space). The retrieval settings UI surfaces the retrieval
-tasks `retrieval_embedding`, `retrieval_rerank`, and
-`retrieval_query_rewrite` as space-scoped provider/model choices; owner/admin
-users edit these policies, while invocation still resolves credentials through
-the provider command store and pool/fallback path. Chat, embedding and rerank resolve
-each fallback target when the preceding target exhausts its candidates. Retrieval embedding dimension
-is a normalized space setting; provider adapters map it to request parameters
+The current Space's grant stores `is_default` and `network_profile_id`.
+A successful `provider.update` that explicitly supplies `network_profile_id`
+(including `null`) or `is_default` (including `false`) creates an enabled grant
+in that Space or sets the existing grant's `enabled` to `true`, even if the
+grant was revoked. The grant conditions above still apply. The update's
+`enabled` field controls only the Provider itself. Omitting both grant fields
+skips the grant write. Omitting `network_profile_id` preserves any existing
+binding. A grant naming no profile falls back to the Provider's own profile
+only in the Space that profile belongs to (`providerNetworkBinding`,
+`personalLaunchContextDb` "routes a Provider's sends in another Space").
+
+`GET /api/v1/providers` and its `/:configId` detail route require a grant row
+in the current Space even for the Provider owner. Only that owner can see
+a disabled Provider, a disabled grant or a Provider with a primary
+`subscription_oauth` credential.
+The client's `providersApi.usable()` filters for `enabled && grant_enabled !== false`.
+It guarantees neither [routing eligibility](../architecture/ROUTING.md#candidate-scope-and-authority)
+nor permission to spend.
+
+`GET /api/v1/providers/:configId/credentials` requires an authenticated active
+Space member, an enabled Provider and an enabled grant there. It rejects the
+`managed_subscription_oauth` channel. The read needs no ownership check and can
+enroll an existing primary credential at position 0 in the Provider's home
+Space without overwriting an existing pool entry. The response includes
+rotation and fallback settings and API key member metadata (IDs, names,
+positions, enabled state, health, cooldown and usage), never secrets.
+
+Only the Provider owner can edit Provider metadata, replace API keys, add
+or remove pool members or change pool settings. [Managed subscriptions](credentials.md#what-this-module-owns)
+reject pool operations, API key replacement and Provider type changes.
+
+Every Space member can read auxiliary task chains in `provider_task_policies`
+via `GET /api/v1/providers/task-policies`. The personal Assistant reads the same
+Space-attributed rows via `providers.task_policies`. Space owners and admins
+edit these policies. `provider.task_policy.set` takes a nonempty chain of
+Provider IDs with optional models. `putTaskPolicy` checks that each Provider and
+its Space grant are enabled and validates task compatibility. Saving a chain
+neither authorizes spend nor guarantees a successful call.
+
+Retrieval embedding dimension is a normalized Space setting. Provider
+adapters map it to request parameters
 where supported and validate the returned vector length. Vectors are matched
 to inputs by position, so a batched adapter (Cohere) also refuses a batch that
 returns fewer vectors than it was sent rather than shifting every later vector
 onto the neighbouring chunk.
 
-Retrieval task policies are capability-filtered. `retrieval_embedding` accepts
-embedding-capable providers (OpenAI, OpenRouter, OpenAI-compatible endpoints,
-Ollama, ZeroEntropy, or Cohere), `retrieval_rerank` is reserved for native rerank providers
-(ZeroEntropy or Cohere), and `retrieval_query_rewrite` uses ordinary chat providers.
-The provider task-policy route enforces the same compatibility rules as the UI.
-Query rewrite prompt text is not stored in the provider policy; it is resolved
+Retrieval Settings offers Space-wide Provider/model choices for the four
+`retrieval_*` tasks below and mirrors the server's vendor checks when the
+registry is available. `retrieval_embedding` requires embedding support (OpenAI, OpenRouter,
+OpenAI-compatible endpoints, Ollama, ZeroEntropy or Cohere).
+`retrieval_rerank` requires native rerank (ZeroEntropy or Cohere).
+
+For `retrieval_query_rewrite`, `retrieval_synthesis`, `prompt_revision`,
+`room_conversation_title` and `voice_transcript_cleanup`, `providerSupportsTask`
+requires `supportsChat && !subscriptionOnly`. This excludes `openai_codex`.
+Both API-key Anthropic and managed Claude use `anthropic`, which passes that
+vendor check. Of these tasks, only `voice_transcript_cleanup` also rejects
+`credential_channel = managed_subscription_oauth` on chain write. The separate
+[voice cleanup binding](../../server/src/modules/settings/voiceCleanupBinding.ts)
+requires a listed model and an API key and Provider owned by the instance
+admin in their personal Space.
+
+Query rewrite prompt text lives outside the policy and is resolved
 through the Prompt Library asset `retrieval.query_rewrite` before the chat
 provider call.
 
@@ -81,13 +117,26 @@ endpoint for server-side model calls. Provider records may additionally carry CL
 overrides and `openai_compatible_base_url` for OpenAI Responses-compatible Codex
 CLI overrides.
 
-Runtime adapters never read provider keys from ambient environment variables.
-Managed API runtimes resolve credentials through `server/src/modules/providers/`
-after `authorizeCredentialSpend` decides the spend. CLI runtimes resolve none
-here: their login is held by the copy on the execution host that runs them
-(ADR 0016). A CLI Run bound to a ModelProvider still reaches it through the
-expiring proxy lease, which is only minted from a decided spend, never through
-a key in its environment.
+In [Provider invocation](../../server/src/modules/providers/invocation/invocation.ts),
+chat, messages and nonempty embedding and rerank requests call
+`authorizeCredentialSpend` at entry with the requested Provider ID or `null`.
+Messages, embedding and rerank can consult a task chain. Direct chat skips
+that lookup, as do messages with `output_format` or `allow_provider_fallback: false`.
+
+The task chain and Provider fallback share the entry spend decision.
+[`getInvocationTarget`](../../server/src/modules/providers/commands/store.ts)
+resolves each target's network settings and credentials in process. API key
+candidates come from enabled pool members outside cooldown. When allowed,
+`providerTargets` resolves the primary Provider's `fallback_provider_ids`
+in order as needed, skipping targets it cannot resolve. `single_attempt`
+prevents retries and fallback. Metering failures and permanent invocation
+failures can also stop the chain early.
+
+Runtime adapters never read Provider keys from ambient environment variables.
+A [CLI login](credentials.md#what-a-clis-login-is-instead) stays with the copy
+on its execution host (ADR 0016). A Provider-bound CLI Run requires
+`authorizeCredentialSpend` before the server issues an expiring proxy lease.
+The upstream key never enters the CLI environment.
 
 `model_providers.provider_type` records vendor identity (`openai`,
 `openai_codex`, `anthropic`, `minimax`, `openrouter`, `deepseek`, `ollama`,
@@ -112,9 +161,13 @@ vendor provenance. `openai_compatible_base_url` and
 `claude_compatible_base_url` remain CLI bridge configuration and do not select
 the managed chat protocol.
 
-Managed Claude and OpenAI Codex subscription Providers are owner-only. They may
-be selected for that owner's direct managed work, including Project Research
-and Question Refinement, but cannot back a space-wide `provider_task_policy`.
+Managed Claude and OpenAI Codex subscriptions are owner-only, including for
+direct managed work such as Project Research and Question Refinement. When
+the primary credential is `subscription_oauth`, `getInvocationTarget` requires
+`subjectUserId` (from `metering.subject_user_id` on these invocation paths)
+to match the Provider owner before [OAuth resolution](credentials.md#oauth-refresh).
+This check is independent of spend authorization.
+
 Codex structured output is implemented as a single constrained tool over the
 Responses transport and uses the protocol-native `tool_choice: "required"`;
 ordinary OpenAI-compatible chat retains the Chat Completions function-choice
@@ -170,17 +223,48 @@ using the same official regional origin and the authorized Provider credential.
 It falls back to the configured catalog when discovery is unavailable. A new,
 unset model takes the first returned option; saved model selections remain pinned.
 
+MiniMax has two explicit chat presets in Model Services and the Agent dialog.
+MiniMax (CN) retains the original preset ID and uses [api.minimax.cn](https://platform.minimax.cn/docs/api-reference/text-anthropic-api).
+MiniMax (Global) uses [api.minimax.io](https://platform.minimax.io/docs/api-reference/text-anthropic-api).
+Each preset uses the same regional origin for the main and Claude-compatible
+roots (`/anthropic`) and the OpenAI-compatible root (`/v1`). Custom MiniMax
+requires an explicit base URL. Switching presets clears the unsubmitted key.
+Switching to Custom keeps the vendor and clears all three URLs.
+The [official OpenCode guide](https://platform.minimax.cn/docs/m-plan/opencode)
+also shows the versioned Anthropic base. On official MiniMax origins the
+proxy includes the version exactly once when forwarding `/v1/messages`.
+Discovery requests `/v1/models` on the selected origin. Existing URLs remain
+unchanged. A legacy MiniMax row without a URL still resolves to
+`https://api.minimaxi.com/anthropic`. To move an existing connection, its
+owner updates the relevant roots together in the model service settings.
+
 For an OpenCode `model_provider` Profile the Provider row remains the source of
 truth, and its vendor protocol picks the endpoint: an `anthropic_messages`
 vendor uses `config_json.claude_compatible_base_url` on an `anthropic`-route
 lease, registered in OpenCode as `@ai-sdk/anthropic`; an `openai_completions`
 vendor uses `config_json.openai_compatible_base_url` on an `openai`-route
 lease as `@ai-sdk/openai-compatible` (`runs/adapterProviderRequirement.ts`).
+An official MiniMax connection (vendor `minimax`, official regional Anthropic
+URL, `MiniMax-M*` model) is declared as OpenCode's built-in `minimax` (global)
+or `minimax-cn` (mainland) provider on the same lease; see
+[runtime-adapters](runtime-adapters.md) for the selection rule.
 `default_model` / `available_models` store model choices. The
 server creates a short-lived per-run provider proxy lease and writes a
 Run-scoped `opencode.json` into the Run's isolated runtime profile
 (`OPENCODE_CONFIG`) containing the proxy address, the lease token and the
-selected model — never the upstream key. The Profile must also name an
+selected model — never the upstream key. A conversation bound to that service may
+choose another model the service actually offers: its configured catalog, its
+fixed binding, and, for MiniMax, the live official catalog. The choice is
+checked when the conversation setting is saved and again when the run is launched.
+A saved model of that service is kept when the list no longer contains it or the
+live catalog cannot be read. The turn is refused and Conversation settings say
+so, instead of billing another model. Someone who cannot use the Provider is
+not shown its models and cannot save session options for it. Switching the
+conversation onto another service they can use remains the explicit backend
+switch. It does not change
+the Agent profile's default model, another conversation, or a run that has
+already started, and it does not switch the service. Claude Code and Codex stay
+on their host login. The Profile must also name an
 execution Host and installation; either Host kind qualifies, since the daemon
 receives a lease address rather than a credential. Provider API keys are never
 released into a runtime subprocess environment: the provider proxy resolves the
@@ -304,12 +388,55 @@ excluded. See `docs/TOKEN_USAGE_METERING.md`.
 when the runtime supports that protocol (`backend_mode = model_provider`) and
 the Profile names an execution Host and installation — the built-in Server
 Runtime or a paired Host. Native mode instead uses the runtime's login on the
-selected Host. The Profile snapshot is frozen into each Run, so changing a live Profile
-does not rebind an existing Run or conversation.
+selected Host. See [Run snapshots and pinned Conversation bindings](../architecture/AGENT_RUNTIME_AUTHORITY.md#run-authority-and-snapshots)
+for the effects of Profile edits and subsequent routing.
 
 The optional Space provisioning template is a separate choice for future
 default Profiles; it never changes existing Profiles or supplies a dispatch
 fallback.
+
+### One model source control
+
+`ProviderSelector` (`apps/web/src/modules/providers/`) is the only control that
+picks a service and its model: the Agent's Runtime environment, the Space
+default (`SpaceModelSourceCard`, Model Services page), New Agent and Retrieval
+Settings use it. It reads and adds services in the Space on screen unless given
+another `spaceId`: New Agent passes the Space the Agent will be placed in, and
+the add dialog then names it. Where a Host's own account is allowed it is one more source in the
+same list, worded by `nativeSource.ts` from what the Host reports. An OpenCode
+2.x copy, whose accounts cannot reach an isolated session, is offered as the
+models it lists without signing in, and a model service is recommended first.
+Choosing another service clears the previous model. A person who may add a
+service does so in a dialog over the form, which keeps its draft; anyone else
+is told whom to ask. The control says whose service it is and that calls go to
+its API key. It never claims that a vendor plan (OpenCode Go included) covers
+them: nothing Rainver reads confirms that. Either choice affects new
+conversations or new Agents only; an existing conversation moves only by its
+own explicit switch.
+
+An OpenCode conversation that is already on a model service keeps that
+service's models in its model control. The free models shown beside them are
+only the models that copy lists in its blank isolated probe and that the same
+copy's own model list prices at zero ([hosts](hosts.md), `native_free_models`).
+pi-ai's catalog is not consulted for OpenCode's own models; it still serves
+Rainver's API calls, OAuth and costs. A Host that does not report those prices
+(an older daemon or a failed read) offers no free model, and the menu says so.
+Each group heading shows how many models it holds, and the menu scrolls to the
+last one. Choosing one asks the person to confirm. The next
+message of that one Agent in that conversation then uses the CLI's own path:
+the service key and the previous CLI session are not reused, and the Agent's
+default profile stays. Switching back sends the service id that was shown.
+If the profile's service changed, including to another service with the same
+model name, that confirmation is refused until the person refreshes, and
+permission is checked again for the service they confirm. A conversation
+already on a service is not moved to a different service by a same-source
+model change. After the free switch, an ordinary save keeps the explicit free
+model unless the person chooses another free model this copy still offers.
+Sending uses that model only while the host still offers it; otherwise the
+turn does not start until the person chooses another free model or switches
+back. An Agent cannot make this
+switch. A conversation that started on the CLI account is not limited to the
+free list.
 
 ## What We Have NOT Built
 
@@ -561,6 +688,10 @@ makes one read-only quota request using that Provider's primary credential
 after commit, and the snapshot is released only by the issuer's status read
 `GET /api/v1/system/commands/:commandId`.
 Sharing permission to invoke a Provider does not share its account quota.
+API plan cards reuse the CLI quota bar and local clock. Collector labels
+`5h` and `7d` (including model-prefixed variants) support an elapsed-time
+tick when the reset is in range. Other durations show only the known reset
+and countdown. A clock tick never issues a provider request.
 
 `providers/planUsage/` owns endpoint selection, vendor parsing and the read
 service. It reuses the encrypted Credential resolver and active grant's
@@ -573,12 +704,28 @@ within the section, each card updating as its own answer arrives, and one
 account's failure does not stop the remaining accounts; a card stops showing
 refresh activity once its own answer settles. A second refresh by the
 same person for the same Provider and Space while one is active is refused
-(409 `system_command_busy`, with the active command's id) instead of a second
-vendor request; inside one worker, concurrent queries for the same key revision
-still share one request. After the
-vendor answers, the server re-reads the caller's grant and refuses (409) if the
-Provider, key revision, base URL or effective NetworkProfile changed meanwhile —
-a different profile id (a Space grant's profile changes without moving the
+(409 `operation_conflict`, `error.metadata` `{code: "system_command_busy",
+command_id}` — the id only for the same person and Space) instead of a second
+vendor request. The browser's plan read (`providersApi.refreshPlanUsage`,
+`systemCommandJoiningOwnActive` in `api/jobReads.ts`) then waits once on that
+command's issuer-only status read in the Space it submitted to — which
+rechecks the command's authority — so the Usage page and a conversation (or two
+tabs) both get the one reading; it never resubmits, and a busy refusal without
+an id, a failed joined command or any other refusal surfaces as it is. No other
+command joins. The one exception is a caller that names the connection
+revision it knows (the conversation's `readPlanUsage`): when the joined command
+ended for an earlier revision — refused `plan_source_changed`, or answered
+with another `source_revision` — it submits its own read once, after that
+command is terminal, in the same session and Space; that submission may join a
+newer active command but is never followed by another, and its own accepted
+command is never resubmitted. Inside one worker, concurrent queries share one
+request only at the same connection revision (`planSourceRevision`, including
+the grant's revision: a grant revoked and restored during a query is another
+key). After the vendor answers, the server re-reads the caller's grant and
+refuses (409, command error code `plan_source_changed`) unless that same
+revision still holds — the Provider, key row or revision, base URL, grant
+(revoked, even if restored meanwhile) or effective NetworkProfile moved: a
+different profile id (a Space grant's profile changes without moving the
 Provider's revision) or the same profile edited or disabled in place (its
 `updated_at`, which every profile edit moves). The worker's settle step then rechecks the
 person's live actor and Provider authority before recording the snapshot, and
@@ -594,9 +741,140 @@ No account identity is inferred from the Rainver user or API key, so distinct
 Provider connections remain separate rather than claiming a shared account.
 Additional pool credentials are not queried by this first API-plan integration.
 
+**CLI quota sources.** A CLI copy without a trusted Host reader (MiniMax Code,
+OpenCode) or with one (Claude Code) can be explicitly linked by the person who
+manages it to one of their own MiniMax plan connections listed above
+(`API_PLAN_USAGE_LINK_VENDORS`), so one Token Plan reading serves every CLI that
+bills to it. The link is that person's statement only: it does not identify the
+CLI's own login (MiniMax Code's managed OAuth login has no documented quota
+interface, and a regular pay-as-you-go `sk-api` key has no plan quota), and it
+never changes dispatch, native login, Host quota probes, Room admission or what
+other Room members see. `providers/planUsage/links.ts` keeps the choice per
+person and Space in the existing `space_user` scoped settings row
+(`usage.cli_plan_links`, keyed by Host + runtime + installation, with the
+copy's generation when linked); no key copy or Host/CLI/browser credential
+channel is added, and the links never reach the Host.
+`provider.plan_usage.link.set` / `.link.delete`
+(`PUT`/`DELETE /api/v1/providers/plan-usage/links/:hostId/:runtimeKey/:installation`)
+are core operations under `provider.manage`, rechecked at admission, every
+same-key replay and result release: the Host must pass the Host quota read gate
+(`hosts/managedCliCopies.ts`: remote Host owner, or instance admin for the
+built-in Host; never revoked), and a link also needs the copy currently reported
+by that Host and the connection to be the person's own usable linkable plan
+connection in this Space (else the hidden 404; another vendor's plan is 422).
+`GET /api/v1/providers/plan-usage` adds `cli_copies`: every managed copy with
+`linked` (a listed connection), `unlinked`, or `unavailable` (the chosen
+connection was deleted, disabled, its grant revoked or moved to another vendor;
+its id is withheld). Copies no longer reported by their Host, or on a Host the
+person no longer manages (revoked, which is final), are not listed. A link
+holds only for the copy it was made on: the Host's heartbeat writer rotates a
+copy's generation in `host_cli_copy_generations` (`hosts/managedCliCopies.ts`,
+under the Host row lock) whenever a complete report brings back a copy the
+previous complete report lacked, so a reinstall, uninstall-then-reinstall or a managed
+rollback to an earlier version id reads `unlinked` with no intervening read or
+write. A cold Host hello before runtime discovery preserves the last probed
+copy ids for links until the next complete inventory. Repeated reports,
+liveness, offline, reports without capabilities and
+other copies' changes leave it alone; a link write records the generation
+under the same lock and also drops stale entries. Only linkable copy ids take
+part (what the link write accepts: runtime and installation trimmed, 1–64
+characters), once per runtime + installation, in the before/after snapshots,
+the list and the locked read alike; other ids in a report (duplicate, empty,
+padded, over-long) stay in the Host's stored capabilities for every other use
+but are never listed, linked or given a generation, so they cannot fail the
+heartbeat. Host ownership never changes
+(a re-pair is a new Host id). Limit: a reinstall that completes between two
+reports, the copy present in both, is indistinguishable from no change.
+Links are never inferred and an unlinked copy shows no quota (never zero).
+The Usage page edits links in the API section's "CLI quota sources" card (with
+a Providers setup hint when no MiniMax plan connection exists), lists the linked
+copies on the plan's card, and in the CLI section shows a linked copy's source
+with an anchor to that card instead of the "No CLI quota reader" badge. The plan
+is queried once per connection on entry, refresh and per-card refresh; a link
+change re-reads the list only, with no vendor or Host request. One link write
+runs at a time; while it does, the panel reports busy (Refresh all, reload and
+card refresh wait) and only the newest list read is adopted, so the read made
+after the write wins over one sent before it. A Space switch clears the
+previous Space's connections, copies and write status at once and drops late
+answers and post-write reads for it. Key rotation
+keeps the link to the connection, and the existing revision recheck after the
+vendor wait still refuses a reading taken with the old key.
+
+**Conversation plan sources.** The Room conversation quota read
+(`GET …/conversations/:sessionId/quota`, `conversationQuota`) adds
+`plan_sources`, resolved for the viewer alone by
+`providers/planUsage/conversationSources.ts` with no vendor or Host request and
+nothing written. Each Agent's backend is its newest Run in the conversation:
+the Provider recorded at dispatch (`runs.model_provider_id`,
+`recordRemoteRunBackend`), else the one its turn was created for
+(`conversation_backend.model_provider_id`, the quota gate's own
+`provider_bound` test), else the native copy of its Host thread — the same on
+the built-in and a paired Host; an Agent with no Run yet uses its participating
+conversation binding (`session_conversation_backends`, `model_provider` mode).
+A Provider-bound Agent yields a source only when that Provider is one of the
+viewer's own usable connections of a linkable vendor in this Space (the list
+above); someone else's connection, another vendor, or a disabled, deleted,
+out-of-grant or moved connection yields nothing, never a substitute plan. A
+native Agent yields a source only through the viewer's own link on the very
+copy it ran on (generation-checked, above): `available` when linked,
+`unavailable` (id withheld) when the linked connection is gone, and for an
+unlinked MiniMax Code copy the viewer manages an `unlinked` hint pointing to
+the Usage page. Sources are grouped by connection across Agents with their
+`agent_ids` and `via` (`model_provider`, `cli_link`), and an available source
+carries `revision`: an opaque digest of the connection's endpoint, key row id
+and revision, Provider, grant and effective NetworkProfile revisions
+(`planSourceRevision`, `planUsage/service.ts`) — never of a key, its
+fingerprint or its reference — which changes when the key is replaced, the
+grant is revoked and restored or the profile is edited. A reading carries the
+same `source_revision` it was taken with. Both fields are optional for older
+servers and clients. Nothing is stored: the
+derivation never links a copy and is recomputed on every read, so another
+member, Space or later backend change sees its own answer. The display never
+feeds dispatch, login, Host quota probes or Room admission.
+
+The composer's Usage control (`ConversationUsage.tsx`) reads each available
+connection once when the conversation opens, through the same
+`provider.plan_usage.refresh` command in the conversation's Space
+(`readPlanUsage`, `conversationPlanUsage.ts`), and shows its 5-hour/weekly
+used percentage and reset as an account row next to native logins; the ring
+uses the highest current window. Concurrent requests share one; a reading up
+to five minutes old is reused on re-entry and "Refresh plan" reuses one under
+15 seconds old, so the five-minute quota re-read, reopening or repeated clicks
+do not reach the vendor again (the server's busy refusal still guards other
+tabs). The readings live only in this tab's memory keyed by viewer, Space,
+connection, source revision and session epoch, are cleared at logout, and a
+late answer after a switch of conversation, Space or person is dropped. A
+reading is shown only for the revision it was taken with: a new key or a
+restored grant hides the old reading at once and reads the new revision once;
+a late answer of an older revision never replaces it, and an answer taken with
+a newer revision than the view knows re-reads the conversation quota (no
+vendor call) and is reused by the new slot. A source that leaves and returns is
+read again (a young reading of the same revision is reused). Another tab's or
+the Usage page's active read is joined (above), not shown as a failure; when
+the key changed or the grant was revoked and restored while that read ran, the
+joined read's old answer or `plan_source_changed` refusal is followed by one
+read of the new revision once it ends, so the view settles on the new reading
+without a click. Its own read refused `plan_source_changed` re-reads the
+conversation quota once (no vendor call), so a newer revision gets its slot. A
+failed read clears only that revision's reading and says so; a lost link or unlinked copy links to the Usage page.
+
+**MiniMax Code's own login is not auto-matched.** Rainver has no compliant
+evidence tying a MiniMax Code login to a plan connection: its managed OAuth
+login has no documented quota or account interface, the Host reports only the
+copy id (no account or key identity), and an `env_var` auth declaration only
+says how a key is supplied, not whose. Matching would need reading the CLI's
+private login files or moving a key or reusable fingerprint across channels,
+which ADR 0008 and this module forbid, and "the only MiniMax connection" is not
+proof. Such copies keep the explicit manual link; once linked, the conversation
+picks the link up automatically.
+
 Only exact official HTTPS origins are eligible; custom gateways are excluded.
-MiniMax's domestic/international API origins select the matching official
-`www.minimaxi.com` / `www.minimax.io` `/v1/token_plan/remains` endpoint.
+MiniMax's `api.minimax.cn` uses the same origin's
+[`/backend/account/token_plan/remains_percent`](https://platform.minimax.cn/docs/m-plan/usage-rules).
+Its interval and weekly `*_used_percent` strings are consumed percentages.
+Legacy `api.minimaxi.com` and international `api.minimax.io` keep their
+respective `www.minimaxi.com` / `www.minimax.io` `/v1/token_plan/remains`
+endpoints and remaining-percentage or count formats.
 MiniMax reset times follow MiniMax's own CLI (`mmx-cli` 1.0.28,
 `QuotaModelRemain`): `end_time`/`weekly_end_time` are epoch milliseconds and
 `remains_time`/`weekly_remains_time` are millisecond durations. A future end

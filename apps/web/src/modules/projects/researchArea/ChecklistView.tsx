@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../../agent_work/workLinks'
 import { useState } from 'react'
 import {
   DndContext,
@@ -320,7 +321,7 @@ function ChecklistRow({
           {(item.origin === 'agent' || item.origin_run_id) && (
             <div className="mt-2 flex items-center gap-2 pl-7">
               {item.origin === 'agent' && <Badge variant="outline">AI suggestion</Badge>}
-              {item.origin_run_id && <Link className="text-xs text-muted-foreground hover:underline" to={`/runs/${item.origin_run_id}`}>source</Link>}
+              {item.origin_run_id && <Link className="text-xs text-muted-foreground hover:underline" to={sourceWorkPath(item.origin_run_id)}>source</Link>}
             </div>
           )}
         </div>

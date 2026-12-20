@@ -392,6 +392,9 @@ export const sourceConnections = pgTable("source_connections", {
 
 export const sourceItemUserStates = pgTable("source_item_user_states", {
 	favorite: boolean("favorite").default(false).notNull(),
+	// When the current star was set (a false→true change); null while not starred. Other state writes
+	// (progress, read status) move `updated_at` but never this, so it dates the star itself.
+	favoritedAt: timestamp("favorited_at", { withTimezone: true, mode: 'string' }),
 	id: varchar({ length: 36 }).primaryKey().notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),
 	sourceItemId: varchar("source_item_id", { length: 36 }).notNull(),
@@ -450,6 +453,9 @@ export const sourcePostProcessingRules = pgTable("source_post_processing_rules",
 	cursorJson: jsonb("cursor_json"),
 	lastFiredAt: timestamp("last_fired_at", { withTimezone: true, mode: 'string' }),
 	createdByUserId: varchar("created_by_user_id", { length: 36 }).notNull(),
+	// The person its unattended runs are for (ADR 0039 §1): whoever last set it up, changed it or turned it back on.
+	// The creator above is provenance only.
+	responsibleUserId: varchar("responsible_user_id", { length: 36 }).notNull(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
@@ -457,7 +463,7 @@ export const sourcePostProcessingRules = pgTable("source_post_processing_rules",
 	index("ix_source_post_processing_rules_project_id").using("btree", table.projectId.asc().nullsLast()),
 	index("ix_source_post_processing_rules_source_status").using("btree", table.spaceId.asc().nullsLast(), table.sourceChannelId.asc().nullsLast(), table.status.asc().nullsLast()),
 	index("ix_source_post_processing_rules_trigger_status").using("btree", table.spaceId.asc().nullsLast(), table.triggerType.asc().nullsLast(), table.status.asc().nullsLast()),
-	uniqueIndex("uq_source_post_processing_rules_active_name").using("btree", table.spaceId.asc().nullsLast(), table.sourceChannelId.asc().nullsLast(), table.projectId.asc().nullsLast(), table.name.asc().nullsLast()).where(sql`((status)::text <> 'archived'::text)`),
+	// Several rules of one Source and Project may share a name and configuration (ADR 0039 §3); each is its own id.
 	foreignKey({
 			columns: [table.agentId],
 			foreignColumns: [agents.id],
@@ -467,6 +473,11 @@ export const sourcePostProcessingRules = pgTable("source_post_processing_rules",
 			columns: [table.createdByUserId],
 			foreignColumns: [users.id],
 			name: "source_post_processing_rules_created_by_user_id_fkey"
+		}),
+	foreignKey({
+			columns: [table.responsibleUserId],
+			foreignColumns: [users.id],
+			name: "source_post_processing_rules_responsible_user_id_fkey"
 		}),
 	foreignKey({
 			columns: [table.projectId, table.spaceId],

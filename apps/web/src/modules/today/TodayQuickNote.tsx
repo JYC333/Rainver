@@ -69,9 +69,9 @@ function QuickNote({ scope, spaceId }: { scope: string; spaceId: string }) {
     }
   }
 
-  return <Card className="min-w-0 space-y-3 p-4">
+  return <Card className="min-w-0 space-y-3 border-0 p-0 mb-0">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <label htmlFor="today-quick-note" className="text-sm font-medium">{t('workspace_ui.today.quick_note')}</label>
+      <label htmlFor="today-quick-note" className="text-lg font-semibold">{t('workspace_ui.today.quick_note')}</label>
       {isEnabled('diary') && isVisible('diary') && <Link className="text-sm text-primary hover:underline" to="/plugins/diary/journal">
         {t('workspace_ui.today.open_diary')}
       </Link>}

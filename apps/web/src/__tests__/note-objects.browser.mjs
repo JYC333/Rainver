@@ -5,7 +5,7 @@ import {preview} from 'vite'
 let server,browser,url
 before(async()=>{server=await preview({configFile:false,preview:{host:'127.0.0.1',port:0}});url=`http://127.0.0.1:${server.httpServer.address().port}`;browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE})})
 after(async()=>{await browser?.close();if(server)await new Promise(r=>server.httpServer.close(r))})
-for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN','light',390]])test(`Notes parent, paragraph links, saved query and live embed (${locale}, ${width}px)`,async()=>{
+for(const [locale,theme,width]of [['en','light',1600],['en','dark',1280],['zh-CN','light',390]])test(`Notes parent, paragraph links, saved query and live embed (${locale}, ${width}px)`,async()=>{
  const context=await browser.newContext({viewport:{width,height:1000},serviceWorkers:'block',permissions:['clipboard-read','clipboard-write']});await context.addInitScript(({locale,theme})=>{localStorage.setItem('rainver:locale',locale);localStorage.setItem('rainver:theme',theme)},{locale,theme});const page=await context.newPage();const space='personal-note',now='2026-11-06T12:00:00Z',errors=[];page.on('pageerror',e=>errors.push(e.message));
  const sample = 'The field notes describe how the team grouped interview responses and checked the draft against the original transcripts. Each observation stays with its source so the next reviewer can follow the reasoning and add a reference. Reviewed working text';
  let current={id:'note-1',space_id:space,title:'Original note',status:'active',version:1,primary_project_id:null,project_role:null,role_project_id:null,content_format:'prosemirror_json',content_schema_version:1,content_json:{type:'doc',content:[{type:'paragraph',attrs:{blockId:'one'},content:[{type:'text',text:sample}]}]},plain_text:sample,excerpt:null,placements:[{collection_id:'inbox',sort_order:0}],created_at:now,updated_at:now},writes=0,drop=true;
@@ -13,7 +13,19 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
   ...current,
   id: 'note-2',
   title: 'Reference destination',
-  content_json: { type: 'doc', content: [{ type: 'paragraph' }] },
+  content_json: { type: 'doc', content: [
+   { type: 'paragraph' },
+   { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Field observations' }] },
+   { type: 'bulletList', content: [{ type: 'listItem', content: [
+    { type: 'paragraph', content: [{ type: 'text', text: 'Review the source note' }] },
+    { type: 'bulletList', content: [{ type: 'listItem', content: [
+     { type: 'paragraph', content: [{ type: 'text', text: 'Compare the exact paragraph' }] },
+     { type: 'bulletList', content: [{ type: 'listItem', content: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'Record the finding' }] },
+     ] }] },
+    ] }] },
+   ] }] },
+  ] },
   plain_text: '',
  };
  const otherSpace = 'other-note-space';
@@ -97,7 +109,7 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  return route.fulfill({status:path==='/actions/knowledge.collection.create'?201:200,json:data});
  });
  try{
- await page.goto(`${url}/spaces/${space}/knowledge/notes/note-1`);const title=page.getByLabel('Note title',{exact:true});await title.fill('Retried note');await page.getByRole('button',{name:'Retry',exact:true}).click();await page.getByText('Saved',{exact:true}).waitFor();assert.equal(writes,1);assert.equal(keys.length,2);assert.equal(keys[0],keys[1]);
+ await page.goto(`${url}/spaces/${space}/knowledge/notes/note-1`);const title=page.getByLabel('Note title',{exact:true});await title.fill('Retried note');await page.getByRole('button',{name:locale === 'zh-CN' ? '重试' : 'Retry',exact:true}).click();await page.getByText(locale === 'zh-CN' ? '已保存' : 'Saved',{exact:true}).waitFor();assert.equal(writes,1);assert.equal(keys.length,2);assert.equal(keys[0],keys[1]);
  const edited=page.waitForResponse(r=>r.url().endsWith('/actions/knowledge.note.update')&&r.status()===200);await title.fill('Changed note');await edited;
  assert.equal(writes,2);assert.notEqual(keys[2],keys[1]);
  if(width>1000){await page.getByRole('button',{name:/new folder/i}).first().click();await page.getByPlaceholder('Folder name').fill('Ideas');await page.getByRole('button',{name:'Save',exact:true}).click();await page.getByText('Ideas',{exact:true}).first().waitFor();assert.equal(collections.length,2)}
@@ -109,7 +121,8 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  const titleBox = await title.boundingBox();
  const surfaceBox = await editor.boundingBox();
  const gutter = bodyBox.x - paneBox.x;
- assert.ok(gutter > 0 && gutter <= 32);
+ assert.ok(gutter > 0);
+ assert.ok(bodyBox.width <= 832);
  assert.ok(Math.abs(paneBox.width - bodyBox.width - 2 * gutter) <= 1);
  for (const box of [titleBox, surfaceBox]) {
   assert.ok(Math.abs(box.x - bodyBox.x) <= 1 && Math.abs(box.width - bodyBox.width) <= 1);
@@ -127,17 +140,69 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  await result.click();
  await page.waitForFunction(path =>
   document.querySelector('.tiptap a')?.getAttribute('href') === path, targetPath);
- await page.getByText('Saved', { exact: true }).waitFor();
+ await page.getByText(locale === 'zh-CN' ? '已保存' : 'Saved', { exact: true }).waitFor();
  assert.equal(linkedParagraph()?.attrs?.blockId, 'one');
 
  await page.goto(`${url}${targetPath}`);
- await page.getByRole('button', { name: /^Backlinks\b/ }).click();
- const backlink = page.getByRole('link', { name: current.title, exact: true });
+ const backlinkLabel = /^(Backlinks|反向链接)$/;
+ const references = pane.getByRole('region', { name: backlinkLabel });
+ const backlink = references.getByRole('link', { name: current.title, exact: true });
  await backlink.waitFor();
  assert.equal(await backlink.getAttribute('href'), `/spaces/${space}/knowledge/notes/note-1#note-block-one`);
- await page.getByText(current.plain_text, { exact: true }).waitFor();
+ await references.getByText(current.plain_text, { exact: true }).waitFor();
+ const nested = editor.locator('li > ul');
+ assert.equal(await nested.count(), 2);
+ for (const level of await nested.all()) {
+  assert.ok(await level.evaluate(list => {
+   const guide = getComputedStyle(list, '::before');
+   const parent = list.previousElementSibling.getBoundingClientRect();
+   const rect = list.getBoundingClientRect();
+   const x = rect.left + parseFloat(guide.insetInlineStart);
+   return guide.content !== 'none' && parseFloat(guide.height) >= rect.height - 1 &&
+    Math.abs(parent.bottom - rect.top) <= 1 && x < parent.left && x > parent.left - parseFloat(guide.fontSize) * 1.5;
+  }));
+ }
+ if (process.env.NOTE_QUERY_SCREENSHOTS) {
+  await page.screenshot({ path: `${process.env.NOTE_QUERY_SCREENSHOTS}/notes-backlinks-${width}.png` });
+ }
+ if (width >= 1000) {
+  const parent = editor.getByText('Review the source note', { exact: true });
+  const child = editor.getByText('Compare the exact paragraph', { exact: true });
+  const grip = page.getByRole('button', { name: 'Note actions' });
+  const original = await editor.evaluate(el => el.editor.getJSON());
+  await parent.hover();
+  await grip.click();
+  await page.getByRole('button', { name: 'Fold branch' }).click();
+  await child.waitFor({ state: 'hidden' });
+  await parent.hover();
+  await grip.click();
+  await page.getByRole('button', { name: 'Expand', exact: true }).click();
+  await child.hover();
+  await grip.click();
+  await page.getByRole('button', { name: 'Focus branch' }).click();
+  await parent.waitFor({ state: 'hidden' });
+  assert.ok(await child.isVisible());
+  await page.getByRole('button', { name: 'Show outline', exact: true }).click();
+  await parent.waitFor();
+  assert.deepEqual(await editor.evaluate(el => el.editor.getJSON()), original);
+ }
+ await page.getByRole('button', { name: backlinkLabel }).click();
+ const backlinksHeading = references.getByRole('heading', { name: backlinkLabel });
+ assert.ok(await backlinksHeading.evaluate(heading => heading.ownerDocument.activeElement === heading));
+ if (process.env.NOTE_QUERY_SCREENSHOTS) {
+  const geometry = await page.evaluate(() => {
+   const selectors = { pane: '[data-note-scroll-pane]', title: '[aria-label="Note title"]',
+    body: '[data-note-scroll-pane] .tiptap', references: '[data-note-scroll-pane] section:has(h2[tabindex="-1"])',
+    list: '[data-note-scroll-pane] .tiptap li > p', nestedList: '[data-note-scroll-pane] .tiptap li li > p' };
+   return Object.fromEntries(Object.entries(selectors).map(([name, selector]) => {
+    const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+    return [name, { x, y, width, height }];
+   }));
+  });
+  console.log(`Notes editor geometry (${locale}, ${theme}, ${width}px)`, JSON.stringify(geometry));
+ }
  await backlink.click();
- const paragraph = editor.locator('p.outline-ring');
+ const paragraph = editor.locator('p.note-block-highlight');
  await paragraph.waitFor();
  assert.match(await paragraph.innerText(), /Reviewed working text Reference destination/);
  assert.equal(new URL(page.url()).hash, '#note-block-one');
@@ -154,7 +219,7 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  await page.keyboard.insertText(' ');
  await editor.press('Control+v');
  await editor.locator(`a[href="${url+wikiPath}"]`).waitFor();
- await page.getByText('Saved',{exact:true}).waitFor();
+ await page.getByText(locale === 'zh-CN' ? '已保存' : 'Saved',{exact:true}).waitFor();
  await page.goto(url+wikiPath);
  await page.getByRole('button',{name:/^(Citing notes|引用此内容的笔记)$/}).click();
  const wikiBacklink=page.getByRole('link',{name:current.title,exact:true});
@@ -168,7 +233,7 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  wikiReadable=true;
  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
  await wikiBacklink.click();
- await editor.locator('p.outline-ring').waitFor();
+ await editor.locator('p.note-block-highlight').waitFor();
 
  // Add a query to a pre-existing document and save its filters through normal autosave.
  const insert = page.getByRole('button',{name:/^(Insert|插入)$/});
@@ -181,7 +246,7 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  await page.getByRole('button',{name:/^(Apply filters|应用筛选)$/}).click();
  const table = page.getByRole('table',{name:/^(Note query|笔记查询)$/});
  await table.getByText('Live summary fixture').waitFor();
- await page.getByText('Saved',{exact:true}).waitFor();
+ await page.getByText(locale === 'zh-CN' ? '已保存' : 'Saved',{exact:true}).waitFor();
  let savedQuery = current.content_json.content.find(block => block.type === 'noteQuery');
  assert.ok(savedQuery?.attrs.blockId);
  assert.equal(savedQuery.attrs.q,'fixture');
@@ -210,7 +275,7 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  await table.waitFor({state:'detached'});
  await editor.press('Control+v');
  await table.getByText('Live summary fixture').waitFor();
- await page.getByText('Saved',{exact:true}).waitFor();
+ await page.getByText(locale === 'zh-CN' ? '已保存' : 'Saved',{exact:true}).waitFor();
  const pasted = current.content_json.content.find(block => block.type === 'noteQuery');
  const {blockId: originalId, ...definition} = savedQuery.attrs;
  const {blockId: pastedId, ...pastedDefinition} = pasted.attrs;
@@ -237,7 +302,7 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  const beforeReplay = queryRequests;
  await editor.press('Control+v');
  await editor.getByText(/Reviewed working text/).waitFor();
- await page.getByText('Saved',{exact:true}).waitFor();
+ await page.getByText(locale === 'zh-CN' ? '已保存' : 'Saved',{exact:true}).waitFor();
  assert.equal(queryRequests,beforeReplay);
  assert.ok(!otherNote.content_json.content.some(block => block.type === 'noteQuery'));
 
@@ -249,7 +314,7 @@ for(const [locale,theme,width]of [['en','dark',1600],['en','dark',1280],['zh-CN'
  );
  await dialog.getByRole('button',{name:/^(Embed note block|嵌入笔记块)$/}).click();
  await table.getByText('Live summary fixture').waitFor();
- await page.getByText('Saved',{exact:true}).waitFor();
+ await page.getByText(locale === 'zh-CN' ? '已保存' : 'Saved',{exact:true}).waitFor();
  const embedBox = await editor.locator('[data-note-block-preview]').boundingBox();
  assert.ok(Math.abs(embedBox.x - bodyBox.x) <= 1 && Math.abs(embedBox.width - bodyBox.width) <= 1);
  if(capture) await page.screenshot({path:`${capture}/notes-query-embed-${width}.png`});

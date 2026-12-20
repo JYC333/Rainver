@@ -24,13 +24,22 @@ export async function requireGoal(db:Queryable,identity:SpaceUserIdentity,id:str
  if(write && (g.owner_user_id!==identity.userId || g.project_id && !await canWriteProject(db,g.space_id,g.project_id,identity.userId)))throw new HttpError(403,'Goal owner and Project writer required');
  return g;
 }
+/**
+ * The Source a goal binds, authorized for this use. The topic owner's own Source needs its owner (or a Space admin)
+ * to manage it. Another member's Source of the topic's Project is usable only under that member's Project resource
+ * grant (ADR 0039 §2, `grantedSources.ts`): the grant stands in for managing its binding, the topic's owner still needs
+ * full content access to it, and nothing beyond the binding (its credential, recipe or settings) becomes theirs.
+ */
 export async function requireGoalSource(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,goal:GoalRow,spec:SourceGoalBindingSpec,write=true,allowPausedChannel=false){
  await requireGoal(db,identity,goal.id,write);
- if(write){const policy=await enforce(config,await loadActionRegistry(),{action:'source.connection.manage',actor_type:'user',actor_id:identity.userId,space_id:identity.spaceId,resource_type:'source_connection',resource_id:spec.source_connection_id,force_record:false});if(policy.status==='blocked')throw new Error('source_policy_refused');}
- if(write)await assertSourceConnectionManageable(db,identity,spec.source_connection_id);else await assertSourceConnectionReadable(db,identity,spec.source_connection_id);
+ const head=await goalSourceRow(db,identity.spaceId,spec);
+ const offered=!!head&&head.owner_user_id!==goal.owner_user_id&&!!goal.project_id&&head.project_id===goal.project_id;
+ if(write){const policy=await enforce(config,await loadActionRegistry(),{action:offered?'source.goal.manage':'source.connection.manage',actor_type:'user',actor_id:identity.userId,space_id:identity.spaceId,resource_type:offered?'source_goal':'source_connection',resource_id:offered?goal.id:spec.source_connection_id,force_record:false});if(policy.status==='blocked')throw new Error('source_policy_refused');}
+ if(write&&!offered)await assertSourceConnectionManageable(db,identity,spec.source_connection_id);else await assertSourceConnectionReadable(db,identity,spec.source_connection_id);
  if(await contentDecisionFromDb(db,identity,'source_connection',spec.source_connection_id,{includeOversight:false})!=='full')throw new HttpError(403,'Full source content access required');
  const c=await goalSourceRow(db,identity.spaceId,spec);
- if(!c || c.owner_user_id!==goal.owner_user_id || c.project_id!==goal.project_id)throw new HttpError(403,'Source context/owner mismatch');
+ if(c&&offered&&c.owner_user_id===head!.owner_user_id){const {grantedGoalSourceAdmits}=await import('./grantedSources.js');await grantedGoalSourceAdmits(db,goal,c,spec);}
+ else if(!c || c.owner_user_id!==goal.owner_user_id || c.project_id!==goal.project_id)throw new HttpError(403,'Source context/owner mismatch');
  // The caller already passed the owner, Project, policy and full-content gates.
  // Inactive execution state is a conflict, not a request for credentials or cost approval.
  if(write&&(!['active',...(allowPausedChannel?['paused']:[])].includes(c.status)||!['active',...(allowPausedChannel?['paused']:[])].includes(c.channel_status)))throw sourceGoalError(409,'source_goal_source_inactive');
@@ -57,14 +66,32 @@ const GOAL_SOURCE_SELECT = `SELECT sc.*,ch.id AS channel_id,ch.endpoint_url,CASE
  * the connection/channel pair are still matched to each goal by the caller. */
 export async function readableGoalSources(db: Queryable, identity: SpaceUserIdentity, channelIds: string[]) {
  if (!channelIds.length) return new Map<string,GoalSourceRow>();
- const definition=contentResourceDefinition('source_connection')!;
- const policy={definition,alias:'sc',userExpr:'$3',includeOversight:false};
  const {rows}=await db.query<GoalSourceRow>(`${GOAL_SOURCE_SELECT}
-  WHERE sc.space_id=$1 AND ch.id=ANY($2::varchar[]) AND sc.deleted_at IS NULL
-    AND ${definition.activePredicate?.('sc')??'true'}
-    AND ${contentAccessSql(policy)} AND ${contentAccessLevelSql(policy)}='full'`,
+  WHERE sc.space_id=$1 AND ch.id=ANY($2::varchar[]) AND ${goalSourceFullReadSql('sc','$3')}`,
   [identity.spaceId,[...new Set(channelIds)],identity.userId]);
  return new Map(rows.map(row=>[row.channel_id,row]));
+}
+
+/** The read gate `readableGoalSources` applies, as SQL: the connection is live and the viewer reads it in full themselves. */
+export function goalSourceFullReadSql(sc:string,user:string){
+ const definition=contentResourceDefinition('source_connection')!;
+ const policy={definition,alias:sc,userExpr:user,includeOversight:false};
+ return `${sc}.deleted_at IS NULL AND ${definition.activePredicate?.(sc)??'true'} AND ${contentAccessSql(policy)} AND ${contentAccessLevelSql(policy)}='full'`;
+}
+
+/**
+ * A topic's Source as its list shows it to the viewer (`SourceGoalService.list`): read in full by them and belonging to
+ * the topic's owner and Project. `sourceExpr` is the connection id; a Channel topic's own Channel must pass it too.
+ */
+export function goalSourceAvailableSql(goal:string,sourceExpr:string,user:string){
+ return `EXISTS (SELECT 1 FROM source_connections avail_sc WHERE avail_sc.id=${sourceExpr} AND avail_sc.space_id=${goal}.space_id
+   AND avail_sc.owner_user_id=${goal}.owner_user_id AND avail_sc.project_id IS NOT DISTINCT FROM ${goal}.project_id AND ${goalSourceFullReadSql('avail_sc',user)})`;
+}
+
+/** A Channel topic is listed only while its own Channel's Source is available to the viewer (`goalSourceAvailableSql`). */
+export function goalChannelAvailableSql(goal:string,user:string){
+ return `(${goal}.legacy_channel_id IS NULL OR EXISTS (SELECT 1 FROM source_channels avail_ch WHERE avail_ch.id=${goal}.legacy_channel_id
+   AND avail_ch.space_id=${goal}.space_id AND ${goalSourceAvailableSql(goal,'avail_ch.source_connection_id',user)}))`;
 }
 
 export async function goalSourceRow(db:Queryable,spaceId:string,spec:Pick<SourceGoalBindingSpec,'source_connection_id'|'source_channel_id'>,options:{activeOnly?:boolean;allowPausedChannel?:boolean}={}):Promise<GoalSourceRow|undefined>{

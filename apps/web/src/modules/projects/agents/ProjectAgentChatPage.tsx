@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, History, Loader2, Settings2 } from 'lucide-react'
+import { ArrowLeft, Loader2, Settings2 } from 'lucide-react'
 import { agentsApi, ApiRequestError, projectsApi } from '../../../api/client'
 import { Badge } from '../../../components/ui/badge'
 import { Button } from '../../../components/ui/button'
@@ -10,6 +10,7 @@ import { useAppTranslation } from '../../../i18n'
 import { errMsg } from '../../../lib/utils'
 import type { AgentOut } from '../../../types/api'
 import ChatPanel from '../../agents/ChatPanel'
+import { ConversationResults } from '../../agent_work/ConversationResults'
 
 /**
  * One Project Agent, used on its own in this Project.
@@ -86,12 +87,10 @@ export default function ProjectAgentChatPage() {
             </h1>
             <p className="mt-1 text-xs text-muted-foreground">{t('collab_ui.chat.context', { project: projectName || projectId })}</p>
           </div>
-          <div className="flex shrink-0 gap-2">
+          <div className="flex min-w-0 flex-wrap gap-2">
+            {sessionParam && <ConversationResults spaceId={agent.space_id} sessionId={sessionParam} title={agent.name} />}
             <Button asChild size="sm" variant="outline">
               <Link to={`/agents/${agent.id}`}><Settings2 className="size-3.5" />{t('collab_ui.agents.configure')}</Link>
-            </Button>
-            <Button asChild size="sm" variant="ghost">
-              <Link to={`/runs?agent_id=${encodeURIComponent(agent.id)}`}><History className="size-3.5" />{t('collab_ui.agents.work_history')}</Link>
             </Button>
           </div>
         </div>

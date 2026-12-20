@@ -11,27 +11,29 @@ afterEach(()=>vi.unstubAllGlobals())
 
 describe('Gmail API consumer',()=>{
   it('reads monitors in the named Space and refuses a reply carrying mail content',async()=>{
-    const sync={connection_id:'c1',state:'ok',push:'active',last_success_at:now,next_check_at:now,recovery_partial:false,last_error_code:null}
+    const sync={connection_id:'c1',state:'ok',mode:'realtime',push:'confirmed',last_push_at:now,push_expires_at:now,last_success_at:now,last_attempt_at:now,next_check_at:now,check_interval_seconds:300,quota_paced:false,cooling_down:false,failure_count:0,recovery_partial:false,last_error_code:null,push_error_code:null,application_updates_need_new_card:0}
     const monitor={id:'m1',connection_id:'c1',project_id:null,purpose:'Admissions replies',criteria:{from_any:['@uni.example'],subject_any:[],label_any:[]},status:'active',active_since:now,match_count:2,last_matched_at:now,created_at:now,updated_at:now}
     const match={monitor_id:'m1',google_message_id:'18c0ffee',gmail_url:'https://mail.google.com/mail/u/?authuser=me%40example.test#all/18c0ffee',matched_at:now}
-    vi.mocked(fetch).mockResolvedValue(json({push_configured:true,monitors:[monitor],sync:[sync],recent_matches:[match]}))
+    vi.mocked(fetch).mockResolvedValue(json({push_configured:true,monitors:[monitor],sync:[sync],recent_matches:[match],drafts:[]}))
     const controller=new AbortController()
     const list=await gmailApi.monitors({spaceId:'space-a',signal:controller.signal})
     expect(list.monitors[0]!.criteria.from_any).toEqual(['@uni.example'])
+    expect(list.sync[0]).toMatchObject({mode:'realtime',push:'confirmed'})
     const {url,init,headers}=call()
     expect(url).toBe('/api/v1/sources/gmail/monitors')
     expect(init.signal).toBe(controller.signal)
     expect(headers.get('X-Rainver-Space-Id')).toBe('space-a')
     // A match carries ids and a link only: a subject or sender in the reply is outside the contract.
-    vi.mocked(fetch).mockResolvedValue(json({push_configured:true,monitors:[],sync:[],recent_matches:[{...match,subject:'Interview'}]}))
+    vi.mocked(fetch).mockResolvedValue(json({push_configured:true,monitors:[],sync:[],recent_matches:[{...match,subject:'Interview'}],drafts:[]}))
     await expect(gmailApi.monitors({spaceId:'space-a'})).rejects.toThrow()
   })
-  it('lists only well-formed monitor drafts and decides them through the ordinary proposal decision with the caller key',async()=>{
-    const payload={proposal_type:'gmail_monitor_create',action_id:'source.gmail.monitor.propose',connection_id:'c1',purpose:'Admissions replies',criteria:{from_any:['@uni.example'],subject_any:[],label_any:[]},target_project_id:null}
-    vi.mocked(fetch).mockResolvedValue(json({items:[{id:'p1',created_at:now,payload_json:payload},{id:'p2',created_at:now,payload_json:{proposal_type:'memory_create'}}],total:2,limit:50,offset:0}))
-    const drafts=await gmailApi.monitorDrafts({spaceId:'space-a'})
-    expect(drafts).toEqual([{id:'p1',created_at:now,connection_id:'c1',purpose:'Admissions replies',criteria:payload.criteria}])
-    expect(call().url).toBe('/api/v1/proposals?status=pending&type=gmail_monitor_create&limit=50')
+  it('reads pending monitor cards from the monitor list (the Proposal list carries no payload) and decides them through the ordinary proposal decision with the caller key',async()=>{
+    const criteria={from_any:['@uni.example'],subject_any:[],label_any:[]}
+    vi.mocked(fetch).mockResolvedValue(json({push_configured:false,monitors:[],sync:[],recent_matches:[],drafts:[{id:'p1',created_at:now,connection_id:null,purpose:'Admissions replies',criteria,chooses_mailbox:true}]}))
+    const list=await gmailApi.monitors({spaceId:'space-a'})
+    expect(list.drafts).toEqual([{id:'p1',created_at:now,connection_id:null,purpose:'Admissions replies',criteria,chooses_mailbox:true}])
+    expect(call().url).toBe('/api/v1/sources/gmail/monitors')
+    expect('monitorDrafts' in gmailApi).toBe(false)
     vi.mocked(fetch).mockResolvedValue(json({status:'succeeded',data:{}}))
     await gmailApi.decideMonitorDraft('p1','accept','accept-key',{spaceId:'space-a'})
     expect(call(1).url).toBe('/api/v1/proposals/p1/accept')

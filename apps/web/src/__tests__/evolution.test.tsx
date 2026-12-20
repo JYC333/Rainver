@@ -290,7 +290,7 @@ describe('Evolution module', () => {
     expect(screen.getByText('2')).toBeInTheDocument()
     expect(screen.getByText('7')).toBeInTheDocument()
     expect(screen.getByText('1')).toBeInTheDocument()
-    expect(screen.getByText('3')).toBeInTheDocument()
+    expect(screen.queryByText('3')).not.toBeInTheDocument()
   })
 
   it('renders evolvable prompt/template assets and their version read model', async () => {
@@ -373,7 +373,7 @@ describe('Evolution module', () => {
     expect(evolutionApi.assetVersions).not.toHaveBeenCalledWith('asset-1')
   })
 
-  it('renders a selected target and target-scoped signals, runs, proposals, and validation results', async () => {
+  it('renders a selected target and target-scoped signals, proposals, and validation results', async () => {
     mockEvolutionData({
       summary: {
         active_targets: 1,
@@ -546,8 +546,7 @@ describe('Evolution module', () => {
     await user.click(screen.getByRole('tab', { name: 'Validated experience' }))
     expect(screen.getByText('Runtime repair plan passed review.')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('tab', { name: 'Runs' }))
-    expect(screen.getByText('codex_cli')).toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: 'Runs' })).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('tab', { name: 'Pending proposals' }))
     expect(screen.getByText('capability_update')).toBeInTheDocument()
@@ -645,7 +644,7 @@ describe('Evolution module', () => {
     renderPage()
     expect(await screen.findAllByText('Capture Memory Extraction')).not.toHaveLength(0)
     fireEvent.click(screen.getByRole('button', { name: /Create improvement plan/i }))
-    await waitFor(() => expect(toast.info).toHaveBeenCalledWith('No active strategy fits this target, so no Run was queued. The decision is recorded under Selection records.'))
+    await waitFor(() => expect(toast.info).toHaveBeenCalledWith('No active strategy fits this target, so nothing was started. The decision is recorded under Selection records.'))
     expect(toast.error).not.toHaveBeenCalled()
     await waitFor(() => expect(evolutionApi.selectorDecisions).toHaveBeenCalledTimes(2))
   })

@@ -191,6 +191,21 @@ describe("probing one copy on this host", () => {
       expect(JSON.stringify(quota)).not.toContain(token);
     });
 
+    it("takes the start from each summary and never reuses an earlier cycle", async () => {
+      await installCursor();
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      for (const billingCycleStart of ["2020-02-01T03:00:00+03:00", undefined, "invalid", "2021-01-01T00:00:00", "2100-01-01T00:00:00Z"]) {
+        fetchMock.mockResolvedValueOnce(Response.json({
+          individualUsage: { plan: { totalPercentUsed: 44 } },
+          billingCycleStart, billingCycleEnd: "2099-12-01T00:00:00Z",
+        }));
+        const window = (await probeUsage(frame)).windows?.[0];
+        expect(window?.starts_at).toBe(billingCycleStart?.startsWith("2020") ? "2020-02-01T00:00:00.000Z" : undefined);
+        expect(window?.resets).toBe("Resets 2099-12-01T00:00:00.000Z");
+      }
+    });
+
     it.each([
       { plan: { used: 0, limit: 100 }, expected: 0 },
       { plan: { used: 17, limit: 0 }, expected: null },
@@ -386,6 +401,29 @@ describe("probing one copy on this host", () => {
   it("refuses a copy this host does not have rather than falling back to the machine's own", async () => {
     const quota = await probeUsage({ runtime_key: "claude_code", installation: "managed:9.9.9", login: null, timeout_seconds: 10 });
     expect(quota.error).toMatch(/does not have claude_code managed:9\.9\.9/);
+  });
+
+  it("never reads an installed MiniMax Code login, which has no declared quota reader", async () => {
+    // A real managed copy with a login file: the probe must answer without
+    // opening either, launching the CLI or reaching any network.
+    const tree = join(configDir, "tools", "acp_minimax_code", "0.8.8");
+    const home = managedToolHome("acp_minimax_code");
+    const auth = join(home, ".minimax", "auth", "prod", "cn", "mcode-public");
+    await mkdir(tree, { recursive: true });
+    await mkdir(auth, { recursive: true });
+    await writeFile(join(tree, "manifest.json"), JSON.stringify({
+      runtime_key: "acp_minimax_code", version: "0.8.8", command: "/bin/false", args: [], env: {},
+      home, login_command: null, login: null, installed_at: "",
+    }));
+    await writeFile(join(auth, "auth.json"), "{\"accessToken\":\"secret-token\"}");
+    const fetcher = vi.fn();
+    vi.stubGlobal("fetch", fetcher);
+    const quota = await probeUsage({ runtime_key: "acp_minimax_code", installation: "managed:0.8.8", login: null, timeout_seconds: 5,
+      state: { env: { MINIMAX_DATA_DIR: ".minimax" }, home_subdir: ".minimax", credential_file: "auth.json", path_bound_login: "minimax-code-v1" } });
+    expect(quota).toEqual({ available: false, session_pct: null, session_resets: null, week_pct: null, week_resets: null,
+      error: "acp_minimax_code reports no subscription quota." });
+    expect(JSON.stringify(quota)).not.toContain("secret-token");
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("says a runtime has no subscription quota rather than launching it to find out", async () => {

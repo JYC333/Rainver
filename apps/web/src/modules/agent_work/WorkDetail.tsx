@@ -1,15 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, ExternalLink, ListChecks, MailOpen, MoreHorizontal, RefreshCw } from 'lucide-react'
+import { ExternalLink, ListChecks, MailOpen, MoreHorizontal, RefreshCw } from 'lucide-react'
 import type { AgentAttentionReadState, AgentAttentionReason, AgentWorkItem } from '@rainver/protocol'
 import { agentAttentionApi } from '../../api/client'
 import { Button } from '../../components/ui/button'
-import { StatusBadge } from '../../components/ui/badge'
-import { formatDateTime } from '../../i18n/format'
 import { cn } from '../../lib/utils'
 import { useSpace } from '../../contexts/SpaceContext'
 import { ConversationLink, ConversationScope, useConversationScope } from '../conversation/ConversationScope'
 import { useAppTranslation } from '../../i18n'
-import { formatNumber } from '../../i18n/format'
 import { useWorkReading } from './useWorkReading'
 import { AttentionViewingGroup } from './AgentAttentionProvider'
 import { failureKind } from './useAgentWorkList'
@@ -17,7 +14,8 @@ import { WorkReasons } from './WorkReasons'
 import { WorkConversation, conversationTarget, type LocateRequest, type LocateResult } from './WorkConversation'
 import { WorkReasonActions } from './WorkReasonActions'
 import { RESULTS_PAGE, ResultsDrawer, type ResultsSource } from './ResultsDrawer'
-import { WorkRun } from './WorkRun'
+import { WorkOutcome } from './WorkOutcome'
+import { conversationHref, workTitle } from './workLinks'
 import { ConversationRunControls, PresentedRunDecisions } from '../conversation/ConversationRunControls'
 import { Card } from '../../components/ui/card'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../components/ui/dropdown-menu'
@@ -26,6 +24,8 @@ import { focusFirst, useFocusHandoff } from './useFocusHandoff'
 
 type DetailProps = {
   source: AgentWorkItem; revision: number
+  /** The page just fetched this full item for this open and revision. */
+  restored?: boolean
   /** Incremented by the page's explicit refresh: rereads the item and retries nested content reads. */
   refreshToken: number
   /** Single-pane layout (a phone, or a frame too narrow for list and detail): one compact header with Back, secondary actions in a menu. */
@@ -33,6 +33,7 @@ type DetailProps = {
   /** List failure to show here when the page header is hidden. */
   listError: string | null
   loading: boolean
+  onDenied: () => void
   onReadPreviewCancelled: () => void
   onRefresh: () => void; onClose: () => void; onUnread: () => void; onChanged: () => void; onReadState: (state: AgentAttentionReadState) => void
 }
@@ -58,13 +59,6 @@ function detailLinks(item: AgentWorkItem, reasons: AgentAttentionReason[], t: (k
     ...reasons.filter(reason => reason.kind === 'proposal').map(reason => ({ key: reason.proposal_id, to: `/proposals/${reason.proposal_id}`, label: t('agent_work.open_proposal') })),
   ]
 }
-export function conversationHref(item: AgentWorkItem): string | null {
-  const target = item.operations.find(operation => operation.kind === 'open_session')
-  if (target?.kind !== 'open_session') return null
-  return target.room_id ? `/rooms/${encodeURIComponent(target.room_id)}?conversation=${encodeURIComponent(target.session_id)}`
-    : `/agents/${encodeURIComponent(target.agent_id)}/chat?session=${encodeURIComponent(target.session_id)}`
-}
-
 /** Detail width (px) from which Mark unread keeps its label and the first link stays inline. */
 const WIDE_DETAIL = 640
 
@@ -184,9 +178,9 @@ function loadedReasons(item: AgentWorkItem, childPage: AgentWorkItem | null): Ag
   })
 }
 
-function DetailLoader({ source, revision, refreshToken, compact, listError, loading: listLoading, onRefresh, onClose, onUnread, onChanged, onReadState, onReadPreviewCancelled }: DetailProps) {
+function DetailLoader({ source, revision, restored, refreshToken, compact, listError, loading: listLoading, onRefresh, onClose, onUnread, onChanged, onReadState, onReadPreviewCancelled, onDenied }: DetailProps) {
   const { t } = useAppTranslation()
-  const [item, setItem] = useState<AgentWorkItem | null>(null)
+  const [item, setItem] = useState<AgentWorkItem | null>(restored ? source : null)
   const [error, setError] = useState<string | null>(null)
   const [retry, setRetry] = useState(0)
   const loadedRetry = useRef(0)
@@ -195,25 +189,28 @@ function DetailLoader({ source, revision, refreshToken, compact, listError, load
   const cursorBusy = useRef(false)
   const childRequest = useRef<AbortController | null>(null)
   const itemRequest = useRef<AbortController | null>(null)
-  const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [childPage, setChildPage] = useState<AgentWorkItem | null>(null)
   const childPages = useRef(1)
   /**
    * Failed reauthorization removes everything read under the old access: the
-   * item, loaded child pages and which Runs were expanded. The header then
+   * item and loaded child pages. The header then
    * shows a generic title, never the list snapshot's title of denied work,
    * until an authorized read succeeds: a later offline or server failure
    * does not prove access and keeps the title generic.
    */
   const [denied, setDenied] = useState(false)
+  const deniedRef = useRef(false)
   const removeProtected = useCallback(() => {
+    // Repeated refusals must not restart an unrelated Recent scan.
+    if (!deniedRef.current) onDenied()
+    deniedRef.current = true
     setDenied(true)
     setItem(null)
     setChildPage(null)
-    setExpanded(new Set())
     childPages.current = 1
-  }, [])
+  }, [onDenied])
   useEffect(() => {
+    if (restored && retry === 0) return () => childRequest.current?.abort()
     const controller = new AbortController()
     itemRequest.current = controller
     childRequest.current?.abort()
@@ -241,6 +238,7 @@ function DetailLoader({ source, revision, refreshToken, compact, listError, load
       setItem(current => !retried && JSON.stringify(current) === JSON.stringify(next) ? current : next)
       setChildPage(current => JSON.stringify(current) === JSON.stringify(children) ? current : children)
       setError(null)
+      deniedRef.current = false
       setDenied(false)
     })().catch(cause => {
       if (!controller.signal.aborted) {
@@ -251,7 +249,7 @@ function DetailLoader({ source, revision, refreshToken, compact, listError, load
       }
     }).finally(() => { if (!controller.signal.aborted) { cursorBusy.current = false; setLoading(false) } })
     return () => { controller.abort(); childRequest.current?.abort() }
-  }, [source.identity, source.space_id, revision, retry, refreshToken, removeProtected, onReadPreviewCancelled])
+  }, [source.identity, source.space_id, revision, restored, retry, refreshToken, removeProtected, onReadPreviewCancelled])
   const conflict = useCallback(() => setRetry(value => value + 1), [])
   const readError = useCallback((cause: unknown) => {
     onReadPreviewCancelled()
@@ -292,23 +290,22 @@ function DetailLoader({ source, revision, refreshToken, compact, listError, load
     {error && <p role="alert" className="shrink-0 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">{t(`agent_work.${error}`)}</p>}
   </>
   return <div className="flex h-full min-h-0 flex-col">
-    <DetailHeader title={denied ? t('agent_work.detail') : item?.title ?? source.title} compact={compact} loading={loading || listLoading} onClose={onClose} onRefresh={onRefresh}
+    <DetailHeader title={denied ? t('agent_work.detail') : workTitle(item ?? source, t)} compact={compact} loading={loading || listLoading} onClose={onClose} onRefresh={onRefresh}
       unread={item ? unreadAction ?? undefined : undefined} links={links}
       onResults={item?.access_level === 'full' ? () => setResultsOpen(true) : undefined} />
-    {item?.access_level === 'full' && <ResultsDrawer open={resultsOpen} onOpenChange={setResultsOpen} title={item.title} source={resultsSource} />}
+    {item?.access_level === 'full' && <ResultsDrawer open={resultsOpen} onOpenChange={setResultsOpen} title={workTitle(item, t)} source={resultsSource} />}
     {!item ? <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 md:p-4">
       {alerts}
       {!error && <p role="status" className="text-sm text-muted-foreground">{t('agent_work.loading')}</p>}
     </div> : <ConversationScope spaceId={item.space_id}><DetailContent item={item} childPage={childPage} compact={compact} alerts={alerts} onUnreadAction={setUnreadAction}
       onConflict={conflict} onUnread={onUnread} onChanged={onChanged} onReadState={onReadState} onReadError={readError} onReadPreviewCancelled={onReadPreviewCancelled}
-      expanded={expanded} onToggle={id => setExpanded(current => { const next = new Set(current); if (!next.delete(id)) next.add(id); return next })}
       onMoreChildren={() => void moreChildren()} /></ConversationScope>}
   </div>
 }
 
-function DetailContent({ item, childPage, compact, alerts, onUnreadAction, onConflict, onUnread, onChanged, onReadState, onReadError, onReadPreviewCancelled, expanded, onToggle, onMoreChildren }: {
+function DetailContent({ item, childPage, compact, alerts, onUnreadAction, onConflict, onUnread, onChanged, onReadState, onReadError, onReadPreviewCancelled, onMoreChildren }: {
   item: AgentWorkItem; childPage: AgentWorkItem | null; compact: boolean; alerts: ReactNode; onUnreadAction: (action: UnreadAction | null) => void; onConflict: () => void; onUnread: () => void; onChanged: () => void;
-  onReadState: (state: AgentAttentionReadState) => void; onReadError: (cause: unknown) => void; onReadPreviewCancelled: () => void; expanded: Set<string>; onToggle: (id: string) => void; onMoreChildren: () => void
+  onReadState: (state: AgentAttentionReadState) => void; onReadError: (cause: unknown) => void; onReadPreviewCancelled: () => void; onMoreChildren: () => void
 }) {
   const { t } = useAppTranslation()
   const reading = useWorkReading(item, onConflict, onUnread, onReadState, onReadError, onReadPreviewCancelled, childPage?.read_states)
@@ -334,32 +331,15 @@ function DetailContent({ item, childPage, compact, alerts, onUnreadAction, onCon
   const contentRoot = useRef<HTMLDivElement>(null)
   const [decisionTarget, setDecisionTarget] = useState<{ runId: string; token: number } | null>(null)
   const decisionRuns = useMemo(() => new Set(conversation ? reasons.flatMap(reason => reason.kind === 'run_decision' || reason.kind === 'authorization' ? [reason.run_id] : []) : []), [reasons, conversation])
-  const [historyOpen, setHistoryOpen] = useState(false)
-  const allRuns = [...item.runs, ...(childPage?.runs ?? [])]
-  // Keep the selected result stable while child windows/background refreshes arrive.
-  const [primaryId, setPrimaryId] = useState<string>()
-  const eligible = item.runs.filter(run => !run.retry_superseded)
-  const primary = allRuns.find(run => run.run_id === primaryId && !run.retry_superseded)
-    ?? eligible.find(run => item.reasons.some(reason => 'run_id' in reason && reason.run_id === run.run_id))
-    ?? eligible.reduce<(typeof eligible)[number] | undefined>((latest, run) => {
-      const time = run.ended_at ?? run.started_at ?? ''
-      return !latest || time.localeCompare(latest.ended_at ?? latest.started_at ?? '') > 0 ? run : latest
-    }, undefined)
-  useEffect(() => setPrimaryId(primary?.run_id), [primary?.run_id])
-  const history = allRuns.filter(run => run.run_id !== primary?.run_id)
   const runRevision = useMemo(() => ({ item, childPage }), [item, childPage])
   const pendingControls = decisionRuns.size > 0 ? [...decisionRuns].map(runId => <Card key={runId} className="p-3" data-decision-run={runId}>
     <p className="text-sm font-medium">{t('conversation_ui.run.pending_action')}</p>
     <ConversationRunControls runId={runId} reviewOnly onChanged={onChanged} onAuthorizationDisplayed={ids => reading.runDisplayed(runId, ids)} />
   </Card>) : undefined
-  // A decision is shown at its existing controls: the conversation's decision card, the result, or its history entry.
+  // A decision is shown at its existing controls: the conversation's decision card or the work's own.
   const locateDecision = useCallback((runId: string) => {
-    if (!conversation && history.some(run => run.run_id === runId)) {
-      setHistoryOpen(true)
-      if (!expanded.has(runId)) onToggle(runId)
-    }
     setDecisionTarget(current => ({ runId, token: (current?.token ?? 0) + 1 }))
-  }, [conversation, history, expanded, onToggle])
+  }, [])
   useEffect(() => {
     if (!decisionTarget) return
     const frame = requestAnimationFrame(() => contentRoot.current?.querySelector(`[data-decision-run="${CSS.escape(decisionTarget.runId)}"]`)?.scrollIntoView?.({ block: 'center' }))
@@ -389,30 +369,8 @@ function DetailContent({ item, childPage, compact, alerts, onUnreadAction, onCon
     {/* A reply conversation already owns its turns and execution controls. */}
     {!conversation && <div className={cn('contents', (compact || conversation) && '*:mx-2')}>
     {item.access_level !== 'full' && <p className="text-xs text-muted-foreground">{t('agent_work.summary_only')}</p>}
-    <section aria-label={t('agent_work.result')} className="min-h-0 flex-1 space-y-3 overflow-auto">
-      {primary && item.access_level === 'full' && <div data-decision-run={primary.run_id}><WorkRun key={primary.run_id} runId={primary.run_id} revision={runRevision} onDisplayed={reading.runDisplayed} onChanged={onChanged} /></div>}
-      {(history.length > 0 || item.runs_next_cursor || childPage?.runs_next_cursor) && <div className="rounded-md border border-border">
-        <Button variant="ghost" size="sm" className="w-full justify-start gap-2" aria-expanded={historyOpen} onClick={() => setHistoryOpen(value => !value)}>
-          <ChevronRight className={cn('size-3.5 shrink-0 transition-transform', historyOpen && 'rotate-90')} />
-          {t('agent_work.execution_history', { count: formatNumber(Math.max(0, item.visible_run_count - (primary ? 1 : 0))) })}
-        </Button>
-        {historyOpen && <>
-          {history.map(run => <div key={run.run_id} data-decision-run={run.run_id} className="border-t border-border">
-            <Button variant="ghost" size="sm" className="h-auto w-full justify-start gap-2 whitespace-normal text-left" aria-expanded={expanded.has(run.run_id)} onClick={() => onToggle(run.run_id)}>
-              <ChevronRight className={cn('size-3.5 shrink-0 transition-transform', expanded.has(run.run_id) && 'rotate-90')} />
-              <span className="min-w-0 flex-1">
-                <span className="block">{t('agent_work.execution_entry', { number: formatNumber(allRuns.indexOf(run) + 1) })} · {run.agent_name ?? t('agent_work.agent_fallback')}</span>
-                <span className="block text-xs text-muted-foreground">{formatDateTime(run.started_at ?? run.ended_at)}</span>
-              </span>
-              <StatusBadge status={run.status} label={t(`agent_work.status.${run.status}`)} />
-            </Button>
-            {expanded.has(run.run_id) && item.access_level === 'full' && <WorkRun runId={run.run_id} revision={runRevision} onDisplayed={reading.runDisplayed} onChanged={onChanged} />}
-          </div>)}
-          {(childPage ? childPage.runs_next_cursor : item.runs_next_cursor) && <div className="border-t border-border p-2">
-            <Button size="sm" variant="outline" onClick={onMoreChildren}>{t('agent_work.more_children', { count: formatNumber(item.visible_run_count) })}</Button>
-          </div>}
-        </>}
-      </div>}
+    <section aria-label={t('agent_work.result')} className="min-h-0 flex-1 overflow-auto">
+      <WorkOutcome item={item} childPage={childPage} reasons={reasons} revision={runRevision} onDisplayed={reading.runDisplayed} onConfirm={reading.confirm} onChanged={onChanged} onMoreChildren={onMoreChildren} />
     </section>
     </div>}
     </div>

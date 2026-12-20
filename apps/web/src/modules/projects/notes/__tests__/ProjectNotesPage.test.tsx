@@ -183,6 +183,6 @@ describe('Project notes surface', () => {
 
     expect(await screen.findByTestId('loc')).toHaveTextContent('/projects/project-1/notes/note-7')
     expect(await screen.findByLabelText('Notes organization')).toBeInTheDocument()
-    await waitFor(() => expect(notesApi.get).toHaveBeenCalledWith('note-7', { spaceId: 'personal-1' }))
+    await waitFor(() => expect(notesApi.get).toHaveBeenCalledWith('note-7', { spaceId: 'personal-1', editor: 'project' }))
   })
 })

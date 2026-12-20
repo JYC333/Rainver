@@ -72,6 +72,19 @@ export {
   type InvocationDeliveryAuthorizer,
   type SealedPayloadReadAuthorizer,
 } from "./invocationSnapshotService.js";
+export {
+  buildActualContextTrace,
+  buildPlannedContextTrace,
+  defaultNoteRecallTrace,
+  determineAcpLastConfirmedStage,
+  fallbackActualContextTrace,
+  parseActualContextTrace,
+  readAuthorizedRunContextTrace,
+  readAuthorizedRunTraceBundle,
+  summarizeAcpPromptDispatch,
+  type ContextAcquisitionDiagnostics,
+  type ContextWindowItemMetric,
+} from "./contextTrace.js";
 export { SealedPayloadCipher } from "./sealedPayloadCrypto.js";
 export { WorkContextService } from "./workContextService.js";
 import type { ServerModule } from "../../gateway/routeRegistry.js";

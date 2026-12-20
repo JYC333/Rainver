@@ -1,3 +1,7 @@
+import { excerpt, RECENT_RESULTS, resultBudget } from "./handoffBudget.js";
+import { noteDelegationSpend } from "./collaborationReminder.js";
+import { stageScopedPrompt } from "../agents/scopedNoteContext.js";
+import { isChineseTitle } from "../proposals/continuationRegistry.js";
 import { AUTOMATIC_HANDOFF_WAIT_SCOPE } from "./autoHandoff.js";
 import {isolatedWorkspaceContract} from '../projectFolders/executionWorkspaces.js';
 import { contractWorkspaceAccess } from "../runs/contractSnapshot.js";
@@ -25,7 +29,7 @@ import {
   containsRunChangeLink,
   grantRunChangeReadTools,
   loadRunChanges,
-  renderRunChangeBlock,
+  renderRunChangeBlock, runChangeArtifactUri,
   type RunChange,
 } from "./runChangeBlock.js";
 
@@ -107,6 +111,9 @@ export class AgentGroupRunLifecycleProjector {
         result_summary: resultSummary,
       });
       if (!result.changed || !result.delegation) return;
+      if (group?.room_id && group.session_id && group.session_id === currentRun.session_id && currentRun.parent_run_id) {
+        await noteDelegationSpend(client, currentRun.space_id, group.session_id, currentRun.parent_run_id);
+      }
       await groups.createMessage({
         space_id: result.delegation.space_id,
         group_id: result.delegation.group_id,
@@ -220,8 +227,8 @@ export class AgentGroupRunLifecycleProjector {
           kind: "agent_delegation_result",
           key: input.delegation.id,
           payload: {
-            instruction: input.run.instruction ?? runAssignedTask(input.run) ?? "",
-            result_summary: input.resultSummary,
+            instruction_is_chinese: isChineseTitle(input.delegation.instruction ?? ""),
+            result_summary: await stageScopedPrompt(input.client,group.space_id,input.run.id,input.resultSummary),
             status: input.terminalStatus,
           },
           // An Agent-origin turn: charged to the container the delegation
@@ -733,9 +740,10 @@ async function queueWaitingDependencyRunIfReady(input: {
   // What each earlier Run changed travels with its reply.
   // Only a Room turn can follow a change link: its resource tools are
   // registered from the turn's message and read within its conversation.
+  const sent = new Set(serialized || waiting.scope === "run_ids" ? [] : waiting.delivered_run_ids);
   const changes = handoffTurn || independent || !group.room_id || !group.session_id
     ? new Map<string, RunChange>()
-    : await loadRunChanges(input.db, input.waitingRun.space_id, dependencyRuns.map((run) => run.id));
+    : await loadRunChanges(input.db, input.waitingRun.space_id, dependencyRuns.filter(run => !sent.has(run.id)).map(run => run.id));
   const continuation = !handoffTurn && !independent && !serialized;
   // The wait this resume was decided for: read above from a snapshot, held from here under the Run's
   // row lock (a continuation) or by the requeue's own condition, so a stale decision never wakes a later wait.
@@ -749,8 +757,8 @@ async function queueWaitingDependencyRunIfReady(input: {
   const prompt = handoffTurn || independent
     ? input.waitingRun.prompt ?? ""
     : serialized
-      ? serializedRecipientPrompt(input.waitingRun, replies, changes)
-      : waitingContinuationPrompt(input.waitingRun, waiting, dependencyRuns, changes, personInputs.carried);
+      ? await serializedRecipientPrompt(input.db, input.waitingRun, replies, changes)
+      : await waitingContinuationPrompt(input.db, input.waitingRun, waiting, dependencyRuns, changes, personInputs.carried);
   const resumed = await input.runs.requeueWaitingDependencyRun({
     run_id: input.waitingRun.id,
     space_id: input.waitingRun.space_id,
@@ -844,78 +852,107 @@ function waitingForResultsFromRun(run: RunRecord): WaitingForResultsState | null
   };
 }
 
-function completedRunResultsBlock(
+async function completedRunResultsBlock(
+  db: PoolClient,
   dependencyRuns: readonly RunRecord[],
   changes: ReadonlyMap<string, RunChange>,
-): string {
-  return dependencyRuns.map((run, index) => {
+): Promise<string> {
+  const results: string[] = [];
+  const budget = resultBudget(dependencyRuns.length);
+  for (const [index,run] of dependencyRuns.entries()) {
     const agentName = stringValue(run.agent_name) ?? `Agent ${index + 1}`;
     const task = runAssignedTaskExcerpt(run);
     const change = changes.get(run.id);
-    return [
+    const stat = change && renderRunChangeBlock(change, "   ");
+    results.push([
       `${index + 1}. ${agentName}`,
       `   run_id: ${run.id}`,
       `   status: ${run.status}`,
-      task ? `   task: ${task}` : null,
-      `   result: ${terminalRunResultSummary(run)}`,
-      change ? renderRunChangeBlock(change, "   ") : null,
-    ].filter((part): part is string => typeof part === "string").join("\n");
-  }).join("\n");
+      task ? `   task: ${await stageScopedPrompt(db,run.space_id,run.id,excerpt(task, budget.task))}` : null,
+      `   result: ${await stageScopedPrompt(db,run.space_id,run.id,excerpt(terminalRunResultSummary(run), budget.report))}`,
+      stat && stat.length <= budget.change ? stat : change ? `   [Changes] ${runChangeArtifactUri(change.artifact_id)}` : null,
+    ].filter((part): part is string => typeof part === "string").join("\n"));
+  }
+  return results.join("\n");
 }
 
 /**
  * A recipient parked behind the earlier recipients of the same message never
- * ran: the prompt it was dispatched with — identity block, conversation
- * window, execution rules, assigned task — is still the prompt it needs. That
+ * ran. Keep its assigned task and any prepared context. For a pending Room
+ * resume the claim prepends context after this step. The conversation
  * window closes at the person's message, so the replies the earlier
  * recipients produced meanwhile are appended rather than lost. Do not replace
  * the prompt with a "continue" instruction (the `agent.wait_for_results`
  * resume shape). The Agent would work with no identity and no conversation.
  */
-function serializedRecipientPrompt(
+async function serializedRecipientPrompt(
+  db: PoolClient,
   waitingRun: RunRecord,
   dependencyRuns: readonly RunRecord[],
   changes: ReadonlyMap<string, RunChange>,
-): string {
+): Promise<string> {
   const original = waitingRun.prompt ?? runAssignedTask(waitingRun) ?? "";
   if (dependencyRuns.length === 0) return original;
   return [
     original,
     "[Replies already given to this same message]",
     "The Agents below were addressed by the same message as you and have already replied; their replies are not in the conversation history above. Read them as part of this turn.",
-    completedRunResultsBlock(dependencyRuns, changes),
+    await completedRunResultsBlock(db,dependencyRuns, changes),
   ].filter((part) => part.length > 0).join("\n\n");
 }
 
-function waitingContinuationPrompt(
+async function waitingContinuationPrompt(
+  db: PoolClient,
   waitingRun: RunRecord,
   waiting: WaitingForResultsState,
   dependencyRuns: readonly RunRecord[],
   changes: ReadonlyMap<string, RunChange>,
   personInputs: ReadonlyArray<{ content: string }> = [],
-): string {
+): Promise<string> {
   // A Run that waits again (`own_delegations` lists every delegation it ever
   // made) was handed the earlier results on its earlier resumes. Name them
   // instead of resending them: resent in full, every round grew the prompt
   // until it passed the runtime's input limit.
-  const delivered = new Set(waiting.delivered_run_ids);
+  const delivered = new Set(waiting.scope === "run_ids" ? [] : waiting.delivered_run_ids);
   const fresh = dependencyRuns.filter((run) => !delivered.has(run.id));
   const earlier = dependencyRuns.filter((run) => delivered.has(run.id));
-  const waitingTask = runAssignedTask(waitingRun);
+  const thread = recordValue(recordValue(waitingRun.model_override_json).host_thread);
+  const sameLaunch = thread.runtime_session_id && recordValue(thread.runtime_session_launch).attempt_id;
+  const waitingTask = sameLaunch ? null : runAssignedTask(waitingRun);
+  const codeFollowUp = fresh.some(child => {
+    const override = recordValue(child.model_override_json);
+    return child.parent_run_id === waitingRun.id && (override.delegated_write || override.delegated_review);
+  });
+  const children = fresh.filter(child => child.parent_run_id === waitingRun.id);
+  const repeated = children.length > 0 && (await db.query(
+    `SELECT 1 FROM token_usage_events
+      WHERE space_id=$1 AND run_id=ANY($2::text[]) AND source_type='local_run' AND execution_channel='local_cli'
+        AND metadata_json#>>'{cli_usage,repeated_tool_sequences}' ~ '^[1-9][0-9]*$' LIMIT 1`,
+    [waitingRun.space_id, children.map(child => child.id)],
+  )).rows.length > 0;
   return [
     "Continue the paused room agent run using the completed agent results below.",
     "Use these results as available room context. Do not say the results are unavailable.",
+    repeated
+      ? "A worker repeated a tool sequence with matching results. Reuse unchanged evidence. Before another delegation, isolate the unresolved issue and choose a different diagnostic or a smaller check. Preserve required verification."
+      : null,
+    codeFollowUp
+      ? "Batch remaining fixes. For the same implementation use continuation.previous_run_id, for the same review use review.previous_run_id. Recheck changes and unresolved findings. Repeat a full pass only for new evidence, changed scope or a required independent check."
+      : null,
     "Continue the original authorized work through its completion criteria. A child result is evidence for the next step: verify or integrate it, delegate any required review or repair, and wait for those results. Diagnose failed handoffs before retrying and continue unaffected work.",
     "Give a final report when the requested work and verification are complete, or when no authorized recovery or next step remains. Preserve the existing collaboration and permission limits.",
-    waitingTask ? `Original instruction:\n${waitingTask}` : null,
-    waiting.reason ? `Wait reason:\n${waiting.reason}` : null,
-    waiting.resume_instruction ? `Resume instruction:\n${waiting.resume_instruction}` : null,
+    waitingTask ? `Original instruction:\n${waitingRun.delegation_id && waitingRun.parent_run_id ? await stageScopedPrompt(db,waitingRun.space_id,waitingRun.parent_run_id,waitingTask) : waitingTask}` : null,
+    waiting.reason ? `Wait reason:\n${await stageScopedPrompt(db,waitingRun.space_id,waitingRun.id,waiting.reason)}` : null,
+    waiting.resume_instruction ? `Resume instruction:\n${await stageScopedPrompt(db,waitingRun.space_id,waitingRun.id,waiting.resume_instruction)}` : null,
     waiting.scope ? `Wait scope: ${waiting.scope}` : null,
-    fresh.length > 0 ? `Completed agent results:\n${completedRunResultsBlock(fresh, changes)}` : null,
+    fresh.length > 0 && resultBudget(fresh.length).report < 2_000
+      ? "Large batch. Use agent.wait_for_results with scope=run_ids for any missing detail." : null,
+    fresh.length > 0 ? `Completed agent results:\n${await completedRunResultsBlock(db,fresh, changes)}` : null,
     earlier.length > 0
       ? [
           "Results already given to this run on an earlier resume (not repeated here; read one again with agent.wait_for_results, scope=run_ids):",
-          ...earlier.map((run) => `- ${stringValue(run.agent_name) ?? "Agent"} — run_id: ${run.id}, status: ${run.status}`),
+          ...(earlier.length > RECENT_RESULTS ? [`${earlier.length - RECENT_RESULTS} older results omitted. Use their original delegation receipts to reread.`] : []),
+          ...earlier.slice(-RECENT_RESULTS).map((run) => `- ${stringValue(run.agent_name) ?? "Agent"} — run_id: ${run.id}, status: ${run.status}`),
         ].join("\n")
       : null,
     // The person's own words, saved as their messages in this conversation

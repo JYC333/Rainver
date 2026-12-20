@@ -1,3 +1,4 @@
+import { MY_NOTES_OPERATION_SCHEMAS } from "./myNotes.js";
 import { BROWSER_INTERACTION_ACTION, BrowserInteractionSchema, BrowserInteractionOutputSchema, BROWSER_PAGE_ACTION, BrowserPageCommandSchema, BrowserPageOutputSchema } from './browserPage.js';
 import {
   DevelopmentVerificationGetSchema, DevelopmentVerificationReceiptSchema,
@@ -8,6 +9,7 @@ import {CONTEXT_OPS_OPERATION_SCHEMAS} from './contextOps.js';
 import {RESEARCH_STRATEGY_OPERATION_SCHEMAS} from './researchDiscovery.js';
 import {ATTENTION_OPERATION_SCHEMAS} from './agentAttention.js';
 import {PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS} from './personalMemoryGrantOperations.js';
+import {INFORMATION_CENTER_OPERATION_SCHEMAS} from './informationCenter.js';
 import {PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS} from './pluginDataAccessOperations.js';
 import {PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS} from './pluginProjectBindings.js';
 import {CAPTURE_FILING_OPERATION_SCHEMAS} from './capturefiling.js';
@@ -21,6 +23,9 @@ import { DIGEST_OPERATION_SCHEMAS } from './digestOperations.js';
 import { INTEREST_OPERATION_SCHEMAS } from './interestOperations.js';
 import { READING_OPERATION_SCHEMAS } from './readingOperations.js';
 import {GMAIL_OPERATION_SCHEMAS} from './gmail.js';
+import {MONITORING_STATUS_OPERATION_SCHEMAS} from './monitoringStatus.js';
+import {SCHEDULE_OPERATION_SCHEMAS,SCHEDULE_REQUEST_OPERATION_SCHEMAS} from './scheduleOperations.js';
+import {PROJECT_RESOURCE_OPERATION_SCHEMAS} from './projectResources.js';
 import {BUNDLE_DECISION_OPERATION_SCHEMAS,PROPOSAL_APPLY_OPERATION_SCHEMAS,PROPOSAL_REJECTION_OPERATION_SCHEMAS,PROPOSAL_CONSENT_OPERATION_SCHEMAS} from './proposalOperations.js';
 import {AUTOMATION_FIRE_OPERATION_SCHEMAS,AUTOMATION_CONFIGURATION_OPERATION_SCHEMAS} from './automationOperations.js';
 import {AUTHORIZATION_REQUEST_OPERATION_SCHEMAS} from './authorizationRequestOperations.js';
@@ -72,7 +77,7 @@ import {NOTE_OBJECT_SCHEMAS} from './noteObjectOperations.js';
 import {SOURCE_OBJECT_SCHEMAS,NOTE_LINK_SCHEMAS} from './sourceObjectOperations.js';
 import {NOTE_SOURCE_BLOCK_SCHEMAS} from './noteSourceBlockOperations.js';
 import {SOURCE_GOAL_SCHEMAS} from './sourceGoalOperations.js';
-import {SourceProcessingCreateSchema,SourceProcessingUpdateSchema,SourceProcessingDispatchSchema,SourceExtractionDispatchSchema,SourceProcessingRuleSchema,SourceDispatchReceiptSchema} from './sourceProcessingOperations.js';
+import {SourceProcessingCreateSchema,SourceProcessingUpdateSchema,SourceProcessingDispatchSchema,SourceExtractionDispatchSchema,SourceProcessingCreateOutputSchema,SourceProcessingUpdateOutputSchema,SourceDispatchReceiptSchema} from './sourceProcessingOperations.js';
 import {SourceChannelCreateInputSchema,SourceChannelCreateOutputSchema} from './sourceChannelCreateOperation.js';
 import {NoteControlTargetSchema,NoteRollbackInputSchema,NoteControlReceiptSchema} from './noteControlOperations.js';
 import {SourceMonitorTargetSchema,SourceMonitorUpdateSchema,SourceMonitorOutputSchema,SourceMonitorScanOutputSchema} from './sourceMonitorOperations.js';
@@ -105,7 +110,7 @@ export const OperationActorSchema = z.object({
   space_id: z.string().min(1)
 }).strict();
 export type OperationActor = z.infer<typeof OperationActorSchema>;
-export const OPERATION_ERROR_CODES = ['authentication_required', 'operation_not_granted', 'operation_not_found', 'operation_version_unsupported', 'operation_invalid_input', 'idempotency_key_required', 'idempotency_key_reused', 'idempotency_in_progress', 'operation_approval_mapping_unavailable', 'operation_approval_state_inconsistent', 'operation_approval_rejected', 'operation_approval_expired', 'operation_approval_superseded', 'operation_result_unavailable', 'operation_invalid_output', 'operation_audit_unavailable', 'operation_temporarily_unavailable', 'operation_internal_error', 'operation_conflict', 'operation_limit_exceeded', 'operation_consent_required'] as const;
+export const OPERATION_ERROR_CODES = ['authentication_required', 'operation_not_granted', 'operation_not_found', 'operation_version_unsupported', 'operation_invalid_input', 'idempotency_key_required', 'idempotency_key_reused', 'idempotency_in_progress', 'operation_approval_mapping_unavailable', 'operation_approval_state_inconsistent', 'operation_approval_rejected', 'operation_approval_expired', 'operation_approval_superseded', 'operation_result_unavailable', 'operation_invalid_output', 'operation_audit_unavailable', 'operation_temporarily_unavailable', 'operation_internal_error', 'operation_conflict', 'operation_limit_exceeded', 'operation_consent_required', 'operation_policy_denied'] as const;
 export type OperationErrorCode = typeof OPERATION_ERROR_CODES[number];
 export const OperationErrorSchema = z.object({
   error: z.object({
@@ -236,8 +241,8 @@ const BASE_OPERATION_SCHEMA_TABLE = {
   "workspace.change.get":{input:WorkspaceChangeGetInputSchema,output:WorkspaceChangeStatusSchema},
   "workspace.change.complete":{input:WorkspaceChangeCompleteInputSchema,output:WorkspaceChangeReceiptSchema},
 
-  'source.processing.rule.create':{input:SourceProcessingCreateSchema,output:SourceProcessingRuleSchema},
-  'source.processing.rule.update':{input:SourceProcessingUpdateSchema,output:SourceProcessingRuleSchema},
+  'source.processing.rule.create':{input:SourceProcessingCreateSchema,output:SourceProcessingCreateOutputSchema},
+  'source.processing.rule.update':{input:SourceProcessingUpdateSchema,output:SourceProcessingUpdateOutputSchema},
   'source.processing.rule.dispatch':{input:SourceProcessingDispatchSchema,output:SourceDispatchReceiptSchema},
   'source.extraction.dispatch':{input:SourceExtractionDispatchSchema,output:SourceDispatchReceiptSchema},
   'source.channel.create':{input:SourceChannelCreateInputSchema,output:SourceChannelCreateOutputSchema},
@@ -283,7 +288,8 @@ const BASE_OPERATION_SCHEMA_TABLE = {
   ...INQUIRY_OPERATION_SCHEMAS,
   ...INQUIRY_AGENT_OPERATION_SCHEMAS,
   ...RESEARCH_AGENT_OPERATION_SCHEMAS,
-  ...AGENT_OPERATION_SCHEMAS,
+} as const;
+const BASE_OPERATION_SCHEMA_TAIL = {
   ...HOST_COMMAND_OPERATION_SCHEMAS,
   ...HOST_DIRECT_OPERATION_SCHEMAS,
   ...SETTINGS_COMMAND_OPERATION_SCHEMAS,
@@ -339,8 +345,8 @@ const BASE_OPERATION_SCHEMA_TABLE = {
     output: ActionCatalogOutputSchema
   }
 } as const;
-export const OPERATION_SCHEMA_TABLE:typeof CONTEXT_OPS_OPERATION_SCHEMAS & typeof CONTENT_RETRIEVAL_OPERATION_SCHEMAS & typeof RESEARCH_STRATEGY_OPERATION_SCHEMAS & typeof CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS & typeof ATTENTION_OPERATION_SCHEMAS & typeof PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS & typeof PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS & typeof PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS & typeof CAPTURE_FILING_OPERATION_SCHEMAS & typeof CROSS_SPACE_SETTING_OPERATION_SCHEMAS & typeof LEARNING_OPERATION_SCHEMAS & typeof CALENDAR_OPERATION_SCHEMAS & typeof FOCUS_OPERATION_SCHEMAS & typeof GRAPH_OPERATION_SCHEMAS & typeof ACTIVITY_OPERATION_SCHEMAS & typeof DIGEST_OPERATION_SCHEMAS & typeof INTEREST_OPERATION_SCHEMAS & typeof READING_OPERATION_SCHEMAS & typeof BASE_OPERATION_SCHEMA_TABLE & typeof AUTOMATION_FIRE_OPERATION_SCHEMAS & typeof PROPOSAL_CONSENT_OPERATION_SCHEMAS & typeof PROPOSAL_REJECTION_OPERATION_SCHEMAS & typeof PROPOSAL_APPLY_OPERATION_SCHEMAS & typeof BUNDLE_DECISION_OPERATION_SCHEMAS & typeof GMAIL_OPERATION_SCHEMAS & typeof COLLABORATION_OPERATION_SCHEMAS & typeof ROOM_OPERATION_SCHEMAS = {
- ...CONTEXT_OPS_OPERATION_SCHEMAS,...CONTENT_RETRIEVAL_OPERATION_SCHEMAS,...RESEARCH_STRATEGY_OPERATION_SCHEMAS,...CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS,...ATTENTION_OPERATION_SCHEMAS,...PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS,...PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS,...PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS,...CAPTURE_FILING_OPERATION_SCHEMAS,...CROSS_SPACE_SETTING_OPERATION_SCHEMAS,...LEARNING_OPERATION_SCHEMAS,...CALENDAR_OPERATION_SCHEMAS,...FOCUS_OPERATION_SCHEMAS,...GRAPH_OPERATION_SCHEMAS,...ACTIVITY_OPERATION_SCHEMAS,...DIGEST_OPERATION_SCHEMAS,...INTEREST_OPERATION_SCHEMAS,...READING_OPERATION_SCHEMAS,...BASE_OPERATION_SCHEMA_TABLE,...AUTOMATION_FIRE_OPERATION_SCHEMAS,...PROPOSAL_CONSENT_OPERATION_SCHEMAS,...PROPOSAL_REJECTION_OPERATION_SCHEMAS,...PROPOSAL_APPLY_OPERATION_SCHEMAS,...BUNDLE_DECISION_OPERATION_SCHEMAS,...GMAIL_OPERATION_SCHEMAS,...COLLABORATION_OPERATION_SCHEMAS,...ROOM_OPERATION_SCHEMAS};
+export const OPERATION_SCHEMA_TABLE:typeof CONTEXT_OPS_OPERATION_SCHEMAS & typeof CONTENT_RETRIEVAL_OPERATION_SCHEMAS & typeof RESEARCH_STRATEGY_OPERATION_SCHEMAS & typeof CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS & typeof ATTENTION_OPERATION_SCHEMAS & typeof INFORMATION_CENTER_OPERATION_SCHEMAS & typeof MY_NOTES_OPERATION_SCHEMAS & typeof PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS & typeof PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS & typeof PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS & typeof CAPTURE_FILING_OPERATION_SCHEMAS & typeof CROSS_SPACE_SETTING_OPERATION_SCHEMAS & typeof LEARNING_OPERATION_SCHEMAS & typeof CALENDAR_OPERATION_SCHEMAS & typeof FOCUS_OPERATION_SCHEMAS & typeof GRAPH_OPERATION_SCHEMAS & typeof ACTIVITY_OPERATION_SCHEMAS & typeof DIGEST_OPERATION_SCHEMAS & typeof INTEREST_OPERATION_SCHEMAS & typeof READING_OPERATION_SCHEMAS & typeof BASE_OPERATION_SCHEMA_TABLE & typeof AGENT_OPERATION_SCHEMAS & typeof BASE_OPERATION_SCHEMA_TAIL & typeof AUTOMATION_FIRE_OPERATION_SCHEMAS & typeof PROPOSAL_CONSENT_OPERATION_SCHEMAS & typeof PROPOSAL_REJECTION_OPERATION_SCHEMAS & typeof PROPOSAL_APPLY_OPERATION_SCHEMAS & typeof BUNDLE_DECISION_OPERATION_SCHEMAS & typeof GMAIL_OPERATION_SCHEMAS & typeof COLLABORATION_OPERATION_SCHEMAS & typeof ROOM_OPERATION_SCHEMAS & typeof MONITORING_STATUS_OPERATION_SCHEMAS & typeof SCHEDULE_OPERATION_SCHEMAS & typeof SCHEDULE_REQUEST_OPERATION_SCHEMAS & typeof PROJECT_RESOURCE_OPERATION_SCHEMAS = {
+ ...CONTEXT_OPS_OPERATION_SCHEMAS,...CONTENT_RETRIEVAL_OPERATION_SCHEMAS,...RESEARCH_STRATEGY_OPERATION_SCHEMAS,...CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS,...ATTENTION_OPERATION_SCHEMAS,...INFORMATION_CENTER_OPERATION_SCHEMAS,...MY_NOTES_OPERATION_SCHEMAS,...PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS,...PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS,...PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS,...CAPTURE_FILING_OPERATION_SCHEMAS,...CROSS_SPACE_SETTING_OPERATION_SCHEMAS,...LEARNING_OPERATION_SCHEMAS,...CALENDAR_OPERATION_SCHEMAS,...FOCUS_OPERATION_SCHEMAS,...GRAPH_OPERATION_SCHEMAS,...ACTIVITY_OPERATION_SCHEMAS,...DIGEST_OPERATION_SCHEMAS,...INTEREST_OPERATION_SCHEMAS,...READING_OPERATION_SCHEMAS,...BASE_OPERATION_SCHEMA_TABLE,...AGENT_OPERATION_SCHEMAS,...BASE_OPERATION_SCHEMA_TAIL,...AUTOMATION_FIRE_OPERATION_SCHEMAS,...PROPOSAL_CONSENT_OPERATION_SCHEMAS,...PROPOSAL_REJECTION_OPERATION_SCHEMAS,...PROPOSAL_APPLY_OPERATION_SCHEMAS,...BUNDLE_DECISION_OPERATION_SCHEMAS,...GMAIL_OPERATION_SCHEMAS,...COLLABORATION_OPERATION_SCHEMAS,...ROOM_OPERATION_SCHEMAS,...MONITORING_STATUS_OPERATION_SCHEMAS,...SCHEDULE_OPERATION_SCHEMAS,...SCHEDULE_REQUEST_OPERATION_SCHEMAS,...PROJECT_RESOURCE_OPERATION_SCHEMAS};
 export type OperationId = keyof typeof OPERATION_SCHEMA_TABLE;
 export type OperationInput<Id extends OperationId> = z.input<(typeof OPERATION_SCHEMA_TABLE)[Id]['input']>;
 export type OperationOutput<Id extends OperationId> = z.output<(typeof OPERATION_SCHEMA_TABLE)[Id]['output']>;

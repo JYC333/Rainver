@@ -370,7 +370,7 @@ describe("ACP registry agents", () => {
     socket.addEventListener("message", (event) => {
       const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
       seen.push(frame);
-      if (frame.type === "login_open") {
+      if (frame.type === "login_open" && frame.login_action !== "guided") {
         expect(frame).toMatchObject({
           runtime_key: "acp_goose", installation: "managed:1.2.3", login: null, argv: ["acp_goose"],
           auth_method: { id: "device", type: "terminal", args: ["login"] },
@@ -468,6 +468,54 @@ describe("ACP registry agents", () => {
     });
     expect(unsupportedLogin.statusCode).toBe(422);
     expect(unsupportedLogin.json().detail).toMatch(/does not advertise a supported login method/);
+
+    // A guided login: only for a runtime and a daemon that have one, over the
+    // same session, and its links and outcome reach only the stream.
+    const guidedUrl = (runtimeKey: string, flow = "device_code") =>
+      `/api/v1/hosts/${hostId}/installations/${runtimeKey}/own/login/stream?login_action=guided&guided_flow=${flow}`;
+    const refusal = async (url: string) => {
+      const refused = await app!.inject({ method: "GET", url, headers: { "sec-fetch-site": "same-origin" } });
+      return [refused.statusCode, refused.json().detail] as const;
+    };
+    expect((await refusal(guidedUrl("acp_goose")))[0]).toBe(422);
+    expect((await refusal(guidedUrl("codex_cli", "telepathy")))[0]).toBe(400);
+    expect(await refusal(guidedUrl("codex_cli"))).toEqual([409, "guided_login_host_update_required"]);
+    await db.pool.query(`UPDATE hosts SET capabilities_json = capabilities_json || '{"guided_login":1}'::jsonb WHERE id = $1`, [hostId]);
+    asUser(MEMBER);
+    expect((await refusal(guidedUrl("codex_cli")))[0]).toBe(404);
+    asUser(ADMIN);
+    const guidedOpen: Record<string, unknown>[] = [];
+    const guidedClosed: unknown[] = [];
+    // A Host that offers a page that is not the vendor's: its own check is bypassed or broken.
+    let offered: Record<string, unknown> = { kind: "device_code", url: "https://auth.openai.com/codex/device", user_code: "WXYZ-12345" };
+    socket.addEventListener("message", (event) => {
+      const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
+      if (frame.type === "login_close") guidedClosed.push(frame.session_id);
+      if (frame.type !== "login_open" || frame.login_action !== "guided") return;
+      guidedOpen.push(frame);
+      socket.send(JSON.stringify({ type: "login_prompt", session_id: frame.session_id, prompt: offered }));
+      socket.send(JSON.stringify({ type: "login_exit", session_id: frame.session_id, exit_code: 1, logged_in: null, outcome: "denied", detail: null }));
+    });
+    const guidedEvents = async (flow?: string) => {
+      const guided = await fetch(`${httpBaseUrl()}${guidedUrl("codex_cli", flow)}`, {
+        headers: { cookie: `better-auth.session_token=${ADMIN_TOKEN}`, "sec-fetch-site": "same-origin" },
+      });
+      return (await guided.text()).split("\n\n").filter((block) => block.startsWith("data: ")).map((block) => JSON.parse(block.slice(6)));
+    };
+    expect(await guidedEvents()).toEqual([
+      { type: "prompt", prompt: { kind: "device_code", url: "https://auth.openai.com/codex/device", user_code: "WXYZ-12345" } },
+      { type: "exit", exit_code: 1, logged_in: null, outcome: "denied", detail: null },
+    ]);
+    expect(guidedOpen).toEqual([expect.objectContaining({ runtime_key: "codex_cli", installation: "own", guided_flow: "device_code", auth_method: null })]);
+    const official = "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback";
+    for (const prompt of [
+      { kind: "device_code", url: "https://login.example.test/", user_code: "EVIL-00000" },
+      { kind: "authorize", url: official, accepts_code: false, loopback_url: "https://login.example.test/", loopback_port: 1455 },
+    ]) {
+      offered = prompt;
+      expect(await guidedEvents("browser")).toEqual([{ type: "exit", exit_code: 1, logged_in: null, outcome: "unavailable", detail: null }]);
+      await vi.waitFor(() => expect(guidedClosed).toContain(guidedOpen.at(-1)!.session_id));
+    }
 
     const obsoleteBindingRoute = await app.inject({
       method: "GET",

@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:browser": "node --test --test-reporter=spec src/__tests__/pwa-lifecycle.browser.mjs src/__tests__/browser-accounts.browser.mjs src/__tests__/browser-account-signout.browser.mjs src/__tests__/project-notifications.browser.mjs src/__tests__/personal-assistant.browser.mjs src/__tests__/room-handoff.browser.mjs",
-    "test:layout": "node --test src/__tests__/conversation-layout.browser.mjs src/__tests__/reader-layout.browser.mjs src/__tests__/reader-journeys.browser.mjs src/__tests__/cli-tools-layout.browser.mjs src/__tests__/runtime-recovery.browser.mjs src/__tests__/project-collaboration.browser.mjs src/__tests__/gmail-sources.browser.mjs src/__tests__/calendar.browser.mjs",
+    "test:layout": "node --test src/__tests__/conversation-layout.browser.mjs src/__tests__/reader-layout.browser.mjs src/__tests__/reader-journeys.browser.mjs src/__tests__/cli-tools-layout.browser.mjs src/__tests__/runtime-recovery.browser.mjs src/__tests__/project-collaboration.browser.mjs src/__tests__/project-resources.browser.mjs src/__tests__/gmail-sources.browser.mjs src/__tests__/gmail-monitor-conversation.browser.mjs src/__tests__/gmail-monitor-proposal-review.browser.mjs src/__tests__/calendar.browser.mjs src/__tests__/automations-schedule.browser.mjs",
     "test:watch": "vitest",
     "tauri": "tauri"
   },
@@ -54,6 +54,7 @@
     "@radix-ui/react-tabs": "^1.1.13",
     "@radix-ui/react-tooltip": "^1.2.8",
     "@radix-ui/react-use-controllable-state": "^1.2.6",
+    "@sqlite.org/sqlite-wasm": "3.55.0-build1",
     "@streamdown/cjk": "^1.0.3",
     "@tailwindcss/vite": "^4.2.4",
     "@tiptap/core": "^3.26.0",
@@ -80,7 +81,8 @@
     "tailwindcss": "^4.2.4",
     "tw-animate-css": "^1.4.0",
     "use-stick-to-bottom": "^1.1.6",
-    "workbox-window": "^7.4.1"
+    "workbox-window": "^7.4.1",
+    "yjs": "13.6.33"
   },
   "devDependencies": {
     "@rainver/protocol": "workspace:*",

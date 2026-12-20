@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { InvocationAuditRefs } from "@rainver/protocol";
 import type { CredentialSpendAuthorization } from "../../policy/credentialSpend.js";
+import type { ProviderProxyTrialEvent } from "./generationEvidence.js";
 
-interface ProviderProxyLeaseInput {
+export interface ProviderProxyLeaseInput {
   run_id: string;
   space_id: string;
   provider_id: string;
@@ -27,9 +28,10 @@ interface ProviderProxyLeaseInput {
    */
   pinned_model?: string | null;
   /**
-   * `model_only`: the lease of a network-isolated Run's model channel. The
-   * proxy then admits only the inference requests `modelOnlyPolicy.ts`
-   * allows, on the lease's own model (ADR 0030 §4a). Null: an ordinary lease.
+   * `model_only`: the lease of a network-isolated Run's model channel, or of
+   * a person's trial. The proxy then admits only the inference requests
+   * `modelOnlyPolicy.ts` allows, on the lease's own model (ADR 0030 §4a).
+   * Null: an ordinary lease.
    */
   request_policy?: ProviderProxyRequestPolicy | null;
   runtime_key?: string | null;
@@ -56,6 +58,14 @@ interface ProviderProxyLeaseInput {
    * same endpoint, model, deployment and route (`leaseSendBindingHolds`). A lease minted without it sends nothing.
    */
   send_binding?: ProviderProxyLeaseSendBinding | null;
+  /**
+   * Set on the lease of a person's own trial (`runs/runtimeTrial.ts`), which is no Run: the spend was authorized
+   * for this person, and its usage is theirs. `run_id` is then the trial's id, known to no `runs` row, and no Agent,
+   * Run, conversation or Project is named: their usage visibility would decide who sees this person's spend.
+   */
+  person_user_id?: string | null;
+  /** Told what became of each generation request, for such a trial. Never a header or a key. */
+  on_trial_event?: ((event: ProviderProxyTrialEvent) => void) | null;
   ttl_ms: number;
 }
 
@@ -123,6 +133,8 @@ export interface ResolvedProviderProxyLease {
   trigger_origin: string | null;
   invocation_audit_refs: InvocationAuditRefs | null;
   send_binding: ProviderProxyLeaseSendBinding | null;
+  person_user_id: string | null;
+  on_trial_event: ((event: ProviderProxyTrialEvent) => void) | null;
   usage_sequence: number;
   expires_at_ms: number;
 }
@@ -187,7 +199,8 @@ export class ProviderProxyLeaseRegistry {
     }
     if (
       authorization.space_id !== input.space_id
-      || authorization.run_id !== input.run_id
+      // A person's own spend names no Run; only a lease that says so is minted on it.
+      || authorization.run_id !== (input.person_user_id ? null : input.run_id)
       || authorization.provider_id !== input.provider_id
     ) {
       throw new Error("A credential authorization covers one Run's spend on one provider; it cannot mint this lease.");
@@ -224,6 +237,8 @@ export class ProviderProxyLeaseRegistry {
       trigger_origin: input.trigger_origin ?? null,
       invocation_audit_refs: input.invocation_audit_refs ?? null,
       send_binding: input.send_binding ?? null,
+      person_user_id: input.person_user_id ?? null,
+      on_trial_event: input.on_trial_event ?? null,
       usage_sequence: 0,
       expires_at_ms: Date.now() + Math.max(input.ttl_ms, 1_000),
     };

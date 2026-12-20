@@ -50,6 +50,7 @@ export function BrowserAccountSection({ state, onAdd }: { state: AccountsState; 
       await switchAccount(account.user_id)
     } catch {
       setFailed(true)
+    } finally {
       setSwitching(null)
     }
   }
@@ -114,6 +115,7 @@ export function AddAccountDialog({ onOpenChange }: { onOpenChange: (open: boolea
         : code === 'logout_pending' ? 'login.logout_pending'
           : code === 'signed_out' ? 'login.signed_out'
             : 'login.invalid_credentials')
+    } finally {
       setBusy(false)
     }
   }

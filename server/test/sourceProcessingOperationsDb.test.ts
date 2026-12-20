@@ -27,6 +27,14 @@ it('creates default managed Agent, rule and schedule atomically; REST/generic re
  const key=randomUUID(),body={name:'Rule',project_id:project},first=await create(body,key);expect(first.statusCode,first.body).toBe(201);const before=await snapshot();expect(before.agents).toHaveLength(1);expect((await command('source.processing.rule.create',{source_channel_id:channel,rule:body},key)).json()).toEqual(first.json());expect(await snapshot()).toEqual(before);expect((await create({...body,name:'Other'},key)).json().error.code).toBe('idempotency_key_reused');
  const updateKey=randomUUID(),changes={status:'paused',name:'Edited'},r=await command('source.processing.rule.update',{source_channel_id:channel,rule_id:first.json().data.id,changes},updateKey);expect(r.statusCode,r.body).toBe(200);expect(r.json().data).toMatchObject(changes);expect((await app.inject({method:'PATCH',url:base()+'/'+first.json().data.id,payload:changes,headers:{'idempotency-key':updateKey}})).json()).toEqual(r.json());
 });
+it('explicitly creates several rules with the same name and configuration, each changed only by its own id (ADR 0039 §3)',async()=>{
+ const body={name:'Weekly digest',project_id:project,trigger_type:'schedule',trigger_config_json:{cron:'0 9 * * *',timezone:'UTC'}};
+ const a=await create(body),b=await create(body);expect(a.statusCode,a.body).toBe(201);expect(b.statusCode,b.body).toBe(201);
+ expect(a.json().data.id).not.toBe(b.json().data.id);expect((await snapshot()).rules).toHaveLength(2);
+ expect((await db.pool.query(`SELECT count(*)::int n FROM scheduler_tasks WHERE task_type='source_post_processing_rule' AND status='active'`)).rows[0].n).toBe(2);
+ const r=await command('source.processing.rule.update',{source_channel_id:channel,rule_id:b.json().data.id,changes:{status:'paused'}});expect(r.statusCode,r.body).toBe(200);
+ expect((await db.pool.query('SELECT id,status FROM source_post_processing_rules ORDER BY id=$1 DESC',[a.json().data.id])).rows.map(x=>x.status)).toEqual(['active','paused']);
+});
 it.each(['run','drain'])('%s is a required Job receipt, not an externally completed run',async mode=>{
  const made=await create();expect(made.statusCode,made.body).toBe(201);const rule=made.json().data.id,key=randomUUID();const reply=await app.inject({method:'POST',url:base()+`/${rule}/${mode}`,headers:{'idempotency-key':key}});expect(reply.statusCode,reply.body).toBe(202);expect(reply.json().data.status).toBe('pending');const before=await snapshot();expect(before.jobs).toHaveLength(1);expect(before.jobs[0]).toMatchObject({job_type:'source_post_processing_event',max_attempts:1});expect((await db.pool.query('SELECT id FROM source_post_processing_runs')).rows).toHaveLength(0);expect((await command('source.processing.rule.dispatch',{source_channel_id:channel,rule_id:rule,mode},key)).json()).toEqual(reply.json());expect(await snapshot()).toEqual(before);
 });

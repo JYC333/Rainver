@@ -1,4 +1,7 @@
 import { forwardRef, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react'
+import { BranchTools, NoteBranches } from './NoteBranches'
+import { NotePopover } from './NotePopover'
+import { useNotePosition, type NotePositions } from './NotePosition'
 import { EditorContent, useEditor } from '@tiptap/react'
 import { NOTE_BLOCK_REFERENCE_NODE } from '@rainver/protocol'
 import { Extension } from '@tiptap/core'
@@ -26,6 +29,8 @@ import { useAppTranslation } from '../../i18n'
 import { BLOCK_ID_ATTR, BlockIds, createNoteSnapshotReader, stripEmptyBlockIds } from './blockIds'
 import { InlineNoteLinkPicker, inlineNoteLinkQuery } from './InlineNoteLinkPicker'
 import { NoteInsertMenu, noteSlashQuery } from './NoteInsertMenu'
+import { NotePointerNode } from './NotePointer'
+import { NOTE_POINTER_NODE } from '@rainver/protocol'
 import { NoteBlockReferenceNode, NoteBlockReferenceScope } from './NoteBlockReference'
 import { NoteQueryNode } from './NoteQuery'
 import { InsertNoteBlockReference } from './InsertNoteBlockReference'
@@ -57,7 +62,7 @@ const BlockHighlight = Extension.create({
           state.doc.forEach((node, offset) => {
             if (node.attrs[BLOCK_ID_ATTR] === target) {
               decorations.push(Decoration.node(offset, offset + node.nodeSize, {
-                class: 'outline outline-2 outline-ring',
+                class: 'note-block-highlight',
               }))
             }
           })
@@ -68,8 +73,8 @@ const BlockHighlight = Extension.create({
   },
 })
 
-export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEditorProps>(
-  function TiptapEditorAdapter({ initialContent, variant = 'default', className, onChange, targetBlockId, onCopyBlockLink, onMissingBlock, inlineNoteLinks, noteTools, onNoteLinkGesture }, ref) {
+export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEditorProps & { positions?: NotePositions }>(
+  function TiptapEditorAdapter({ initialContent, active = true, variant = 'default', className, onChange, targetBlockId, onCopyBlockLink, onMissingBlock, inlineNoteLinks, noteTools, onNoteLinkGesture, positions }, ref) {
     const { t } = useAppTranslation()
     const referenceScope = useContext(NoteBlockReferenceScope)
     const referenceScopeRef = useRef(referenceScope)
@@ -83,6 +88,20 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
     const [dismissedSlash, setDismissedSlash] = useState<string | null>(null)
     const [composing, setComposing] = useState(false)
     const [dismissedLink, setDismissedLink] = useState<string | null>(null)
+    const [selecting, setSelecting] = useState(false)
+    useEffect(() => {
+      if (!selecting) return
+      const finish = () => setSelecting(false)
+      window.addEventListener('pointerup', finish)
+      window.addEventListener('pointercancel', finish)
+      window.addEventListener('blur', finish)
+      return () => {
+        window.removeEventListener('pointerup', finish)
+        window.removeEventListener('pointercancel', finish)
+        window.removeEventListener('blur', finish)
+      }
+    }, [selecting])
+    const [format, setFormat] = useState(false)
     const [renderKey, setRenderKey] = useState(0)
     const readSnapshot = useMemo(createNoteSnapshotReader, [])
     const initialContentKey = useMemo(() => JSON.stringify(initialContent), [initialContent])
@@ -92,8 +111,8 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
           const scope = referenceScopeRef.current
           return scope?.isCurrent() ? scope.spaceId : undefined
         }
-        return [StarterKit.configure({ heading: { levels: [1, 2, 3] } }), BlockIds, BlockHighlight,
-          NoteQueryNode.configure({ clipboardSpaceId }), NoteBlockReferenceNode.configure({ clipboardSpaceId })]
+        return [StarterKit.configure({ heading: { levels: [1, 2, 3] } }), BlockIds, BlockHighlight, ...(noteTools ? [NoteBranches] : []),
+          NotePointerNode, NoteQueryNode.configure({ clipboardSpaceId }), NoteBlockReferenceNode.configure({ clipboardSpaceId })]
       },
       [],
     )
@@ -112,6 +131,12 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
       editorProps: {
         handleClick: (_view, _pos, event) => noteLinkGesture.current?.(event) ?? false,
         handleDOMEvents: {
+          mousedown: (view, event) => {
+            // Preserve the writing caret while following an internal link.
+            if (!view.hasFocus() || !noteLinkGesture.current?.(event)) return false
+            event.preventDefault()
+            return true
+          },
           paste: () => {
             // ProseMirror shares its clipboard parser with drops. A drop
             // into a code block can set this flag without running handlePaste.
@@ -169,6 +194,7 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [editor, initialContentKey])
 
+    useNotePosition(editor, positions, noteTools?.scope, targetBlockId)
     const reading = noteTools?.reading ?? false
     useEffect(() => {
       if (editor && editor.isEditable === reading) editor.setEditable(!reading, false)
@@ -192,7 +218,13 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
         return
       }
       target.scrollIntoView({ block: 'center' })
-    }, [editor, initialContentKey, onMissingBlock, targetBlockId])
+      const timer = setTimeout(() => {
+        if (!editor.isDestroyed && blockHighlightKey.getState(editor.state) === targetId) {
+          editor.view.dispatch(editor.state.tr.setMeta(blockHighlightKey, null))
+        }
+      }, 3000)
+      return () => clearTimeout(timer)
+    }, [editor, noteTools?.scope, onMissingBlock, targetBlockId])
 
     useImperativeHandle(
       ref,
@@ -203,8 +235,8 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
           editor ? readSnapshot(editor.state.doc) : stripEmptyBlockIds(initialContent),
         ),
         getPlainText: () => editor?.getText() ?? '',
-        focus: () => {
-          editor?.commands.focus()
+        focus: options => {
+          editor?.commands.focus(undefined, options)
         },
       }),
       [editor, initialContent],
@@ -218,14 +250,14 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
     }, [slashKey])
 
     const showSlash = slash && slashKey !== dismissedSlash
-    const showInsert = noteTools && !reading && !composing && (showSlash || insertScope === noteTools.scope)
+    const showInsert = active && noteTools && !reading && !composing && (showSlash || insertScope === noteTools.scope)
     const closeInsert = () => {
       setInsertScope(null)
       setDismissedSlash(slashKey)
     }
     const match = !reading && !composing && !showInsert && inlineNoteLinks && editor && inlineNoteLinkQuery(editor)
     const matchKey = match && JSON.stringify([inlineNoteLinks?.scope, match.trigger, match.from, match.query])
-    const showInlineLinks = inlineNoteLinks && match && matchKey && matchKey !== dismissedLink
+    const showInlineLinks = active && inlineNoteLinks && match && matchKey && matchKey !== dismissedLink
 
     useEffect(() => {
       setDismissedLink(null)
@@ -244,6 +276,9 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
 
     return (
       <div
+        onPointerDownCapture={event => {
+          if (noteTools && editor.view.dom.contains(event.target as Node)) setSelecting(true)
+        }}
         onCompositionStart={() => setComposing(true)}
         onCompositionEnd={() => setComposing(false)}
         onKeyDownCapture={event => {
@@ -257,9 +292,11 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
               event.stopPropagation()
               closeInsert()
               editor.commands.focus()
-            } else if (buttons.length && (event.key === 'ArrowDown' || (index >= 0 && event.key === 'ArrowUp'))) {
+            } else if (buttons.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
               event.preventDefault()
-              buttons[(index + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length]?.focus()
+              const active = index < 0 && showSlash ? 0 : index
+              const next = event.key === 'ArrowDown' ? active + 1 : Math.max(active, 0) - 1
+              buttons[(next + buttons.length) % buttons.length]?.focus()
             } else if (event.key === 'Enter' && index === -1 && showSlash && buttons.length && editor.view.dom.contains(event.target as Node)) {
               event.preventDefault()
               buttons[0].click()
@@ -287,22 +324,30 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
         className={cn(
           'rich-text-editor',
           isPage
-            ? 'rich-text-page flex flex-col'
+            ? 'rich-text-page relative flex flex-col'
             : 'rounded-md border border-border bg-input overflow-hidden',
           className,
         )}
       >
-        <div className={isPage ? 'sticky top-0 z-20 flex flex-wrap items-center gap-1 border-b border-border bg-background/95 py-1 backdrop-blur' : undefined}>
+        <div data-note-tools="" className={isPage ? 'sticky top-0 z-20 flex flex-wrap items-center gap-1 rounded-lg bg-muted/95 px-1 py-1 backdrop-blur' : undefined}>
           {noteTools && <NoteReadingTools key={noteTools.scope} editor={editor} reading={reading}
-            onReadingChange={next => { closeInsert(); noteTools.onReadingChange(next) }}
+            onReadingChange={noteTools.onReadingChange && (next => { closeInsert(); noteTools.onReadingChange?.(next) })}
             onOutlineOpen={closeInsert}
             insert={reading ? undefined : {
               open: Boolean(showInsert),
               toggle: () => { if (showInsert) closeInsert(); else setInsertScope(noteTools.scope) },
             }} />}
           {reading && noteTools && <NoteManuscriptExport key={`export-${noteTools.scope}`} schema={editor.schema} openNotes={noteTools.openNotes} />}
-          {!reading && <TiptapToolbar editor={editor} renderKey={renderKey} variant={variant} onCopyBlockLink={onCopyBlockLink}>
+          {noteTools && !reading && <Button type="button" size="sm" variant="ghost" aria-expanded={format}
+            onClick={() => setFormat(!format)}>{t('knowledge_ui.desk.format')}</Button>}
+          {!reading && <TiptapToolbar compact={!!noteTools && !format} editor={editor} renderKey={renderKey} variant={variant} onCopyBlockLink={onCopyBlockLink}>
             {noteTools && <InsertNoteBlockReference key={noteTools.scope} editor={editor} />}
+          </TiptapToolbar>}
+        </div>
+        {noteTools && !reading && !format && !composing && !selecting && !editor.state.selection.empty &&
+          editor.state.doc.textBetween(editor.state.selection.from, editor.state.selection.to).trim() && editor.isFocused &&
+          <NotePopover editor={editor} above><TiptapToolbar editor={editor} renderKey={renderKey} variant={variant} /></NotePopover>}
+        {(showInsert || showInlineLinks) && <NotePopover editor={editor}>
             {showInsert && <NoteInsertMenu editor={editor} slash={showSlash ? slash : null} onClose={closeInsert} />}
             {showInlineLinks && (
               <InlineNoteLinkPicker
@@ -320,6 +365,16 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
                   const current = inlineNoteLinkQuery(editor)
                   if (current?.from !== match.from || current.trigger !== match.trigger || current.query !== match.query
                     || (referenceScope && !referenceScope.isCurrent())) return
+                  if (item.spaceId) {
+                    const version = block?.version ?? item.version
+                    if (item.pinned && !version) return
+                    editor.chain().focus().command(({ tr }) => { closeHistory(tr); return true })
+                      .insertContentAt({ from: current.from, to: current.to }, {
+                        type: NOTE_POINTER_NODE, attrs: { noteId: item.id, spaceId: item.spaceId,
+                          sourceBlockId: block?.sourceBlockId ?? null, version: item.pinned ? version : null },
+                      }).run()
+                    return
+                  }
                   if (block) {
                     const { $from } = editor.state.selection
                     const reference = { type: NOTE_BLOCK_REFERENCE_NODE, attrs: {
@@ -345,14 +400,14 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
                 }}
               />
             )}
-          </TiptapToolbar>}
-        </div>
+        </NotePopover>}
+        {noteTools && <BranchTools key={noteTools.scope} scope={noteTools.scope} target={targetBlockId} editor={editor} copy={onCopyBlockLink} />}
         <EditorContent
           editor={editor}
           className={cn(
             'rich-text-editor-content',
             reading && 'reader-tiptap-root select-text break-words',
-            isPage ? 'flex-1 min-h-[60vh]' : variant === 'notes' ? 'min-h-[22rem]' : 'min-h-64',
+            isPage && noteTools ? 'min-h-40' : isPage ? 'flex-1 min-h-[60vh]' : variant === 'notes' ? 'min-h-[22rem]' : 'min-h-64',
           )}
         />
       </div>
@@ -361,6 +416,7 @@ export const TiptapEditorAdapter = forwardRef<RichTextEditorHandle, RichTextEdit
 )
 
 interface TiptapToolbarProps {
+  compact?: boolean
   editor: NonNullable<ReturnType<typeof useEditor>>
   renderKey: number
   variant?: RichTextEditorProps['variant']
@@ -368,7 +424,7 @@ interface TiptapToolbarProps {
   children?: ReactNode
 }
 
-function TiptapToolbar({ editor, renderKey, variant, onCopyBlockLink, children }: TiptapToolbarProps) {
+function TiptapToolbar({ compact, editor, renderKey, variant, onCopyBlockLink, children }: TiptapToolbarProps) {
   void renderKey
   const { t } = useAppTranslation()
   const isPage = variant === 'page'
@@ -400,6 +456,7 @@ function TiptapToolbar({ editor, renderKey, variant, onCopyBlockLink, children }
         isPage ? 'contents' : 'flex flex-wrap items-center gap-1 border-b border-border bg-card/70 px-2 py-1.5',
       )}
     >
+      {!compact && <>
       <Select
         value={activeBlock()}
         onChange={setBlock}
@@ -435,6 +492,7 @@ function TiptapToolbar({ editor, renderKey, variant, onCopyBlockLink, children }
       <ToolbarButton label={t('core_ui.editor.redo')} disabled={!editor.can().redo()} onClick={() => editor.chain().focus().redo().run()}>
         <Redo2 className="size-3.5" />
       </ToolbarButton>
+      </>}
       {onCopyBlockLink && (
         <ToolbarButton
           label={t('knowledge_ui.block_link.copy')}

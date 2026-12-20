@@ -307,6 +307,11 @@ const PROPOSAL_TYPE_RISK: Record<string, RiskLevel> = {
   project_member_mailbox_approval: "high",
   gmail_private_read: "high",
   gmail_private_check: "high",
+  schedule_request: "medium",
+  information_follow: "medium",
+  project_resource_grant: "high",
+  project_resource_grant_revoke: "high",
+  project_resource_request: "high",
 };
 
 export const SUPPORTED_PROPOSAL_TYPES: ReadonlySet<string> = new Set(

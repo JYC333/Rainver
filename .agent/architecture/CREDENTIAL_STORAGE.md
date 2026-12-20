@@ -192,7 +192,9 @@ remains on disk in a 0700 directory on the user's own machine. A bound Run
 gets no login link (`login_link: null`): the lease is its backend. An unbound,
 host-login Run gets a symlink (hard link on Windows) from its profile to the
 copy's own `auth.json` instead of a copy, so the daemon never reads the
-credential bytes. The proxy resolves the real key inside the server process
+credential bytes. OpenCode 2.x keeps accounts in its session database, so an
+unbound Run gets no native account at all
+([hosts](../modules/hosts.md#embedded-logins-opencode-2x)). The proxy resolves the real key inside the server process
 and forwards the request to the configured `openai_compatible_base_url`.
 
 ## Invariants

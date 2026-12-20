@@ -105,7 +105,7 @@ export default function ManagedSubscriptionsPanel({
           </p>
         </div>
         {!isInstanceAdmin && (
-          <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+          <p className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
             Connecting subscription capacity requires the configured instance admin.
           </p>
         )}

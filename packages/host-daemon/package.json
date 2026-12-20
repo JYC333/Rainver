@@ -28,6 +28,8 @@
   },
   "dependencies": {
     "@crawlee/basic": "3.18.2",
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "@playwright/mcp": "0.0.87",
     "@rainver/agent-cli": "workspace:*",
     "@rainver/folder-read": "workspace:*",
     "@rainver/outbound-guard": "workspace:*",

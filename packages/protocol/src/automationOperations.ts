@@ -8,14 +8,24 @@ import type {JsonValue} from './jsonSafety.js';
 const json:z.ZodType<JsonValue>=z.lazy(()=>z.union([z.string(),z.number().finite(),z.boolean(),z.null(),z.array(json),z.record(json)]));
 export const AutomationJsonRecordSchema=z.record(json);
 const text=z.string().min(1);
+/**
+ * Optional restriction of a Project-bound Automation's managers to named Project writers (the Project's owner-level
+ * people always keep managing it); null or absent means every current Project writer.
+ */
+const managers=z.array(IdSchema).min(1).max(50).nullable();
 export const AutomationCreateBodySchema=z.object({
  name:text.max(256),agent_id:IdSchema,project_folder_id:IdSchema.nullish(),project_id:IdSchema.nullish(),
+ manager_user_ids:managers.optional(),
  description:z.string().nullish(),trigger_type:z.enum(['manual','schedule']).nullish(),
  config_json:AutomationJsonRecordSchema.nullish(),
 }).strict();
 export const AutomationUpdateBodySchema=z.object({
  name:text.max(256).nullish(),description:z.string().nullish(),status:z.enum(['active','paused','archived']).nullish(),
  config_json:AutomationJsonRecordSchema.nullish(),project_id:IdSchema.nullish(),
+ /** Absent: unchanged; null: every Project writer manages it again. */
+ manager_user_ids:managers.optional(),
+ /** A manager switches between started-by-hand and scheduled in place; prompt, target, grants and history stay. */
+ trigger_type:z.enum(['manual','schedule']).nullish(),
 }).strict();
 export const AutomationAutonomyBodySchema=z.object({
  agent_id:IdSchema,name:text.max(256).nullish(),observe_only:z.boolean().optional(),
@@ -23,11 +33,21 @@ export const AutomationAutonomyBodySchema=z.object({
  runtime_profile_id:IdSchema.nullish(),cron:text.nullish(),timezone:text.nullish(),
 }).strict();
 export const AutomationOutSchema=z.object({
- id:IdSchema,space_id:IdSchema,access:z.enum(['full','ops']),owner_user_id:IdSchema,agent_id:IdSchema,
+ id:IdSchema,space_id:IdSchema,access:z.enum(['full','ops']),
+ /** The responsible person whose authority an unattended run uses; on a Project Automation, its last configuring manager. */
+ owner_user_id:IdSchema,
+ /** Who created it: provenance, not an authority. Withheld (null) in the operations view. */
+ created_by_user_id:IdSchema.nullable().optional(),
+ manager_user_ids:z.array(IdSchema).nullable().optional(),
+ /** Whether the reader may change, run, pause, resume or archive it (`canManageAutomation`); null when not computed. */
+ current_user_can_manage:z.boolean().nullable().optional(),
+ agent_id:IdSchema,
  project_folder_id:IdSchema.nullable(),project_id:IdSchema.nullable(),name:z.string().nullable(),description:z.string().nullable(),
  trigger_type:z.enum(['manual','schedule']),status:z.enum(['active','paused','archived']),
  preflight_snapshot_json:AutomationJsonRecordSchema.nullable(),config_json:AutomationJsonRecordSchema.nullable(),
  next_run_at:z.string().nullable(),last_fired_at:z.string().nullable(),created_at:z.string(),updated_at:z.string(),
+ /** Plain-language cadence of a scheduled Automation (`ScheduleSpec` or legacy cron); null when manual or withheld. */
+ schedule_description:z.string().nullable().optional(),
 }).strict();
 export const AUTOMATION_CONFIGURATION_OPERATION_SCHEMAS={
  'automation.create':{input:AutomationCreateBodySchema.extend({space_id:IdSchema}),output:AutomationOutSchema},

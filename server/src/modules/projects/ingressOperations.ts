@@ -16,6 +16,8 @@ import {ProjectSourceMutationError} from './projectSourceMutationError.js';
 
 const IDS=['project.monitoring.source.setup','project.monitoring.proposal.create','project.monitoring.reconcile','project.monitoring.run.start','project.monitoring.feedback','project.source.bind.propose','project.source.setup.propose','project.summary.feedback'] as const satisfies readonly (keyof typeof PROJECT_INGRESS_SCHEMAS)[];
 type Id=typeof IDS[number];
+/** Order of `projectIngressCommandRegistrations` (schedule control picks its commands by id). */
+export const PROJECT_INGRESS_COMMAND_IDS:readonly Id[]=IDS;
 type Input={project_id?:string;item_id?:string;source_channel_id?:string;object_id?:string};
 type Receipt={id:string;space_id:string;project_id?:string;source_channel_id?:string;source_proposal_id?:string;binding_proposal_id?:string};
 type SetupBundle={operation:{id:unknown};channel_draft:{id:unknown};source_proposal:{id:unknown};binding_proposal:{id:unknown}};
@@ -66,8 +68,12 @@ export function projectIngressCommandRegistrations(definitions:ReadonlyMap<strin
    switch(id){
     case 'project.monitoring.source.setup':return setupReceipt(a,i.project_id!,await monitoring.setup(p,i.project_id!,fields(raw)) as unknown as SetupBundle);
     case 'project.source.setup.propose':return setupReceipt(a,i.project_id!,await proposals.proposeSourceSetup(p,i.project_id!,fields(raw)) as unknown as SetupBundle);
-    case 'project.monitoring.proposal.create':{const out=await monitoring.propose(p,i.project_id!,fields(raw)) as {proposal:{id:unknown};version?:{id:string}};return {...base,id:String(out.proposal.id),version_id:out.version?.id??null};}
-    case 'project.monitoring.reconcile':{const out=await monitoring.reconcile(p,i.project_id!);return {...base,id:i.project_id!,coordinator_active:out.coordinatorActive};}
+    case 'project.monitoring.proposal.create':{
+     // The browser names the monitoring it edits or asks for a new one; several unnamed is a conflict (MonitoringTargetChoice).
+     const made=await monitoring.propose(p,i.project_id!,fields(raw)) as {proposal:{id:unknown};version?:{id:string};monitoring_id?:string|null};
+     return {...base,id:String(made.proposal.id),version_id:made.version?.id??null,monitoring_id:made.monitoring_id??null};
+    }
+    case 'project.monitoring.reconcile':{const out=await monitoring.reconcile(p,i.project_id!,(raw as {monitoring_id?:string}).monitoring_id??null);return {...base,id:i.project_id!,coordinator_active:out.coordinatorActive};}
     case 'project.monitoring.run.start':return {...base,id:(await monitoring.start(p,i.project_id!,fields(raw))).id};
     case 'project.monitoring.feedback':{const feedback=(raw as {feedback:'read'|'relevant'|'not_relevant'}).feedback;await monitoring.feedback(p,i.project_id!,i.item_id!,feedback);return {...base,id:i.item_id!,feedback};}
     case 'project.source.bind.propose':return {...base,id:String((await proposals.proposeBind(p,i.project_id!,fields(raw))).proposal.id)};

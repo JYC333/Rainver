@@ -25,6 +25,7 @@ import {
 import { getDbPool } from "../../db/pool.js";
 import { RetrievalProjectionService } from "../retrieval/index.js";
 import { endProjectDataConsents } from "../plugins/dataGrantRepository.js";
+import { noticeSuppliesStoppedByProjectAccess } from "../informationCenter/supplyAccessNotice.js";
 import { assertProjectOwnerLevelForMutation, assertProjectWriter, canWriteProject, isProjectOwnerLevel, lockProjectAudienceForChange } from "./access.js";
 import { accessibleProjectIds, canReadProject, assertProjectReadable } from "./access.js";
 import { projectRetrievalRegistry } from "./retrievalAdapter.js";
@@ -789,7 +790,6 @@ export class PgProjectRepository {
     identity: SpaceUserIdentity,
     projectId: string,
     body: Record<string, unknown>,
-    approval?: {requestId: string; ownerId: string},
   ): Promise<Record<string, unknown>> {
     const userId = requiredString(body.user_id, "user_id");
     const role = optionalString(body.role) ?? "member";
@@ -799,11 +799,8 @@ export class PgProjectRepository {
     const result = await withQueryableTransaction(this.db, async (tx) => {
       await lockProjectAudienceForChange(tx, identity.spaceId, projectId);
       await new PgProjectRepository(tx).authorizeMemberChange(identity, projectId, userId, role);
-      const {projectMemberMailboxApproval} = await import("./memberMailboxApproval.js");
-      const requestId = await projectMemberMailboxApproval(tx, identity.spaceId, {
-        project_id: projectId, requester_id: identity.userId, user_id: userId, role: role as "viewer" | "member" | "owner",
-      }, approval);
-      if (requestId) return {id: requestId, pending_mailbox_approval: true};
+      // Joining is decided on its own (ADR 0039 §2): no mailbox owner is asked, because a Project-wide Gmail grant
+      // reaches only the audience its owner named (today's readers, or explicitly later members too).
       const changed = await tx.query<ProjectMemberRow>(
         `INSERT INTO project_members (id, space_id, project_id, user_id, role, status, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, 'active', $6, $6)
@@ -814,6 +811,8 @@ export class PgProjectRepository {
       );
       if (!await canWriteProject(tx, identity.spaceId, projectId, userId)) {
         await new PgRoomRosterRepository(tx).revokeIssuedGrantsForProject(identity.spaceId, projectId, userId, identity.userId);
+        // Supplies resting on their Project write stop now; the giver and the Project's managers are told.
+        await noticeSuppliesStoppedByProjectAccess(tx, { spaceId: identity.spaceId, projectId, userId });
       }
       return projectMemberToOut(changed.rows[0]!);
     });
@@ -831,6 +830,10 @@ export class PgProjectRepository {
         `DELETE FROM project_members WHERE space_id = $1 AND project_id = $2 AND user_id = $3`,
         [identity.spaceId, projectId, userId],
       );
+      // Only a real loss of Project write stops their supplies: the Project's owner or a Space owner/admin still writes.
+      if (!await canWriteProject(tx, identity.spaceId, projectId, userId)) {
+        await noticeSuppliesStoppedByProjectAccess(tx, { spaceId: identity.spaceId, projectId, userId });
+      }
     });
   }
 

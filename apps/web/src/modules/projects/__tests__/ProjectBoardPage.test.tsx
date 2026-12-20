@@ -416,7 +416,7 @@ describe('Project Board', () => {
     fireEvent.keyDown(screen.getByRole('menu'),{key:'Escape'})
     fireEvent.contextMenu(screen.getByTestId('board-card-task-ready'))
     fireEvent.click(await screen.findByRole('menuitem',{name:'Delete task'}))
-    expect(await screen.findByRole('dialog')).toHaveTextContent('Execution and audit records are retained')
+    expect(await screen.findByRole('dialog')).toHaveTextContent('Its records are retained')
     fireEvent.click(screen.getByRole('button',{name:'Delete task'}))
     await waitFor(()=>expect(tasksApi.delete).toHaveBeenCalledWith('task-ready',expect.any(String)))
   })

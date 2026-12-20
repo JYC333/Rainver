@@ -125,7 +125,7 @@ export function ReadingListView({
     if (!selected.length || !compareProvider) return
     setComparing(true)
     try {
-      const result = await projectResearchApi.askAi(projectId, {
+      await projectResearchApi.askAi(projectId, {
         prompt: 'Compare the selected material and update the current understanding with agreements, contradictions, and methodological differences.',
         section_key: 'understanding',
         source_item_ids: selected,
@@ -134,7 +134,7 @@ export function ReadingListView({
       // The call only enqueues the bounded provider task; the worker applies
       // the block ops to the understanding note afterwards. Saying the note was
       // updated here claimed a result that has not happened yet.
-      toast.success(`Comparison queued · run ${result.run_id.slice(0, 8)}`)
+      toast.success('Comparison started. The understanding note updates when it finishes.')
     } catch (error) {
       toast.error(errMsg(error))
     } finally {

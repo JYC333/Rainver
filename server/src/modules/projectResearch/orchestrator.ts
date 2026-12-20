@@ -23,12 +23,12 @@ import { ARXIV_HISTORY_FLOOR } from "../sources/sourceBackfillStrategy.js";
 import { SourcePostProcessingService } from "../sources/postProcessing/service.js";
 import { SourcePostProcessingRecoveryService } from "../sources/postProcessing/recoveryService.js";
 import { SourceChannelService } from "../sources/channels/sourceChannelService.js";
-import { upsertSourceChannelScanTask } from "../sources/sourceConnectionScheduler.js";
-import { computeNextCheckAt } from "../sources/sourceScanCadence.js";
+import { recordChannelScanState, syncChannelCollectionSchedule } from "../sources/sourceConnectionScheduler.js";
 import { ProjectResearchRepository } from "./repository.js";
 import { ProjectResearchAreaService, registerResearchProviderTaskRuns } from "./areaService.js";
 import { registerResearchStageProviderTaskRuns } from "./researchStageTasks.js";
 import { ProjectResearchReportStatusService } from "./reportStatusService.js";
+import { readResearchHistoryCoverage, type ResearchHistoryRange } from "./researchHistoryCoverage.js";
 import { rejectLegacyResearchRuntimeFields } from "./inputValidation.js";
 import {
   normalizeResearchScope,
@@ -633,10 +633,12 @@ export class ProjectResearchOrchestrator {
     const workflowState = objectValue(workflow.state_json);
     const monitoring = objectValue(workflowState.monitoring);
     if (monitoring.active !== true) throw new ResearchWorkspaceMutationError(409, "Historical extension requires a completed baseline with active monitoring");
+    const coverage = readResearchHistoryCoverage(workflowState);
+    const currentFrom = earliestCoverageStart(coverage) ?? optionalString(objectValue(workflowState.initial_intake).from);
     // An "all available" baseline can still have earlier history: the walk is
     // newest-first and stops at its item budget. Coverage that already reaches
     // the floor is what has nothing left, and the range checks below say so.
-    if (coverageReachesFloor(workflowState)) {
+    if (currentFrom && Date.parse(currentFrom) <= Date.parse(ARXIV_HISTORY_FLOOR)) {
       throw new ResearchWorkspaceMutationError(409, "This research workflow already covers the earliest available history");
     }
     const channelIds = stringArray(workflowState.channel_ids);
@@ -644,11 +646,9 @@ export class ProjectResearchOrchestrator {
     const ruleIds = workflowRuleIds(workflowState);
     if (!channelIds.length || channelIds.length !== bindingIds.length || channelIds.length !== ruleIds.length) throw new ResearchWorkspaceMutationError(409, "The research workflow has not completed monitor setup");
 
-    const coverage = historyCoverage(workflowState);
     if (coverage.some((range) => range.status === "partial")) {
       throw new ResearchWorkspaceMutationError(409, "Continue the partial history backfill before extending into an earlier range");
     }
-    const currentFrom = earliestCoverageStart(coverage) ?? optionalString(objectValue(workflowState.initial_intake).from);
     if (!currentFrom) throw new ResearchWorkspaceMutationError(409, "The research workflow has no recorded historical coverage");
     const from = optionalString(body.from);
     const to = optionalString(body.to) ?? currentFrom;
@@ -2447,23 +2447,16 @@ export class ProjectResearchOrchestrator {
         sourceItemIds: state.source_item_ids,
         sourceChannelId: channelId,
       }) ?? state.watermark.after;
-      await upsertSourceChannelScanTask(this.db, {
-        channel: target,
-        keepNextRunAt: target.fetch_frequency !== "manual",
-        nextRunAt: computeNextCheckAt(target.fetch_frequency, now, {
-          scheduleRule: target.schedule_rule_json,
-        }),
-        ...(channelWatermark
-          ? {
-              cursor: {
-                last_published_at: channelWatermark,
-                overlap_hours: state.watermark.overlap_hours,
-              },
-              watermark: { value: channelWatermark },
-            }
-          : {}),
-        updatedAt: now,
-      });
+      if (channelWatermark) {
+        await recordChannelScanState(this.db, {
+          channel: target,
+          cursor: { last_published_at: channelWatermark, overlap_hours: state.watermark.overlap_hours },
+          watermark: { value: channelWatermark },
+          updatedAt: now,
+        });
+      }
+      // Its collection runs on the Channel's own rule (its channel topic), keeping a due time already set.
+      await syncChannelCollectionSchedule(this.db, channelId, { keepNextRunAt: true });
     }
     for (const ruleId of state.source_post_processing_rule_ids ?? []) {
       await this.db.query(
@@ -2598,12 +2591,12 @@ export class ProjectResearchOrchestrator {
     spaceId: string,
     projectId: string,
     workflowId: string,
-    range: { from: string; to: string; operation_id: string; status: "pending" | "completed" | "partial" },
+    range: ResearchHistoryRange,
   ): Promise<void> {
     const workflow = await this.workflow(spaceId, projectId, workflowId);
     if (!workflow) throw new HttpError(404, "Research workflow not found");
     const state = objectValue(workflow.state_json);
-    const ranges = historyCoverage(state).filter((item) => item.operation_id !== range.operation_id);
+    const ranges = readResearchHistoryCoverage(state).filter((item) => item.operation_id !== range.operation_id);
     ranges.push(range);
     const now = new Date().toISOString();
     await this.db.query(
@@ -2625,7 +2618,7 @@ export class ProjectResearchOrchestrator {
   ): Promise<void> {
     const workflow = await this.workflow(spaceId, projectId, workflowId);
     if (!workflow) return;
-    const ranges = historyCoverage(workflow.state_json).map((range) =>
+    const ranges = readResearchHistoryCoverage(workflow.state_json).map((range) =>
       range.operation_id === operationId ? { ...range, status } : range,
     );
     const now = new Date().toISOString();
@@ -3353,36 +3346,12 @@ function historicalBackfillStateFromWorkflow(
   };
 }
 
-/**
- * Whether the workflow's covered history already starts at the earliest date
- * a source can offer, in which case there is no earlier range to extend into.
- */
-function coverageReachesFloor(workflowState: Record<string, unknown>): boolean {
-  const earliest = earliestCoverageStart(historyCoverage(workflowState))
-    ?? optionalString(objectValue(workflowState.initial_intake).from);
-  return earliest !== undefined && earliest !== null && Date.parse(earliest) <= Date.parse(ARXIV_HISTORY_FLOOR);
-}
-
 function earliestCoverageStart(coverage: readonly { from: string }[]): string | undefined {
   let earliest: string | undefined;
   for (const { from } of coverage) {
     if (earliest === undefined || from < earliest) earliest = from;
   }
   return earliest;
-}
-
-function historyCoverage(value: unknown): Array<{ from: string; to: string; operation_id: string; status: "pending" | "completed" | "partial" }> {
-  const raw = objectValue(value).coverage_ranges;
-  if (!Array.isArray(raw)) return [];
-  return raw.flatMap((item) => {
-    const row = objectValue(item);
-    const from = optionalString(row.from);
-    const to = optionalString(row.to);
-    const operationId = optionalString(row.operation_id);
-    const status = optionalString(row.status);
-    if (!from || !to || !operationId || !["pending", "completed", "partial"].includes(status ?? "")) return [];
-    return [{ from, to, operation_id: operationId, status: status as "pending" | "completed" | "partial" }];
-  });
 }
 
 function withOperationCoverageStatus(

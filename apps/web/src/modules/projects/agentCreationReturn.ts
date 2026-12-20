@@ -14,6 +14,16 @@ export function agentCreationReturnPath(value: string | null | undefined): strin
   return value
 }
 
+/**
+ * The way back for an Agent of `projectId`: only to that Project's own pages.
+ * A form opened from one Project and then pointed at another, or at none, has
+ * made nothing the first one is waiting for.
+ */
+export function agentCreationReturnTo(value: string | null | undefined, projectId: string): string | null {
+  const path = agentCreationReturnPath(value)
+  return path && projectId && path.startsWith(`/projects/${projectId}/`) ? path : null
+}
+
 export function withCreatedAgent(path: string, agentId: string): string {
   const [base, query = ''] = path.split('?', 2) as [string, string?]
   const params = new URLSearchParams(query)

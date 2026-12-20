@@ -261,6 +261,57 @@ describe('ActivityInboxPage', () => {
     expect(screen.queryByRole('link', { name: 'Open reading' })).not.toBeInTheDocument()
   })
 
+  it('shows a Gmail monitoring notice in the reader’s language, as a problem or a recovery', async () => {
+    const notice = (id: string, problem: string, state: string, extra = {}) => activityRecord({
+      id, source_type: 'operational_alert', title: 'server title', content: 'server text', aggregate_key: `operational_alert:gmail_monitoring:${id}`, visibility: 'private',
+      metadata_json: { pointer_type: 'gmail_monitoring_health', alert_kind: 'gmail_monitoring_health', connection_id: 'mailbox-1', problem, state, ...extra },
+    })
+    vi.mocked(activityApi.list).mockResolvedValue([
+      notice('a', 'gmail_monitoring_delayed', 'problem'), notice('b', 'gmail_reauth_required', 'recovered', { new_card_needed: true }), notice('c', 'gmail_from_a_newer_server', 'problem'),
+    ])
+    renderPage()
+    expect(await screen.findByRole('link', { name: 'Gmail monitoring is not working normally' })).toHaveAttribute('href', '/connectors?gmailSpace=space-1#gmail')
+    expect(screen.getByText(/New-mail monitors continue by themselves\. Automatic application updates .* need a new confirmation card/)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'server title' })).toBeInTheDocument()
+  })
+
+  it('tells a Chinese reader which application updates stopped and why, and leads to them rather than to the mailbox', async () => {
+    await i18n.changeLanguage('zh-CN')
+    try {
+      const notice = (id: string, problem: string, state: string, extra = {}) => activityRecord({
+        id, source_type: 'operational_alert', title: 'server title', content: 'server text', aggregate_key: `operational_alert:gmail_monitoring:${id}`, visibility: 'private',
+        metadata_json: { pointer_type: 'gmail_monitoring_health', alert_kind: 'gmail_monitoring_health', connection_id: 'mailbox-1', problem, state, ...extra },
+      })
+      vi.mocked(activityApi.list).mockResolvedValue([
+        notice('a', 'gmail_application_updates_paused', 'problem', { digest_id: 'd1', error_code: 'gmail_digest_run_failed' }),
+        notice('b', 'gmail_application_updates_delayed', 'problem', { digest_id: 'd2' }),
+        notice('c', 'gmail_push_unconfirmed', 'problem', { error_code: 'gmail_watch_failed' }),
+        notice('d', 'gmail_application_updates_paused', 'recovered', { digest_id: 'd3' }),
+      ])
+      renderPage()
+      const rules = '/connectors?gmailSpace=space-1#gmail-application-rules'
+      expect(await screen.findByRole('link', { name: '申请自动更新已暂停' })).toHaveAttribute('href', rules)
+      expect(screen.getByText('新邮件没有自动处理，与邮箱检查无关。原因：连续几轮处理都没有完成。下一步：查看规则并确认新卡片。')).toBeInTheDocument()
+      expect(screen.getByRole('link', { name: '申请自动更新停滞' })).toHaveAttribute('href', rules)
+      expect(screen.getByRole('link', { name: '申请自动更新已重新开启' })).toHaveAttribute('href', rules)
+      expect(screen.getAllByRole('link', { name: '查看申请自动更新' })).toHaveLength(3)
+      // The mailbox's own trouble stays apart, promises no interval and names no code.
+      expect(screen.getByRole('link', { name: 'Gmail 推送通知没有送达' })).toHaveAttribute('href', '/connectors?gmailSpace=space-1#gmail')
+      expect(screen.getByRole('link', { name: '打开 Gmail 连接器' })).toBeInTheDocument()
+      expect(document.body).not.toHaveTextContent(/每隔几分钟|gmail_watch_failed|gmail_digest_run_failed|server text/)
+    } finally {
+      await i18n.changeLanguage('en')
+    }
+  })
+
+  it('opens an Information Center alert at the person\'s own Alerts, naming no result', async () => {
+    vi.mocked(activityApi.list).mockResolvedValue([
+      activityRecord({ source_type: 'operational_alert', title: 'New information alert', aggregate_key: 'operational_alert:information-alert:d1', target_path: null, metadata_json: { pointer_type: 'information_alert', delivery_id: 'd1', priority: 'normal' } }),
+    ])
+    renderPage()
+    expect(await screen.findByRole('link', { name: 'Open reading' })).toHaveAttribute('href', '/information?alerts=open')
+  })
+
   it('pairs a server-supplied alert destination with its own action label', async () => {
     vi.mocked(activityApi.list).mockResolvedValue([
       activityRecord({
@@ -409,7 +460,7 @@ describe('ActivityInboxPage project ownership', () => {
       expect(screen.getByText('1 条相关')).toBeInTheDocument()
       expect(screen.getByText('3 条可能相关')).toBeInTheDocument()
       expect(screen.getByText('0 条不相关')).toBeInTheDocument()
-      expect(screen.getByText('2 次运行')).toBeInTheDocument()
+      expect(screen.getByText('2 次更新')).toBeInTheDocument()
       expect(screen.getByRole('button', { name: '待处理' })).toBeInTheDocument()
       expect(screen.getByText(formatDateTime('2026-07-08T10:00:00.000Z'))).toHaveTextContent('2026')
     } finally {

@@ -7,7 +7,7 @@ import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { errorEnvelope, sendErrorEnvelope } from "../../gateway/errorEnvelope.js";
 import { REQUEST_ID_HEADER, resolveRequestId } from "../../gateway/requestContext.js";
 import { PASSWORD_MAX_LENGTH, assertPasswordPolicy, hashOpaqueToken, normalizeAuthEmail, passwordMinimumLength } from "./securityPolicy.js";
-import { googleAuthConfigured } from "./betterAuth.js";
+import { googleAuthConfigured, sessionReadFailure } from "./betterAuth.js";
 import { authRepositoryFromConfig, createAuthRuntime, introspectIdentity, sessionCookieName, sessionRefreshSink, sessionTokenFromRequest, setAuthRuntimeForComposition, type AuthFailure } from "./identity.js";
 import { REGISTRATION_DISPLAY_NAME_MAX, RegistrationService } from "./registration.js";
 import { recordAuthSecurityEvent } from "./securityEvents.js";
@@ -405,7 +405,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         const clears = await deadEntryClears(runtime, context.config, request).catch(() => []);
         if (clears.length) reply.header("set-cookie", clears);
       }
-      return reply.code(user.statusCode).send({ detail: user.detail });
+      return reply.code(user.statusCode).send({ detail: user.detail, code: user.statusCode === 401 ? "authentication_required" : undefined });
     }
     // The tab keeps this handle and sends it back: any request from it after
     // another tab switched account is refused rather than run as the new one.
@@ -492,7 +492,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const nonce = requestCookie(request, "rainver.google_reauth"); const pendingReauth = nonce ? consumeGoogleReauth(nonce) : null;
     const currentToken = sessionTokenFromRequest(request);
     if (!pendingReauth || !currentToken) return genericAuthFailure(reply, 401);
-    const session = await runtime.auth.api.getSession({ headers: new Headers({ cookie: `${sessionCookieName(context.config)}=${encodeURIComponent(currentToken)}` }) });
+    const session = await runtime.auth.api.getSession({ headers: new Headers({ cookie: `${sessionCookieName(context.config)}=${encodeURIComponent(currentToken)}` }) }).catch(sessionReadFailure);
     if (!session?.user?.id || session.user.id !== pendingReauth.userId || pendingReauth.verifiedSessionTokenHash !== hashOpaqueToken(currentToken.split(".", 1)[0]!)) return genericAuthFailure(reply, 401);
     const account = await runtime.pool.query("SELECT 1 FROM auth_accounts WHERE user_id = $1 AND provider_id = 'google' LIMIT 1", [session.user.id]);
     if (!account.rowCount) return genericAuthFailure(reply, 401);

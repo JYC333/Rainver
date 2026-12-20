@@ -54,6 +54,7 @@ function Board({ ctx, area }: { ctx: Ctx; area?: 'library' | 'contacts' }) {
   </div>;
   const mine = (target: Tab) => focus?.tab === target ? focus : null;
   return <div className="flex flex-col gap-4">
+
     {!ui.hasProjectOverview && ui.renderAgentSetup()}
     <Tabs value={tab} onValueChange={v => setTab(v as Tab)} className="flex flex-col gap-4">
       <TabsList aria-label={t(k('tabs_label'))} className="h-auto max-w-full flex-wrap justify-start self-start">
@@ -75,6 +76,8 @@ function RecordList({ ctx, track, focus, onOpen }: { ctx: Ctx; track: 'phd' | 'f
   const funding = track === 'funding';
   const [items, setItems] = useState<Application[] | null>(null), [programs, setPrograms] = useState<Application[]>([]), [failed, setFailed] = useState(false);
   const [archived, setArchived] = useState(false), [creating, setCreating] = useState<{ appliesTo: string[] } | null>(null);
+  const [search,setSearch] = useState('');
+  const [status,setStatus] = useState('');
   const [filter, setFilter] = useState<FundingFilter>('all');
   const load = useCallback(async () => {
     try {
@@ -92,6 +95,8 @@ function RecordList({ ctx, track, focus, onOpen }: { ctx: Ctx; track: 'phd' | 'f
 
   const byId = new Map(programs.map(p => [p.id, p]));
   const visible = (items ?? []).filter(a =>
+    (!status || a.status === status) &&
+    [a.institution,a.program,a.department,a.intake].join(' ').toLowerCase().includes(search.trim().toLowerCase()) &&
     (archived || !a.archived) && (!funding || filter === 'all' || (filter === 'linked') === (a.applies_to.length > 0)));
   const groups: { name: string; rows: Application[] }[] = [];
   for (const a of visible) {
@@ -99,7 +104,7 @@ function RecordList({ ctx, track, focus, onOpen }: { ctx: Ctx; track: 'phd' | 'f
     const group = groups.find(g => g.name === key);
     if (group) group.rows.push(a); else groups.push({ name: key, rows: [a] });
   }
-  const card = (a: Application) => <li key={a.id} id={`plugin-phd-application-record-${a.id}`}><Card className="mb-0 p-4"><CardContent className="space-y-3">
+  const card = (a: Application) => <li key={a.id} id={`plugin-phd-application-record-${a.id}`}><div className="grid gap-3 border-b border-border py-3 lg:grid-cols-2 lg:items-center">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0 space-y-1">
         <h3 className="break-words text-sm font-semibold">
@@ -119,10 +124,13 @@ function RecordList({ ctx, track, focus, onOpen }: { ctx: Ctx; track: 'phd' | 'f
       {funding ? <div><dt className="text-xs text-muted-foreground">{t(k('applies_to'))}</dt><dd className="break-words">{a.applies_to.length ? a.applies_to.map(id => byId.get(id)).filter(Boolean).map(p => recordName(p!)).join('; ') : t(k('independent'))}</dd></div>
         : <div><dt className="text-xs text-muted-foreground">{t(k('linked_funding'))}</dt><dd>{a.funding_ids.length}</dd></div>}
     </dl>
-  </CardContent></Card></li>;
+  </div></li>;
 
   return <div className="flex flex-col gap-4">
-    <div className="flex flex-wrap items-center justify-end gap-3">
+    <div className="flex flex-wrap items-center gap-3">
+      <ui.Input type="search" className="min-w-0 flex-1 basis-48" aria-label={t(k('desk_search'))} placeholder={t(k('desk_search'))} value={search} onChange={e=>setSearch(e.target.value)} />
+      <Select size="sm" ariaLabel={t(k('desk_status'))} value={status} onChange={setStatus}
+        options={['',...new Set((items ?? []).map(a=>a.status))].map(value=>({value,label:t(k(value ? 'status.'+value : 'desk_status'))}))}/>
       <div className="flex flex-wrap items-center gap-2">
         {funding && <Select size="sm" ariaLabel={t(k('funding_filter_label'))} value={filter} onChange={v => setFilter(v as FundingFilter)} options={(['all', 'linked', 'independent'] as const).map(v => ({ value: v, label: t(k(`funding_filter.${v}`)) }))} />}
         {ctx.projectCanWrite !== false && !creating && <Button className={touch} onClick={() => setCreating({ appliesTo: [] })}>{t(k(funding ? 'new_funding' : 'new'))}</Button>}
@@ -132,6 +140,7 @@ function RecordList({ ctx, track, focus, onOpen }: { ctx: Ctx; track: 'phd' | 'f
     {ctx.projectCanWrite !== false && creating && <NewApplication key={creating.appliesTo.join()} ctx={ctx} track={track} programs={programs} appliesTo={creating.appliesTo} onCancel={() => setCreating(null)} onCreated={id => { onOpen(funding ? 'funding' : 'programs', { id }); }} />}
     {failed ? <div className="space-y-2"><Notice text={t(k('load_failed'))} tone="alert" /><Button className={touch} variant="outline" size="sm" onClick={() => void load()}>{t(k('retry'))}</Button></div>
       : items === null ? <p role="status" className="text-sm text-muted-foreground">{t(k('loading'))}</p>
+      : !visible.length && !!items.length && (status || search) ? <Notice text={t(k('desk_none'))}/>
       : visible.length === 0 ? <Card className="mb-0"><CardContent className="space-y-1"><p className="text-sm font-medium">{t(k(funding ? 'funding_empty' : 'empty'))}</p><p className="text-sm text-muted-foreground">{t(k(funding ? 'funding_empty_hint' : 'empty_hint'))}</p></CardContent></Card>
       : funding ? <ul className="space-y-3">{visible.map(card)}</ul>
       : <div className="space-y-5">{groups.map(g => <section key={g.name} className="space-y-2" aria-label={g.rows[0]!.institution}>

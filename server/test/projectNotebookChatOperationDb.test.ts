@@ -31,6 +31,9 @@ beforeEach(async()=>{await resetTables(db.pool,['spaces','users'],{cascade:true}
 afterEach(async()=>{__setProviderHttpClientForTests(null);__setAuthIdentityForTests(null);await app.close();});
 it('queues a private ProviderTask Run and one user message without provider IO, and replays across transports',async()=>{
  const key=randomUUID(),body=input(),r=await call(body,key);expect(r.statusCode,r.body).toBe(201);expect(r.body).not.toContain('PRIVATE');expect(fetches).toBe(0);const receipt=r.json().data;
+ const sessions=new (await import('../src/modules/sessions/repository.js')).PgSessionRepository(db.pool);
+ expect((await sessions.listSessions(space,user,20,0)).items.find(row=>row.id===receipt.session_id)).toMatchObject({notebook_chat:true,agent_id:null});
+ expect((await sessions.getSession(space,user,receipt.session_id))?.notebook_chat).toBe(true);
  expect((await app.inject({method:'POST',url:`/api/v1/projects/${project}/notebook-chat`,payload:{message:body.message,execution:body.execution},headers:{'idempotency-key':key}})).json()).toEqual(r.json());
  expect((await call(input('Other question'),key)).statusCode).toBe(422);
  expect((await db.pool.query('SELECT execution_kind,visibility,session_id,status FROM runs WHERE id=$1',[receipt.run_id])).rows).toEqual([{execution_kind:'provider_task',visibility:'private',session_id:receipt.session_id,status:'queued'}]);
@@ -46,6 +49,25 @@ it('publishes the answer and canonical Note edit once and never calls the provid
  await perform(receipt.run_id);const result=await app.inject({method:'GET',url:`/api/v1/projects/${project}/notebook-chat/${receipt.run_id}`});expect(result.statusCode,result.body).toBe(200);expect(result.json()).toMatchObject({pending:false,ok:true,reply:'PRIVATE answer',notebook_edit:{note_id:note.id}});
  const fetched=fetches;expect(fetched).toBe(1);await perform(receipt.run_id);await service.reconcileNotebookChat(space,receipt.run_id);expect(fetches).toBe(fetched);expect((await db.pool.query("SELECT id FROM messages WHERE run_id=$1 AND role='assistant'",[receipt.run_id])).rows).toHaveLength(1);expect((await db.pool.query('SELECT id FROM note_revisions WHERE note_id=$1 AND created_by_run_id=$2',[note.id,receipt.run_id])).rows).toHaveLength(1);expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[receipt.run_id])).rows).toEqual([{status:'succeeded'}]);
 });
+it.each(['concurrent','delete','large','unknown'])('keeps the private answer and leaves a %s edit for review',async kind=>{
+ const service=new ProjectResearchAreaService(db.pool,config),identity={spaceId:space,userId:user}
+ const note=(await service.initializeArea(identity,project)).notes[0]!
+ const response=output(kind==='unknown'?randomUUID():note.id)
+ if(kind==='delete') Object.assign(response.notebook_update.ops[0]!,{op:'delete',index:0,count:1,markdown:null})
+ if(kind==='large') response.notebook_update.ops[0]!.markdown='x'.repeat(1201)
+ reply(response)
+ const r=await call(input())
+ expect(r.statusCode,r.body).toBe(201)
+ const {run_id}=r.json().data
+ if(kind==='concurrent') await new PgKnowledgeRepository(db.pool).updateNote(identity,note.id,{expect_version:note.version,
+   content_json:{type:'doc',content:[{type:'paragraph',content:[{type:'text',text:'Human revision'}]}]}})
+ await perform(run_id)
+ expect(await service.notebookChatResult(identity,project,run_id)).toMatchObject({
+   ok:true,reply:'PRIVATE answer',notebook_edit:null,notebook_review:true})
+ expect((await db.pool.query('SELECT version FROM notes WHERE object_id=$1',[note.id])).rows[0].version)
+   .toBe(note.version+(kind==='concurrent'?1:0))
+ expect((await db.pool.query('SELECT id FROM note_revisions WHERE created_by_run_id=$1',[run_id])).rows).toHaveLength(0)
+})
 it('refuses revoked Project writers before any provider attempt and suppresses old receipt replay',async()=>{
  const peer=randomUUID();await seedSpaceMember(db.pool,{space,user:peer});await db.pool.query("INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES($1,$2,$3,$4,'member','active',now(),now())",[randomUUID(),space,project,peer]);__setAuthIdentityForTests({spaceId:space,userId:peer});
  const key=randomUUID(),body=input(),r=await call(body,key);expect(r.statusCode,r.body).toBe(201);const receipt=r.json().data;await db.pool.query("UPDATE project_members SET status='revoked' WHERE project_id=$1 AND user_id=$2",[project,peer]);

@@ -11,8 +11,9 @@ import { useAppTranslation } from '../../i18n'
 const GraphView = lazy(() => import('../../components/graph/GraphView').then(module => ({ default: module.GraphView })))
 const PREVIEW_EDGES = 12
 
-export function NoteRelationGraph({ noteId, resolvePath, onNavigate }: {
+export function NoteRelationGraph({ noteId, resolvePath, onNavigate, spaceId }: {
   noteId: string
+  spaceId?: string
   resolvePath?: (path: string) => string
   onNavigate: () => void
 }) {
@@ -24,6 +25,8 @@ export function NoteRelationGraph({ noteId, resolvePath, onNavigate }: {
   const { theme } = useTheme()
   const navigate = useSpaceNavigate()
   const [graph, setGraph] = useState<GraphProjection | 'failed' | null>(null)
+  const [direction, setDirection] = useState<'all' | 'incoming' | 'outgoing'>('all')
+  const [hover, setHover] = useState<string | null>(null)
   const [expanded, setExpanded] = useState(false)
   const [selected, setSelected] = useState<GraphProjectionNode | null>(null)
 
@@ -36,7 +39,7 @@ export function NoteRelationGraph({ noteId, resolvePath, onNavigate }: {
       const { signal } = controller
       setGraph(null)
       setSelected(null)
-      void notesApi.relationGraph(noteId, { signal }).then(data => {
+      void notesApi.relationGraph(noteId, { signal, spaceId }).then(data => {
         if (active && !signal.aborted) setGraph(data)
       }, () => {
         if (active && !signal.aborted) setGraph('failed')
@@ -49,16 +52,17 @@ export function NoteRelationGraph({ noteId, resolvePath, onNavigate }: {
       controller?.abort()
       unsubscribe()
     }
-  }, [noteId])
+  }, [noteId, spaceId])
 
   const visible = useMemo(() => {
     if (!graph || graph === 'failed') return null
-    const edges = expanded ? graph.edges : graph.edges.slice(0, PREVIEW_EDGES)
+    const matches = graph.edges.filter(edge => direction === 'all' || (direction === 'incoming' ? edge.target : edge.source) === noteId)
+    const edges = expanded ? matches : matches.slice(0, PREVIEW_EDGES)
     const ids = new Set([graph.view.rootId, ...edges.flatMap(edge => [edge.source, edge.target])])
     return { ...graph, edges, nodes: graph.nodes.filter(node => ids.has(node.id)) }
-  }, [graph, expanded])
+  }, [graph, expanded, direction])
 
-  if (!visible || !graph || graph === 'failed' || !visible.edges.length) {
+  if (!visible || !graph || graph === 'failed' || !graph.edges.length) {
     const key = graph === 'failed' ? 'failed' : !graph ? 'loading' : 'empty'
     return <p role="status" className="text-sm text-muted-foreground">{t(`knowledge_ui.relation_graph.${key}`)}</p>
   }
@@ -66,9 +70,16 @@ export function NoteRelationGraph({ noteId, resolvePath, onNavigate }: {
   const nodesById = new Map(visible.nodes.map(node => [node.id, node]))
   return (
     <div className="min-w-0 space-y-2">
-      <div className="h-56 sm:h-72">
+      <div className="flex flex-wrap gap-1">
+        {(['all', 'incoming', 'outgoing'] as const).map(key => <Button key={key} size="sm" variant="ghost"
+          aria-pressed={key === direction} disabled={key !== 'all' && !graph.edges.some(e => (key === 'incoming' ? e.target : e.source) === noteId)}
+          onClick={() => { setDirection(key); setExpanded(false); setSelected(null); setHover(null) }}>
+          {t(`knowledge_ui.desk.${key}`)}
+        </Button>)}
+      </div>
+      <div className="h-48 sm:h-64">
         <Suspense fallback={<p role="status">{t('knowledge_ui.relation_graph.loading')}</p>}>
-          <GraphView compact projection={visible} themeMode={theme} onNodeSelect={node => {
+          <GraphView compact onViewStateChange={state => setHover(state.hoveredNodeId)} projection={visible} themeMode={theme} onNodeSelect={node => {
             const path = node && destination(node)
             if (path) {
               onNavigate()
@@ -77,14 +88,14 @@ export function NoteRelationGraph({ noteId, resolvePath, onNavigate }: {
           }} />
         </Suspense>
       </div>
-      {selected && <RelatedObject key={selected.id} node={selected} />}
+      {selected && <RelatedObject key={selected.id} node={selected} spaceId={spaceId} />}
       <ul className="max-h-36 space-y-1 overflow-y-auto text-sm">
         {visible.edges.map(edge => {
           const incoming = edge.target === noteId
           const node = nodesById.get(incoming ? edge.source : edge.target)
           if (!node) return null
           const path = destination(node)
-          return <li key={edge.id} className="break-words">
+          return <li key={edge.id} className={`break-words rounded px-1 hover:bg-accent focus-within:bg-accent ${hover === node.id ? 'bg-accent' : ''}`}>
             <span className="mr-2 text-xs text-muted-foreground">
               {t(incoming ? 'knowledge_ui.relation_graph.incoming' : 'knowledge_ui.relation_graph.outgoing')}
             </span>
@@ -96,7 +107,7 @@ export function NoteRelationGraph({ noteId, resolvePath, onNavigate }: {
           </li>
         })}
       </ul>
-      {graph.edges.length > PREVIEW_EDGES && (
+      {graph.edges.filter(e => direction === 'all' || (direction === 'incoming' ? e.target : e.source) === noteId).length > PREVIEW_EDGES && (
         <Button size="sm" variant="outline" aria-expanded={expanded} onClick={() => {
           setExpanded(!expanded)
           setSelected(null)
@@ -109,15 +120,15 @@ export function NoteRelationGraph({ noteId, resolvePath, onNavigate }: {
   )
 }
 
-function RelatedObject({ node }: { node: GraphProjectionNode }) {
+function RelatedObject({ node, spaceId }: { node: GraphProjectionNode; spaceId?: string }) {
   const { t } = useAppTranslation()
   const [detail, setDetail] = useState<{ title: string; text?: string | null; uri?: string | null } | 'failed' | null>(null)
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
     const result = node.kind === 'source'
-      ? knowledgeSourcesApi.get(node.id, { signal }).then(source => ({ title: source.title, text: source.summary, uri: source.uri }))
-      : knowledgeApi.getClaim(node.id, { signal }).then(claim => ({ title: claim.title, text: claim.claim_text }))
+      ? knowledgeSourcesApi.get(node.id, { signal, spaceId }).then(source => ({ title: source.title, text: source.summary, uri: source.uri }))
+      : knowledgeApi.getClaim(node.id, { signal, spaceId }).then(claim => ({ title: claim.title, text: claim.claim_text }))
     void result.then(value => {
       if (!signal.aborted) setDetail(value)
     }, () => {

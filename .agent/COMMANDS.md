@@ -2,6 +2,14 @@
 
 ## Quick Start
 
+For dev registration, follow the [README quick start](../README.md#quick-start)
+for the browser origin, administrator email and private proxy hostname.
+
+For prod, set `PUBLIC_BASE_URL=http://localhost:28400` in `$RAINVER_ROOT/prod/.env`
+even for default access, or use the actual browser origin. See
+[Production browser origin](../README.md#production-browser-origin) before
+redeploying to apply edits. Both deployment paths can upgrade and migrate.
+
 ```bash
 # Enable the package-manager version pinned by the root package.json and install
 # every workspace package from the single pnpm lockfile.
@@ -32,8 +40,8 @@ rainver restart
 rainver restart server
 rainver update
 rainver version
-# start/restart use existing images; update downloads the current verified
-# production bundle, backs up/migrates, and starts the matching images.
+# start/restart reuse containers and cannot apply .env edits.
+# update downloads the latest stable bundle and runs production startup.
 
 # Force rebuild images (dev/test only; prod never builds on the host)
 ./ops/scripts/start.sh --build
@@ -49,8 +57,8 @@ rainver version
 # Promotion then advances `edge` for dev or `stable` for master. The
 # production start path resolves the channel from the server and pulls the
 # complete release by SHA. CI reuses already-published commit images on reruns.
-# Set RAINVER_IMAGE_TAG in
-# $RAINVER_ROOT/prod/.env to follow edge or pin/roll back to a sha tag. The
+# From a checkout, set RAINVER_IMAGE_TAG in $RAINVER_ROOT/prod/.env
+# to follow edge or pin/roll back to a sha tag. The
 # checkout is optional on a prod machine; the standalone bundle carries the
 # scripts, compose files, and migration files for host-side inspection.
 # Update a running prod instance (pull images, migrate with pg_dump, recreate):
@@ -118,6 +126,11 @@ pnpm test
 pnpm exec vitest run --project pure --project pure-isolated  # reviewed pure files, no Docker/plugin setup
 pnpm exec vitest run test/memoryApply*                 # a file or glob
 pnpm exec vitest run test/roomsDb -t "dedupe"          # one test by name
+# Context benchmark, no model or vendor CLI. Run after build:workspace-deps.
+# Require the shared test Postgres so a skipped suite cannot look like a baseline.
+REQUIRE_TEST_POSTGRES=true ./node_modules/.bin/vitest run test/contextBenchmarkDb.test.ts
+# Optional diagnostic gate. Known evidence gaps also fail this mode.
+CONTEXT_BENCHMARK_STRICT=true REQUIRE_TEST_POSTGRES=true ./node_modules/.bin/vitest run test/contextBenchmarkDb.test.ts
 # A long suite split across entry files (roomsDb.1/2/3.test.ts registering
 # roomsDb.suite.ts) is run by its shared prefix, as above.
 # Do not reach for `vitest --changed` / `vitest related` here: the backend
@@ -126,9 +139,10 @@ pnpm exec vitest run test/roomsDb -t "dedupe"          # one test by name
 # Run the full suite before committing, or leave it to CI, which runs it on
 # every push. Every run prints the ten slowest files by import and test time.
 
-# The full suite includes five real-Chromium cases. pluginFrontendDb and
-# applicationsMaterialsFrontendDb use Vite dev. applicationsPluginFrontendDb,
-# applicationsStandaloneEntryDb and taskLifecycleOperationsDb's Task Detail
+# The full suite includes seven real-Chromium cases. pluginFrontendDb,
+# applicationsMaterialsFrontendDb and applicationsReadingFrontendDb use Vite dev. applicationsPluginFrontendDb,
+# applicationsStandaloneEntryDb, gmailApplicationUpdatesDb (positive supervisor reply)
+# and taskLifecycleOperationsDb's Task Detail
 # case use the built web app.
 # They refuse up front a missing apps/web/dist, or one
 # whose dist/build-inputs.json (the content hash of every file the build read)
@@ -144,6 +158,8 @@ TESTCONTAINERS_REUSE_ENABLE=false pnpm test
 
 # Separate opt-in Chromium journeys, each requiring real PostgreSQL.
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.calendar-browser.config.ts
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.information-alerts-browser.config.ts  # screenshots: INFORMATION_ALERTS_SCREENSHOTS (default /tmp/rainver-information-alerts)
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.notes-browser.config.ts
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.problem-workspace-browser.config.ts
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.reading-browser.config.ts
 REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.source-goal-browser.config.ts
@@ -217,8 +233,14 @@ back: restoring is an explicit decision, and changing image tags alone is not
 a recovery.
 
 ```bash
+# 0059 compacts scoped Note evidence after checking every Run's original
+# receipt map. Test installations need the new server image before conversion.
+./ops/scripts/start.sh --test --build --maintenance
 ./ops/scripts/start.sh --prod --maintenance
 MAINTENANCE_DRAIN_SECONDS=1800 ./ops/scripts/start.sh --prod --maintenance
+# 0049 retires every pre-upgrade user automation task once (ADR 0039 §4); its
+# check, counts and recovery are in .agent/modules/automations.md
+# ("One-time retirement of pre-upgrade task configuration").
 ```
 
 Default client-facing API (server): http://localhost:3000/api/v1
@@ -394,69 +416,83 @@ pnpm run test:layout
 
 After building Web and installing Chromium as above, run the needed fixture
 from `apps/web` with `node --test src/__tests__/<name>.browser.mjs`.
-The `browser-tab-extension.browser.mjs` journey installs the extension in a
-temporary Chromium profile and uses loopback fixtures to check continuation,
-document changes, older servers, interaction consent and revocation, control discovery after an inspection, repeated labels bound to the latest list, page default targets, dispatch-time retargeting by early propagation-stopping handlers (including a plain button turned into a cross-site submit button, and a button moved to another same-site form or given one where it had none), page-cancelled link and submit clicks left in place, excluded popover and summary-nested controls, extension-built same-site GET and POST submissions, hidden and field-nested name sources, occurrence numbers limited to those the list returned (none for unique labels), no-match, scan-limit and expired-target feedback, same-site links, search fields and form saves, excluded sensitive and cross-site controls, interaction kept across same-origin SPA route changes and reloads, re-sharing, saved note bodies and link labels after reload, every relay exchange validated against the real protocol schema, focused-field polls declared only to servers that advertise the poll field (an intermediate server advertising only focus marks keeps plain polls and sharing, still receives prepare_focused, and gets no occurrence above 60), and a pointerdown-opened Create menu whose type is chosen on pointerup (the closed option gets no click) and opens a focused title field with no label or placeholder, which is unlisted but bound through focus, filled and saved with one synthetic Enter (legacy key codes, untrusted, no implicit form submission) and read back after reload; a nameless focused field with a sensitive name refused; fields whose `aria-placeholder` or `data-placeholder` is sensitive excluded from the list and focus even when another source names them; a focused field listed first behind more fields than the cut with its document-order occurrence; no further key or pointer event after a handler moves focus or disables the control; and, on the site-independent `fixtures/browser-richtext.html`, a nameless rich text body taller than the viewport, with nested headings, marks, a list, a link and protected non-editable widgets, listed as `(unnamed editor)` beside a still-usable plain title field (editors holding a field, in a guarded form or rendered read-only excluded, a caption nested in a widget not listed), carets inside a widget or that caption, inside inline parts marked sensitive, read-only or masked, or just after the sensitive or read-only part (where Chromium would write into it, at the start of the next text or between the nodes, including when a page focus handler moves the caret there), and a selection ending in one, refused with the body untouched while text typed just before the sensitive part lands beside it, a selection across text and a widget collapsed so nothing is replaced, the focused body listed first, and the written body saved and read back after reload with its widgets intact. `browser-tab-capture.browser.mjs` (headless; Chromium's
-`--allowlisted-extension-id` switch stands in for the tab-capture grant of the
-toolbar gesture) checks that a capture
-returns a readable image of the shared tab with an open menu, a focused editor
-and an ordinary field visible while password, sensitive-name, closed-shadow,
-payment, guarded-form and iframe regions are black (including ordinary fields
-of a form whose password field is associated from outside it by `form`, and of
-a form whose payment autofill value has section and billing tokens), with an
-SVG drawing (and a plain shape beside a sensitive group in another one)
-visible, an SVG root, an SVG group and a MathML `math` element that are
-themselves sensitive textboxes black, and HTML fields inside an SVG
-`foreignObject` and a MathML `mtext` black; that a scan made to throw (in the
-extension's isolated world) before the masks are painted and while they are
-shown (the hook waits two painted frames) refuses with
-`cannot_mask` rather than a page change, logs only the stage and error name in
-the panel console and leaves no overlay; that with
-another tab (the Rainver tab, which the test copy could also capture) in front
-it returns the shared tab, not the front one, which stays active; that it is
-refused while the page scrolls, and when a sensitive field moves while the
-frame is taken and is back before the rescan (test hooks in the copied panel
-run around the frame grab), leaving no overlay on the page; that a frame
-without the capture's marker or black regions is not released, while a stable
-full-viewport iframe whose mask lies under the marker (and a synthetic frame
-with a white marker block over a black mask) is released black; that polls
-declare only `masked_capture`; that stopping sharing during sizing, while the
-stream opens, while waiting for the first frame, while the masks are being
-painted and while they are shown ends the capture at once (no stream requested
-before it opens, tracks ended by the click, a late stream stopped, no frame
-afterwards, no injection except a `release` that removes started masks,
-including masks painted after the share ended, without rescanning the page, no
-overlay left), that a synthetic `release` with another token or document
-removes nothing, that of two `begin`s overlapping in one document the older
-neither scans nor paints and its exit leaves the newer capture's masks and
-listeners in place, and that an uninterrupted capture after re-sharing still
-rescans the page before releasing its image and closes its stream; that stopping sharing ends delivery; and that a
-server advertising only the unverified `supports_capture` keeps plain polls. Set `BROWSER_CAPTURE_SHOT` to a file path to keep the
-synthetic image. `browser-tab-background.browser.mjs` needs an X server
-(`xvfb-run -a node --test src/__tests__/browser-tab-background.browser.mjs`,
-with `python3` and `libXtst`); it drives an uninstrumented Chromium over the
-DevTools protocol because Playwright keeps background pages rendering. The
-share starts from the extension's shortcut pressed through XTest (a real
-`activeTab` grant; the test copy adds only that shortcut and the Rainver
-origin, not the target site), and the journey checks that the extension can
-neither read nor capture the target before it, that after the person switches
-to the Rainver tab of the same window a capture returns the hidden shared tab
-(password black) while the tab is rendered only during the capture
-(`visible`, then `hidden`, no frames after), that controls are listed and text
-inserted and saved in the shared tab while the identically named controls of
-the front tab stay untouched, that the front tab, focused window and the
-target's focus never change, and that turning interaction off and stopping
-sharing revoke. Set `BROWSER_BACKGROUND_SHOT` to keep its image. `project-notifications.browser.mjs`
-covers the Connectors controls and same-origin tab replacement. Run
-`REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/browserPageDb.test.ts`
-from `server` for the authenticated relay, interaction after the person's own inspections and read-back, audited miss and change outcomes, separately advertised poll-field and wide-occurrence support, a focused entry listed with occurrence 62 and prepared by it (1,001 refused), focused-field preparation and text with Enter (neither delivered to a poll that does not declare focused fields, as from extension 0.6.1, and answered unavailable; a mismatched reply relayed as unavailable), explained refusals for other-source data and for the old Run after re-sharing, continuation by the next message of the same conversation, and captures refused for Hosts without image files and for extensions that do not declare capture, released and audited as page reads only when an image returns.
+For Browser, build the workspace dependencies and Web first. Run
+`node --test src/__tests__/project-notifications.browser.mjs` in Web with
+`NOTIFICATION_SHOTS` pointing at a temporary directory. Run
+`REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/browserPageDb.test.ts test/automationFireOperationsDb.test.ts`
+in server and `pnpm exec vitest run test/browserHost.test.ts test/runToolImages.test.ts`
+in the Host daemon. Set `CHROMIUM_EXECUTABLE` to a Chromium binary to include the
+isolated official MCP test. It uses OpenSSL and a loopback HTTPS fixture.
+Use `BROWSER_LOSS_CHECK=1` for the extension disconnect check. See [Browser acceptance](architecture/PRODUCT_ACCEPTANCE.md#browser-connector).
+
+`model-source.browser.mjs` covers the Agent's model source, free check and trial,
+the add-service dialog, the Space default, and Codex and Claude Code guided
+sign-in in both languages, both themes and at 390, 900 and 1280 px. It presses
+each fix link and checks the page the new tab lands on, that the draft stays,
+what a non-administrator sees, and that a failed return address can be corrected.
+Build the web app first; screenshots go to `MODEL_SOURCE_SHOTS`.
+
+`opencode-free-model-source.browser.mjs` covers an API-bound OpenCode
+conversation's model menu with 13 free models: group counts, the last entry,
+the confirmation, a refused service, and a Host that reported no prices, in both
+languages, both themes and at 390 and 1280 px. Build the web app first;
+screenshots go to `OPENCODE_FREE_MODEL_SHOTS`.
+
+`agent-create.browser.mjs` covers New Agent in the same languages, themes and
+widths: from an empty Space (add a service, try it, refusal, lost answer, one
+Agent, first message), from a Host sign-in, and from a Role with a Project
+return. It also covers a default that is being upgraded or changes before
+Create, a running trial that is left by a Space change and by navigation, and
+an Agent made for another Project than the one it was opened from. It checks that no action ends under the Shell's floating buttons, also
+on the conversation it opens. Build first; screenshots go to `AGENT_CREATE_SHOTS`.
+
+`project-workbench.browser.mjs` covers the Project frame, the general overview
+and the PhD desk in both entries: the ⋯ menu by permission, the chat's default and
+remembered state, grouped navigation, busy, empty and read-only Projects, and a
+PhD Project with 57 open and 94 waiting items under long Chinese and English
+names. The records are synthetic, live only in the two `*-workbench.fixture.mjs`
+files and are served by request mocks. `project-workbench-edges.browser.mjs` uses the
+same fixtures and harness for what those journeys pass by: no Space event in a
+Project, one leading action, the weekly review without updates, long bilingual rows
+from 320 to 1440px, what floats over a phone list, 44px targets, the evidence dialog by
+keyboard deep in a list, the `/apply` heading without access, and the chat while the
+window is resized. To reproduce the review screenshots, build
+Web and run both from `apps/web` with a directory for them:
+
+```bash
+WORKBENCH_SHOTS=/tmp/workbench-shots node --test --test-concurrency=1 \
+  src/__tests__/project-workbench.browser.mjs \
+  src/__tests__/project-workbench-edges.browser.mjs
+```
+
 Run `REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/noteBlockReferencesDb.test.ts`
 from `server` for live and pinned block resolution, pointer-only saves,
 current access checks and conditional-read audit counts. The
 `notes-drafts.browser.mjs` fixture exercises both reference modes, source
 navigation, clipboard round-trips and cross-Space paste, invalid versions,
 and preview stability and clearing on revalidation at 1440 px and 390 px. Set `NOTES_REFERENCE_SHOTS` to an
-existing directory to capture the embeds and pinned source views.
+existing directory to capture note and block links, desktop hover previews,
+embeds and pinned source views. The fixture checks pointer cursors, focus
+preservation, adjacent link access, permission loss and Escape dismissal.
+
+Use `node --test --test-name-pattern="Unified Notes" src/__tests__/notes-drafts.browser.mjs`
+from Web after building to verify the Knowledge entry and legacy redirect,
+cross-Space editing, inactive-tab reads, source management, explicit sharing,
+private filing, favorites, and source trash. Set
+`NOTES_WORKBENCH_SHOTS` to an existing directory to save English desktop
+and Chinese mobile views of the original entry and the workbench. From Server,
+run `REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/knowledgeNoteOrderingDb.test.ts test/knowledgeNotePlacementDb.test.ts test/noteCrossProjectShareDb.test.ts test/personReadCoverage.test.ts`
+for multi-account permissions, revoke and re-grant, private ordering,
+pagination and source status restoration in real PostgreSQL.
+
+For the citation index upgrade and Project editor permissions, run
+`REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/noteCitationMigrationDb.test.ts test/knowledgeNoteOrderingDb.test.ts`
+and `pnpm run schema:check` from Server. With a current Web build, use
+`REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.notes-browser.config.ts`
+for signed-in Notes journeys, including Project list to summary detail and a
+long offline note whose workspace has no scroll range while the note body
+still scrolls.
+Set `NOTES_SHOTS` to an existing directory for screenshots.
 
 The Notes journey uses mocked APIs to check body `@` search, persistence of
 the inserted link, and return to the highlighted source paragraph at 1280 px and
@@ -465,14 +501,27 @@ PostgreSQL fixture, run `REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/no
 from `server`. Run `src/__tests__/notes-drafts.browser.mjs` for desktop and
 narrow-screen Global and Project Notes search, draft recovery, conflict
 resolution, and history restore racing with autosave. The fixture also covers
+gutter clearance, hover during pointer movement, non-interactive block
+highlights that clear without moving the destination,
+the outgoing link count and its panel, as well as
 lost save receipts, failed read-back, a pending draft across a Space switch
 and the contents and authorization of single and compiled HTML manuscripts.
 The same fixture exercises `[[` note links and two-stage `((` paragraph selection with keyboard and touch, and checks insertion triggers, composition key handling, Chromium's
 clipboard paste shortcuts, synthetic HTML source metadata, and outline caret
-placement and scroll restoration in a long note. Native IME candidate windows
+placement and scroll restoration in a long note. Desktop checks exercise the
+writing width across breakpoints, opening a source beside the editor, typing
+after returning by tab or browser history, and insertion menu proximity.
+Both phone and desktop checks cover single-column slash command alignment
+and keyboard navigation across the ends of the list. Native IME candidate windows
 and platform-specific webpage clipboard payloads require manual checks.
 Set `NOTES_SCREENSHOTS` to an existing directory to capture search, conflict,
 insert and reading views.
+Set `NOTE_QUERY_SCREENSHOTS` for `note-objects.browser.mjs` to an existing
+directory to capture the document column, Backlinks card and Notes toolbar
+in both themes and at desktop and phone widths. The test logs their bounds
+and checks nested list guides, the Backlinks shortcut and source-paragraph jump.
+The desktop outline checks fold and focus a branch and compare document content
+before and after the view changes.
 Unset `LAYOUT_BASE_URL` when running `plugin-data-consent.browser.mjs` against
 the local preview. To run the additional journeys together with local previews:
 
@@ -486,6 +535,8 @@ env -u LAYOUT_BASE_URL node --test --test-concurrency=1 \
   src/__tests__/plugin-data-consent.browser.mjs \
   src/__tests__/project-briefing.browser.mjs \
   src/__tests__/project-monitoring.browser.mjs \
+  src/__tests__/project-workbench.browser.mjs \
+  src/__tests__/project-workbench-edges.browser.mjs \
   src/__tests__/proposal-code-patch.browser.mjs \
   src/__tests__/reading-method.browser.mjs \
   src/__tests__/source-dispatch.browser.mjs \
@@ -900,6 +951,48 @@ fallback order is mirrored by the fixture, not run through nginx). The script's
 locking, rollback, pruning and failure handling are covered by
 `cd server && pnpm exec vitest run test/frontendAssetRetention.test.ts`.
 
+The real PostgreSQL Notes workbench tests can also use the previous build.
+Use a previous Notes build that already supports offline trust. After building
+Web and preparing the shared real PostgreSQL fixture, run from `server`:
+
+```bash
+PWA_PREVIOUS_BUILD_DIR=/tmp/<previous-build> pnpm exec vitest run --config vitest.notes-browser.config.ts
+```
+
+The fixture serves the built app with production's static security headers, read
+from `security-headers.conf` and `nginx.conf`. It leaves out only
+Cross-Origin-Opener-Policy, because Playwright's offline state does not follow a
+page that policy moves to another process. The same config also runs
+`notesNginx.browser.ts`, which needs Docker with host networking on Linux. It
+starts the nginx image and command named in `apps/web/Dockerfile` with the shipped
+configuration and entrypoint hook, compares every static response's headers,
+then turns on offline Notes, saves, restarts the browser without a network and
+syncs. It cuts the network by stopping that nginx and checks that a request from
+the page fails. With `PWA_PREVIOUS_BUILD_DIR` it also fails a device on the previous
+build under the headers without `'wasm-unsafe-eval'` and recovers it through the
+update, then rolls back to that build, lets it answer for the current worker first
+and deploys the current build again. The previous build must have a different
+`sqlite.worker-*.js` address.
+
+`notesSignInProxy.browser.ts` runs in the same config with the same Docker
+requirement and needs a current `apps/web/dist`. It puts a local sign-in proxy
+(`test/support/signInProxy.ts`) before that nginx and requires its cookie on every
+path. At 390 px it turns on offline Notes, edits without a network, restarts and
+syncs. It derives the earlier build that left the cookie out from `dist`, shows it
+failing on 302 and 403, and updates that device without clearing data. It also
+expires the proxy session during setup, checks that no sign-in page or API
+response is cached, and retries after signing in again. No real proxy, domain or
+account is contacted:
+
+```bash
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.notes-browser.config.ts test/notesSignInProxy
+```
+
+The Notes upgrade case checks installation failure, retention of the last
+usable shell, activation after closing all tabs, and cold offline editing
+with an expired session. Set `NOTES_SHOTS` to an existing temporary directory
+for desktop and phone light/dark evidence.
+
 The web version check and server proxy/stream regressions can run without
 PostgreSQL:
 
@@ -1042,10 +1135,20 @@ cd packages/host-daemon && node test/modelChannel.acceptance.mjs && node test/ne
 cd server && pnpm exec vitest run test/pluginDataAccessDb.test.ts test/remoteProviderBindingFrame.test.ts test/providerProxyServer.test.ts
 ```
 
+OpenCode 2.x native login and isolation (Linux with `/usr/bin/bwrap`; build
+`packages/protocol`, `packages/agent-cli` and `packages/host-daemon` first; no
+network, synthetic accounts only; never skips):
+
+```bash
+cd packages/host-daemon && pnpm exec vitest run test/embeddedLogin.test.ts
+cd packages/host-daemon && node test/opencodeNativeLogin.acceptance.mjs /path/to/opencode-2.x-binary
+```
+
 The installed vendor CLIs on that model-only lease (explicit smoke, skipped
 otherwise; Linux with unprivileged user and network namespaces and `ip`;
 needs `claude` and `codex` on PATH, fails if either is missing; only a local
-synthetic provider, no live credential):
+synthetic provider, no live credential). It also runs the model-source trial's
+request on each CLI; `MODEL_ONLY_CLI_SMOKE_OPENCODE=<binary>` adds OpenCode:
 
 ```bash
 cd server && MODEL_ONLY_CLI_SMOKE=1 pnpm exec vitest run test/modelOnlyLeaseVendorCliSmoke.test.ts
@@ -1083,7 +1186,23 @@ rainver-host ignored declare-root --location <location> --prefix build/cache --c
 rainver-host ignored declare-root --location <location> --key <listed-key> --prefix build/cache --confirm-rebuildable
 ```
 
-The declaration applies per Location; capture revalidates paths, sensitive content
+For a Rainver source checkout, review the generated outputs at the registered
+Location. With the Host stopped and only if all eight directories are present
+and reproducible, the owner can declare them individually. Each successful
+command persists its own declaration. Existing snapshots keep their prior policy.
+
+```bash
+for prefix in server/dist apps/web/dist packages/{protocol,agent-cli,folder-read,outbound-guard,reader-document,host-daemon}/dist
+do
+  rainver-host ignored declare-root --location "${location:?set the registered Location ID}" --prefix "$prefix" --confirm-rebuildable || break
+done
+```
+
+Keep pnpm's store outside the checkout when possible. Rainver ignores a local
+`/.pnpm-store/` for new Git diffs. This does not modify stored delivery receipts
+or authorize removal of ignored files from other repositories.
+
+The declaration applies per Location. Capture revalidates paths, sensitive content
 and symlinks. Only matching roots expire in 30 days; mixed unknown siblings remain.
 Large explicitly reconstructible roots use same-filesystem moves under the active
 root quota, while unknown content keeps the 1 GiB bound. Snapshot `rebuildable`
@@ -1175,15 +1294,41 @@ node node_modules/typescript/bin/tsc -p tsconfig.typecheck.json
 # Production build (`pnpm build`: emits the ignored server/dist).
 node node_modules/typescript/bin/tsc -p tsconfig.json
 node scripts/db/schema-migrations.mjs check && node node_modules/drizzle-kit/bin.cjs check --config=drizzle.config.ts
-REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/gmailAgentReadDb.test.ts test/gmailRoomReadAcceptanceDb.test.ts test/gmailPrivateReadHandoffDb.test.ts test/sensitiveRuntimeProfileDb.test.ts test/pluginDataAccessDb.test.ts test/memoryDirectWritesDb.test.ts test/contextTaint.test.ts test/privateToolCalls.test.ts test/gmailMonitorSyncDb.test.ts test/proposalPrivateOwnerGate.test.ts test/policyEnforcementPoints.test.ts test/gmailSyncContract.test.ts test/agentGroupsService.test.ts test/gmailBrokerDb.test.ts test/gmailConnectionDb.test.ts test/gmailMailReadDb.test.ts test/gmailMessageText.test.ts test/gmailOAuthTransport.test.ts test/gmailReadContract.test.ts test/sourceRequestBrokerDb.test.ts test/sourceRequestQuotaDb.test.ts test/sourceRequestReviewDb.test.ts test/sourceCustomSourceCredential.test.ts test/managedSubscriptionOAuth.test.ts test/managedSubscriptionOAuthDb.test.ts test/providersCredentialsAuthority.test.ts test/credentialSpendDb.test.ts test/operationRoutes.test.ts test/operationExecutorDb.test.ts test/projectSourceOperationsDb.test.ts test/agentGuides.test.ts test/config.test.ts test/baselineSchema.test.ts test/leafDomainRepositoryBehavior.test.ts test/jobsSchedulers.test.ts test/hostsRoutes.test.ts test/boundaries.test.ts test/testHygiene.test.ts
+REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/gmailAgentReadDb.test.ts test/gmailRoomReadAcceptanceDb.test.ts test/gmailPrivateReadHandoffDb.test.ts test/sensitiveRuntimeProfileDb.test.ts test/pluginDataAccessDb.test.ts test/memoryDirectWritesDb.test.ts test/contextTaint.test.ts test/privateToolCalls.test.ts test/gmailMonitorSyncDb.test.ts test/gmailMonitoringStatusDb.test.ts test/gmailSyncPace.test.ts test/gmailApplicationUpdatesDb.test.ts test/sourceSchedulerTasks.test.ts test/proposalPrivateOwnerGate.test.ts test/policyEnforcementPoints.test.ts test/gmailSyncContract.test.ts test/agentGroupsService.test.ts test/gmailBrokerDb.test.ts test/gmailConnectionDb.test.ts test/gmailMailReadDb.test.ts test/gmailMessageText.test.ts test/gmailOAuthTransport.test.ts test/gmailReadContract.test.ts test/sourceRequestBrokerDb.test.ts test/sourceRequestQuotaDb.test.ts test/sourceRequestReviewDb.test.ts test/sourceCustomSourceCredential.test.ts test/managedSubscriptionOAuth.test.ts test/managedSubscriptionOAuthDb.test.ts test/providersCredentialsAuthority.test.ts test/credentialSpendDb.test.ts test/operationRoutes.test.ts test/operationExecutorDb.test.ts test/projectSourceOperationsDb.test.ts test/agentGuides.test.ts test/config.test.ts test/baselineSchema.test.ts test/leafDomainRepositoryBehavior.test.ts test/jobsSchedulers.test.ts test/hostsRoutes.test.ts test/boundaries.test.ts test/testHygiene.test.ts
 
 cd ../apps/web
 node node_modules/typescript/bin/tsc --noEmit
-node node_modules/vitest/vitest.mjs run src/__tests__/gmail-api.test.ts src/__tests__/api-entrypoint.test.ts src/modules/sources/__tests__/GmailConnectionsCard.test.tsx src/modules/sources/__tests__/GmailMonitorsCard.test.tsx src/modules/projects/__tests__/ProjectGmailThreads.test.tsx src/modules/sources/__tests__/SourceAccessPage.test.tsx src/modules/projects/__tests__/SourcesAreaPage.test.tsx src/modules/sources/__tests__/SourceChannelsPage.test.tsx src/modules/conversation/__tests__/gmailPrivateReadCard.test.tsx
+node node_modules/vitest/vitest.mjs run src/__tests__/gmail-api.test.ts src/__tests__/api-entrypoint.test.ts src/modules/sources/__tests__/GmailConnectionsCard.test.tsx src/modules/sources/__tests__/GmailMonitorsCard.test.tsx src/modules/projects/__tests__/ProjectGmailThreads.test.tsx src/modules/sources/__tests__/SourceAccessPage.test.tsx src/modules/projects/__tests__/SourcesAreaPage.test.tsx src/modules/sources/__tests__/SourceChannelsPage.test.tsx src/modules/conversation/__tests__/gmailPrivateReadCard.test.tsx src/modules/conversation/__tests__/gmailMonitorInPlace.test.tsx src/modules/memory/__tests__/ProposalDetailPage.test.tsx src/modules/memory/__tests__/ProposalsPage.test.tsx
 node node_modules/vite/bin/vite.js build
 # Visual check after a presentation change (built app, synthetic APIs; part of
 # test:layout; screenshots in GMAIL_SHOTS, default /tmp/rainver-gmail-shots):
 node --test src/__tests__/gmail-sources.browser.mjs
+# A monitor card and the owner's own status panel in a Project mainline conversation
+# (connect in place, choose, accept; page, pause, resume in place; both themes,
+# English/Chinese, 390/1280; element screenshots only when GMAIL_MONITOR_SHOTS is set):
+node --test src/__tests__/gmail-monitor-conversation.browser.mjs
+# A monitor card's mailbox chosen and decided from the Proposals list and its
+# detail (never an Agent and model; both themes, English/Chinese, 390/1280; full
+# page screenshots only when GMAIL_PROPOSAL_SHOTS is set):
+node --test src/__tests__/gmail-monitor-proposal-review.browser.mjs
+```
+
+## Project resource grants (ADR 0039 §2)
+
+Offered Gmail mailboxes and Project Sources, their requests, caps and ending
+([Projects](architecture/PROJECTS.md#project-resource-grants)). Node 24, shared
+real PG; Gmail and Source executors are stubbed and no instance data is used.
+
+```bash
+cd server
+REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/projectSourceGrantsDb.test.ts
+REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/gmailApplicationUpdatesDb.test.ts -t "ADR 0039"
+cd ../apps/web
+node node_modules/vitest/vitest.mjs run src/modules/projects/__tests__/ProjectResourcesDialog.test.tsx
+# Built app, synthetic APIs (part of test:layout): the Project menu's Shared resources
+# in both themes, English/Chinese, 390/1280; screenshots in RESOURCE_SHOTS
+# (default /tmp/rainver-resource-shots).
+node node_modules/vite/bin/vite.js build && node --test src/__tests__/project-resources.browser.mjs
 ```
 
 Pre-commit full suites, once each, bounded so a hang ends as **incomplete**:
@@ -1192,6 +1337,35 @@ from `server` (needs the web build and Playwright Chromium for its browser
 cases) and `timeout --signal=INT --kill-after=60 1800 node node_modules/vitest/vitest.mjs run`
 from `apps/web`. A real Google client, consent or mailbox is outside these
 commands and needs explicit configuration and authorization.
+
+### Gmail monitoring after an upgrade
+
+Migrations 0035 and 0036 need no manual step. With explicit authorization for a real
+instance, its operator can confirm:
+
+1. **Without push.** Open Connectors → Gmail → rules. Each monitored mailbox
+   shows "Scheduled checks, not real time", a successful check within about 5 min of the
+   upgrade, and a new one about every 3 min.
+2. **With push.** In the Google Cloud project of the OAuth client, check the topic,
+   the publish right of `gmail-api-push@system.gserviceaccount.com`, and a push
+   subscription to `<PUBLIC_BASE_URL>/api/v1/sources/gmail/push` with an OIDC token for
+   `GMAIL_PUBSUB_PUSH_AUDIENCE` and the configured service account. Within
+   minutes of the first check the mailbox turns to "Real time" with a push time. If it says
+   notifications are not arriving, read the subscription's delivery errors: 401 is audience, account or
+   subscription name; 404 is push not configured on this instance.
+3. **New mail.** Send a test message to a mailbox with application updates.
+   With push its round starts within seconds, or within about a minute after a round
+   that emptied the queue. Pause the subscription and repeat: it is found within about 5.5 min.
+4. **Agent.** Ask "is my mailbox monitoring working, and is it real time?" in a private
+   conversation and in a Project Room. Only the private answer names the
+   mailbox and times.
+
+```sql
+-- Content-free state per mailbox, for the instance operator.
+SELECT state, last_success_at, next_poll_at, retry_not_before, quota_hold, failure_count, last_error_code,
+       jsonb_array_length(scan_message_ids) AS scan_left, last_push_at, last_push_published_at, push_unconfirmed_since, watch_expires_at, watch_error_code
+  FROM gmail_mailbox_sync_states ORDER BY last_success_at;
+```
 
 ## Calendar verification
 

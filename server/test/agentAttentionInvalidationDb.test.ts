@@ -1,9 +1,10 @@
+import { AgentAttentionQuerySchema } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { changeReadState } from "../src/modules/agentAttention/readStateService.js";
 import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
-import { attentionBaseline, readAttentionSnapshot, type AttentionSnapshotCache } from "../src/modules/agentAttention/snapshot.js";
+import { acquireAttentionSnapshotCache, attentionBaseline, readAttentionPage, readAttentionSnapshot, type AttentionSnapshotCache } from "../src/modules/agentAttention/snapshot.js";
 import { conversationIntegrationSummaries } from "../src/modules/projectFolders/workspaceIntegrationSummary.js";
 import { seedAttentionRun } from "./support/agentAttentionSeeds.js";
 import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
@@ -124,6 +125,120 @@ describe("transactional Attention source invalidation", () => {
     expect(updated.unread_count).toBe(0);
     expect(updated.signals).not.toBe(own.signals);
     expect((await other.read()).signals).toBe(member.signals);
+  });
+
+  it("shares HTTP pages with the stream, refreshing decisions alone until a source or permission changes", async ctx => {
+    if (!db.available) return ctx.skip();
+    await seedAttentionRun(db.pool, { space, owner: user });
+    const reader = acquireAttentionSnapshotCache(db.pool, user);
+    const page = (params = {}) => readAttentionPage(db.pool, user, AgentAttentionQuerySchema.parse(params));
+    try {
+      const initial = await readAttentionSnapshot(db.pool, user, baseline, reader.cache);
+      const item = initial.page.items[0]!, state = item.read_states[0]!;
+      const builds = vi.spyOn(AgentAttentionRepository.prototype, "facts");
+      try {
+        expect((await page()).items).toEqual(initial.page.items);
+        const first = await page({ limit: 1, space_id: space });
+        const next = await page({ limit: 1, space_id: space, cursor: first.next_cursor });
+        expect(next.items[0]!.work_key).not.toBe(first.items[0]!.work_key);
+        expect(builds).not.toHaveBeenCalled();
+        await changeReadState(db.pool, user, {space_id: space, identity: item.identity,
+          subject: state.subject, state_version: state.state_version, action: "read"});
+        builds.mockClear();
+        expect((await page()).items).toHaveLength(1);
+        expect((await page({view:"history"})).items.find(i => i.work_key === item.work_key)?.unread).toBe(false);
+        expect((await readAttentionSnapshot(db.pool, user)).unread_count).toBe(1);
+        expect(builds).not.toHaveBeenCalled();
+        await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+        expect((await page({view:"history"})).items).toEqual([]);
+        expect(builds).toHaveBeenCalledTimes(1);
+      } finally { builds.mockRestore(); }
+    } finally { reader.release(); }
+  });
+
+  it("restores eligible pages and all signals after disconnect, rejects expired, read-changed or revoked summaries", async ctx => {
+    if (!db.available) return ctx.skip();
+    const other = await seedAttentionRun(db.pool, {space, owner: user, status: "running"});
+    const initial = await read();
+    const cold = () => readAttentionSnapshot(db.pool, user, baseline, {});
+    const builds = vi.spyOn(AgentAttentionRepository.prototype, "facts");
+    try {
+      const restored = await cold();
+      expect(restored.page.items).toEqual(initial.page.items);
+      expect(restored.version).toBe(initial.version);
+      expect(restored.signals).toEqual(initial.signals);
+      expect(restored.unread_count).toBe(initial.unread_count);
+      const filtered = await readAttentionPage(db.pool, user, AgentAttentionQuerySchema.parse({scope:"all_visible", group:"working"}));
+      expect(filtered.items.map(item => item.identity.source_id)).toEqual([other]);
+      expect(builds).not.toHaveBeenCalled();
+      await db.pool.query("UPDATE agent_attention_work_summaries SET valid_until=now() WHERE user_id=$1", [user]);
+      expect((await cold()).version).toBe(initial.version);
+      expect(builds).toHaveBeenCalledTimes(1);
+
+      const item = initial.page.items.find(work => work.identity.source_id === run)!;
+      const state = item.read_states[0]!;
+      await changeReadState(db.pool, user, { space_id: space, identity: item.identity, subject: state.subject,
+        state_version: state.state_version, action: "read" });
+      const changed = await cold();
+      expect(changed.unread_count).toBe(0);
+      expect(changed.page.items.map(item => item.identity.source_id)).toEqual([other]);
+      const history = await readAttentionPage(db.pool, user, AgentAttentionQuerySchema.parse({view:"history"}));
+      expect(history.items).toHaveLength(2);
+      await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE user_id=$1", [user]);
+      expect((await cold()).page.items).toEqual([]);
+    } finally { builds.mockRestore(); }
+  });
+
+  it("refreshes just the changed Run and falls back on a writer gap or any broader change in the same transaction", async ctx => {
+    if (!db.available) return ctx.skip();
+    const second = await seedAttentionRun(db.pool, {space, owner: user});
+    await read();
+    const unchanged = cache.current!.works.find(item => item.identity.source_id === second)!;
+    const writer = await db.pool.connect();
+    const builds = vi.spyOn(AgentAttentionRepository.prototype, "facts");
+    const rename = "UPDATE agents SET name=$2 WHERE id=(SELECT agent_id FROM runs WHERE id=$1)";
+    try {
+      await writer.query("BEGIN");
+      await writer.query("UPDATE runs SET status='running' WHERE id=$1", [run]);
+      await writer.query("UPDATE run_attempts SET ended_at=NULL WHERE run_id=$1", [run]);
+      await writer.query("COMMIT");
+      expect((await read()).page.counts.working).toBe(1);
+      expect(builds).toHaveBeenCalledTimes(1);
+      expect(builds.mock.calls[0]![3]?.selectedRunIds).toEqual([run]);
+      expect(cache.current!.works.find(item => item.identity.source_id === second)).toBe(unchanged);
+      // An independently rebuilt snapshot must agree even on the version,
+      // signal identities and non-displayed children.
+      const incremental = await read();
+      await db.pool.query("DELETE FROM agent_attention_work_summaries WHERE user_id=$1", [user]);
+      const full = await readAttentionSnapshot(db.pool, user, baseline, {});
+      expect(incremental.version).toBe(full.version);
+      expect(incremental.signals).toEqual(full.signals);
+      expect(incremental.page.items).toEqual(full.page.items);
+      // A reader missing the preceding broad commit on this slot cannot
+      // use the latest progress hint, even when only one Run is named.
+      await writer.query(rename, [second, "Missed source"]);
+      await writer.query("UPDATE runs SET status='failed' WHERE id=$1", [run]);
+      const skipped = await read();
+      expect(skipped.page.items.find(i => i.identity.source_id === second)?.runs[0]?.agent_name).toBe("Missed source");
+      expect(builds.mock.calls.at(-1)![3]).toBeUndefined();
+      for (const broadFirst of [true, false]) {
+        const label = broadFirst ? "Before" : "After";
+        await writer.query("BEGIN");
+        if (broadFirst) await writer.query(rename, [second, label]);
+        await writer.query("UPDATE runs SET ended_at=now() WHERE id=$1", [run]);
+        if (!broadFirst) await writer.query(rename, [second, label]);
+        await writer.query("COMMIT");
+        expect((await read()).page.items.find(i => i.identity.source_id === second)?.runs[0]?.agent_name).toBe(label);
+        expect(builds.mock.calls.at(-1)![3]).toBeUndefined();
+      }
+      await writer.query("UPDATE runs SET status='running' WHERE id=ANY($1::varchar[])", [[run,second]]);
+      expect((await read()).page.counts.working).toBe(2);
+      expect(builds.mock.calls.at(-1)![3]).toBeUndefined();
+    } finally {
+      builds.mockRestore();
+      await writer.query("ROLLBACK");
+      writer.release();
+    }
   });
 
   it("shares one build across overlapping readers even with another domain committing between them", async ctx => {

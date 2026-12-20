@@ -57,7 +57,7 @@ describe('Project approval writer preflight',()=>{
   if(!db.available)return;
   const definitions=new ProjectDefinitionProposalService(db.pool);
   const first=kind==='definition'?await definitions.proposeDefinition(identity,project,{goal:'Before'},{agentId:agent}):await propose();
-  const id=String(first.proposal.id);const request=await linkProposalOperation(db.pool,identity,id);
+  const id=String(first.proposal!.id);const request=await linkProposalOperation(db.pool,identity,id);
   const row=(await db.pool.query('SELECT * FROM operation_idempotency WHERE id=$1',[request])).rows[0]!;
   const other=randomUUID();await seedSpaceMember(db.pool,{space,user:other});
   await db.pool.query('UPDATE projects SET owner_user_id=$2 WHERE id=$1',[project,other]);await db.pool.query('DELETE FROM project_members WHERE project_id=$1 AND user_id=$2',[project,owner]);await db.pool.query("UPDATE space_memberships SET role='member' WHERE space_id=$1 AND user_id=$2",[space,owner]);

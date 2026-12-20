@@ -26,6 +26,8 @@ import { AgentAttentionProvider } from '../modules/agent_work/AgentAttentionProv
 import { useAppTranslation } from '../i18n'
 import { useIPhonePwaViewport } from './useIPhonePwaViewport'
 
+import { SidecarTransfer } from '../modules/conversation/SidecarTransfer'
+import { AssistantDock } from '../modules/personal_assistant/AssistantDock'
 import { AssistantLauncher } from '../modules/personal_assistant/AssistantLauncher'
 
 const RAIL_KEY = 'rainver:rail-expanded'
@@ -45,7 +47,7 @@ function ThemeToggle() {
   return (
     <button
       onClick={toggleTheme}
-      className="flex items-center justify-center w-8 h-8 rounded-md border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+      className="flex items-center justify-center w-8 h-8 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
       title={theme === 'dark' ? t('shell.switch_to_light') : t('shell.switch_to_dark')}
     >
       {theme === 'dark' ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
@@ -84,7 +86,7 @@ function UserMenu() {
     return (
       <button
         onClick={() => navigate('/login')}
-        className="flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border text-[12px] font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+        className="flex items-center gap-1.5 h-8 px-2.5 rounded-md bg-muted text-[12px] font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
       >
         {t('shell.sign_in')}
       </button>
@@ -132,10 +134,11 @@ function UserMenu() {
 
 /* ── Scene header (title + collapsed-sidebar expand handle + space context) ─── */
 function SceneHeader({
-  title, isHome, sidebarCollapsed, hasSidebar, onExpandSidebar,
+  title, isHome, showSpaceSwitcher, sidebarCollapsed, hasSidebar, onExpandSidebar,
 }: {
   title: string
   isHome: boolean
+  showSpaceSwitcher: boolean
   sidebarCollapsed: boolean
   hasSidebar: boolean
   onExpandSidebar: () => void
@@ -143,7 +146,7 @@ function SceneHeader({
   const { t } = useAppTranslation()
   return (
     <header
-      className="shrink-0 flex items-center gap-2.5 h-14 px-4 border-b border-border bg-card"
+      className="shrink-0 flex items-center gap-2 h-14 px-3 md:h-16 md:px-5 border-b border-border bg-card"
     >
       {hasSidebar && sidebarCollapsed ? (
         <button
@@ -168,7 +171,7 @@ function SceneHeader({
       <div className="flex-1" />
 
       <div className="flex items-center gap-1.5">
-        <SpaceSwitcher />
+        {showSpaceSwitcher && <SpaceSwitcher />}
         <ThemeToggle />
         <UserMenu />
       </div>
@@ -261,7 +264,8 @@ function ShellContent() {
     // page. What it may offer as a destination is declared from below: the
     // Project shell names the Project, an Area names the object it is about.
     <ProjectCaptureTargetProvider>
-    <div className="app-safe-shell fixed inset-0 flex overflow-hidden overscroll-none bg-background text-foreground">
+    <AssistantDock key={currentUser?.id}>
+    <div className="app-safe-shell fixed inset-0 flex overflow-hidden overscroll-none bg-canvas text-foreground">
       {/* data-shell-chrome: what the Reader's focus mode hides (see index.css). */}
       <div data-shell-chrome data-app-chrome className="contents">
       <GlobalRail
@@ -284,11 +288,12 @@ function ShellContent() {
       )}
       </div>
 
-      <div className="flex-1 flex flex-col min-h-0 min-w-0">
+      <div className="shell-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background">
         <div data-shell-chrome data-app-chrome className="contents">
         <SceneHeader
           title={title}
           isHome={isHome}
+          showSpaceSwitcher={!/^\/knowledge\/notes(?:\/|$)/.test(logicalPath)}
           hasSidebar={Boolean(scene)}
           sidebarCollapsed={sceneCollapsed}
           onExpandSidebar={() => setSceneCollapsed(false)}
@@ -298,9 +303,9 @@ function ShellContent() {
         </div>
 
         <ReleaseNotice />
-        <main className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
+        <main data-scroll-root className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
           <SettingsNavigation />
-          <Outlet />
+          <SidecarTransfer><Outlet /></SidecarTransfer>
         </main>
 
         <div data-shell-chrome data-app-chrome className="contents"><MobileTabBar spaceId={preferredSpaceId} navigationSpace={navigationSpace} pendingReviewCount={pendingReviewCount} canManageSpace={canManageSpace} canManageInstance={canManageInstance} pluginModules={pluginNavItems} /></div>
@@ -311,6 +316,8 @@ function ShellContent() {
       <Toaster
         theme={theme}
         position="bottom-right"
+        offset={{ bottom: 'var(--shell-toast-bottom)' }}
+        mobileOffset={{ bottom: 'var(--shell-toast-bottom)' }}
         toastOptions={{
           style: {
             background: 'var(--card)',
@@ -320,6 +327,7 @@ function ShellContent() {
         }}
       />
     </div>
+    </AssistantDock>
     </ProjectCaptureTargetProvider>
   )
 }

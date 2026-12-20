@@ -165,7 +165,7 @@ async function preserveIgnoredFilesHeld(root:string,config:string,location:strin
    if(declarations.some(prefix=>within(path,prefix))){
     // Explicit directory-root authority: same-filesystem move, bounded root
     // count and finite retention, without scanning/copying a multi-GiB cache.
-    await validateDeclaredTree(source.path);
+    await validateDeclaredTree(source.path,path);
     (manifest.retired_paths??=[]).push(path);
    }else manifest.bytes+=await durableSize(source.path);
    if(manifest.bytes>LIMIT)throw new Error('workspace_ignored_quota');
@@ -179,7 +179,7 @@ async function preserveIgnoredFilesHeld(root:string,config:string,location:strin
    await m.source.check();await m.destination.check();
   }
   await fault?.('preserved');
-  for(const path of manifest.retired_paths??[]){const p=await parent(files,path);try{await p.check();await validateDeclaredTree(p.path);}finally{await p.close();}}
+  for(const path of manifest.retired_paths??[]){const p=await parent(files,path);try{await p.check();await validateDeclaredTree(p.path,path);}finally{await p.close();}}
   if((await preservationRoots(root,declarations)).length)throw new Error('workspace_uncaptured_ignored');
   return {rollback,async commit(){manifest={...manifest,state:'preserved',...(manifest.retired_paths?.length?{retired_at:new Date().toISOString()}:{} )};await writeJsonDurable(join(base,'manifest.json'),manifest);
    if(manifest.paths.length&&manifest.paths.every(p=>manifest.retired_paths?.includes(p))&&base.endsWith('-preserved-ignored')){
@@ -295,20 +295,23 @@ async function readDeclarations(config:string,location:string):Promise<string[]>
 export async function declareIgnoredRoot(config:string,location:string,root:string,prefix:string,confirmed:boolean){
  if(!confirmed)throw new Error('explicit --confirm-rebuildable required');
  if(!SEGMENT.test(location))throw new Error('workspace_ignored_identity');validPrefix(prefix);
- const p=await parent(root,prefix);try{await p.check();const h=await directory(p.path);await h.close();await validateDeclaredTree(p.path);}finally{await p.close();}
+ const p=await parent(root,prefix);try{await p.check();const h=await directory(p.path);await h.close();await validateDeclaredTree(p.path,prefix);}finally{await p.close();}
  const dir=join(config,'ignored-rebuildable');await realDir(config);await realDir(dir,true);
  const values=await readDeclarations(config,location);if(!values.includes(prefix))values.push(prefix);
  if(values.length>128)throw new Error('workspace_ignored_quota');
  await writeJsonDurable(join(dir,location+'.json'),values);return {prefix,continuous:true,expires_after_days:30};
 }
-async function validateDeclaredTree(path:string,depth=0,budget={remaining:100000}){
+// These regular build stamps can occur inside an explicitly declared dist
+// tree. They never establish a declaration or relax credential checks.
+const buildStamp=/(?:^|\/)dist\/(?:\.tsbuildinfo|\.lock-sha256|\.official-plugins-build\.lock|official-plugins\/\.build-inputs\.json)$/u;
+async function validateDeclaredTree(path:string,relative:string,depth=0,budget={remaining:100000}){
  if(depth>64||--budget.remaining<0)throw new Error('workspace_ignored_scan_limit');
- const st=await lstat(path);if(st.isSymbolicLink())throw new Error('workspace_ignored_sensitive_prefix');
+ const st=await lstat(path);if(st.isSymbolicLink()||relative.split('/').at(-1)!.startsWith('.')&&(!st.isFile()||!buildStamp.test(relative)))throw new Error('workspace_ignored_sensitive_prefix');
  if(st.isFile()){const h=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW);try{const current=await h.stat();if(current.ino!==st.ino||current.dev!==st.dev)throw new Error('workspace_ignored_path_changed');await h.sync();}finally{await h.close();}return;}
  if(!st.isDirectory())throw new Error('workspace_ignored_sensitive_prefix');
  const h=await directory(path);try{for await(const e of await opendir(fdPath(h))){
-  if(looksSecretLikePath(e.name)||e.name.startsWith('.')||/^(?:credentials?|secrets?|id_rsa|id_ed25519)$/i.test(e.name))throw new Error('workspace_ignored_sensitive_prefix');
-  await validateDeclaredTree(join(fdPath(h),e.name),depth+1,budget);
+  if(looksSecretLikePath(e.name)||/^(?:credentials?|secrets?|id_rsa|id_ed25519)$/i.test(e.name))throw new Error('workspace_ignored_sensitive_prefix');
+  await validateDeclaredTree(join(fdPath(h),e.name),relative+'/'+e.name,depth+1,budget);
  }await h.sync();}finally{await h.close();}
 }
 async function splitDeclaredRoots(root:string,paths:string[],prefixes:string[]):Promise<string[]>{

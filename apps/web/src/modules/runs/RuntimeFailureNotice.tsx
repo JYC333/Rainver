@@ -3,7 +3,7 @@ import { hostsApi } from '../../api/client'
 import { ConversationLink, useConversationScope } from '../conversation/ConversationScope'
 import { Button } from '../../components/ui/button'
 import { useAppTranslation } from '../../i18n'
-import { formatDateTime, formatNumber } from '../../i18n/format'
+import { formatDateTime } from '../../i18n/format'
 import { errMsg } from '../../lib/utils'
 import type { Run } from '../../types/api'
 import { commandCenterRuntimePath } from '../command_center/hostLinks'
@@ -59,10 +59,5 @@ export function RuntimeFailureNotice({ run, flat = false }: { run: Run; flat?: b
     </div>}
     {report && <p role="status" className="text-xs text-muted-foreground">{t(`runtime_failure_ui.report.${report.key}`, { host: report.host })}{report.at ? ` · ${t('runtime_failure_ui.reported_at', { at: formatDateTime(report.at) })}` : ''}</p>}
     {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-    {(run.error_message || failure.evidence) && <details className="text-xs text-muted-foreground">
-      <summary className="cursor-pointer hover:text-foreground">{t('runtime_failure_ui.details')}</summary>
-      <p className="mt-2 whitespace-pre-wrap break-words">{run.error_message ?? failure.evidence?.message}</p>
-      {failure.evidence?.phase_elapsed_ms !== undefined && <p>{t('runtime_failure_ui.phase_duration', { seconds: formatNumber(failure.evidence.phase_elapsed_ms / 1000, { maximumFractionDigits: 1 }) })}</p>}
-    </details>}
   </section>
 }

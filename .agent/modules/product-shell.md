@@ -7,6 +7,9 @@
 The persistent application frame: space-aware chrome, two-tier navigation,
 quick capture, and account controls. The expanded quick capture panel sits
 above the personal assistant launcher on desktop and mobile.
+Use [Frontend Layout](frontend-layout.md#current-pattern) for the responsive
+frame and [UI 2.0](../architecture/UI_STYLE_GUIDE.md#theme-implementation)
+for theme startup, switching and shared colours.
 
 ## Owns
 - Top-level layout (`Shell.tsx`)
@@ -26,13 +29,13 @@ above the personal assistant launcher on desktop and mobile.
 
 ## Current navigation
 
-Rail (from `navigation.tsx`): Home · Agent Work · Command Center · Inbox · Reading ·
+Rail (from `navigation.tsx`): Home · Conversations · Command Center · Inbox · Reading ·
 Source settings · Review · Knowledge · Shared · Tasks · Projects · Agents ·
 Evolution · Instance Settings (instance admin) · Space Settings (space
 admin) · Connectors · Settings. The desktop rail scrolls when its entries exceed
 the viewport height. Connectors is a person-scoped destination.
 
-The mobile tab bar is the short daily subset: Home · Agent Work · Projects · More. Command Center is also available in More. Static shell and
+The mobile tab bar is the short daily subset: Home · Conversations · Projects · More. Command Center is also available in More. Static shell and
 navigation labels are translated through `apps/web/src/i18n/`; route IDs, Space
 scope, and permission gates remain language-independent.
 
@@ -46,9 +49,9 @@ mobile scene tabs use `SCENES` in `navigation.tsx`; registering a module in
 `registry.ts` alone does not add it to this navigation. The Skills route keeps
 the Agents scene active after navigation.
 
-Knowledge has no scene sidebar; sub-areas switch via
-`KnowledgeSectionHeader`. There is no `CommandPalette`, Project Folder
-switcher, or `RuntimeStatusBar`.
+See the [navigation model](../architecture/FRONTEND_INFORMATION_ARCHITECTURE.md#3a-navigation-model)
+for Knowledge's in-header section switcher. There is no `CommandPalette`,
+Project Folder switcher, or `RuntimeStatusBar`.
 
 Shell chrome (rail, scene sidebar, header and tabs, mobile tab bar, floating
 capture) and the Project area's navigation and side chat are wrapped in
@@ -78,21 +81,29 @@ the mobile conversation when its navigation is hidden. See
 routes outside the authenticated shell. `/settings/security` is an authenticated
 user surface inside the shell, with the Settings rail entry remaining available;
 `/instance-settings` contains the instance-admin Users & Security
-panel. A protected route always redirects unauthenticated users to `/login` and
-does not render product data while auth context is loading.
+panel. Protected routes wait for verified identity before mounting the app.
+An unavailable check keeps the requested URL and shows recovery with automatic
+and manual retry. A mounted workspace stays hidden and inert behind a modal during
+recovery. Its editors stay mounted for the same account. Confirmed expiry redirects to `/login`.
+Trusted offline notes retain their dedicated access path.
 
 A package's [standalone entry](../architecture/OFFICIAL_OPTIONAL_MODULES.md#standalone-entry)
 (`/apply` for PhD Application) is a signed-in route outside the Shell: no rail,
 tab bar, capture, assistant or release notice; sign-in returns to it. Its frame
-links back into the Shell only through Open in Rainver.
+opens the same Project overview as the main app. Open in Rainver returns
+to the matching Project page. Routine application work stays in the frame.
+Links to core editors open the full app.
 
-Agent Work is a personal module at `/agent-work`, under RequireAuth, with a Global
+Conversations (对话, formerly Agent Work) is a personal module at `/agent-work`, under RequireAuth, with a Global
 Rail entry and an explicit Home button. It never registers a Space-prefixed route
-and is a mobile primary tab. Its page owns selection, expansion, scroll and drafts. Shell mounts the account-keyed
+and is a mobile primary tab. The page owns selection, expansion and scroll. Room and direct
+drafts follow the existing Session editors. The account-keyed `AssistantDock`
+lets the launcher place the same personal assistant inside the selected detail.
+The launcher returns when that detail closes, retaining the unsent draft. Shell mounts the account-keyed
 `AgentAttentionProvider`, which owns the authorized personal aggregate stream and
 mounted filter windows. Global Rail shows an accessible red dot when needs-you
 or unread work is nonzero; Home exposes needs-you/unread-work counts;
-Agent Work exposes freshness and explicit, default-off sound/desktop controls.
+Conversations exposes freshness and explicit, default-off sound/desktop controls.
 Sound/system delivery uses per-user Web Locks/BroadcastChannel. A visible in-app
 toast broadcasts its revision identity to other same-account tabs, clearing their
 pending copy and suppressing later duplicate display. Near-simultaneous arrivals
@@ -108,7 +119,7 @@ The provider owns no message store, per-Run content stream or execution path.
 
 On mobile, More exposes the remaining rail destinations and enabled plugin links,
 with the same Space/instance admin visibility gates. Review attention remains
-visible on More; Agent Work reuses the personal attention badge. The menu uses
+visible on More; Conversations reuses the personal attention badge. The menu uses
 the shared accessible dialog, closes on selection, and scrolls within the viewport.
 
 
@@ -134,10 +145,11 @@ from My reading. Home adds only a preferred-Space preview of the same reading AP
 Settings navigation is owned by Shell's `SettingsNavigation`: Settings owns
 Providers, Usage and Security; Space Settings owns Optional Modules, Network,
 Retrieval Settings and Prompt Library; Instance Settings owns its root and nested
-routes. Child pages show only an explicit Back to Settings link, without a
-second parent icon or breadcrumb trail. The three settings roots have no extra navigation row or Back to Home
-button. Links use deterministic parent
-routes and preserve the active Space instead of depending on browser history.
+routes. The Shell shows one return link named for the parent settings page.
+For example, Network Profiles shows **Back to Space Settings**. The three
+settings roots have no extra navigation row or Back to Home button. Links use
+deterministic parent routes and preserve the active Space instead of depending
+on browser history.
 Desktop Global Rail and mobile More share `railItemActive`, including Settings
 highlighting on Providers and Usage. This adds no permission or backend changes.
 

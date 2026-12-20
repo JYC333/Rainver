@@ -52,7 +52,7 @@ export const gmailConnections = pgTable("gmail_connections", {
 	check("ck_gmail_connections_credential_status", sql`(status = 'active') = (credential_id IS NOT NULL)`),
 	check("ck_gmail_connections_generation", sql`generation >= 1`),
 	check("ck_gmail_connections_scopes", sql`jsonb_typeof(granted_scopes) = 'array'`),
-	check("ck_gmail_connections_error_class", sql`last_error_class IS NULL OR last_error_class IN ('transient', 'invalid_grant', 'scope', 'uncertain')`),
+	check("ck_gmail_connections_error_class", sql`last_error_class IS NULL OR last_error_class IN ('transient', 'invalid_grant', 'scope', 'uncertain', 'configuration')`),
 	check("ck_gmail_connections_subject", sql`google_subject ~ '^[!-~]{1,255}$'`),
 ]);
 
@@ -167,6 +167,8 @@ export const gmailReadAuditEvents = pgTable("gmail_read_audit_events", {
  * Project goes away), never an audience: no Project member but the owner can
  * see it. Created only by the owner accepting a `gmail_monitor_create`
  * proposal; `active_since` is that acceptance time — older mail never matches.
+ * `retired`: ended once by the pre-upgrade retirement (ADR 0039 §4); kept so its
+ * match ledger and Inbox history stay, never matched, listed, reused or resumed.
  */
 export const gmailMonitorRules = pgTable("gmail_monitor_rules", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),
@@ -189,7 +191,7 @@ export const gmailMonitorRules = pgTable("gmail_monitor_rules", {
 	unique("uq_gmail_monitor_rules_proposal").on(table.proposalId),
 	foreignKey({ columns: [table.gmailConnectionId, table.spaceId, table.ownerUserId], foreignColumns: [gmailConnections.id, gmailConnections.spaceId, gmailConnections.ownerUserId], name: "gmail_monitor_rules_connection_fkey" }).onDelete("cascade"),
 	foreignKey({ columns: [table.projectId], foreignColumns: [projects.id], name: "gmail_monitor_rules_project_id_fkey" }).onDelete("set null"),
-	check("ck_gmail_monitor_rules_status", sql`status IN ('active', 'paused')`),
+	check("ck_gmail_monitor_rules_status", sql`status IN ('active', 'paused', 'retired')`),
 	check("ck_gmail_monitor_rules_criteria", sql`jsonb_typeof(criteria) = 'object'`),
 	check("ck_gmail_monitor_rules_match_count", sql`match_count >= 0`),
 	check("ck_gmail_monitor_rules_purpose", sql`length(btrim(purpose)) > 0`),
@@ -223,15 +225,32 @@ export const gmailMailboxSyncStates = pgTable("gmail_mailbox_sync_states", {
 	watchExpiresAt: timestamp("watch_expires_at", { withTimezone: true, mode: 'string' }),
 	watchCheckedAt: timestamp("watch_checked_at", { withTimezone: true, mode: 'string' }),
 	lastPushAt: timestamp("last_push_at", { withTimezone: true, mode: 'string' }),
+	/** Google's publish time of that push: only compared with other publish times and Gmail receipt times, never with this server's clock. */
+	lastPushPublishedAt: timestamp("last_push_published_at", { withTimezone: true, mode: 'string' }),
 	/** In-record progress: a history record holding more new mail than one sync reads. The cursor stays before it until it is done. */
 	recordHistoryId: varchar("record_history_id", { length: 32 }),
 	recordOffset: integer("record_offset").default(0).notNull(),
 	/** Durable retry floor after a failure: neither a push, a monitor change nor the schedule starts a sync before it. */
 	retryNotBefore: timestamp("retry_not_before", { withTimezone: true, mode: 'string' }),
+	/** Why the floor above holds without a failure: the day's request quota, or a wait Google asked for. NULL: neither. */
+	quotaHold: varchar("quota_hold", { length: 16 }),
+	/**
+	 * A dated scan (`baseline`, `recovering`) the quota or the time budget stopped: the mailbox position read before it
+	 * began, and the ids of its one page still to read. The cursor takes that position only once none is left.
+	 */
+	scanHistoryId: varchar("scan_history_id", { length: 32 }),
+	scanMessageIds: jsonb("scan_message_ids"),
 	/** `users.watch` renewal, recorded apart from the sync result. */
 	watchErrorCode: varchar("watch_error_code", { length: 64 }),
 	watchRetryAt: timestamp("watch_retry_at", { withTimezone: true, mode: 'string' }),
 	watchFailureCount: integer("watch_failure_count").default(0).notNull(),
+	/**
+	 * Since when a successful watch (or new mail a scheduled check found first) has gone without any push: Google
+	 * notifies at once after every `users.watch`, so silence means the delivery path does not work. NULL once a push arrives.
+	 */
+	pushUnconfirmedSince: timestamp("push_unconfirmed_since", { withTimezone: true, mode: 'string' }),
+	/** When this mailbox's monitoring last (re)started: an older `last_success_at` is not a missed check. */
+	monitoringSince: timestamp("monitoring_since", { withTimezone: true, mode: 'string' }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
@@ -245,6 +264,8 @@ export const gmailMailboxSyncStates = pgTable("gmail_mailbox_sync_states", {
 	check("ck_gmail_mailbox_sync_failures", sql`failure_count >= 0`),
 	check("ck_gmail_mailbox_sync_error_code", sql`last_error_code IS NULL OR last_error_code ~ '^gmail_[a-z_]{1,58}$'`),
 	check("ck_gmail_mailbox_sync_record", sql`(record_history_id IS NULL AND record_offset = 0) OR (record_history_id ~ '^[0-9]{1,20}$' AND record_offset > 0)`),
+	check("ck_gmail_mailbox_sync_quota_hold", sql`quota_hold IS NULL OR quota_hold IN ('day', 'cooldown')`),
+	check("ck_gmail_mailbox_sync_scan", sql`(scan_history_id IS NULL AND scan_message_ids IS NULL) OR (state <> 'ok' AND scan_history_id ~ '^[0-9]{1,20}$' AND jsonb_typeof(scan_message_ids) = 'array')`),
 	check("ck_gmail_mailbox_sync_watch_error_code", sql`watch_error_code IS NULL OR watch_error_code ~ '^gmail_[a-z_]{1,58}$'`),
 	check("ck_gmail_mailbox_sync_watch_failures", sql`watch_failure_count >= 0`),
 ]);
@@ -312,21 +333,67 @@ export const gmailDigests = pgTable("gmail_digests", {
 	/** Same-consent application recovery requested by the owner on a new card. Cleared with the mail ledger writes. */
 	mailRecoveryAfter: timestamp("mail_recovery_after", { withTimezone: true, mode: 'string' }),
 	mailRecoveryPartial: boolean("mail_recovery_partial").default(false).notNull(),
+	/** Ids of that recovery's one listed page still to read, while the quota stops its scan part-way. Meaningless without `mail_recovery_after`. */
+	mailRecoveryMessageIds: jsonb("mail_recovery_message_ids"),
 	/**
 	 * Application updates enabled from a Room or the Project mainline (ADR 0035 §1): that shared conversation,
 	 * where only structured results on applications shared with the Project are posted. The automation itself
 	 * runs in `session_id`, the owner's private execution conversation. Null when enabled in a private one.
 	 */
 	noticeSessionId: varchar("notice_session_id", { length: 36 }),
+	/**
+	 * Application updates checking for missed mail once a day (`local_time` in `time_zone`) instead of with the mailbox's
+	 * frequent checks: the next daily slot (null while paused, ended or checked frequently), the end of the window the last
+	 * finished catch-up covered (where the next one starts), the end of the one in progress (its start is
+	 * `mail_recovery_after`), and what the last one did. Times and a count only.
+	 */
+	catchUpNextAt: timestamp("catch_up_next_at", { withTimezone: true, mode: 'string' }),
+	catchUpCheckedUntil: timestamp("catch_up_checked_until", { withTimezone: true, mode: 'string' }),
+	catchUpStartedAt: timestamp("catch_up_started_at", { withTimezone: true, mode: 'string' }),
+	catchUpLastAt: timestamp("catch_up_last_at", { withTimezone: true, mode: 'string' }),
+	catchUpLastFound: integer("catch_up_last_found").default(0).notNull(),
+	catchUpPartial: boolean("catch_up_partial").default(false).notNull(),
+	/**
+	 * Application updates checking for missed mail on any recurring time rule (a `ScheduleSpec`: an interval, several times a
+	 * day, chosen weekdays or month days, cron lists) instead of one daily `local_time`, which is then null. Only an owner
+	 * card writes it, as the daily time (ADR 0034 §1a).
+	 */
+	catchUpSchedule: jsonb("catch_up_schedule"),
+	/**
+	 * A daily summary delivered on any recurring time rule (a `ScheduleSpec`: an interval, several times a day, chosen
+	 * weekdays or month days, cron lists) instead of one daily `local_time`, which is then null; `time_zone` is the rule's
+	 * zone. Each delivery still covers the mail since the previous one, so slots neither repeat nor skip mail.
+	 */
+	deliverySchedule: jsonb("delivery_schedule"),
+	/**
+	 * A daily summary's owner asked for one delivery now (schedule control): it covers the mail since the previous delivery
+	 * up to its start, leaves `next_run_at` where it is and is cleared when any delivery starts.
+	 */
+	runRequestedAt: timestamp("run_requested_at", { withTimezone: true, mode: 'string' }),
+	/**
+	 * Moves with every accepted card that sets the missed-mail schedule (schedule-only or full). A card freezes it when drafted
+	 * and is refused once it moved, so a card drafted against an earlier schedule is never applied, even after the same
+	 * time is set again (A → B → A).
+	 */
+	scheduleRevision: integer("schedule_revision").default(0).notNull(),
+	/**
+	 * The ended digest this one was set up to replace (ADR 0039 §3): a card naming an ended rule that still owes its
+	 * owner a step creates a new digest and records it here. Only this link — never another independent digest of the
+	 * same kind — makes the ended one "replaced" (`gmailDigestReplacedSql`).
+	 */
+	rebuiltFromDigestId: varchar("rebuilt_from_digest_id", { length: 36 }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
+	index("ix_gmail_digests_catch_up_due").using("btree", table.catchUpNextAt.asc().nullsLast()).where(sql`catch_up_next_at IS NOT NULL`),
 	index("ix_gmail_digests_owner_space").using("btree", table.ownerUserId.asc().nullsLast(), table.spaceId.asc().nullsLast()),
 	index("ix_gmail_digests_due").using("btree", table.status.asc().nullsLast(), table.nextRunAt.asc().nullsLast()),
 	// One card writes at most one digest of each kind: a combined card (`gmail_setup`, ADR 0035 §2) writes several kinds.
 	unique("uq_gmail_digests_proposal_kind").on(table.proposalId, table.kind),
-	// One live digest of a kind per mailbox and Project; its consent's own unique index says the same.
-	uniqueIndex("uq_gmail_digests_live").on(table.gmailConnectionId, table.projectId, table.kind).where(sql`status <> 'ended'`),
+	// ADR 0039 §3: a mailbox and Project may hold several independent digests of one kind, also identical ones; each has
+	// its own id, schedule, state and consent (`plugin_data_grants.subject_id`). Nothing makes one of them "the" digest.
+	index("ix_gmail_digests_connection_project_kind").using("btree", table.gmailConnectionId.asc().nullsLast(), table.projectId.asc().nullsLast(), table.kind.asc().nullsLast()).where(sql`status <> 'ended'`),
+	foreignKey({ columns: [table.rebuiltFromDigestId], foreignColumns: [table.id], name: "gmail_digests_rebuilt_from_digest_id_fkey" }).onDelete("set null"),
 	foreignKey({ columns: [table.gmailConnectionId, table.spaceId, table.ownerUserId], foreignColumns: [gmailConnections.id, gmailConnections.spaceId, gmailConnections.ownerUserId], name: "gmail_digests_connection_fkey" }).onDelete("cascade"),
 	foreignKey({ columns: [table.projectId, table.spaceId], foreignColumns: [projects.id, projects.spaceId], name: "gmail_digests_project_fkey" }).onDelete("cascade"),
 	foreignKey({ columns: [table.sessionId, table.spaceId], foreignColumns: [sessions.id, sessions.spaceId], name: "gmail_digests_session_fkey" }).onDelete("cascade"),
@@ -337,9 +404,90 @@ export const gmailDigests = pgTable("gmail_digests", {
 	check("ck_gmail_digests_effects", sql`effects IS NULL OR (jsonb_typeof(effects) = 'array' AND jsonb_array_length(effects) BETWEEN 1 AND 8)`),
 	check("ck_gmail_digests_status", sql`status IN ('active', 'paused', 'ended')`),
 	check("ck_gmail_digests_ended", sql`(status = 'ended') = (ended_at IS NOT NULL)`),
-	check("ck_gmail_digests_local_time", sql`(kind = 'daily' AND local_time IS NOT NULL AND time_zone IS NOT NULL AND local_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$') OR (kind IN ('rule', 'application') AND local_time IS NULL AND time_zone IS NULL)`),
+	// A daily summary's delivery time; an application automation's optional daily catch-up time (null: frequent checks).
+	check("ck_gmail_digests_local_time", sql`(kind = 'daily' AND time_zone IS NOT NULL AND ((local_time IS NOT NULL AND delivery_schedule IS NULL AND local_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$') OR (local_time IS NULL AND jsonb_typeof(delivery_schedule) = 'object'))) OR (kind = 'rule' AND local_time IS NULL AND time_zone IS NULL) OR (kind = 'application' AND (local_time IS NULL) = (time_zone IS NULL) AND (local_time IS NULL OR local_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'))`),
+	check("ck_gmail_digests_catch_up", sql`(catch_up_next_at IS NULL AND catch_up_started_at IS NULL) OR (kind = 'application' AND (local_time IS NOT NULL OR catch_up_schedule IS NOT NULL))`),
+	check("ck_gmail_digests_catch_up_schedule", sql`catch_up_schedule IS NULL OR (kind = 'application' AND local_time IS NULL AND time_zone IS NULL AND jsonb_typeof(catch_up_schedule) = 'object')`),
+	check("ck_gmail_digests_delivery_schedule", sql`(delivery_schedule IS NULL AND run_requested_at IS NULL) OR kind = 'daily'`),
+	check("ck_gmail_digests_catch_up_found", sql`catch_up_last_found >= 0`),
+	check("ck_gmail_digests_schedule_revision", sql`schedule_revision >= 0`),
 	check("ck_gmail_digests_failures", sql`failure_count >= 0`),
 	check("ck_gmail_digests_error_code", sql`last_error_code IS NULL OR last_error_code ~ '^gmail_[a-z_]{1,58}$'`),
+]);
+
+/**
+ * One monitoring problem of one mailbox (`subject_id` = the connection) or one application automation (the digest),
+ * as the health pass observes it (`gmailMonitoringAlerts.ts`): since when, whether its owner was told, and since when
+ * it has been well again. Codes and times only. It debounces, deduplicates and rate-limits the owner's notice.
+ */
+export const gmailMonitoringIncidents = pgTable("gmail_monitoring_incidents", {
+	subjectId: varchar("subject_id", { length: 36 }).primaryKey().notNull(),
+	gmailConnectionId: varchar("gmail_connection_id", { length: 36 }).notNull(),
+	digestId: varchar("digest_id", { length: 36 }),
+	spaceId: varchar("space_id", { length: 36 }).notNull(),
+	ownerUserId: varchar("owner_user_id", { length: 36 }).notNull(),
+	/** The problem last observed, since when, and whether the latest pass still saw it. */
+	code: varchar({ length: 64 }).notNull(),
+	problemOpen: boolean("problem_open").notNull(),
+	firstSeenAt: timestamp("first_seen_at", { withTimezone: true, mode: 'string' }).notNull(),
+	/** The problem the owner's one notice is about, NULL before any. It says "problem" while `alerted_at` is set, otherwise "works again". */
+	noticeCode: varchar("notice_code", { length: 64 }),
+	/** Since when that notice says there is a problem; NULL while it is only observed, and again after recovery. */
+	alertedAt: timestamp("alerted_at", { withTimezone: true, mode: 'string' }),
+	/** The problem last announced (brought back unread) and when: the same one is not announced again within the repeat window. */
+	alertedCode: varchar("alerted_code", { length: 64 }),
+	lastAlertAt: timestamp("last_alert_at", { withTimezone: true, mode: 'string' }),
+	/** Since when the announced problem has not been observed; a recovery is announced only after the hold-off. */
+	healthySince: timestamp("healthy_since", { withTimezone: true, mode: 'string' }),
+	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
+}, (table): PgTableExtraConfigValue[] => [
+	index("ix_gmail_monitoring_incidents_connection").using("btree", table.gmailConnectionId.asc().nullsLast()),
+	foreignKey({ columns: [table.gmailConnectionId, table.spaceId, table.ownerUserId], foreignColumns: [gmailConnections.id, gmailConnections.spaceId, gmailConnections.ownerUserId], name: "gmail_monitoring_incidents_connection_fkey" }).onDelete("cascade"),
+	foreignKey({ columns: [table.digestId], foreignColumns: [gmailDigests.id], name: "gmail_monitoring_incidents_digest_id_fkey" }).onDelete("cascade"),
+	check("ck_gmail_monitoring_incidents_code", sql`code ~ '^gmail_[a-z_]{1,58}$'`),
+	check("ck_gmail_monitoring_incidents_notice", sql`alerted_at IS NULL OR notice_code IS NOT NULL`),
+	check("ck_gmail_monitoring_incidents_alerted", sql`(alerted_code IS NULL) = (last_alert_at IS NULL) AND (alerted_at IS NULL OR last_alert_at IS NOT NULL)`),
+	check("ck_gmail_monitoring_incidents_subject", sql`subject_id = COALESCE(digest_id, gmail_connection_id)`),
+]);
+
+/**
+ * The owner's durable fault history of one Gmail connection (`gmailConnectionFaults.ts`): what failed when Rainver used
+ * its Google authorization, its fixed class and code, what it stopped, and how and when it ended. Unlike the alert row
+ * above, a row outlives recovery: a later success, a reconnect, a restart or an update closes it and never deletes it.
+ * One open row per class (`uq_gmail_connection_faults_open`) counts repeats instead of adding rows; closed rows are kept
+ * to a bounded number and age. No token, address, Google answer or message text. Forgetting the connection, deleting the
+ * person or the Space deletes it.
+ */
+export const gmailConnectionFaults = pgTable("gmail_connection_faults", {
+	id: varchar({ length: 36 }).primaryKey().notNull(),
+	gmailConnectionId: varchar("gmail_connection_id", { length: 36 }).notNull(),
+	spaceId: varchar("space_id", { length: 36 }).notNull(),
+	ownerUserId: varchar("owner_user_id", { length: 36 }).notNull(),
+	/** `authorization_revoked` (Google refused the grant), `scope_changed`, `configuration_unavailable` (this instance's OAuth client or key), `transient`. */
+	faultClass: varchar("fault_class", { length: 32 }).notNull(),
+	/** The fixed code of its last occurrence. */
+	code: varchar({ length: 64 }).notNull(),
+	/** Where it was seen: refreshing the access token, or the mailbox check before any Google request. */
+	source: varchar({ length: 16 }).notNull(),
+	firstAt: timestamp("first_at", { withTimezone: true, mode: 'string' }).notNull(),
+	lastAt: timestamp("last_at", { withTimezone: true, mode: 'string' }).notNull(),
+	occurrences: integer().default(1).notNull(),
+	/** Counts only, measured when it happened: what it stopped or ended. */
+	impact: jsonb().default({}).notNull(),
+	/** How it ended: `automatic` (a later attempt succeeded by itself), `reconnected` (the owner signed in again), `disconnected`. */
+	resolvedAt: timestamp("resolved_at", { withTimezone: true, mode: 'string' }),
+	resolution: varchar({ length: 16 }),
+}, (table): PgTableExtraConfigValue[] => [
+	index("ix_gmail_connection_faults_connection").using("btree", table.gmailConnectionId.asc().nullsLast(), table.firstAt.desc().nullsFirst()),
+	uniqueIndex("uq_gmail_connection_faults_open").on(table.gmailConnectionId, table.faultClass).where(sql`resolved_at IS NULL`),
+	foreignKey({ columns: [table.gmailConnectionId, table.spaceId, table.ownerUserId], foreignColumns: [gmailConnections.id, gmailConnections.spaceId, gmailConnections.ownerUserId], name: "gmail_connection_faults_connection_fkey" }).onDelete("cascade"),
+	check("ck_gmail_connection_faults_class", sql`fault_class IN ('authorization_revoked', 'scope_changed', 'configuration_unavailable', 'transient')`),
+	check("ck_gmail_connection_faults_code", sql`code ~ '^gmail_[a-z_]{1,58}$'`),
+	check("ck_gmail_connection_faults_source", sql`source IN ('token_refresh', 'mailbox_check')`),
+	check("ck_gmail_connection_faults_occurrences", sql`occurrences >= 1`),
+	check("ck_gmail_connection_faults_impact", sql`jsonb_typeof(impact) = 'object'`),
+	check("ck_gmail_connection_faults_times", sql`last_at >= first_at AND (resolved_at IS NULL OR resolved_at >= first_at)`),
+	check("ck_gmail_connection_faults_resolution", sql`(resolved_at IS NULL) = (resolution IS NULL) AND (resolution IS NULL OR resolution IN ('automatic', 'reconnected', 'disconnected'))`),
 ]);
 
 /**
@@ -400,6 +548,7 @@ export const gmailDigestItems = pgTable("gmail_digest_items", {
  */
 export const gmailDigestMailItems = pgTable("gmail_digest_mail_items", {
   backfillSent: boolean("backfill_sent").default(false).notNull(),
+  processingResults: jsonb("processing_results").default({}).notNull(),
 	digestId: varchar("digest_id", { length: 36 }).notNull(),
 	googleMessageId: varchar("google_message_id", { length: 64 }).notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),
@@ -490,6 +639,11 @@ export const gmailReadDelegations = pgTable("gmail_read_delegations", {
 	connectionGeneration: integer("connection_generation").notNull(),
 	projectId: varchar("project_id", { length: 36 }).notNull(),
 	granteeUserId: varchar("grantee_user_id", { length: 36 }),
+	/**
+	 * A Project-wide grant's audience (ADR 0039 §2): the people who read the Project when the owner granted it, or
+	 * NULL when the owner explicitly included current and future members. Joining a Project never widens it.
+	 */
+	memberUserIds: varchar("member_user_ids", { length: 36 }).array(),
 	queryScope: varchar("query_scope", { length: 200 }),
 	// A Project-wide grant can also come directly from the owner's Connector settings.
 	proposalId: varchar("proposal_id", { length: 36 }),
@@ -516,6 +670,7 @@ export const gmailReadDelegations = pgTable("gmail_read_delegations", {
 	check("ck_gmail_read_delegations_source", sql`${table.proposalId} IS NOT NULL OR ${table.granteeUserId} IS NULL`),
 	check("ck_gmail_read_delegations_end_reason", sql`end_reason IS NULL OR end_reason ~ '^gmail_[a-z_]{1,58}$'`),
 	check("ck_gmail_read_delegations_count", sql`read_count >= 0`),
+	check("ck_gmail_read_delegations_members", sql`member_user_ids IS NULL OR grantee_user_id IS NULL`),
 ]);
 
 /**

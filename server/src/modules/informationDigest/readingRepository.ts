@@ -6,6 +6,8 @@ import { contentResourceDefinition } from '../access/contentAccessRegistry.js';
 import { sourceItemDocumentReadableClause, sourceItemFullContentReadClause } from '../sources/sourceItemAccess.js';
 import { readingFamilySql, readingIdentityCtesSql, readingStatusSql, readingVersionCurrentSql } from '../sources/readingIdentity.js';
 import { personalMaterialClause, projectMaterialRowsSql, projectReadingAudienceClause } from '../sources/readingMaterial.js';
+import { GOAL_MEMBERSHIP_SQL } from '../sources/goals/membership.js';
+import { projectSupplyRowsSql } from '../informationCenter/repository.js';
 
 const itemAccess = contentResourceDefinition('source_item')!;
 export interface ReadingRow {
@@ -28,6 +30,13 @@ export class ReadingRepository {
     q?: string; projectId?: string; anchorId?: string; topic?: string; topicSelection?: 'important' | 'all';
     /** `oldest` pages from the longest-waiting item forward; the cursor's comparison flips with it. */
     favorite?: 'only'; sort?: 'newest' | 'oldest';
+    /** The reader's own private Project links (`projectMaterialRowsSql`'s `privateReader`): only for a result shown
+     * to that person alone (their HTTP Reading), never a Project conversation's audience. */
+    privateLinks?: boolean;
+    /** Live supply grants into `projectId` (`liveProjectSupplyGrantIds`); their items join as `project_supply` deliveries. */
+    supplyGrantIds?: string[];
+    /** Why the item is in this Project's list: a Project topic, Project material (incl. the reader's private link), or a supply. */
+    origin?: 'following' | 'material' | 'supply';
   }): Promise<{ rows: ReadingRow[]; total: number; fingerprint: string }> {
     const oldest = input.sort === 'oldest';
     const order = oldest ? 'available_at ASC,key ASC' : 'available_at DESC,key DESC';
@@ -37,12 +46,13 @@ export class ReadingRepository {
     // Directly followed collections are reading intake, not fabricated digest
     // recommendations. Eligibility comes only from server-recorded goal
     // membership (source_goal_items, written by the goal materializer from the
-    // actual goal/binding/collection); model-authored metadata never counts.
+    // actual goal/binding/collection, or a channel topic's own Channel links:
+    // GOAL_MEMBERSHIP_SQL); model-authored metadata never counts.
     const goalScope = (goal: string) => `((\$10::varchar IS NOT NULL AND ${goal}.project_id=\$10)
           OR (\$10::varchar IS NULL AND ((${goal}.project_id IS NULL AND ${goal}.owner_user_id=\$2)
             OR ${goal}.project_id=ANY(\$3::varchar[]))))`;
     const followed = `EXISTS (
-      SELECT 1 FROM source_goal_items membership
+      SELECT 1 FROM ${GOAL_MEMBERSHIP_SQL} membership
       JOIN source_goals goal ON goal.id=membership.goal_id AND goal.space_id=membership.space_id
       WHERE membership.space_id=i.space_id AND membership.source_item_id=i.id
         AND goal.project_id IS NOT DISTINCT FROM i.project_id AND ${goalScope('goal')}
@@ -67,9 +77,15 @@ export class ReadingRepository {
         WHERE ${readingVersionCurrentSql('m', 'us')}
         ORDER BY m.reading_key,(us.progress_json->>'reading_state_at')::timestamptz DESC NULLS LAST,
           us.read_status IN ('read','discussed') DESC,us.updated_at DESC,us.id DESC
-      ), material_rows AS (${projectMaterialRowsSql('$1', '$10')}), material_by_item AS (
+      ), material_rows AS (${projectMaterialRowsSql('$1', '$10', input.privateLinks ? '$2' : undefined)}), material_by_item AS (
         SELECT source_item_id,jsonb_agg(DISTINCT jsonb_build_object('source_item_id',source_item_id,'kind',kind,'reference_id',reference_id,'project_id',project_id)) AS refs
         FROM material_rows GROUP BY source_item_id
+      ), supply_rows AS MATERIALIZED (
+        -- Same-Space supply into this Project: pointers re-checked live (grant, owner rights, shareable Source, every
+        -- Project reader reads the item). It carries no reason or summary, so it never unlocks more than title,
+        -- address and time; the viewer's own gates below still decide the item's access level.
+        ${input.projectId ? projectSupplyRowsSql('$15', '$10')
+          : 'SELECT NULL::varchar AS grant_id,NULL::varchar AS source_item_id,NULL::timestamptz AS collected_at,NULL::text AS supplied_by WHERE cardinality($15::varchar[])<0'}
       ), deliveries AS (
         SELECT di.source_item_id,di.id AS delivery_id,
           CASE WHEN dg.digest_type='personal' THEN 'personal_digest' ELSE 'project_digest' END AS kind,
@@ -94,7 +110,7 @@ export class ReadingRepository {
         SELECT i.*,
           delivery.delivery_id,delivery.kind,delivery.project_id AS delivery_project_id,p.name AS project_name,
           delivery.digest_id,delivery.digest_date,delivery.timezone,delivery.available_at,delivery.position,delivery.section,
-          delivery.rationale,COALESCE(delivery.frozen_summary,a.summary) AS reading_summary, '[]'::jsonb AS material_refs
+          delivery.rationale,COALESCE(delivery.frozen_summary,a.summary) AS reading_summary, '[]'::jsonb AS material_refs,NULL::text AS supplied_by
         FROM deliveries delivery JOIN members i ON i.id=delivery.source_item_id AND i.space_id=$1 AND i.deleted_at IS NULL
         LEFT JOIN source_item_annotations a ON a.space_id=i.space_id AND a.source_item_id=i.id
         LEFT JOIN projects p ON p.space_id=i.space_id AND p.id=delivery.project_id AND p.deleted_at IS NULL
@@ -103,12 +119,18 @@ export class ReadingRepository {
         UNION ALL
         SELECT i.*,NULL::text,NULL::text,NULL::varchar,NULL::varchar,
           NULL::varchar,NULL::varchar,NULL::varchar,i.first_seen_at,0,NULL::varchar,NULL::text,a.summary,
-          COALESCE(material.refs,'[]'::jsonb)
+          COALESCE(material.refs,'[]'::jsonb),NULL::text
         FROM members i LEFT JOIN source_item_annotations a ON a.space_id=i.space_id AND a.source_item_id=i.id
         LEFT JOIN material_by_item material ON material.source_item_id=i.id
         WHERE i.space_id=$1 AND i.deleted_at IS NULL AND i.first_seen_at <= $4::timestamptz AND i.created_at <= $4::timestamptz AND ($5='all' OR ${followed})
           AND (($10::varchar IS NULL AND ${personalMaterialClause('i', '$2')})
             OR ($10::varchar IS NOT NULL AND material.source_item_id IS NOT NULL AND ${projectReadAccessSql('$1', '$10', '$2')}))
+        UNION ALL
+        SELECT i.*,'supply:'||supply.grant_id,'project_supply',$10::varchar,p.name,NULL::varchar,NULL::varchar,NULL::varchar,
+          supply.collected_at,0,NULL::varchar,NULL::text,NULL::text,'[]'::jsonb,supply.supplied_by
+        FROM supply_rows supply JOIN members i ON i.id=supply.source_item_id AND i.space_id=$1 AND i.deleted_at IS NULL
+        JOIN projects p ON p.space_id=i.space_id AND p.id=$10 AND p.deleted_at IS NULL
+        WHERE $10::varchar IS NOT NULL AND supply.collected_at <= $4::timestamptz AND ${projectReadAccessSql('$1', '$10', '$2')}
       ), grouped AS (
         SELECT reading_key AS key,min(available_at) AS available_at,
           (array_agg(id ORDER BY effective_level='full' DESC,kind='personal_digest' DESC NULLS LAST,available_at DESC,id))[1] AS source_item_id,
@@ -116,15 +138,18 @@ export class ReadingRepository {
           (array_agg(CASE WHEN effective_level='full' THEN project_id END ORDER BY effective_level='full' DESC,kind='personal_digest' DESC NULLS LAST,available_at DESC,id))[1] AS material_project_id,
           CASE WHEN bool_or(metadata_json->>'result_provenance'='agent_provided_unverified') THEN 'agent_provided_unverified' ELSE NULL END AS result_provenance,
           (array_agg(title ORDER BY effective_level='full' DESC,kind='personal_digest' DESC NULLS LAST,available_at DESC,id))[1] AS title,
-          (array_agg(CASE WHEN effective_level='full' THEN COALESCE(source_uri,CASE WHEN metadata_json ? 'page_change' THEN metadata_json->>'page_uri' END) END ORDER BY effective_level='full' DESC,kind='personal_digest' DESC NULLS LAST,available_at DESC,id))[1] AS source_uri,
+          (array_agg(CASE WHEN effective_level='full' THEN COALESCE(source_uri,CASE WHEN metadata_json ? 'page_change' THEN metadata_json->>'page_uri' END) END ORDER BY effective_level='full' DESC,kind='personal_digest' DESC NULLS LAST,available_at DESC,id))[1] AS full_source_uri,
+          -- A supply's address is one of its permitted fields, also for a copy the viewer reads only in summary.
+          (array_agg(COALESCE(canonical_uri,source_uri) ORDER BY available_at DESC,id) FILTER (WHERE kind='project_supply'))[1] AS supplied_uri,
           (array_agg(occurred_at ORDER BY effective_level='full' DESC,kind='personal_digest' DESC NULLS LAST,available_at DESC,id))[1] AS occurred_at,
           (array_agg(effective_level ORDER BY effective_level='full' DESC,kind='personal_digest' DESC NULLS LAST,available_at DESC,id))[1] AS access_level,
-          (array_agg(reading_summary ORDER BY available_at DESC,id))[1] AS summary,
+          (array_agg(reading_summary ORDER BY available_at DESC,id) FILTER (WHERE kind IS DISTINCT FROM 'project_supply'))[1] AS summary,
           bool_or($9::text IS NULL OR title ILIKE $9 ESCAPE chr(92) OR reading_summary ILIKE $9 ESCAPE chr(92)
             OR source_domain ILIKE $9 ESCAPE chr(92) OR (effective_level='full' AND (source_uri ILIKE $9 ESCAPE chr(92) OR excerpt ILIKE $9 ESCAPE chr(92)))) AS search_match,
           COALESCE(jsonb_agg(jsonb_build_object('delivery_id',delivery_id,'source_item_id',id,'kind',kind,
             'project_id',delivery_project_id,'project_name',project_name,'digest_id',digest_id,'digest_date',digest_date,
             'timezone',timezone,'available_at',available_at,'position',position,'section',section,'summary',reading_summary,'rationale',rationale)
+            || CASE WHEN kind='project_supply' THEN jsonb_build_object('supplied_by',supplied_by) ELSE '{}'::jsonb END
             ORDER BY available_at DESC,delivery_id) FILTER(WHERE delivery_id IS NOT NULL),'[]') AS contributions
         FROM authorized GROUP BY reading_key
       ), links AS (
@@ -151,7 +176,7 @@ export class ReadingRepository {
           COALESCE(a.effective_level='full' AND latest.id=membership.first_goal_run_id AND latest.status IN ('succeeded','insufficient') AND ${goalCollectionReadableSql('latest','$2')},false) AS new_in_latest_collection,CASE WHEN a.effective_level='full' THEN membership.change_evidence_url END AS change_evidence_url,
           left(COALESCE(NULLIF(tg.compatibility_json->>'display_title',''),tg.compatibility_json->>'conversation_base_intent',tg.intent_json->>'intent',''),200) AS title,tg.project_id
         FROM (SELECT DISTINCT reading_key,id,space_id,effective_level FROM authorized) a
-        JOIN source_goal_items membership ON membership.space_id=a.space_id AND membership.source_item_id=a.id
+        JOIN ${GOAL_MEMBERSHIP_SQL} membership ON membership.space_id=a.space_id AND membership.source_item_id=a.id
         JOIN visible_topic_goals tg ON tg.id=membership.goal_id AND tg.space_id=membership.space_id
         LEFT JOIN latest_topic_collections latest ON latest.binding_id=membership.binding_id AND latest.goal_id=membership.goal_id AND latest.space_id=membership.space_id
         ORDER BY a.reading_key,membership.goal_id,
@@ -160,7 +185,8 @@ export class ReadingRepository {
         SELECT reading_key,jsonb_agg(jsonb_build_object('goal_id',goal_id,'project_id',project_id,'title',title,'selection_status',selection_status,'selection_reason',selection_reason,'judged_by',judged_by,'delivery_kind',delivery_kind,'change_evidence_url',change_evidence_url) || CASE WHEN new_in_latest_collection THEN '{"new_in_latest_collection":true}'::jsonb ELSE '{}'::jsonb END ORDER BY goal_id) AS topics
         FROM topic_links GROUP BY reading_key
       ), fragments AS (
-        SELECT key,available_at,to_jsonb(g)-'search_match' AS payload,
+        SELECT key,available_at,(to_jsonb(g)-'search_match'-'full_source_uri'-'supplied_uri')
+            || jsonb_build_object('source_uri',COALESCE(g.full_source_uri,g.supplied_uri)) AS payload,
           NULL::text AS read_status,NULL::boolean AS dismissed,NULL::jsonb AS material_links,search_match
         FROM grouped g
         UNION ALL
@@ -179,6 +205,9 @@ export class ReadingRepository {
         WHERE ($5='all' OR ($5='read' AND read_status IN ('read','discussed'))
           OR ($5='pending' AND read_status IN ('unread','skimmed') AND NOT dismissed)) AND search_match
           AND ($11::varchar IS NULL OR (payload->'source_item_ids') ? $11)
+          AND ($16::text IS NULL OR ($16='supply' AND (payload->'contributions') @> '[{"kind":"project_supply"}]'::jsonb)
+            OR ($16='material' AND jsonb_array_length(h.material_links)>0)
+            OR ($16='following' AND EXISTS (SELECT 1 FROM topic_links tl WHERE tl.reading_key=h.key)))
           AND ($12::varchar IS NULL OR EXISTS (SELECT 1 FROM topic_links tl WHERE tl.reading_key=h.key AND tl.goal_id=$12
             AND ($13::text='all' OR tl.selection_status='important')))
       ), change_deliveries AS MATERIALIZED (
@@ -202,6 +231,7 @@ export class ReadingRepository {
          AND ($12::varchar IS NULL OR c.goal_id=$12)
          AND ($12::varchar IS NULL OR $13::text='all' OR (CASE WHEN gi.selection_source='owner_feedback' THEN gi.selection_status ELSE c.selection_status END)='important')
          AND ($9::text IS NULL OR i.title ILIKE $9 ESCAPE chr(92) OR i.source_uri ILIKE $9 ESCAPE chr(92))
+         AND ($16::text IS NULL OR $16='following')
       ), queue AS (
         SELECT key,available_at,payload||jsonb_build_object('read_status',read_status,'dismissed',dismissed,'material_links',material_links,'topics',topics) AS item FROM filtered
         UNION ALL
@@ -214,7 +244,8 @@ export class ReadingRepository {
         SELECT key,available_at,item FROM favorite_queue WHERE ($6::timestamptz IS NULL OR (available_at,key)${oldest ? '>' : '<'}($6::timestamptz,$7::text))
         ORDER BY ${order} LIMIT $8
       ) SELECT jsonb_build_object('fingerprint',(SELECT md5(COALESCE(string_agg(reading_key || ':' || id || ':' || COALESCE(delivery_id,'') || ':' || effective_level,',' ORDER BY reading_key,id,delivery_id),'')) FROM authorized) || (SELECT md5(COALESCE(string_agg(reading_key || ':' || goal_id,',' ORDER BY reading_key,goal_id),'')) FROM topic_links) || (SELECT md5(COALESCE(string_agg(id || ':' || read_status || ':' || dismissed::text,',' ORDER BY id),'')) FROM change_deliveries),'total',(SELECT count(*) FROM favorite_queue),'rows',COALESCE((SELECT jsonb_agg(item ORDER BY ${order}) FROM paged),'[]')) AS payload
-    `, [identity.spaceId, identity.userId, enabled, input.asOf, input.view, input.before?.at ?? null, input.before?.key ?? null, input.limit, input.q === undefined ? null : `%${escapeLikePattern(input.q)}%`, input.projectId ?? null, input.anchorId ?? null, input.topic ?? null, input.topicSelection ?? 'all',input.favorite==='only']);
+    `, [identity.spaceId, identity.userId, enabled, input.asOf, input.view, input.before?.at ?? null, input.before?.key ?? null, input.limit, input.q === undefined ? null : `%${escapeLikePattern(input.q)}%`, input.projectId ?? null, input.anchorId ?? null, input.topic ?? null, input.topicSelection ?? 'all',input.favorite==='only',
+      input.supplyGrantIds ?? [], input.origin ?? null]);
     return result.rows[0]!.payload;
   }
 }

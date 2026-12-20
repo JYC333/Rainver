@@ -31,6 +31,13 @@ export function withCliUsageDiagnostics(
     const value = observed[key];
     numeric[key] = typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
   }
+  for (const key of ["tool_starts", "repeated_tool_sequences", "omitted_history_items", "omitted_prefix_chars"]) {
+    const value = observed[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) numeric[key] = value;
+  }
+  if (result.runtime_key === "claude_code" && (observed.cache_ttl_seconds === 300 || observed.cache_ttl_seconds === 3600)) {
+    numeric.cache_ttl_seconds = observed.cache_ttl_seconds;
+  }
   const allocations = delivery?.context_estimate;
   return {
     ...result,

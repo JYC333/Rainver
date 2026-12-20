@@ -1,4 +1,5 @@
 import { deferred } from '../projects/__tests__/deferred.test-support'
+import { ConversationUserText } from './ConversationDraftEditor'
 import { ConversationScope } from './ConversationScope'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -420,4 +421,14 @@ it('retains legacy no-parts consumer controls; only explicit text-only goals opt
  rerender(<ConversationComposer {...props} inputAttachmentsEnabled={false}/> )
  expect(container.querySelectorAll('button')).toHaveLength(1)
  expect(screen.getByLabelText('Notebook message')).toBeInTheDocument()
+})
+
+it('renders a selected paragraph as a link to its source Space and pinned revision', async () => {
+  const path = '/spaces/team/knowledge/notes/research#note-version-7-block-methods'
+  render(<ConversationUserText text={`[Source note · v7 · ¶](<${path}>)`} />)
+  const open = vi.spyOn(window, 'open').mockReturnValue(null)
+  try {
+    fireEvent.click(screen.getByRole('button', {name:'Source note · v7 · ¶'}))
+    await waitFor(() => expect(open).toHaveBeenCalledWith(path, '_blank', 'noreferrer'))
+  } finally { open.mockRestore() }
 })

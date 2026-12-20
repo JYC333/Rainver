@@ -1,10 +1,12 @@
+import {browserScheduleMonitor,browserSlot,probeBrowserSchedule,scheduledBrowser} from './browserSchedule.js';
 import {enqueueAutomationFire} from './fireIntent.js';
 import {automationFireSnapshot} from './fireSnapshot.js';
 import {withAutomationEffectAuthority,admitAutomationEffect} from './effectAuthority.js';
 import {withJobEffectAuthority,lockCurrentJobClaim} from '../jobs/effectAuthority.js';
 import type {JobEnvelopeForHandler} from '../jobs/handlerRegistry.js';
 import type { ServerConfig } from "../../config.js";
-import { lockAutomationFire } from "./configurationAuthority.js";
+import { AutomationAuthorityChangedError, lockAutomationFire } from "./configurationAuthority.js";
+import { isProjectSharedAutomation } from "./sharedAuthority.js";
 import type { AutomationTargetType } from "@rainver/protocol";
 import {
   OperationalAlertService,
@@ -26,7 +28,7 @@ import { getRuntimeAdapterSpec } from "../runtimeAdapters/index.js";
 import { getAgentRuntimeDefinition } from "../runtimeAdapters/runtimeDefinitions.js";
 import { resolveEvolvableAssetVersion } from "../evolution/assetResolutionService.js";
 import { WorkflowExecutionService } from "./workflowExecutionService.js";
-import { computeNextRunAt, InvalidScheduleError } from "./schedule.js";
+import { computeNextRunAt, InvalidScheduleError, normalizeScheduleConfig } from "./schedule.js";
 import {
   PgAutomationRepository,
   automationOpsView,
@@ -44,12 +46,12 @@ import { loadAutomationTargetDefinition } from "./targetDefinitions.js";
 import {
   automationBudgetSource,
   automationContract,
-  automationScheduleWasHandled,
   fireResponsibility,
   type FireResponsibility,
   lockActiveAutomation,
   lockAndCheckAutomationBudget,
   AutomationNotActiveError,
+  automationScheduleWasHandled,
 } from "./targetSupport.js";
 
 const VALID_TRIGGER_TYPES = new Set(["manual", "schedule"]);
@@ -77,8 +79,9 @@ const CREATE_KEYS = new Set([
   "description",
   "trigger_type",
   "config_json",
+  "manager_user_ids",
 ]);
-const UPDATE_KEYS = new Set(["name", "description", "status", "config_json", "project_id"]);
+const UPDATE_KEYS = new Set(["name", "description", "status", "config_json", "project_id", "trigger_type", "manager_user_ids"]);
 const FORBIDDEN_CONFIG_KEYS = new Set([
   "api_key",
   "token",
@@ -175,7 +178,7 @@ export class AutomationService {
     let configJson = validateConfigJson(input.body.config_json);
     if (triggerType === "schedule") {
       try {
-        computeNextRunAt(configJson);
+        configJson = normalizeScheduleConfig(configJson);
       } catch (error) {
         if (error instanceof InvalidScheduleError) throw new HttpError(422, error.message);
         throw error;
@@ -199,6 +202,11 @@ export class AutomationService {
       }
       await this.repo.assertProjectWriter(input.spaceId, projectId, input.ownerUserId);
     }
+    const managerUserIds = input.body.manager_user_ids === undefined || input.body.manager_user_ids === null
+      ? null
+      : await this.repo.normalizeManagers({
+          spaceId: input.spaceId, projectId: projectId ?? null, actorUserId: input.ownerUserId, managerUserIds: input.body.manager_user_ids,
+        });
     await this.enforceAction("automation.create", input.spaceId, input.ownerUserId, {
       agent_id: agentId,
       trigger_type: triggerType,
@@ -222,6 +230,7 @@ export class AutomationService {
     return this.repo.create({
       spaceId: input.spaceId,
       ownerUserId: input.ownerUserId,
+      managerUserIds,
       name,
       description: optionalNullableString(input.body.description, "description"),
       agentId,
@@ -245,25 +254,38 @@ export class AutomationService {
       includeOpsView: true,
     });
     if (!existing) throw new HttpError(404, `Automation '${input.automationId}' not found`);
+    assertNotRetired(existing);
     const status = optionalString(input.body.status, "status");
     if (status && !VALID_STATUSES.has(status)) {
       throw new HttpError(422, `Invalid status ${JSON.stringify(status)}`);
     }
-    // An Automation's prompt, target, configuration, Project and enablement
-    // are its owner's to change: it runs as their work (`fireResponsibility`).
-    // Anyone else — a Space owner/admin included — may only stop it, by
-    // pausing or archiving; re-enabling is the owner's decision, not an
-    // admin's on their behalf.
-    if (input.actorUserId !== existing.owner_user_id) {
+    // A personal Automation's prompt, target, configuration, Project and
+    // enablement are its responsible person's to change. A Project-bound one
+    // is the Project's shared work: every person who may manage it
+    // (`canManageAutomation`: a current Project writer, within any explicit
+    // restriction) changes it as themselves. Anyone else — a Space owner/admin
+    // who does not manage it included — may only stop it, by pausing or
+    // archiving; re-enabling is a manager's decision.
+    const manages = existing.access !== "ops" && await this.repo.canManage(existing, input.actorUserId);
+    if (!manages) {
       return this.stopAsAdministrator(input, existing, status);
     }
     let configJson =
       Object.prototype.hasOwnProperty.call(input.body, "config_json") && input.body.config_json !== null
         ? validateConfigJson(input.body.config_json)
         : undefined;
-    if (configJson && existing.trigger_type === "schedule") {
+    // The owner may turn a manual Automation into a scheduled one (or back) in place: its prompt, target, Project,
+    // grants and history stay; only when it fires changes.
+    const requestedTrigger = optionalString(input.body.trigger_type, "trigger_type");
+    if (requestedTrigger && !VALID_TRIGGER_TYPES.has(requestedTrigger)) {
+      throw new HttpError(422, `Unsupported trigger_type ${JSON.stringify(requestedTrigger)}`);
+    }
+    const nextTrigger = requestedTrigger ?? existing.trigger_type;
+    const triggerChanged = nextTrigger !== existing.trigger_type;
+    if (triggerChanged && !configJson) configJson = existing.config_json ?? {};
+    if (configJson && nextTrigger === "schedule") {
       try {
-        computeNextRunAt(configJson);
+        configJson = normalizeScheduleConfig(configJson, { previous: triggerChanged ? null : existing.config_json });
       } catch (error) {
         if (error instanceof InvalidScheduleError) throw new HttpError(422, error.message);
         throw error;
@@ -278,6 +300,17 @@ export class AutomationService {
     const nextProjectId = hasProjectKey
       ? optionalString(input.body.project_id, "project_id")
       : existing.project_id;
+    const hasManagersKey = Object.prototype.hasOwnProperty.call(input.body, "manager_user_ids");
+    const managerUserIds = hasManagersKey
+      ? await this.repo.normalizeManagers({
+          spaceId: input.spaceId, projectId: nextProjectId ?? null, actorUserId: input.actorUserId,
+          managerUserIds: input.body.manager_user_ids ?? null,
+          // A move to another Project starts without a restriction; within the Project the one in force bounds it.
+          existing: nextProjectId === existing.project_id ? existing.manager_user_ids ?? null : null,
+        })
+      : undefined;
+    const leavesProject = hasProjectKey && Boolean(existing.project_id) && nextProjectId !== existing.project_id;
+    if (leavesProject) await this.repo.assertMayLeaveProject(existing, input.actorUserId);
     if (
       nextProjectId
       && nextTargetType !== AUTOMATION_TARGET_AGENT_RUN
@@ -290,7 +323,7 @@ export class AutomationService {
     configJson = configJson
       ? await normalizeWorkflowConfig(configJson, {
           targetType: nextTargetType,
-          triggerType: existing.trigger_type,
+          triggerType: nextTrigger,
           spaceId: input.spaceId,
           userId: input.actorUserId,
           agentId: existing.agent_id,
@@ -323,7 +356,20 @@ export class AutomationService {
     const nextStatus = status ?? existing.status;
     const runnableChange = configJson !== undefined
       || (hasProjectKey && nextProjectId !== existing.project_id)
-      || nextStatus !== existing.status;
+      || nextStatus !== existing.status
+      || triggerChanged;
+    // Whoever changes what or when it runs, or turns it back on, sets the
+    // unattended work up from then on and becomes its responsible person
+    // (ADR 0003 §5): later runs use their authority and grant, never the
+    // previous person's. Pausing, archiving, renaming or a restriction change
+    // hands nothing over. The Agent must be theirs to use.
+    const takesOver = input.actorUserId !== existing.owner_user_id
+      && ((nextStatus === "active"
+        && (configJson !== undefined || (hasProjectKey && nextProjectId !== existing.project_id) || triggerChanged
+          || (status === "active" && existing.status !== "active")))
+        // Moved out of its Project it is the mover's from then on, never left with someone who may not read it.
+        || (leavesProject && isProjectSharedAutomation(existing)));
+    if (takesOver) await this.assertAgentReadable(input.spaceId, input.actorUserId, existing.agent_id);
     if (nextTargetType !== AUTOMATION_TARGET_AGENT_RUN && nextStatus === "active" && runnableChange) {
       await this.runTargetPreflight({
         targetType: nextTargetType,
@@ -336,7 +382,7 @@ export class AutomationService {
           || nextTargetType === AUTOMATION_TARGET_INFORMATION_DIGEST
             ? nextProjectId
             : null,
-        automationPreAuthorized: isUnattendedTrigger(existing.trigger_type),
+        automationPreAuthorized: isUnattendedTrigger(nextTrigger),
         configJson: configJson ?? existing.config_json,
         triggerOrigin: "automation",
       });
@@ -350,6 +396,10 @@ export class AutomationService {
       status: status ?? undefined,
       config_json: configJson,
       project_id: hasProjectKey ? nextProjectId : undefined,
+      trigger_type: triggerChanged ? nextTrigger : undefined,
+      manager_user_ids: managerUserIds,
+      owner_user_id: takesOver ? input.actorUserId : undefined,
+      actor_user_id: input.actorUserId,
     });
   }
 
@@ -376,7 +426,7 @@ export class AutomationService {
       project_writer: false,
       actor_is_owner: false,
     }, input.automationId);
-    const stopped = await this.repo.update(input.spaceId, input.automationId, { status });
+    const stopped = await this.repo.update(input.spaceId, input.automationId, { status, actor_user_id: input.actorUserId });
     return existing.access === "ops" ? automationOpsView(stopped) : stopped;
   }
 
@@ -481,6 +531,7 @@ export class AutomationService {
     // view is a way to stop one, not to run it.
     const auto = await this.repo.get(input.spaceId, input.automationId, { readableBy: input.actorUserId });
     if (!auto) throw new HttpError(404, `Automation '${input.automationId}' not found`);
+    assertNotRetired(auto);
     if (auto.status !== "active") {
       throw new AutomationNotActiveError(auto.status);
     }
@@ -492,6 +543,11 @@ export class AutomationService {
     let hasProjectWriterAuthority = false;
     if (auto.project_id) {
       await this.repo.assertProjectWriter(input.spaceId, auto.project_id, input.actorUserId);
+      // Running it is managing it: the same rule, read live, for a press and
+      // for the schedule's responsible person alike.
+      if (!(await this.repo.canManage(auto, input.actorUserId))) {
+        throw new HttpError(403, "Only the people who manage this Project Automation can run it");
+      }
       hasProjectWriterAuthority = true;
     }
     const preAuthorized = await this.repo.hasActiveGrant(input.spaceId, auto.id);
@@ -572,23 +628,35 @@ export class AutomationService {
 
   async scanAndFire(): Promise<number> {
     if (!this.config.databaseUrl) return 0;
-    const due = await this.repo.listDue(new Date().toISOString());
-    let fired = 0;
-    for (const auto of due) {
+    const now = new Date();
+    const due = await this.repo.listDue(now.toISOString());
+    const pool = getDbPool(this.config.databaseUrl);
+    const monitor = browserScheduleMonitor();
+    // The sweep shares the request pool. Keep short DB operations bounded
+    // and give all unrelated schedules admission before awaiting browser IO.
+    const waiting: { auto: AutomationRow; grant: Awaited<ReturnType<typeof scheduledBrowser>> }[] = [];
+    const runWorkers = async <T,>(items: T[], work: (item: T) => Promise<number>) => {
+      const pending = items.values();
+      const worker = async () => {
+        let count = 0;
+        for (const item of pending) count += await work(item);
+        return count;
+      };
+      const counts = await Promise.all(Array.from({ length: Math.min(4, items.length) }, worker));
+      return counts.reduce((sum, count) => sum + count, 0);
+    };
+    const attempt = async (auto: AutomationRow, work: () => Promise<number>) => {
       try {
-        const queued=await withTransaction(getDbPool(this.config.databaseUrl),async tx=>{
-          const c=await AutomationService.forFireAdmissionTransaction(this.config,tx).prepareFire({spaceId:auto.space_id,automationId:auto.id,actorUserId:auto.owner_user_id,triggerType:'schedule'});
-          // Another sweep or a reschedule already consumed this exact slot.
-          if(c.automation.next_run_at!==auto.next_run_at)return false;
-          await enqueueAutomationFire(tx,c);
-          await new PgAutomationRepository(tx).advanceSchedule(c.automation);
-          return true;
-        });
-        if(queued)fired += 1;
+        return await work();
       } catch (error) {
-        // Paused or archived after the scan read it: nothing failed, and the
-        // change that stopped it already wrote the schedule state.
-        if (error instanceof AutomationNotActiveError) continue;
+        if (error instanceof AutomationNotActiveError || error instanceof AutomationAuthorityChangedError) return 0;
+        // Admission refusals consume the due slot. Infrastructure failures
+        // leave it eligible for the next bounded sweep.
+        if (error instanceof HttpError && [403, 404, 422].includes(error.statusCode) &&
+            !automationScheduleWasHandled(error)) {
+          const advanced = await this.repo.advanceSchedule(auto).catch(() => undefined);
+          if (advanced === false) return 0; // Another sweep or edit now owns the slot.
+        }
         await safelyEmitOperationalAlert(this.alerts, {
           kind: "automation_fire_failed",
           title: `Automation failed: ${auto.name}`,
@@ -596,6 +664,7 @@ export class AutomationService {
             error instanceof Error ? error.message : String(error)
           }`,
           dedupeKey: `automation_fire_failed:${auto.id}`,
+          resurface: "changed",
           spaceId: auto.space_id,
           userId: auto.owner_user_id,
           projectId: auto.project_id,
@@ -605,12 +674,49 @@ export class AutomationService {
             trigger_type: auto.trigger_type,
           },
         });
-        if (!automationScheduleWasHandled(error)) {
-          await this.repo.advanceSchedule(auto);
-        }
+        return 0;
       }
-    }
-    return fired;
+    };
+    const admit = (auto: AutomationRow, grant: Awaited<ReturnType<typeof scheduledBrowser>>, ready: boolean) =>
+      withTransaction(pool, async tx => {
+        const context = await AutomationService.forFireAdmissionTransaction(this.config, tx).prepareFire({
+          spaceId: auto.space_id, automationId: auto.id, actorUserId: auto.owner_user_id, triggerType: "schedule",
+        });
+        // Another sweep or a reschedule already consumed this exact slot.
+        if (context.automation.next_run_at !== auto.next_run_at ||
+            JSON.stringify(context.automation.config_json) !== JSON.stringify(auto.config_json)) return 0;
+        const currentGrant = await scheduledBrowser(tx, context.automation, true);
+        if (JSON.stringify(currentGrant) !== JSON.stringify(grant)) return 0;
+        const window = browserSlot(context.automation, currentGrant, ready, now);
+        const repo = new PgAutomationRepository(tx);
+        if (window.state === "waiting" || window.state === "expired") {
+          await new OperationalAlertService(tx).emit({
+            kind: "browser_schedule", spaceId: auto.space_id, userId: auto.owner_user_id,
+            title: window.state === "expired" ? "Browser check expired" : "Browser check waiting",
+            message: window.state === "expired" ? "The approved catch-up window elapsed. No action was retried." :
+              "Check the personal Host and local browser connection in Connectors.",
+            dedupeKey: "browser_schedule:" + auto.id, resurface: "changed", payload: { slot: window.slot },
+          });
+          if (window.state === "expired") await repo.advanceSchedule(context.automation);
+          return 0;
+        }
+        const fire = window.state === "ready"
+          ? { ...context, automation: { ...context.automation, next_run_at: window.slot } }
+          : context;
+        await enqueueAutomationFire(tx, fire);
+        await repo.advanceSchedule(context.automation);
+        return 1;
+      });
+    const regular = await runWorkers(due, auto => attempt(auto, async () => {
+      const grant = await scheduledBrowser(pool, auto);
+      if (browserSlot(auto, grant, false, now).state !== "waiting") return admit(auto, grant, false);
+      waiting.push({ auto, grant });
+      return 0;
+    }));
+    const browser = await runWorkers(waiting, ({ auto, grant }) => attempt(auto, async () =>
+      admit(auto, grant, await probeBrowserSchedule(grant, monitor)),
+    ));
+    return regular + browser;
   }
 
   async executeAgentRun(
@@ -677,7 +783,12 @@ export class AutomationService {
     const prompt = input.prompt ?? automationConfiguredPrompt(auto.config_json);
     const triggerContext = input.triggerContext ?? null;
 
+    const grant=triggerOrigin==='automation' && instructedByUserId===auto.owner_user_id
+      ? await scheduledBrowser(client,auto):undefined;
+    const tools:('browser.page.use'|'browser.page.interact')[]=['browser.page.use'];
+    if(grant?.settings.summary && grant.settings.shared_controls?.length) tools.push('browser.page.interact');
     const run = await runs.createQueuedRun({
+      ...(grant&&!grant.paused ? {capabilities_json:tools,scenario_tool_allowance:tools} : {}),
       execution_kind: "agent",
       space_id: input.spaceId,
       user_id: instructedByUserId,
@@ -1214,6 +1325,9 @@ async function resolveWorkflowTarget(
     assetKey: input.target.workflowAssetKey,
     assetType: "workflow_template",
     explicitVersionId: input.target.resolution === "pin" ? input.target.workflowVersionId : null,
+    // A personal Automation's work is its owner's alone (only they configure and fire it), so it may use their own
+    // Workflow or their user pin; a Project-bound one resolves only what the Project's writers share.
+    userPinWhereAllowed: !input.projectId,
   });
   return {
     versionId: resolved.versionId,
@@ -1402,3 +1516,13 @@ function policyCheck(action: string, decision: {
 }
 
 export { automationToOut };
+
+/**
+ * An Automation the one-time upgrade retired (migration 0049) keeps its history but has no configuration left;
+ * it is never changed, resumed or run again. People create a new one.
+ */
+function assertNotRetired(row: AutomationRow): void {
+  if (row.config_json?.retired_by_upgrade) {
+    throw new HttpError(409, "This Automation was retired by the upgrade; its history stays, create a new Automation instead");
+  }
+}

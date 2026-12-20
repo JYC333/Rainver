@@ -47,7 +47,7 @@ import type { RuntimeContextPlanningService } from "./planningService.js";
 import { estimateModelTokens } from "../usage/modelCatalog.js";
 import { loadConversationContinuityThroughMessage } from "./conversationContinuity.js";
 import { contextItemText } from "./itemNormalizer.js";
-import { instructionInRunRequest } from "./runRequest.js";
+import { instructionInRunRequest, runRequestText } from "./runRequest.js";
 import {
   briefingReferencesInRecipientInstruction,
   createProductionRuntimeContextPlanningService,
@@ -153,6 +153,7 @@ export class RuntimeContextInvocationGateway implements RuntimeContextInvocation
       requireLiveAuthorization: true,
       deliveryId,
       snapshotId,
+      plannedContextTrace: plan.plannedTrace ?? null,
     });
     return attempt.delivery;
   }
@@ -165,6 +166,7 @@ export class RuntimeContextInvocationGateway implements RuntimeContextInvocation
       actualTokens: input.actualPromptTokens,
       adapterReceiptRef: input.adapterReceiptRef,
       errorCode: input.errorCode,
+      actualContextTrace: input.actualContextTrace ?? null,
     });
     if (input.actualPromptTokens !== undefined && input.actualPromptTokens !== null) {
       await this.planning.reconcileActualUsage({
@@ -685,10 +687,10 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     await this.authorizeBriefingGeneration(db, input, run, egress.destination);
     await this.authorizeReadingMethod(db,input,run);
     for (const item of accepted) {
-      if (item.acquisition === "direct" && item.source_ref.type === "message") {
+      if (item.acquisition === "direct" && (item.source_ref.type === "message" || item.source_ref.type === "room_quoted_history")) {
         await this.authorizeMessageSource(db, input, item, run);
       } else if (item.acquisition === "direct" && item.source_ref.type === "run_request") {
-        if (item.source_ref.id !== input.invocationId || contextItemText(item) !== runRequestText(run)
+        if (item.source_ref.id !== input.invocationId || contextItemText(item) !== runRequestText(run).trim()
           || (item.revalidation.run_instruction_in_request === true && !instructionInRunRequest(run))) {
           throw new HttpError(409, "Invocation Delivery Run request changed after planning");
         }
@@ -1166,10 +1168,18 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     const canonicalMessageId = chatTurnMessageId(run.model_override_json);
     const liveInput = canonicalMessageId !== item.source_ref.id
       && await new (await import("../runs/repository.js")).PgRunRepository(db).isPendingLiveInputMessage(input.spaceId, input.invocationId, item.source_ref.id, input.viewerUserId);
+    const quoted = item.source_ref.type === "room_quoted_history";
     if (!row || (canonicalMessageId !== item.source_ref.id && !liveInput)
-      || item.trust !== (row.role === "system" ? "system_approved" : "user_confirmed")
+      || item.trust !== (quoted ? "external_untrusted" : row.role === "system" ? "system_approved" : "user_confirmed")
+      || item.semantic_role !== (quoted ? "reference_data" : "user_input")
       || (session.roomId === null && row.linked_run_id !== input.invocationId)) {
       throw new HttpError(409, "Invocation Delivery Message changed or is no longer authoritative");
+    }
+    if (quoted) {
+      if (!session.roomId || !row.reference || contextItemText(item) !== row.reference) {
+        throw new HttpError(409, "Shared history changed after planning");
+      }
+      return;
     }
     const messageContext = await loadConversationMessageContext(db, {
       spaceId: input.spaceId,
@@ -1724,10 +1734,6 @@ function supervisorRetryContext(errorJson: unknown): string | null {
     `The previous attempt did not complete acceptably (${reasonCode}).`,
     retryTaskInstruction(reasonCode),
   ].join("\n");
-}
-
-function runRequestText(run: { prompt: string | null; instruction: string | null }): string {
-  return (run.prompt?.trim() ? run.prompt : run.instruction ?? "").trim();
 }
 
 async function lockRequiredRow(

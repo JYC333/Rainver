@@ -45,10 +45,6 @@ export function UsageEventDiagnostics({ event }: { event: UsageEventDTO }) {
     if (purpose === 'task' || purpose === 'delegation' || purpose === 'handoff') {
       rows.push(['purpose', t(`workspace_ui.usage.diagnostics.purpose_${purpose}`)])
     }
-    const outcome = event.dimensions.run_outcome
-    if (outcome === 'succeeded' || outcome === 'failed') rows.push(['outcome', t(`workspace_ui.usage.diagnostics.outcome_${outcome}`)])
-    const attempt = event.dimensions.run_attempt_number
-    if (typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt > 0) rows.push(['attempt', formatNumber(attempt)])
     if (typeof diagnostics.estimated_total === 'number') {
       rows.push(['estimated_total', number('estimated_total')])
       for (const key of ['instructions', 'current_input', 'history', 'checkpoint_tail', 'skills', 'attachments', 'retrieval', 'tool_results']) {

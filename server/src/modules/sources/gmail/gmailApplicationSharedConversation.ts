@@ -156,6 +156,7 @@ interface SharedResultRow { application_label: string; effect: string; deadline_
 export function applicationNoticeText(ownerName: string, rows: readonly SharedResultRow[]): string {
   const lines = rows.map((row) => {
     const label = `- ${row.application_label}:`;
+    if (row.effect === "item_progress") return `${label} ${row.after_value?.replaceAll("_", " ")}`;
     if (row.effect === "contact") return `${label} ${row.after_value === "outbound" ? "email sent" : "email received"}`;
     if (row.effect === "deadline") return `${label} ${row.deadline_kind ? row.deadline_kind.replaceAll("_", " ") + " " : ""}deadline ${row.before_value ? `moved from ${row.before_value} to ${row.after_value}` : `added for ${row.after_value}`}`;
     return `${label} ${row.effect === "submission_received" ? "submission received" : `status ${row.after_value}`}${row.before_value && row.before_value !== row.after_value ? ` (was ${row.before_value})` : ""}`;

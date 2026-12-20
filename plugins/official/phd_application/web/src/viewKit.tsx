@@ -1,24 +1,35 @@
 import { useCallback, useLayoutEffect, useRef, type ButtonHTMLAttributes, type ComponentType, type HTMLAttributes, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react';
 import type { UpcomingDeadline } from './records';
-import type { PluginOperationId, PluginViewContext, OperationOutcome } from '@rainver/protocol';
+import type { PluginOperationId, PluginViewContext, OperationOutcome, ScheduleSpec } from '@rainver/protocol';
 
 /** The host's shared controls and helpers as the bundled views see them (structural types), and the views' common helpers. */
 export type El<P> = ComponentType<P>;
 export interface NextTask { id: string; title: string; due_at: string | null; due_date_only?: boolean; start_after?: string | null; priority?: string; updated_at?: string; status: string }
+export type WorkTone = 'urgent' | 'decision' | 'schedule' | 'done' | 'neutral';
 export interface UI {
+  overviewDraft?: {current:unknown};
+  loadReminders?: () => Promise<{id:string; title:string; at:string; search?:string; task:string|null; application:string|null; markRead:()=>Promise<void>}[]>;
+  completeProjectTask?: (id:string) => Promise<void>;
   loadProjectTasks: () => Promise<NextTask[]>;
-  TaskLink: El<{ id: string; children: ReactNode }>;
+  TaskLink: El<{ id: string; className?: string; children: ReactNode }>;
   CalendarDayLink?: El<{ day: string; children: ReactNode }>;
   ProjectUpdatesLink?: El<Record<string, never>>;
   renderOverviewGmailNotice?: () => ReactNode;
   hasProjectOverview: boolean;
   renderAgentSetup: (shortcut?: { setupEntry: string; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean }, options?: { compact?: boolean }) => ReactNode;
   formatInstant: (instant: string, options?: {timeZone?: string}) => string;
-  Button: El<ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'default' | 'secondary' | 'outline' | 'ghost' | 'destructive' | 'success'; size?: 'default' | 'sm' | 'lg' | 'icon' }>;
+  /** Any stored time rule in the person's language (the host's shared rule formatter). */
+  formatSchedule: (spec: ScheduleSpec) => string;
+  Button: El<ButtonHTMLAttributes<HTMLButtonElement> & { asChild?: boolean; variant?: 'default' | 'secondary' | 'outline' | 'ghost' | 'destructive' | 'success'; size?: 'default' | 'sm' | 'lg' | 'icon' }>;
   Input: El<InputHTMLAttributes<HTMLInputElement>>;
   Textarea: El<TextareaHTMLAttributes<HTMLTextAreaElement>>;
   DatePicker: El<{ value: string; onChange: (value: string) => void; ariaLabel: string; disabled?: boolean; triggerClassName?: string }>;
   Select: El<{ options: { value: string; label: string; disabled?: boolean }[]; value: string; onChange: (value: string) => void; ariaLabel?: string; size?: 'sm' | 'md'; disabled?: boolean; className?: string }>;
+  /** The host's shared dialog (Radix): focus stays inside, Escape asks to close, the page behind does not scroll. */
+  Dialog: El<{ open: boolean; onOpenChange: (open: boolean) => void; children: ReactNode }>;
+  DialogContent: El<HTMLAttributes<HTMLDivElement> & { showClose?: boolean; onCloseAutoFocus?: (event: Event) => void }>;
+  DialogTitle: El<HTMLAttributes<HTMLHeadingElement>>;
+  DialogDescription: El<HTMLAttributes<HTMLParagraphElement>>;
   Badge: El<HTMLAttributes<HTMLSpanElement> & { variant?: 'default' | 'secondary' | 'success' | 'warning' | 'destructive' | 'muted' | 'outline' }>;
   Card: El<HTMLAttributes<HTMLDivElement>>;
   CardHeader: El<HTMLAttributes<HTMLDivElement>>;
@@ -29,6 +40,12 @@ export interface UI {
   TabsList: El<HTMLAttributes<HTMLDivElement>>;
   TabsTrigger: El<ButtonHTMLAttributes<HTMLButtonElement> & { value: string }>;
   TabsContent: El<HTMLAttributes<HTMLDivElement> & { value: string }>;
+  /** The host's Project overview lists: the colour bar, the state in words, title, basis, actions on the right. */
+  WorkSection: El<{ title: ReactNode; headingId: string; count?: number; action?: ReactNode; children: ReactNode }>;
+  WorkList: El<{ limit?: number; children: ReactNode }>;
+  WorkRow: El<{ tone?: WorkTone; status?: ReactNode; title: ReactNode; basis?: ReactNode; hint?: ReactNode; actions?: ReactNode; quiet?: boolean; stack?: boolean }>;
+  ScheduleRow: El<{ day: string; time?: string | null; title: string; detail?: ReactNode; link: (props: { className: string; children: ReactNode }) => ReactNode }>;
+  WorkDisclosure: El<{ title: ReactNode; count?: number; defaultOpen?: boolean; children: ReactNode }>;
   locale?: string;
   t: (key: string, options?: Record<string, unknown>) => string;
   formatDay: (day: string) => string;
@@ -46,6 +63,8 @@ export interface UI {
     uploadText: (folderId: string, directory: string, file: File) => Promise<string>;
   };
   ProjectFilesLink: El<{ folderId?: string; path?: string; children: ReactNode }>;
+  /** The host's Project material list (core Project Reading), on the Materials entry only. */
+  ProjectReading?: El<{ spaceId: string; projectId: string }>;
   NoteLink: El<{ noteId: string; children: ReactNode }>;
   entrySearch: string;
   captureViewAlerts?: (signal: AbortSignal) => Promise<(
@@ -53,7 +72,7 @@ export interface UI {
   ) => Promise<boolean>>;
   navigateEntry: (entry: string, search: string) => void;
   setEntrySearch: (search: string) => void;
-  EntryLink: El<{ entry: string; search?: string; action?: boolean | 'back'; children: ReactNode }>;
+  EntryLink: El<{ entry: string; search?: string; action?: boolean | 'back'; className?: string; children: ReactNode }>;
 }
 export type Ctx = PluginViewContext<UI>;
 
@@ -80,7 +99,11 @@ export function useOperations(ctx: Ctx) {
     throw new Error('query_failed');
   }, [projectId]);
   const command = useCallback(async <T,>(name: string, input: Record<string, unknown>): Promise<OperationOutcome<T>> =>
-    port.current.command<T>(op(name), { project_id: projectId, ...input }, crypto.randomUUID()), [projectId]);
+    {
+      const outcome = await port.current.command<T>(op(name), { project_id: projectId, ...input }, crypto.randomUUID());
+      if ('error' in outcome) throw Object.assign(new Error('command_failed'), {payload: outcome});
+      return outcome;
+    }, [projectId]);
   const reason = useCallback((error: unknown) => {
     const code = queryFailureReason(error);
     return typeof code === 'string' ? ui.t(k(`errors.${code}`), { defaultValue: ui.t(k('errors.generic')) }) : ui.t(k('errors.generic'));
@@ -88,10 +111,10 @@ export function useOperations(ctx: Ctx) {
   return { query, command, reason };
 }
 
-export function deadlineDisplay(ui: UI, deadline: UpcomingDeadline) {
+export function deadlineDisplay(ui: UI, deadline: Omit<UpcomingDeadline, 'due_on'> & {due_on: string | null}) {
   return {
-    date: deadline.official_at ? ui.formatInstant(deadline.official_at) : ui.formatDay(deadline.due_on),
-    label: deadline.official_at ? ui.t(k('official_application_deadline')) : deadline.label || ui.t(k('deadline_kind.' + deadline.kind)),
+    date: deadline.official_at ? ui.formatInstant(deadline.official_at) : deadline.due_on ? ui.formatDay(deadline.due_on) : '',
+    label: deadline.source_kind === 'official' ? ui.t(k('official_application_deadline')) : deadline.label || ui.t(k('deadline_kind.' + deadline.kind)),
   };
 }
 

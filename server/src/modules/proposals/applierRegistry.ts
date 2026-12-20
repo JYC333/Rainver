@@ -20,6 +20,9 @@ import { registerSourceRecipeProposalAppliers } from "../sources/sourceRecipes/r
 import { registerSourceChannelProposalAppliers } from "../sources/sourceChannelProposalApplier.js";
 import { registerSourceBackfillProposalAppliers } from "../sources/sourceBackfillProposalApplier.js";
 import { registerGmailMonitorProposalApplier } from "../sources/gmail/gmailMonitors.js";
+import { registerInformationFollowApplier } from "../informationCenter/followProposal.js";
+import { registerScheduleRequestProposalApplier } from "../monitoringStatus/scheduleRequests.js";
+import { registerProjectResourceProposalAppliers } from "../projectResources/requests.js";
 import { registerGmailPrivateReadProposalApplier } from "../sources/gmail/gmailPrivateReadHandoff.js";
 import { registerGmailDigestProposalApplier } from "../sources/gmail/gmailDigests.js";
 import { registerGmailSetupProposalApplier } from "../sources/gmail/gmailSetupProposal.js";
@@ -143,6 +146,9 @@ export function createDefaultProposalApplierRegistry(
   registerSourceChannelProposalAppliers(registry);
   registerSourceBackfillProposalAppliers(registry);
   registerGmailMonitorProposalApplier(registry);
+  registerInformationFollowApplier(registry);
+  registerScheduleRequestProposalApplier(registry);
+  registerProjectResourceProposalAppliers(registry);
   registerGmailDigestProposalApplier(registry);
   registerGmailSetupProposalApplier(registry);
   registerGmailDelegationProposalApplier(registry);

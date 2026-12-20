@@ -3,11 +3,12 @@
 ## Status
 The shared web app provides mobile navigation and PWA installation.
 
-The web app ships a PWA manifest. Layout uses a four-entry bottom tab bar
-(`MOBILE_TAB_ITEMS`: Home, Agent Work, Projects; followed by More) on narrow
-viewports, and Home / Space Today stack to one column below `md`. There
-is no offline queue, no swipe card review, and no mobile-only capture
-sheet.
+The web app ships a PWA manifest. Below `md`, the bottom bar renders
+`MOBILE_TAB_ITEMS` followed by the More menu. See
+[Frontend Layout](frontend-layout.md#current-pattern) for the tab order and
+the Home / Space Today layout. Offline editing is limited to
+[personal Notes](#personal-notes-when-disconnected). There is no swipe card
+review or mobile-only capture sheet.
 
 The service worker precaches the main HTML entry, its static JavaScript and
 stylesheets, the Inter Latin font subset, the early theme script, and
@@ -130,10 +131,8 @@ request fails because of a network or server error, the page shows a load error
 with a retry action.
 Mobile browser measurements are in `tools/perf-baselines/README.md` (⑤ PWA).
 
-On mobile, More exposes the remaining rail destinations and enabled plugin links,
-with the same Space/instance admin visibility gates. Review attention remains
-visible on More; Agent Work reuses the personal attention badge. The menu uses
-the shared accessible dialog, closes on selection, and scrolls within the viewport.
+Open **More** in the mobile bottom tab bar to reach destinations such as Inbox
+and Reading. See [Frontend Layout](frontend-layout.md) for the menu behaviour.
 
 The authenticated Shell is fixed by its four viewport edges with a shrinkable main
 scroll area; the document does not scroll behind its bottom navigation. Mobile
@@ -188,3 +187,16 @@ forced scroll-to-origin correction remains removed. Idle viewport offsets do
 not move the Shell, while real keyboard overlap still follows the visible viewport.
 The idle CSS lock introduced for jitter was removed after the person reported
 that dragging stopped. The installed Shell uses the system safe-area inset at the top.
+
+## Personal Notes when disconnected
+
+The same Notes route and personal Note links can reopen from the installed
+PWA or browser after enabling trust and completing the download in Notes.
+The Notes bundle cache is separate from the general static cache. A worker
+update on a trusted device completes only after validating the new build's
+Notes assets. Closing the previous tabs can then activate the verified shell
+while disconnected. A failed update preserves the previous build. A browser
+without the required OPFS support shows the online workbench and explains why
+device trust cannot be enabled. Other signed-in modules still need a session.
+See [Sync and conflicts](sync-and-conflicts.md) for account changes, attachments,
+storage and recovery.

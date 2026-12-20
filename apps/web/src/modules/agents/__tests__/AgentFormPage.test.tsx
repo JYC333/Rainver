@@ -13,21 +13,31 @@ const mockedApi = vi.hoisted(() => ({
   resourceOptions: vi.fn(),
 }))
 
-vi.mock('../../../api/client', () => ({
+vi.mock('../../../api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../api/client')>(),
   agentRolesApi: {
     list: vi.fn(async () => []),
     get: mockedApi.getRole,
     getVersion: mockedApi.getRoleVersion,
     createAgent: mockedApi.createAgentFromRole,
   },
-  agentsApi: { create: mockedApi.createAgent },
+  // The model source's own reads: the product's default, on a Server Runtime that is installed.
+  agentsApi: {
+    create: mockedApi.createAgent, checkRuntimeTrial: () => new Promise(() => {}),
+    getSpaceRuntimeDefaultTarget: async () => ({ state: 'ready', runtime_key: 'opencode', execution_host_id: 'server', runtime_installation: 'managed:2.0.1', model_provider_id: null, model_name: null }),
+  },
+  providersApi: { usable: async () => [] },
+  hostsApi: { executionTargets: async () => ({ targets: [] }), listRuntimeDefinitions: async () => ({ items: [] }) },
   projectsApi: { list: mockedApi.listProjects },
 }))
 
 vi.mock('../../../api/systemResources', () => ({ listSystemResourceOptions: mockedApi.resourceOptions }))
 
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ activeSpaceId: 'space-1', preferredSpaceId: 'space-1' }),
+  useSpace: () => ({
+    activeSpaceId: 'space-1', preferredSpaceId: 'space-1', personalSpaceId: 'space-mine', spacesLoading: false, spacesError: null,
+    spaces: [{ id: 'space-1', name: 'Team', role: 'owner' }, { id: 'space-mine', name: 'Mine', role: 'owner' }],
+  }),
 }))
 
 describe('AgentFormPage default runtime provisioning', () => {
@@ -39,23 +49,22 @@ describe('AgentFormPage default runtime provisioning', () => {
     mockedApi.createAgentFromRole.mockResolvedValue({ id: 'agent-2' })
   })
 
-  it('creates with the provisioned Server Runtime and exposes no deployment selector', async () => {
+  it('leaves the runtime to the Space default, without asking for a Host', async () => {
     render(
       <MemoryRouter initialEntries={['/spaces/space-1/agents/new']}>
         <AgentFormPage />
       </MemoryRouter>,
     )
 
-    expect(await screen.findByText(/release-pinned OpenCode installation/)).toBeInTheDocument()
+    expect(await screen.findByRole('radio', { name: /^Default of/ })).toBeChecked()
     expect(screen.queryByLabelText('Execution host')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Maximum run time (seconds)')).not.toBeInTheDocument()
     fireEvent.change(screen.getAllByRole('textbox')[0]!, { target: { value: 'Prefilled reviewer' } })
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }))
     await waitFor(() => expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.objectContaining({
       execution_constraints: { risk_level: 'medium' },
-    })))
-    expect(mockedApi.createAgent.mock.calls[0]?.[0]).not.toHaveProperty('execution_host_id')
-    expect(mockedApi.createAgent.mock.calls[0]?.[0]).not.toHaveProperty('runtime_key')
+    }), expect.any(String), expect.anything()))
+    expect(mockedApi.createAgent.mock.calls[0]?.[0]).not.toHaveProperty('runtime')
   })
 
   it('offers catalog Roles only: a plugin assistant is set up from its plugin page in a Project', async () => {
@@ -101,31 +110,29 @@ describe('AgentFormPage default runtime provisioning', () => {
       </MemoryRouter>,
     )
 
-    fireEvent.click(await screen.findByLabelText('Run risk'))
+    fireEvent.click(await screen.findByLabelText('Work risk'))
     expect(screen.getByRole('option', { name: 'Low' })).toBeEnabled()
     expect(screen.getByRole('option', { name: 'Medium' })).toBeEnabled()
     expect(screen.getByRole('option', { name: /^High · no execution target reaches high trust yet/ })).toBeDisabled()
     expect(screen.getByRole('option', { name: /^Critical · no execution target reaches high trust yet/ })).toBeDisabled()
   })
 
-  it('ignores legacy host query parameters instead of restoring creation-time deployment selection', async () => {
+  it('falls back to the default, and says so, when the copy a link names is not this person\'s to use', async () => {
     render(
       <MemoryRouter initialEntries={['/spaces/space-1/agents/new?project=project-1&host=host-1&location=location-1&runtime=claude_code&installation=own']}>
         <AgentFormPage />
       </MemoryRouter>,
     )
 
-    expect(await screen.findByText(/release-pinned OpenCode installation/)).toBeInTheDocument()
+    expect(await screen.findByText(/The copy you came from is not available to you any more/)).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: /^Default of/ })).toBeChecked()
     expect(screen.queryByLabelText('Execution host')).not.toBeInTheDocument()
     fireEvent.change(screen.getAllByRole('textbox')[0]!, { target: { value: 'Default agent' } })
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }))
-    await waitFor(() => expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.not.objectContaining({
-      execution_host_id: expect.anything(),
-      runtime_key: expect.anything(),
-    })))
+    await waitFor(() => expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.not.objectContaining({ runtime: expect.anything() }), expect.any(String), expect.anything()))
     expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.objectContaining({
       execution_constraints: { risk_level: 'medium' },
-    }))
+    }), expect.any(String), expect.anything())
   })
 
   it('prefills, removes and re-adds a named Role resource before creating the Agent', async () => {
@@ -158,7 +165,7 @@ describe('AgentFormPage default runtime provisioning', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }))
     await waitFor(() => expect(mockedApi.createAgentFromRole).toHaveBeenCalledWith('role-1', expect.objectContaining({
       context_policy_json: expect.objectContaining({ system_resources: { skills: ['reader-skill'], data_packs: [] } }),
-    })))
+    }), expect.any(String), expect.anything()))
   })
 
   it('preserves an interval schedule when creating from a role', async () => {
@@ -206,6 +213,8 @@ describe('AgentFormPage default runtime provisioning', () => {
           manual_run_allowed: false,
         },
       }),
+      expect.any(String),
+      { spaceId: 'space-1' },
     ))
   })
   it('reads the Projects on the Role path and leaves nothing of the Role on the blank path', async () => {
@@ -239,7 +248,7 @@ describe('AgentFormPage default runtime provisioning', () => {
     expect(screen.getByRole('link', { name: 'Cancel' })).toHaveAttribute('href', '/my-agents')
     fireEvent.change(screen.getAllByRole('textbox')[0]!, { target: { value: 'Blank one' } })
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }))
-    await waitFor(() => expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.objectContaining({ name: 'Blank one', project_id: 'project-1' })))
+    await waitFor(() => expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.objectContaining({ name: 'Blank one', project_id: 'project-1' }), expect.any(String), expect.anything()))
     const body = mockedApi.createAgent.mock.calls[0]![0] as Record<string, Record<string, unknown>>
     for (const key of ['context_policy_json', 'output_policy_json', 'tool_policy_json']) expect(body[key]).not.toHaveProperty('role_marker')
     expect(body.execution_constraints).toEqual({ risk_level: 'medium' })
@@ -263,7 +272,7 @@ describe('AgentFormPage default runtime provisioning', () => {
     expect(screen.queryByTestId('agent-role-unavailable')).not.toBeInTheDocument()
     fireEvent.change(screen.getAllByRole('textbox')[0]!, { target: { value: 'Blank one' } })
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }))
-    await waitFor(() => expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.objectContaining({ name: 'Blank one', project_id: 'project-1' })))
+    await waitFor(() => expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.objectContaining({ name: 'Blank one', project_id: 'project-1' }), expect.any(String), expect.anything()))
     expect(mockedApi.createAgentFromRole).not.toHaveBeenCalled()
   })
 })

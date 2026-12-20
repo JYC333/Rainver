@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { ExternalLink, Save, Share2, Shield } from 'lucide-react'
 import { SpaceLink as Link } from '../core/spaceNav'
+import { spacePath } from '../core/navigation'
+import { useAppTranslation } from '../i18n'
 import { toast } from 'sonner'
 import type { PublicationResourceType } from '@rainver/protocol'
 import { contentAccessApi, publicationsApi, spacesApi } from '../api/client'
@@ -37,12 +39,13 @@ interface ContentAccessControlProps {
    * so its `resource_id` is the new head's id.
    */
   onUpdated?: (policy: ContentAccessPolicy) => void
+  /** The resource's Space where the page is not inside it; the Space of the page otherwise. */
+  spaceId?: string
+  /** Shown to a reader who may not manage its access. */
+  fallback?: ReactNode
 }
 
-const ACCESS_OPTIONS: Array<{ value: ContentAccessLevel; label: string }> = [
-  { value: 'full', label: 'Full' },
-  { value: 'summary', label: 'Summary' },
-]
+const ACCESS_OPTIONS: ContentAccessLevel[] = ['full', 'summary']
 
 const PUBLICATION_RESOURCE_TYPES = new Set<string>(['artifact', 'memory', 'space_object', 'task'])
 
@@ -55,8 +58,13 @@ export function ContentAccessControl({
   resourceId,
   ownerUserId,
   onUpdated,
+  spaceId,
+  fallback = null,
 }: ContentAccessControlProps) {
-  const { activeSpaceId, spaces = [], userId = '' } = useSpace()
+  const { t } = useAppTranslation()
+  const { activeSpaceId: pageSpaceId, spaces = [], userId = '' } = useSpace()
+  const activeSpaceId = spaceId ?? pageSpaceId
+  const scope = useMemo(() => activeSpaceId ? { spaceId: activeSpaceId } : undefined, [activeSpaceId])
   const [open, setOpen] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadAttempt, setLoadAttempt] = useState(0)
@@ -98,8 +106,8 @@ export function ContentAccessControl({
     // policy. Nothing is editable or saveable until this load has answered.
     setPolicy(null)
     Promise.all([
-      contentAccessApi.get(resourceType, resourceId),
-      spacesApi.members(activeSpaceId),
+      contentAccessApi.get(resourceType, resourceId, scope),
+      spacesApi.members(activeSpaceId, scope),
     ]).then(([nextPolicy, nextMembers]) => {
       if (cancelled) return
       setPolicy(nextPolicy)
@@ -117,9 +125,9 @@ export function ContentAccessControl({
       if (!cancelled) setLoading(false)
     })
     return () => { cancelled = true }
-  }, [open, activeSpaceId, canManage, resourceType, resourceId, loadAttempt])
+  }, [open, activeSpaceId, scope, canManage, resourceType, resourceId, loadAttempt])
 
-  if (!canManage || !activeSpaceId) return null
+  if (!canManage || !activeSpaceId) return fallback
 
   function toggleUser(memberId: string) {
     setSelectedUsers(current => {
@@ -131,11 +139,11 @@ export function ContentAccessControl({
     setGrantLevels(current => ({ ...current, [memberId]: current[memberId] ?? 'full' }))
   }
 
-  function toggleTarget(spaceId: string) {
+  function toggleTarget(targetId: string) {
     setTargetSpaces(current => {
       const next = new Set(current)
-      if (next.has(spaceId)) next.delete(spaceId)
-      else next.add(spaceId)
+      if (next.has(targetId)) next.delete(targetId)
+      else next.add(targetId)
       return next
     })
   }
@@ -149,9 +157,11 @@ export function ContentAccessControl({
           resourceType,
           resourceId,
           visibility as Exclude<ContentVisibility, 'space_shared'>,
+          undefined,
+          scope,
         )
         setDemotionDisclosure(disclosure)
-        toast.info('Review the exposure summary before confirming')
+        toast.info(t('access_ui.review_exposure'))
         return
       }
       const updated = await contentAccessApi.update(resourceType, resourceId, {
@@ -167,10 +177,10 @@ export function ContentAccessControl({
         ...(demoting && demotionDisclosure
           ? { demotion_confirmation_id: demotionDisclosure.confirmation_id }
           : {}),
-      })
+      }, undefined, scope)
       setPolicy(updated)
       setDemotionDisclosure(null)
-      toast.success('Access updated')
+      toast.success(t('access_ui.updated'))
       onUpdated?.(updated)
     } catch (error) {
       toast.error(errMsg(error))
@@ -181,7 +191,7 @@ export function ContentAccessControl({
 
   async function loadAccessLogs() {
     try {
-      const page = await contentAccessApi.accessLogs(resourceType, resourceId)
+      const page = await contentAccessApi.accessLogs(resourceType, resourceId, scope)
       setAccessLogs(page.items)
     } catch (error) {
       toast.error(errMsg(error))
@@ -196,9 +206,9 @@ export function ContentAccessControl({
         resource_type: publishableType,
         resource_id: resourceId,
         target_space_ids: [...targetSpaces],
-      })
+      }, undefined, scope)
       setTargetSpaces(new Set())
-      toast.success('Snapshot published')
+      toast.success(t('access_ui.published'))
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
@@ -214,18 +224,18 @@ export function ContentAccessControl({
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button size="sm" variant="outline">
-          <Shield className="size-3.5" /> Access
+          <Shield className="size-3.5" /> {t('access_ui.open')}
         </Button>
       </DialogTrigger>
       <DialogContent aria-describedby={undefined} className="max-w-2xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Content access</DialogTitle>
+          <DialogTitle>{t('access_ui.title')}</DialogTitle>
         </DialogHeader>
 
         {!loading && loadError !== null ? (
           <div className="space-y-2">
-            <p role="alert">Could not load access settings. {loadError}</p>
-            <Button size="sm" variant="outline" onClick={() => setLoadAttempt(attempt => attempt + 1)}>Try again</Button>
+            <p role="alert">{t('access_ui.load_failed')} {loadError}</p>
+            <Button size="sm" variant="outline" onClick={() => setLoadAttempt(attempt => attempt + 1)}>{t('access_ui.try_again')}</Button>
           </div>
         ) : loading || !policy ? (
           <div className="space-y-3">
@@ -235,32 +245,32 @@ export function ContentAccessControl({
         ) : (
           <div className="space-y-6">
             <section className="space-y-3">
-              <Label>Sharing</Label>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" role="group" aria-label="Sharing scope">
+              <Label>{t('access_ui.sharing')}</Label>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" role="group" aria-label={t('access_ui.sharing_scope')}>
                 <Button type="button" variant={visibility === 'private' ? 'secondary' : 'outline'} onClick={() => setVisibility('private')}>
-                  Only me
+                  {t('access_ui.only_me')}
                 </Button>
                 <Button type="button" disabled={!hasProjectScope} variant={visibility === 'space_shared' && projectId !== null ? 'secondary' : 'outline'} onClick={() => { setVisibility('space_shared'); setProjectId(policy?.project_id ?? null) }}>
-                  In this project
+                  {t('access_ui.in_project')}
                 </Button>
                 <Button type="button" variant={visibility === 'space_shared' && projectId === null ? 'secondary' : 'outline'} onClick={() => { setVisibility('space_shared'); setProjectId(null) }}>
-                  Whole Space
+                  {t('access_ui.whole_space')}
                 </Button>
               </div>
               <p className="text-xs text-muted-foreground">
-                Creation context determines Project scope. Publishing to the whole Space is an explicit boundary change.
+                {t('access_ui.scope_hint')}
               </p>
               {oversightMode !== 'none' && visibility !== 'space_shared' && (
                 <p className="text-xs text-muted-foreground">
-                  Space admins can view this content (oversight: {oversightMode}).
+                  {t('access_ui.oversight', { mode: oversightMode })}
                 </p>
               )}
             </section>
 
             <section className="space-y-2">
-              <Label>Explicit share</Label>
+              <Label>{t('access_ui.explicit_share')}</Label>
               <Button type="button" variant={visibility === 'selected_users' ? 'secondary' : 'outline'} onClick={() => setVisibility('selected_users')}>
-                Selected people
+                {t('access_ui.selected_people')}
               </Button>
             </section>
 
@@ -268,14 +278,14 @@ export function ContentAccessControl({
               <section className="space-y-3 border-t border-border pt-5">
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <Label>Cross-person access history</Label>
-                    <p className="mt-1 text-xs text-muted-foreground">Only reads by another person are recorded. This history is visible only to you.</p>
+                    <Label>{t('access_ui.history')}</Label>
+                    <p className="mt-1 text-xs text-muted-foreground">{t('access_ui.history_hint')}</p>
                   </div>
-                  <Button type="button" size="sm" variant="outline" onClick={() => void loadAccessLogs()}>Load</Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => void loadAccessLogs()}>{t('access_ui.load')}</Button>
                 </div>
                 {accessLogs && (
                   <div className="space-y-2 rounded-md border border-border p-3">
-                    {accessLogs.length === 0 && <p className="text-sm text-muted-foreground">No cross-person reads recorded.</p>}
+                    {accessLogs.length === 0 && <p className="text-sm text-muted-foreground">{t('access_ui.no_reads')}</p>}
                     {accessLogs.map(log => (
                       <div key={log.id} className="flex flex-wrap justify-between gap-2 text-sm">
                         <span>{log.viewer_display_name} · {log.access_type}</span>
@@ -288,60 +298,60 @@ export function ContentAccessControl({
             )}
 
             {demotionDisclosure && demotionDisclosure.target_visibility === visibility && (
-              <section className="space-y-3 rounded-md border border-amber-500/40 bg-amber-500/5 p-4">
+              <section className="space-y-3 rounded-md border border-warning/40 bg-warning/5 p-4">
                 <div>
-                  <Label>Exposure cannot be retracted</Label>
-                  <p className="mt-1 text-xs text-muted-foreground">Making this content private only changes future access. Review everything that may retain information from it.</p>
+                  <Label>{t('access_ui.exposed')}</Label>
+                  <p className="mt-1 text-xs text-muted-foreground">{t('access_ui.exposed_hint')}</p>
                 </div>
-                <ExposureList title="Readers" empty="No cross-person reads recorded." items={demotionDisclosure.exposure.readers.map(reader => ({
+                <ExposureList title={t('access_ui.readers')} empty={t('access_ui.no_reads')} items={demotionDisclosure.exposure.readers.map(reader => ({
                   key: reader.user_id,
-                  label: `${reader.display_name} (${reader.access_count} read${reader.access_count === 1 ? '' : 's'})`,
-                  link: reader.link,
+                  label: t('access_ui.reader_count', { name: reader.display_name, count: reader.access_count }),
+                  link: spacePath(activeSpaceId, reader.link),
                 }))} />
-                <ExposureList title="Runs that consumed it" empty="No consuming Runs recorded." items={demotionDisclosure.exposure.consuming_runs.map(run => ({
+                <ExposureList title={t('access_ui.consumers')} empty={t('access_ui.consumers_empty')} items={demotionDisclosure.exposure.consuming_runs.map(run => ({
                   key: run.run_id,
-                  label: `${run.title} (${run.status})`,
-                  link: run.link,
+                  label: run.title,
+                  link: spacePath(activeSpaceId, run.link),
                 }))} />
-                <ExposureList title="Derived outputs still shared" empty="No shared derived outputs found." items={demotionDisclosure.exposure.shared_derived_outputs.map(output => ({
+                <ExposureList title={t('access_ui.derived')} empty={t('access_ui.derived_empty')} items={demotionDisclosure.exposure.shared_derived_outputs.map(output => ({
                   key: `${output.resource_type}:${output.id}`,
                   label: `${output.title} (${output.visibility})`,
-                  link: output.link,
+                  link: spacePath(activeSpaceId, output.link),
                 }))} />
               </section>
             )}
 
             <section className="space-y-3">
-              <Label>Disclosure</Label>
-              <div className="inline-grid grid-cols-2 gap-2" role="group" aria-label="Disclosure level">
+              <Label>{t('access_ui.disclosure')}</Label>
+              <div className="inline-grid grid-cols-2 gap-2" role="group" aria-label={t('access_ui.disclosure_level')}>
                 {ACCESS_OPTIONS.map(option => (
                   <Button
-                    key={option.value}
+                    key={option}
                     type="button"
-                    variant={accessLevel === option.value ? 'secondary' : 'outline'}
-                    onClick={() => setAccessLevel(option.value)}
+                    variant={accessLevel === option ? 'secondary' : 'outline'}
+                    onClick={() => setAccessLevel(option)}
                   >
-                    {option.label}
+                    {t(`access_ui.${option}`)}
                   </Button>
                 ))}
               </div>
             </section>
 
             <section className="space-y-2">
-              <Label>Scope</Label>
+              <Label>{t('access_ui.scope')}</Label>
               <div className="flex flex-wrap gap-2">
-                <Badge variant="outline">Space</Badge>
-                {policy.project_folder_id && <Badge variant="outline">Project Folder {policy.project_folder_id}</Badge>}
-                {policy.project_id && <Badge variant="outline">Project {policy.project_id}</Badge>}
+                <Badge variant="outline">{t('access_ui.space')}</Badge>
+                {policy.project_folder_id && <Badge variant="outline">{t('access_ui.project_folder')}</Badge>}
+                {policy.project_id && <Badge variant="outline">{t('access_ui.project')}</Badge>}
               </div>
             </section>
 
             {(visibility === 'selected_users' || (visibility === 'space_shared' && accessLevel === 'summary')) && (
               <section className="space-y-2">
-                <Label>Members</Label>
+                <Label>{t('access_ui.members')}</Label>
                 {visibility === 'space_shared' && (
                   <p className="text-xs text-muted-foreground">
-                    Disclosure upgrades — everyone sees summary; grant full to specific members below.
+                    {t('access_ui.upgrade_hint')}
                   </p>
                 )}
                 <div className="max-h-56 divide-y divide-border overflow-y-auto border border-border rounded-md">
@@ -359,16 +369,16 @@ export function ContentAccessControl({
                           <span className="truncate">{member.display_name || member.email}</span>
                         </label>
                         {selected && (
-                          <div className="flex gap-1" role="group" aria-label={`${member.display_name} access level`}>
+                          <div className="flex gap-1" role="group" aria-label={t('access_ui.member_level', { name: member.display_name })}>
                             {ACCESS_OPTIONS.map(option => (
                               <Button
-                                key={option.value}
+                                key={option}
                                 type="button"
                                 size="sm"
-                                variant={(grantLevels[member.user_id] ?? 'full') === option.value ? 'secondary' : 'ghost'}
-                                onClick={() => setGrantLevels(current => ({ ...current, [member.user_id]: option.value }))}
+                                variant={(grantLevels[member.user_id] ?? 'full') === option ? 'secondary' : 'ghost'}
+                                onClick={() => setGrantLevels(current => ({ ...current, [member.user_id]: option }))}
                               >
-                                {option.label}
+                                {t(`access_ui.${option}`)}
                               </Button>
                             ))}
                           </div>
@@ -377,7 +387,7 @@ export function ContentAccessControl({
                     )
                   })}
                   {grantableMembers.length === 0 && (
-                    <p className="px-3 py-4 text-sm text-muted-foreground">No other active members.</p>
+                    <p className="px-3 py-4 text-sm text-muted-foreground">{t('access_ui.no_members')}</p>
                   )}
                 </div>
               </section>
@@ -385,7 +395,7 @@ export function ContentAccessControl({
 
             {canPublish && (
               <section className="space-y-3 border-t border-border pt-5">
-                <Label>Publish snapshot to</Label>
+                <Label>{t('access_ui.publish_to')}</Label>
                 <div className="grid gap-2 sm:grid-cols-2">
                   {availableTargets.map(space => (
                     <label key={space.id} className="flex items-center gap-2 rounded-md border border-border px-3 py-2 text-sm">
@@ -399,11 +409,11 @@ export function ContentAccessControl({
                     </label>
                   ))}
                   {availableTargets.length === 0 && (
-                    <p className="text-sm text-muted-foreground">No other member spaces.</p>
+                    <p className="text-sm text-muted-foreground">{t('access_ui.no_spaces')}</p>
                   )}
                 </div>
                 <Button type="button" variant="outline" disabled={publishing || targetSpaces.size === 0} onClick={publish}>
-                  <Share2 className="size-4" />{publishing ? 'Publishing...' : 'Publish snapshot'}
+                  <Share2 className="size-4" />{t(publishing ? 'access_ui.publishing' : 'access_ui.publish')}
                 </Button>
               </section>
             )}
@@ -411,9 +421,9 @@ export function ContentAccessControl({
         )}
 
         <DialogFooter>
-          <Button variant="ghost" onClick={() => setOpen(false)}>Close</Button>
+          <Button variant="ghost" onClick={() => setOpen(false)}>{t('access_ui.close')}</Button>
           <Button disabled={loading || !policy || saving || invalidPolicy} onClick={savePolicy}>
-            <Save className="size-4" />{saving ? 'Saving...' : demotionDisclosure?.target_visibility === visibility ? 'Confirm demotion' : 'Save access'}
+            <Save className="size-4" />{t(saving ? 'access_ui.saving' : demotionDisclosure?.target_visibility === visibility ? 'access_ui.confirm' : 'access_ui.save')}
           </Button>
         </DialogFooter>
       </DialogContent>

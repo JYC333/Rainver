@@ -81,13 +81,13 @@ const statusLabels: Record<ToolPart["state"], string> = {
 };
 
 const statusIcons: Record<ToolPart["state"], ReactNode> = {
-  "approval-requested": <CircleIcon className="size-3 text-yellow-600" />,
-  "approval-responded": <CheckIcon className="size-3 text-blue-600" />,
+  "approval-requested": <CircleIcon className="size-3 text-warning" />,
+  "approval-responded": <CheckIcon className="size-3 text-primary" />,
   "input-available": <LoaderCircleIcon className="size-3 animate-spin" />,
   "input-streaming": <CircleIcon className="size-3" />,
-  "output-available": <CheckIcon className="size-3 text-green-600" />,
-  "output-denied": <XCircleIcon className="size-3 text-orange-600" />,
-  "output-error": <XCircleIcon className="size-3 text-red-600" />,
+  "output-available": <CheckIcon className="size-3 text-success" />,
+  "output-denied": <XCircleIcon className="size-3 text-warning" />,
+  "output-error": <XCircleIcon className="size-3 text-destructive" />,
 };
 
 const getStatusIndicator = (status: ToolPart["state"]) => (

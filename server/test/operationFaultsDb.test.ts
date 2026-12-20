@@ -1,7 +1,7 @@
 import {once} from 'node:events';
 import {PgRunToolIdentityRepository} from '../src/modules/runs/runToolIdentityRepository.js';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,rm,symlink,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,symlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
@@ -143,6 +143,9 @@ it('runs the pre-core server code against the additive schema and interleaves ol
   await promisify(execFile)(process.execPath,[tsc,'-p',join(old,'packages/protocol/tsconfig.build.json')],{maxBuffer:16*1024*1024});
   await writeFile(join(old,'server/tsconfig.compat.json'),JSON.stringify({extends:'./tsconfig.json',compilerOptions:{paths:{'@rainver/protocol':['../packages/protocol/dist/index.d.ts']}}}));
   await promisify(execFile)(process.execPath,[tsc,'-p',join(old,'server/tsconfig.compat.json')],{maxBuffer:16*1024*1024});
+  // At run time the old server also loads its own archived protocol, not the current workspace package.
+  await mkdir(join(old,'server/dist/node_modules/@rainver'),{recursive:true});
+  await symlink(join(old,'packages/protocol'),join(old,'server/dist/node_modules/@rainver/protocol'),'dir');
   const legacy=child({legacy:true,dist:pathToFileURL(join(old,'server/dist/')).href}),ready=await legacy.next('ready');
   const oldResult=await request(ready.address!,randomUUID(),true);expect(oldResult.status).toBe(200);expect(oldResult.body).toMatchObject({already_terminal:false});
   const modern=await retry(randomUUID());expect(modern.body).toMatchObject({data:{already_terminal:true}});

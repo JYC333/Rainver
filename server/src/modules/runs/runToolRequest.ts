@@ -15,17 +15,22 @@
  *
  * - `imageFiles`: the caller's Host declared `run_tool_image_files` on its current connection, so it saves a
  *   captured image from the response as a private Run file and never prints the bytes (`browserPage.ts`).
+ * - `capturePoint`: the same Host also preserves the image's optional point-click handle.
  *
  * Outside a Run tool request (`runToolRequest()` is undefined) nothing is known about the caller's launch,
  * and launch-bound work refuses.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 
-export interface RunToolRequestFacts {
+export interface RunToolDelivery {
+  readonly imageFiles?: boolean;
+  readonly capturePoint?: boolean;
+}
+
+export interface RunToolRequestFacts extends RunToolDelivery {
   readonly launchId: string | null;
   readonly startedAt: number;
   readonly signal?: AbortSignal;
-  readonly imageFiles?: boolean;
 }
 
 const current = new AsyncLocalStorage<RunToolRequestFacts>();

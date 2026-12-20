@@ -269,8 +269,10 @@ async function runHostCommandInner(
           profileDir: null,
           // A managed copy lives under the daemon's own config directory, not
           // under its install root, so the namespace has neither the
-          // executable nor its login home unless the tree is bound in.
-          loginHome: namespaceTool?.home ?? null,
+          // executable nor its login home unless the tree is bound in. A
+          // verification command names a runtime for its tree alone: it runs
+          // code the Agent wrote and returns the output, so no login.
+          loginHome: runtimeBindingRequested ? null : namespaceTool?.home ?? null,
           toolTree: namespaceTool ? managedToolTreeForLaunch(namespaceRuntimeKey, namespaceInstallation) : null,
           runtimeRoot: daemonRuntimeRoot(undefined, personalRead ? spawnEnv : null),
           // A Task worktree's history is in the repository's git directory,

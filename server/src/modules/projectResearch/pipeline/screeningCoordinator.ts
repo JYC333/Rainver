@@ -1,6 +1,7 @@
 import type { Queryable } from "../../routeUtils/common.js";
 import { objectValue, optionalString } from "../../routeUtils/common.js";
 import { SOURCE_POST_PROCESSING_LIMITS } from "../../sources/postProcessing/config.js";
+import { readResearchHistoryCoverage } from "../researchHistoryCoverage.js";
 import {
   SCREENING_AUTO_CONTINUE_CORPUS_LIMIT,
   checkpointBlocks,
@@ -291,7 +292,7 @@ export class ProjectResearchScreeningCoordinator {
             WHERE space_id=$1 AND project_id=$2 AND object_id=$3 FOR UPDATE`,
           [operation.space_id, operation.project_id, state.workflow_id],
         );
-        const ranges = historyCoverage(workflow.rows[0]?.state_json).map((range) =>
+        const ranges = readResearchHistoryCoverage(workflow.rows[0]?.state_json).map((range) =>
           range.operation_id === operation.id ? { ...range, status: "completed" as const } : range,
         );
         await db.query(
@@ -488,22 +489,6 @@ export class ProjectResearchScreeningCoordinator {
       message,
     };
   }
-}
-
-function historyCoverage(value: unknown): Array<{
-  from: string; to: string; operation_id: string; status: "pending" | "completed" | "partial";
-}> {
-  const raw = objectValue(value).coverage_ranges;
-  if (!Array.isArray(raw)) return [];
-  return raw.flatMap((item) => {
-    const row = objectValue(item);
-    const from = optionalString(row.from);
-    const to = optionalString(row.to);
-    const operationId = optionalString(row.operation_id);
-    const status = optionalString(row.status);
-    if (!from || !to || !operationId || !["pending", "completed", "partial"].includes(status ?? "")) return [];
-    return [{ from, to, operation_id: operationId, status: status as "pending" | "completed" | "partial" }];
-  });
 }
 
 function unique(values: string[]): string[] { return [...new Set(values)]; }

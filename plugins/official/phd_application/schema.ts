@@ -1,5 +1,5 @@
 import {sql} from 'drizzle-orm';
-import {boolean, check, date, foreignKey, index, integer, jsonb, pgSchema, primaryKey, text, timestamp, unique} from 'drizzle-orm/pg-core';
+import {boolean, check, date, foreignKey, index, integer, jsonb, pgSchema, primaryKey, text, timestamp, unique, uniqueIndex} from 'drizzle-orm/pg-core';
 
 /**
  * Plugin-owned tables of the PhD Application package (schema
@@ -36,6 +36,7 @@ export const applications = schema.table('applications', {
    * First applied submission timestamp for new decisions. Legacy backfills use the last
    * known update as a guard timestamp, including cases where submission is inferred.
    */
+  submissionInferredAt: timestamp('submission_inferred_at', {withTimezone: true}),
   submissionRecordedAt: timestamp('submission_recorded_at', {withTimezone: true}),
   resultNote: text('result_note'),
   notes: text('notes'),
@@ -89,23 +90,50 @@ export const fundingLinks = schema.table('application_funding_links', {
   index('application_funding_links_program_idx').on(t.spaceId, t.projectId, t.applicationId),
 ]);
 
-export const deadlines = schema.table('application_deadlines', {
+export const applicationItems = schema.table('application_items', {
   ...owner,
   id: text('id').notNull(),
   applicationId: text('application_id').notNull(),
   kind: text('kind').notNull(),
   label: text('label'),
-  dueOn: date('due_on').notNull(),
+  dueOn: date('due_on'),
+  state: text('state').notNull().default('action'),
+  identityKey: text('identity_key'),
+  evidence: text('evidence'),
+  sourceKind: text('source_kind').notNull().default('manual'),
+  revision: integer('revision').notNull().default(1),
+  materialId: text('material_id'),
+  duplicateOf: text('duplicate_of'),
+  priorTaskId: text('prior_task_id'),
+  reviewReason: text('review_reason'),
   taskId: text('task_id'),
   /** When the date (or kind) was last set: the person's edit (now) or the receipt time of the Gmail message that set it. */
   dateChangedAt: timestamp('date_changed_at', {withTimezone: true}).notNull().defaultNow(),
+  officialTaskAt: timestamp('official_task_at', {withTimezone: true}),
+  settledTaskAt: timestamp('settled_task_at', {withTimezone: true}),
+  mailProgressAt: timestamp('mail_progress_at', {withTimezone: true}),
+  mailTaskAt: timestamp('mail_task_at', {withTimezone: true}),
+  autoCancelledAt: timestamp('auto_cancelled_at', {withTimezone: true}),
   attended: boolean('attended').notNull().default(false),
   ...stamps,
 }, t => [
   primaryKey({columns: [t.spaceId, t.userId, t.projectId, t.id]}),
-  foreignKey({name: 'application_deadlines_application_fk', columns: [t.spaceId, t.userId, t.projectId, t.applicationId], foreignColumns: [applications.spaceId, applications.userId, applications.projectId, applications.id]}).onDelete('cascade'),
-  index('application_deadlines_application_idx').on(t.spaceId, t.userId, t.projectId, t.applicationId),
+  foreignKey({name: 'application_items_application_fk', columns: [t.spaceId, t.userId, t.projectId, t.applicationId], foreignColumns: [applications.spaceId, applications.userId, applications.projectId, applications.id]}).onDelete('cascade'),
+  index('application_items_application_idx').on(t.spaceId, t.userId, t.projectId, t.applicationId),
+  uniqueIndex('application_items_identity_key').on(t.spaceId, t.projectId, t.applicationId, t.identityKey),
+  uniqueIndex('application_items_task_key').on(t.spaceId, t.projectId, t.taskId),
+  check('application_items_state_check', sql`${t.state} IN ('action','waiting','event','done','cancelled','review')`),
 ]);
+
+export const reminderPreferences = schema.table('reminder_preferences', {
+  ...owner,
+  enabled: boolean('enabled').notNull().default(true),
+  zone: text('zone').notNull().default('UTC'),
+  snoozeUntil: timestamp('snooze_until', {withTimezone: true}),
+  itemSnoozes: jsonb('item_snoozes').notNull().default({}),
+  pendingOfficial: jsonb('pending_official').notNull().default({}),
+  ...stamps,
+}, t => [primaryKey({columns: [t.spaceId, t.userId, t.projectId]})]);
 
 export const materials = schema.table('application_materials', {
   ...owner,
@@ -329,3 +357,56 @@ export const applicationHistory = schema.table('application_history', {
   index('application_history_recent_idx').on(t.spaceId, t.projectId, t.occurredAt.desc(), t.id.desc()),
   index('application_history_record_idx').on(t.spaceId, t.projectId, t.applicationId, t.occurredAt.desc(), t.id.desc()),
 ]);
+
+/** Shared admissibility and public deadline fallback for item consumers. */
+export const applicationItemSchedule = schema.view('application_item_schedule', {
+  spaceId: text('space_id'), projectId: text('project_id'), userId: text('user_id'),
+  applicationId: text('application_id'), id: text('id'), effectiveState: text('effective_state'),
+  officialAt: timestamp('official_at', {withTimezone: true}), officialSource: text('official_source'),
+  canReopen: boolean('can_reopen'), availableOfficialAt: timestamp('available_official_at', {withTimezone: true}),
+  officialDay: text('official_day'), settlementAt: timestamp('settlement_at', {withTimezone: true}),
+}).as(sql`
+  SELECT i.space_id,i.project_id,i.user_id,i.application_id,i.id,
+    CASE
+      WHEN a.archived_at IS NOT NULL THEN 'cancelled'
+      WHEN i.state IN ('done','cancelled','review') THEN i.state
+      WHEN i.attended THEN 'done'
+      WHEN facts.submitted THEN 'done'
+      WHEN i.kind='offer_reply' AND a.status IN ('accepted','declined') THEN 'done'
+      WHEN a.status IN ('declined','withdrawn','rejected') THEN 'cancelled'
+      WHEN i.kind='offer_reply' AND a.status<>'offer' THEN 'waiting'
+      WHEN i.kind='funding' AND a.submission='automatic' THEN 'waiting'
+      WHEN i.identity_key='submission' AND o.evidence #>> '{verification,status,state}'='closed' THEN 'cancelled'
+      ELSE i.state
+    END AS effective_state,
+    verified.at AS official_at,
+    CASE WHEN verified.at IS NOT NULL THEN o.evidence #>> '{verification,deadline,evidence,url}' END AS official_source,
+    CASE WHEN verified.at IS NOT NULL THEN left(o.evidence #>> '{verification,deadline,at}',10) END AS official_day,
+    CASE WHEN facts.submitted THEN coalesce(a.submission_recorded_at,a.submission_inferred_at,a.created_at)
+      WHEN i.kind='offer_reply' AND a.status IN ('accepted','declined') OR a.status IN ('declined','withdrawn','rejected')
+      THEN a.status_changed_at END AS settlement_at,
+    candidate.at AS available_official_at,
+    (a.archived_at IS NULL AND a.status NOT IN ('declined','withdrawn','rejected')
+      AND (i.kind<>CASE WHEN a.track='funding' THEN 'funding' ELSE 'application' END OR
+        (NOT facts.submitted AND a.submission IS DISTINCT FROM 'automatic'
+         AND (o.evidence #>> '{verification,status,state}') IS DISTINCT FROM 'closed'))
+      AND (i.kind<>'offer_reply' OR a.status='offer')) AS can_reopen
+  FROM plugin_phd_application.application_items i
+  JOIN plugin_phd_application.applications a ON (a.space_id,a.project_id,a.user_id,a.id)=(i.space_id,i.project_id,i.user_id,i.application_id)
+  LEFT JOIN plugin_phd_application.opportunities o ON (o.space_id,o.project_id,o.id)=(a.space_id,a.project_id,a.opportunity_id) AND o.project_shared
+  CROSS JOIN LATERAL (
+    SELECT i.kind=CASE WHEN a.track='funding' THEN 'funding' ELSE 'application' END AND a.submission IS DISTINCT FROM 'automatic'
+      AND (a.submission_recorded_at IS NOT NULL OR a.status IN ('submitted','under_review','waitlisted','interview','offer','accepted')) AS submitted
+  ) facts
+  LEFT JOIN LATERAL (
+    SELECT CASE WHEN i.identity_key='submission'
+      AND o.evidence->>'fit'<>'ineligible' AND o.evidence #>> '{verification,status,state}'='open'
+      AND o.evidence #>> '{verification,deadline,kind}'='fixed'
+      AND o.evidence #> '{verification,conflicts}'='[]'::jsonb
+      THEN (o.evidence #>> '{verification,deadline,at}')::timestamptz END AS at
+  ) candidate ON true
+  CROSS JOIN LATERAL (
+    SELECT CASE WHEN i.due_on IS NULL AND (i.date_changed_at=i.created_at OR i.source_kind='official')
+      THEN candidate.at END AS at
+  ) verified
+`);

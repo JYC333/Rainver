@@ -7,7 +7,7 @@ export const boardUiZhCN = { board_ui: {
   save:'保存', saving:'保存中…', cancel:'取消', destination:'任务移至', removed:'“{{name}}”中的任务将移至：',
   delete_help:'删除列会保留其中的任务。移至完成列仍需满足完成条件；若保存被拒绝，请先逐个处理或审核这些任务。',
   actions:'操作：{{title}}', open:'打开任务', edit:'编辑任务', delete:'删除任务', title:'标题', description:'说明',
-  delete_title:'删除任务？', delete_text:'“{{title}}”将从看板和任务列表中移除。执行记录与审计记录会保留。', deleting:'删除中…',
+  delete_title:'删除任务？', delete_text:'“{{title}}”将从看板和任务列表中移除，相关记录会保留。', deleting:'删除中…',
   new_task:'新建任务', new_in:'在{{name}}中新建任务', unassigned:'未分列', saved:'列设置已保存', deleted:'任务已删除', updated:'任务已更新',
   drag_help:'单击打开操作菜单，拖动以移动。键盘可按空格并用方向键拖动，按回车打开菜单。',
   inbox:'收件箱', ready:'待办', in_progress:'进行中', waiting_for_review:'待审核', blocked:'受阻', done:'完成',

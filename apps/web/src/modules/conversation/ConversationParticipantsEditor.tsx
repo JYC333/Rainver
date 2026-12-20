@@ -10,6 +10,7 @@ import { commandCenterHostPath } from '../command_center/hostLinks'
 import { ConversationLink } from './ConversationScope'
 import { useConversationScope } from './ConversationScope'
 import { runtimeChoice } from './runtimeChoice'
+import { localizedWorkspaceReason } from './ConversationEnvironmentSummary'
 
 type Edit = { id: string; participating: boolean; revision?: string }
 
@@ -111,7 +112,7 @@ export function ConversationParticipantsEditor({ summary, profiles, availableAge
         {candidates.map(member => <div key={member.agent_id} className="space-y-1">
           <Button className="w-full justify-start" size="sm" variant={edit?.id === member.agent_id ? 'secondary' : 'ghost'} disabled={locked || refreshRequired}
             onClick={() => begin(member.agent_id, true)}>{member.agent_name}</Button>
-          {!canEdit(member.agent_id) && <p className="px-2 text-xs text-muted-foreground">{profiles.find(profile => profile.agent_id === member.agent_id)?.reason ?? t('conversation_ui.settings.unavailable')}</p>}
+          {!canEdit(member.agent_id) && <p className="px-2 text-xs text-muted-foreground">{localizedWorkspaceReason(profiles.find(profile => profile.agent_id === member.agent_id)?.reason, t) ?? t('conversation_ui.settings.unavailable')}</p>}
         </div>)}
         {candidates.length === 0 && <p className="text-xs text-muted-foreground">{t('conversation_ui.settings.empty')}</p>}
       </>}
@@ -120,7 +121,7 @@ export function ConversationParticipantsEditor({ summary, profiles, availableAge
       <p className="text-sm font-medium">{detail.agent_members.find(member => member.agent_id === edit.id)?.agent_name} · {t(edit.participating ? 'conversation_ui.settings.join' : 'conversation_ui.settings.remove')}</p>
       {edit.participating && !retained(edit.id) && optionsFor(edit.id).length > 0 && <label className="block space-y-1 text-xs"><span>{t('conversation_ui.participants.choose_runtime')}</span><Select ariaLabel={t('conversation_ui.participants.choose_runtime')} value={choice} onChange={setChoice}
         options={optionsFor(edit.id).map(profile => ({ value: key(profile), label: `${profile.runtime_key} · ${profile.runtime_installation}` }))} disabled={locked} /></label>}
-      {edit.participating && !retained(edit.id) && optionsFor(edit.id).length === 0 && <p className="text-xs text-destructive">{profiles.find(profile => profile.agent_id === edit.id)?.reason ?? t('conversation_ui.settings.unavailable')}</p>}
+      {edit.participating && !retained(edit.id) && optionsFor(edit.id).length === 0 && <p className="text-xs text-destructive">{localizedWorkspaceReason(profiles.find(profile => profile.agent_id === edit.id)?.reason, t) ?? t('conversation_ui.settings.unavailable')}</p>}
       {edit.participating && !retained(edit.id) && summary.host && <ConversationLink className="block text-xs underline" to={commandCenterHostPath(summary.host.host_id, 'runtime')}>{t('conversation_ui.preflight.configure_host')}</ConversationLink>}
       <div className="flex gap-2">
         <Button size="sm" disabled={locked || !canEdit(edit.id) || (edit.participating && !retained(edit.id) && !choice)} onClick={() => void save()}>{t('conversation_ui.settings.join')}</Button>

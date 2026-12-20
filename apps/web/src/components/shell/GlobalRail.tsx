@@ -87,11 +87,11 @@ export function GlobalRail({
         aria-label={label}
         aria-current={active ? 'page' : undefined}
         className={cn(
-          'relative flex items-center rounded-md transition-colors h-9',
-          expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-9',
+          'relative flex items-center rounded-md transition-colors h-10',
+          expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-10',
           active
-            ? 'bg-primary/10 text-accent-foreground border border-primary/30'
-            : 'text-muted-foreground hover:text-foreground hover:bg-accent border border-transparent',
+            ? 'bg-accent text-accent-foreground'
+            : 'text-muted-foreground hover:text-foreground hover:bg-card',
         )}
       >
         <span className="relative shrink-0">
@@ -109,7 +109,7 @@ export function GlobalRail({
   return (
     <nav
       aria-label={t('shell.global_navigation')}
-      className={cn('hidden min-h-0 overflow-y-auto md:flex shrink-0 flex-col border-r border-border bg-card py-2.5', expanded ? 'w-[180px]' : 'w-[60px]')}
+      className={cn('hidden min-h-0 overflow-y-auto md:flex shrink-0 flex-col bg-canvas py-3 overscroll-y-contain', expanded ? 'w-[180px]' : 'w-[64px]')}
     >
       <Link
         to="/home"
@@ -121,14 +121,14 @@ export function GlobalRail({
         {expanded && <span className="font-bold text-[13px] tracking-tight text-accent-foreground">rainver</span>}
       </Link>
 
-      <div className="flex flex-col gap-0.5 mt-1">
+      <div className="flex flex-col gap-1 mt-1">
         {main.map(renderItem)}
       </div>
 
       {pluginModules.length > 0 && (
         <>
-          <div className="mx-3 my-1.5 border-t border-border/50" />
-          <div className="flex flex-col gap-0.5">
+          <div className="mx-3 my-3 border-t border-border/50" />
+          <div className="flex flex-col gap-1">
             {pluginModules.map(m => {
               const Icon = pluginIcon(m.icon)
               const logical = stripSpacePrefix(pathname)
@@ -141,11 +141,11 @@ export function GlobalRail({
                   aria-label={m.label}
                   aria-current={active ? 'page' : undefined}
                   className={cn(
-                    'flex items-center rounded-md transition-colors h-9',
-                    expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-9',
+                    'flex items-center rounded-md transition-colors h-10',
+                    expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-10',
                     active
-                      ? 'bg-primary/10 text-accent-foreground border border-primary/30'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-accent border border-transparent',
+                      ? 'bg-accent text-accent-foreground'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-card',
                   )}
                 >
                   <Icon className="size-[18px] shrink-0" />
@@ -157,9 +157,9 @@ export function GlobalRail({
         </>
       )}
 
-      <div className="flex-1" />
+      <div className="flex-1 min-h-4" />
 
-      <div className="flex flex-col gap-0.5">
+      <div className="flex flex-col gap-1">
         {footer.map(renderItem)}
         <button
           type="button"
@@ -167,8 +167,8 @@ export function GlobalRail({
           aria-label={expanded ? t('shell.collapse_rail') : t('shell.expand_rail')}
           title={expanded ? t('shell.collapse_rail') : t('shell.expand_rail')}
           className={cn(
-            'flex items-center rounded-md transition-colors h-9 text-muted-foreground hover:text-foreground hover:bg-accent',
-            expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-9',
+            'flex items-center rounded-md transition-colors h-10 text-muted-foreground hover:text-foreground hover:bg-accent',
+            expanded ? 'gap-3 px-2.5 mx-1.5' : 'justify-center mx-auto w-10',
           )}
         >
           {expanded ? <PanelLeftClose className="size-[18px] shrink-0" /> : <PanelLeftOpen className="size-[18px] shrink-0" />}

@@ -1,8 +1,7 @@
 import type {OperationActor, PolicyCheckRequest} from '@rainver/protocol';
 import type {Queryable} from '../../routeUtils/common.js';
 import {runOperationWork} from '../../../db/operationTransaction.js';
-import {GMAIL_DERIVED_PROJECT_WRITES,gmailDerivedProjectWriteDecision,gmailDerivedWriteRefusal,isGmailDerivedWriteBlocker,sensitiveTaintEgressContext,type GmailDerivedWriteBlocker} from '../../plugins/egress.js';
-import {OperationError, OperationRefusal} from './errors.js';
+import {OperationError} from './errors.js';
 import type {OperationInvocation, OperationRegistration, ResolvedOperation} from './types.js';
 
 /**
@@ -22,28 +21,9 @@ export async function resolveRegisteredInput(item: OperationRegistration, db: Qu
   return {scope, input: normalized.data};
 }
 
-/** The registration's policy request for its own action, scope and context, including the sensitive-read egress facts for an Agent. */
-export async function registeredPolicyRequest(db: Queryable, item: OperationRegistration, input: unknown, actor: OperationActor, scope: ResolvedOperation, extra: {space: string; context?: Record<string, unknown>; metadata: Record<string, unknown>}): Promise<PolicyCheckRequest> {
+/** The registration's policy request for its own action, scope and context. */
+export function registeredPolicyRequest(item: OperationRegistration, input: unknown, actor: OperationActor, scope: ResolvedOperation, extra: {space: string; context?: Record<string, unknown>; metadata: Record<string, unknown>}): PolicyCheckRequest {
   const d = item.definition;
-  const egress = actor.principal.kind === 'agent'
-    ? await sensitiveTaintEgressContext(db, actor.space_id, actor.run_id, d) : undefined;
-  let gmailWriteBlocker: GmailDerivedWriteBlocker | undefined;
-  if (egress?.sensitive_plugin_read_taint && egress.outward_action) {
-    const projectId = scope.policyFacts?.gmail_write_project_id;
-    const cancellationProject = scope.policyFacts?.unstarted_task_cancellation_project_id;
-    const decision = await gmailDerivedProjectWriteDecision(db, actor, d.id, projectId ? {project_id: projectId} : scope.targets,
-      input, typeof cancellationProject === 'string' ? cancellationProject : undefined);
-    if (decision.admitted) egress.outward_action = false;
-    // A fixed public code; the executor turns a resulting denial of a Gmail-derivable Project write into one refusal.
-    else if (decision.blocker && GMAIL_DERIVED_PROJECT_WRITES.has(d.id)) gmailWriteBlocker = decision.blocker;
-  }
-  if (egress && (
-    d.id === 'browser.page.interact' && scope.policyFacts?.browser_match_same_share === true ||
-    d.id === 'workspace.change.complete' && scope.policyFacts?.private_workspace_checkpoint === true ||
-    d.id === 'conversation.session_config.save' && scope.policyFacts?.validated_current_conversation_config === true
-  )) {
-    egress.outward_action = false;
-  }
   return {
     action: d.policy_action,
     force_record: true,
@@ -56,8 +36,6 @@ export async function registeredPolicyRequest(db: Queryable, item: OperationRegi
     run_id: actor.run_id,
     context: {
       ...item.policyContext?.(input, actor, scope),
-      ...egress,
-      ...(gmailWriteBlocker ? {gmail_write_blocker: gmailWriteBlocker} : {}),
       action_id: d.id,
       trigger_origin: actor.effective_origin,
       instructed_by_user_id: actor.on_behalf_of_user_id,
@@ -65,22 +43,6 @@ export async function registeredPolicyRequest(db: Queryable, item: OperationRegi
     },
     metadata_json: extra.metadata,
   };
-}
-
-/**
- * The one public refusal of a Gmail-derivable Project write (`GMAIL_DERIVED_PROJECT_WRITES`) the sensitive-read
- * policy denied for this request's Agent, after the registration's own Project write authority passed. Used both
- * when the request is submitted and when its approved proposal is applied, from the same `registeredPolicyRequest`.
- */
-export function gmailDerivedPolicyRefusal(
-  actionId: string, actor: OperationActor, request: PolicyCheckRequest,
-  decision: {decision?: string; policy_rule_id?: string | null} | null | undefined,
-): OperationRefusal | undefined {
-  const blocker = request.context?.gmail_write_blocker;
-  if (actor.principal.kind !== 'agent' || !GMAIL_DERIVED_PROJECT_WRITES.has(actionId) || !isGmailDerivedWriteBlocker(blocker)
-    || decision?.decision !== 'deny' || decision.policy_rule_id !== 'hard_invariant_sensitive_plugin_read_egress') return undefined;
-  const refusal = gmailDerivedWriteRefusal(actionId, blocker);
-  return new OperationRefusal(409, refusal.module, refusal.message, refusal.metadata);
 }
 
 /** execute → output schema → authorizeResult. `output` is the raw value for release facts and read audit. */

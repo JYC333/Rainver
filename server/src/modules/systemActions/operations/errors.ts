@@ -26,6 +26,28 @@ export class OperationBusinessError extends OperationError {
   }
 }
 export const hidden = () => new OperationError('operation_not_found', 404);
+/** Denials about identity, Space or an undisclosed scenario: naming them would confirm what the caller may not see. */
+const HIDDEN_POLICY_RULES: ReadonlySet<string> = new Set([
+  'space_boundary', 'hard_invariant_cross_space_memory', 'plugin_data_scenario_refused', 'unknown_action_deny',
+]);
+class OperationPolicyDenied extends OperationError {
+  constructor(private readonly rule: string | null) { super('operation_policy_denied', 403, false, 'policy'); }
+  override body(requestId: string): OperationErrorBody {
+    const body = super.body(requestId);
+    body.error.message = 'You can access this object, but a policy does not allow this action from here. Nothing was changed.';
+    body.error.metadata = {code: 'policy_denied', ...(this.rule ? {policy_rule_id: this.rule} : {})};
+    return body;
+  }
+}
+/**
+ * The answer to a policy denial reached after the operation's own authorization passed. The caller has already
+ * proven it may see and change the target, so a 404 would only misdirect it. The rule id is a fixed code; the
+ * decision's message and context stay in the audit record.
+ */
+export function policyDenied(decision: {policy_rule_id?: string | null}): OperationError {
+  const rule = decision.policy_rule_id ?? null;
+  return rule && HIDDEN_POLICY_RULES.has(rule) ? hidden() : new OperationPolicyDenied(rule);
+}
 /**
  * An explicitly marked domain refusal whose text and structured body were
  * always written for the person (for example a disclosure or sharing

@@ -32,6 +32,7 @@ import { ConversationInputService } from "../src/modules/sessions/conversationIn
 import { ConversationExecutionContextService } from "../src/modules/sessions/executionContextService.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { RoomService } from "../src/modules/rooms/service.js";
+import { delegatedFramingSummary } from "../src/modules/runs/contextTaint.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { resolveAgentDelegationToolBinding, runAgentRoomToolCall } from "../src/modules/runs/managedAgentDelegationTools.js";
 import { syncBuiltinPrompts } from "../src/modules/prompts/builtins.js";
@@ -487,6 +488,10 @@ describe("joined prompt provenance: Room", () => {
     expect(child.snapshot.sourceRefs.filter((ref) => ref.type === "message")).toEqual([]);
     expect(occurrences(child.text, "Get the release checklist reviewed.")).toBe(0);
     expect(child.attachments).toEqual([]);
+    // A restricted child gets its own instruction. The actual Gateway
+    // summary must qualify as framing even when the parent had an image.
+    expect(child.run.has_context_taint).toBe(true);
+    expect(child.run.context_taint_json).toEqual(delegatedFramingSummary(w.owner));
     // Its own instruction once: the Run request already carries it, so it is
     // not acquired again as a separate task instruction.
     expect(occurrences(child.text, "Check the release checklist for gaps.")).toBe(1);

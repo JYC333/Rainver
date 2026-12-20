@@ -258,7 +258,7 @@ function BriefingLimitsNote({ limits }: { limits: BriefingLimits }) {
 function BriefingStatus({ briefing }: { briefing: Briefing }) {
   const { t } = useAppTranslation()
   if (briefing.status === 'queued') {
-    return <p role="status" className="text-sm text-muted-foreground">{briefing.run_status ? t('briefing.status.queued_run', { status: briefing.run_status }) : t('briefing.status.queued')}</p>
+    return <p role="status" className="text-sm text-muted-foreground">{t('briefing.status.queued')}</p>
   }
   if (briefing.status === 'ready') {
     return briefing.outcome === 'briefing' ? null : (
@@ -269,7 +269,7 @@ function BriefingStatus({ briefing }: { briefing: Briefing }) {
     )
   }
   const code = briefing.error_code
-  const reason = code && KNOWN_ERRORS.has(code) ? t(`briefing.error.${code}`) : code ? t('briefing.error.other', { code }) : null
+  const reason = code && KNOWN_ERRORS.has(code) ? t(`briefing.error.${code}`) : code ? t('briefing.error.other') : null
   // A held day is waiting its turn, not failed.
   const held = briefing.status === 'blocked' && code !== null && HELD_CODES.has(code)
   return (

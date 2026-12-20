@@ -17,6 +17,13 @@ import { Skeleton } from '../../components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
 import PlanExecuteDialog from './PlanExecuteDialog'
 
+/** The scheduler's own reasons name executions and bindings; the step is what the person knows. */
+function stepReason(reason: string, t: (key: string) => string): string {
+  if (reason === 'Node Run failed') return t('management_ui.plan_step_failed')
+  if (reason.startsWith('input_binding_unresolved:')) return t('management_ui.plan_step_input_missing')
+  return reason
+}
+
 function JsonBlock({ value }: { value: unknown }) {
   return <pre className="max-h-96 overflow-auto rounded-md border border-border bg-muted/40 p-3 text-xs">{JSON.stringify(value ?? {}, null, 2)}</pre>
 }
@@ -105,7 +112,6 @@ function SpacePlanDetail({ planId, activeSpaceId, activeSpaceName }: {
         </div>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" asChild><Link to={`/tasks/${plan.source_task_id}`}>Source task <ExternalLink className="size-3.5" /></Link></Button>
-          {plan.root_run_id && <Button size="sm" variant="outline" asChild><Link to={`/runs/${plan.root_run_id}`}><ExternalLink className="size-3.5" /> Root run</Link></Button>}
           {version?.status === 'approved' && !plan.root_run_id && !['completed', 'failed', 'cancelled'].includes(plan.status) && <Button size="sm" onClick={() => setExecuteOpen(true)}><Play className="size-3.5" /> Execute</Button>}
           {plan.root_run_id && !['completed', 'failed', 'cancelled'].includes(plan.status) && <Button size="sm" variant="outline" onClick={() => void reconcilePlan()} disabled={refreshing}><RotateCcw className="size-3.5" /> Reconcile</Button>}
           <Button size="sm" variant="outline" onClick={() => void load(true)} disabled={refreshing}><RefreshCw className={refreshing ? 'size-3.5 animate-spin' : 'size-3.5'} /> Refresh</Button>
@@ -114,7 +120,7 @@ function SpacePlanDetail({ planId, activeSpaceId, activeSpaceName }: {
 
       {loadError}
 
-      {reviewProposalId && <Card className="border-amber-500/40 bg-amber-500/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-medium">This Agent plan requires review before execution.</p><p className="mt-1 text-sm text-muted-foreground">Approve the plan review proposal, then return here to execute.</p></div><div className="flex gap-2"><Button size="sm" variant="outline" asChild><Link to={`/proposals/${reviewProposalId}`}>Review proposal</Link></Button><Button size="sm" variant="outline" asChild><Link to="/evolution/inbox">Evolution Inbox</Link></Button></div></div></Card>}
+      {reviewProposalId && <Card className="border-warning/40 bg-warning/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-medium">This Agent plan requires review before execution.</p><p className="mt-1 text-sm text-muted-foreground">Approve the plan review proposal, then return here to execute.</p></div><div className="flex gap-2"><Button size="sm" variant="outline" asChild><Link to={`/proposals/${reviewProposalId}`}>Review proposal</Link></Button><Button size="sm" variant="outline" asChild><Link to="/evolution/inbox">Evolution Inbox</Link></Button></div></div></Card>}
 
       {version ? (
         <Tabs defaultValue="nodes">
@@ -123,9 +129,9 @@ function SpacePlanDetail({ planId, activeSpaceId, activeSpaceName }: {
             {version.nodes.map(node => (
               <Card key={node.id} className="mb-0 p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3"><div><div className="font-medium">{node.title}</div><div className="mt-1 font-mono text-xs text-muted-foreground">{node.node_key}</div></div><div className="flex gap-1.5"><Badge variant="outline">{node.node_kind}</Badge><StatusBadge status={node.status} /></div></div>
-                <div className="mt-3 flex flex-wrap gap-2 text-xs text-muted-foreground"><span>{node.risk_level} risk</span>{node.capability_id && <span>capability {node.capability_id}</span>}{node.latest_run && <Link to={`/runs/${node.latest_run.run_id}`} className="text-accent-foreground hover:underline">Run {node.latest_run.run_id.slice(0, 8)}… ({node.latest_run.outcome_status ?? node.latest_run.status})</Link>}{node.approval_proposal_id && <Link to={`/proposals/${node.approval_proposal_id}`} className="text-accent-foreground hover:underline">Checkpoint proposal</Link>}</div>
+                <div className="mt-3 flex flex-wrap gap-2 text-xs text-muted-foreground"><span>{node.risk_level} risk</span>{node.capability_id && <span>capability {node.capability_id}</span>}{node.approval_proposal_id && <Link to={`/proposals/${node.approval_proposal_id}`} className="text-accent-foreground hover:underline">Checkpoint proposal</Link>}</div>
                 {node.description && <p className="mt-2 text-sm text-muted-foreground">{node.description}</p>}
-                {node.blocked_reason && <p className="mt-2 text-xs text-amber-700">{node.blocked_reason}</p>}
+                {node.blocked_reason && <p className="mt-2 text-xs text-warning">{stepReason(node.blocked_reason, t)}</p>}
               </Card>
             ))}
           </TabsContent>

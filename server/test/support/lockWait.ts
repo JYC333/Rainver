@@ -88,3 +88,16 @@ export async function rollBackAndRelease(client: PoolClient): Promise<Error | un
   client.release(failed);
   return failed;
 }
+
+/**
+ * Starts each call only once every call before it waits on a lock, so racing writers queue in this order behind the
+ * locks the test holds (or behind each other) before any of them commits. Stops waiting once any call has settled.
+ */
+export async function startInLockOrder<T>(pool: Pool, calls: (() => PromiseLike<T>)[]) {
+  const racing: ReturnType<typeof startRacing<T>>[] = [];
+  for (const call of calls) {
+    racing.push(startRacing(call()));
+    await waitForLockWaiter(pool, { waiters: racing.length, settled: () => racing.some(r => r.settled()) });
+  }
+  return racing;
+}

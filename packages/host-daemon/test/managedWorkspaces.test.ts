@@ -11,6 +11,7 @@ import {
   archiveLegacyProfileTree,
   archiveManagedWorkspace,
   ensureManagedWorkspace,
+  holdProfileCaches,
   listManagedWorkspaces,
   managedWorkspacePath,
   restoreManagedWorkspace,
@@ -272,6 +273,48 @@ describe("archived CLI cache eviction", () => {
     }
     return home;
   }
+
+  it("trims only idle workspace downloads after the last reader settles", async () => {
+    const home = await seed(runtimeProfileContainerPath(AGENT_ID, "workspace", USER_ID));
+    const direct = await seed(runtimeProfileContainerPath(AGENT_ID, "direct", USER_ID));
+    const cache = "plugins/cache/openai-curated-remote/download.bin";
+    const tomorrow = new Date(Date.now() + 25 * 3600_000);
+    const first = await holdProfileCaches(join(home, ".."));
+    const second = await holdProfileCaches(join(home, ".."));
+    first();
+    first();
+    await sweepManagedWorkspaceArchives(tomorrow);
+    expect(existsSync(join(home, cache))).toBe(true);
+    second();
+    await sweepManagedWorkspaceArchives();
+    expect(existsSync(join(home, cache))).toBe(true);
+    await sweepManagedWorkspaceArchives(tomorrow);
+    expect(existsSync(join(home, cache))).toBe(false);
+    expect(existsSync(join(direct, cache))).toBe(true);
+    for (const file of ["sessions/history.jsonl", "skills/custom/SKILL.md", "plugins/installed.json",
+      "plugins/cache/local-only/plugin.js", "cache/custom/keep.txt", "state.sqlite", "state.sqlite-wal", "auth.json"]) {
+      expect(await readFile(join(home, file), "utf8")).toBe("preserved");
+    }
+  });
+
+  it("removes only recognised single-file catalogs and skips links and unknown JSON", async () => {
+    const profile = runtimeProfileContainerPath(AGENT_ID, "workspace", USER_ID);
+    const home = await seed(profile);
+    const models = join(home, "models_cache.json");
+    const plugins = join(profile, "claude_code/ambient/.claude/plugins");
+    const catalog = join(plugins, "plugin-directory-cache-v2.json");
+    await mkdir(plugins, { recursive: true });
+    await writeFile(models, '{"models":[],"client_version":"1","fetched_at":"2026-01-01"}');
+    await writeFile(catalog, '{"listings":[],"schemaVersion":2,"fetchedAt":1}');
+    const tomorrow = new Date(Date.now() + 25 * 3600_000);
+    await sweepManagedWorkspaceArchives(tomorrow);
+    expect(existsSync(models)).toBe(false);
+    expect(existsSync(catalog)).toBe(false);
+    await writeFile(models, '{"custom":true}');
+    await symlink(models, catalog);
+    await sweepManagedWorkspaceArchives(tomorrow);
+    expect(await readFile(catalog, "utf8")).toBe('{"custom":true}');
+  });
 
   it("evicts downloads on archive and restores history, registration and database bytes", async () => {
     const profile = runtimeProfileContainerPath(AGENT_ID, "direct", USER_ID);

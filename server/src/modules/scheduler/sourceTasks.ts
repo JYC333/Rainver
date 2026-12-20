@@ -1,7 +1,9 @@
 import {enqueueDueSourceGoals} from '../sources/goals/worker.js';
 import { enqueueDueMonitoring } from '../sources/monitoring/heartbeat.js';
 import { enqueueDueGmailMailboxSyncs } from '../sources/gmail/gmailMonitors.js';
+import { checkGmailMonitoringHealth } from '../sources/gmail/gmailMonitoringAlerts.js';
 import { startDueGmailDigests } from '../sources/gmail/gmailDigests.js';
+import { startDueApplicationCatchUps } from '../sources/gmail/gmailApplicationCatchUp.js';
 /**
  * Source-domain scheduled tasks.
  *
@@ -21,16 +23,11 @@ import type { PgJobQueueRepository } from "../jobs/repository.js";
 import { ORDINARY_EXTRACTION_JOB_SQL } from "../sources/extractionJobScope.js";
 import { SOURCE_EXTRACTION_LOCK_PREFIX, SourceExtractionWorker } from "../sources/extractionWorker.js";
 import { SourceDispatchBusyError } from "../sources/sourceDispatchExecution.js";
-import { enqueueDueSourceChannelScans } from "../sources/scanSchedule.js";
 import { enqueueDueSourcePostProcessingRules } from "../sources/postProcessing/scheduler.js";
 import { enqueuePendingSourceAnnotationWork } from "../sourceAnnotation/scheduler.js";
-import {
-  enqueueDueCustomSourceHandlerRuns,
-  reclaimStuckCustomSourceHandlerRuns,
-} from "../sources/customSources/customSourceScanSchedule.js";
+import { reclaimStuckCustomSourceHandlerRuns } from "../sources/customSources/customSourceScanSchedule.js";
 import { runPendingCustomSourceHandlerRuns } from "../sources/customSources/customSourceScanWorker.js";
 import {
-  enqueueDueSourceRecipeScans,
   reclaimStuckSourceRecipeScans,
   runPendingSourceRecipeScans,
 } from "../sources/sourceRecipes/recipeScanWorker.js";
@@ -51,11 +48,17 @@ export function buildSourceSchedulerTasks(
   const db = () => getDbPool(config.databaseUrl!);
 
   const tasks: ScheduledTask[] = [
+    // The one collection scheduler of Sources: Following topics and channel topics (a Channel collected on its own
+    // rule), whose due scans the connector workers below run. It also migrates retired per-Channel scan schedules.
     {name:"source_goal_scheduler",intervalSeconds,runOnStart:true,run:async()=>{await enqueueDueSourceGoals(db(),config);}},
+    // Gmail application updates with a daily catch-up check (ADR 0034 §1a): each due slot starts one dated scan and asks for a sync.
+    {name:"gmail_application_catch_up_scheduler",intervalSeconds,runOnStart:true,run:async()=>{if(config.gmailOAuth)await startDueApplicationCatchUps(db());}},
     // Gmail monitors: due cursors (schedule elapsed or a push/follow-up pending) get one sync Job each.
     {name:"gmail_mailbox_sync_scheduler",intervalSeconds,runOnStart:true,run:async()=>{if(config.gmailOAuth)await enqueueDueGmailMailboxSyncs(db());}},
     // Gmail digests (ADR 0033 phase B): each due digest starts one owner-only delivery turn in its private conversation.
     {name:"gmail_digest_scheduler",intervalSeconds,runOnStart:true,run:async()=>{if(config.gmailOAuth)await startDueGmailDigests(db(),config);}},
+    // Gmail monitoring health: tells a mailbox owner once when checks, pushes or application updates really stopped, and when they work again.
+    {name:"gmail_monitoring_health_scheduler",intervalSeconds,runOnStart:true,run:async()=>{if(config.gmailOAuth)await checkGmailMonitoringHealth(db(),config);}},
     {
       name: "project_information_monitoring_scheduler",
       intervalSeconds,
@@ -67,8 +70,6 @@ export function buildSourceSchedulerTasks(
       intervalSeconds,
       runOnStart: true,
       run: async () => {
-        const enqueued = await enqueueDueSourceChannelScans(db(), 25);
-        if (enqueued > 0) log?.info(`[scheduler] source enqueued ${enqueued} source scan job(s)`);
         const processed = await processPendingSourceJobs(config, log);
         if (processed > 0) log?.info(`[scheduler] source processed ${processed} extraction job(s)`);
       },
@@ -89,8 +90,6 @@ export function buildSourceSchedulerTasks(
         const pool = db();
         const reclaimed = await reclaimStuckCustomSourceHandlerRuns(pool);
         if (reclaimed > 0) log?.warn(`[scheduler] custom source reclaimed ${reclaimed} stuck run(s)`);
-        const enqueued = await enqueueDueCustomSourceHandlerRuns(pool);
-        if (enqueued > 0) log?.info(`[scheduler] custom source enqueued ${enqueued} handler run(s)`);
         const processed = await runPendingCustomSourceHandlerRuns(pool, config);
         if (processed > 0) log?.info(`[scheduler] custom source processed ${processed} handler run(s)`);
       },
@@ -103,8 +102,6 @@ export function buildSourceSchedulerTasks(
         const pool = db();
         const reclaimed = await reclaimStuckSourceRecipeScans(pool);
         if (reclaimed > 0) log?.warn(`[scheduler] source recipe reclaimed ${reclaimed} stuck scan(s)`);
-        const enqueued = await enqueueDueSourceRecipeScans(pool);
-        if (enqueued > 0) log?.info(`[scheduler] source recipe enqueued ${enqueued} scan job(s)`);
         const processed = await runPendingSourceRecipeScans(pool, config);
         if (processed > 0) log?.info(`[scheduler] source recipe processed ${processed} scan job(s)`);
       },

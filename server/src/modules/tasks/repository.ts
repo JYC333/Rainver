@@ -1,4 +1,4 @@
-import { TaskScheduleDateSchema } from "@rainver/protocol";
+import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION, BrowserSettingsSchema, TaskScheduleDateSchema } from "@rainver/protocol";
 import { artifactExportAvailable } from "../artifacts/repository.js";
 import type { ServerConfig } from "../../config.js";
 import {TaskControlError} from './controlErrors.js';
@@ -928,10 +928,12 @@ export class PgTaskRepository {
       // A built-in Host Location: the same dispatch allowance a paired Host's
       // Task Run carries (`prepareRemoteTaskRun`). Without it the Run has no
       // grants, so no work surface, and cannot report or declare its output.
-      // A Task with no Location gets no dispatch allowance: it declares no
-      // capabilities, so its Run is granted no Rainver tools at all (only the
-      // runtime itself); nothing here widens that.
-      const allowance = target ? dispatchToolAllowance() : null;
+      // Without a Location only an explicit browser Task grant can add tools.
+      const allowance = target ? [...dispatchToolAllowance()] : [];
+      const browser = !merge && !optionalString(body.session_id) && !optionalString(body.parent_run_id)
+        ? await taskBrowserDispatch(client, identity.userId, agentId, task)
+        : undefined;
+      if (browser) allowance.push(...browser.tools);
       const run = await new PgRunRepository(client, this.config).createQueuedRun({
         execution_kind: "agent",
         agent_id: agentId,
@@ -945,10 +947,11 @@ export class PgTaskRepository {
         runtime_profile_id: runtimeProfile.id,
         runtime_profile_selection_source: optionalString(body.runtime_profile_id) ? "explicit" : "default",
         session_id: optionalString(body.session_id),
+        visibility: browser?.privateRun ? "private" : undefined,
         project_folder_id: task.project_folder_id,
         workspace_location_id: target?.location_id ?? null,
         trust_mode: target ? "sandboxed" : null,
-        ...(allowance ? { scenario_tool_allowance: [...allowance], capabilities_json: [...allowance] } : {}),
+        ...(allowance.length ? { scenario_tool_allowance: [...allowance], capabilities_json: [...allowance] } : {}),
         project_id: task.project_id,
         prompt: optionalString(body.prompt),
         instruction: optionalString(body.instruction) ?? defaultTaskInstruction(task),
@@ -1193,7 +1196,9 @@ export class PgTaskRepository {
     // the dispatch scenario rather than to whichever Agent the thread names.
     // Without it a dispatched Run carries no grants at all and is offered no
     // way to say what it did.
-    const allowance = dispatchToolAllowance();
+    const allowance = [...dispatchToolAllowance()];
+    const browser = merge ? undefined : await taskBrowserDispatch(client, identity.userId, agentId, task);
+    if (browser) allowance.push(...browser.tools);
 
     const run = await new PgRunRepository(client, this.config).createQueuedRun({
       execution_kind: "agent",
@@ -1209,6 +1214,7 @@ export class PgTaskRepository {
       workspace_location_id: target.location_id,
       trust_mode: trustMode,
       host_task_thread_id: thread.id,
+      visibility: browser?.privateRun ? "private" : undefined,
       project_id: task.project_id,
       prompt,
       instruction: optionalString(body.instruction) ?? defaultTaskInstruction(task),
@@ -1694,4 +1700,27 @@ function planningInstruction(task: TaskRow, referenceWorkflowVersionId: string |
 
 function isConnectablePool(db: Queryable): db is Pool {
   return "connect" in db && typeof db.connect === "function";
+}
+
+async function taskBrowserDispatch(db: Queryable, user: string, agent: string, task: TaskRow) {
+  if (task.owner_user_id !== user || task.status === "done" || task.status === "cancelled") return;
+  const row = (await db.query<{ settings: unknown }>(
+    `SELECT g.settings FROM browser_grants g
+     JOIN agents a ON a.id=g.agent_id AND a.owner_user_id=g.user_id AND a.space_id=$4
+     JOIN hosts h ON h.id=g.host_id AND h.owner_user_id=g.user_id AND h.kind='remote'
+     WHERE g.user_id=$1 AND g.agent_id=$2 AND g.task_key=$3 AND NOT g.paused
+       AND h.status IN ('online','offline') FOR SHARE OF g`,
+    [user, agent, task.id, task.space_id],
+  )).rows[0];
+  const grant = BrowserSettingsSchema.safeParse(row?.settings);
+  if (!grant.success || !grant.data.task_scope) return;
+  const settings = grant.data;
+  const privateRun = task.visibility === "private" && task.project_id === null;
+  if (settings.existing_tab ? !privateRun : !settings.share_counts) return;
+  const tools: (typeof BROWSER_PAGE_ACTION | typeof BROWSER_INTERACTION_ACTION)[] = [BROWSER_PAGE_ACTION];
+  if ((settings.edit || settings.unknown_effects) &&
+      (settings.existing_tab || (settings.summary && settings.shared_controls?.length))) {
+    tools.push(BROWSER_INTERACTION_ACTION);
+  }
+  return { privateRun, tools };
 }

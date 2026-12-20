@@ -6,6 +6,7 @@ import {PgSchedulerTaskStore} from '../../scheduler/taskStore.js';
 import {openSubscriptionWindow} from '../channels/subscriptionWindows.js';
 import {goalSourceFingerprint,goalSourceScope,type GoalRow} from './access.js';
 import {takeGoalSchedulingOwnership} from './compatibility.js';
+import {approvedIntervalSeconds,nextGoalCollection} from './cadence.js';
 import {sourceGoalError} from './dispatchError.js';
 import {stageManualSearch,stagePreviewBootstrap} from './manualSearch.js';
 import {preflightGoalSource} from './preflight.js';
@@ -27,7 +28,8 @@ export async function activateGoalVersion(db:Queryable,config:ServerConfig,ident
  const active=await db.query('SELECT lease_token FROM source_goal_bindings WHERE goal_id=$1 FOR UPDATE',[g.id]);if(active.rows.some(b=>b.lease_token))throw new HttpError(409,'Source execution in progress');
  const v=await db.query('SELECT plan_json FROM source_goal_versions WHERE id=$1 AND goal_id=$2',[input.versionId,g.id]);if(!v.rows[0])throw new HttpError(404,'Version not found');const plan=SourceGoalPlanSchema.parse(v.rows[0].plan_json);
  if(input.mode==='manual'&&plan.sources.some(s=>s.implementation.kind!=='agent_search'))throw sourceGoalError(409,'source_manual_implementation_unsupported');
- if(plan.interval_seconds && plan.interval_seconds<g.budget_json.interval_seconds)throw new HttpError(403,'Faster collection requires an approved usage limit');
+ // Against the limit its owner approved, so a cadence slowed earlier never becomes the ceiling for a later plan.
+ if(plan.interval_seconds && plan.interval_seconds<approvedIntervalSeconds(g as GoalRow&{follow_json?:{interval_seconds?:number}|null}))throw new HttpError(403,'Faster collection requires an approved usage limit');
  const reused:string[]=[];
  for(const spec of plan.sources){
   const c=await preflightGoalSource(db,config,identity,{...g,execution_search_path:plan.search_path_snapshot??'api'},spec);
@@ -48,13 +50,15 @@ export async function activateGoalVersion(db:Queryable,config:ServerConfig,ident
   fixture.authority_scope=goalSourceScope(c);fixture.confirmed_at=new Date().toISOString();
   if(spec.implementation.kind==='agent_search'&&(c.config_json as {native_draft?:boolean}|null)?.native_draft===true){const promoted=await promoteNativeDraft(db,config,identity,g,spec,c.id);fixture.authority_sha256=goalSourceFingerprint(promoted);fixture.authority_scope=goalSourceScope(promoted);}
   if(input.reusePreview&&usable&&input.mode==='continuous'&&spec.implementation.kind==='agent_search')reused.push(c.id);
+  // Another member's Source, offered to the Project (ADR 0039 §2): the topic's use of it, within their grant, before it is bound.
+  if(c.owner_user_id!==g.owner_user_id){const {ensureGrantedGoalUse}=await import('./grantedSources.js');await ensureGrantedGoalUse(db,g,c,plan.sources.filter(s=>s.source_connection_id===c.id).map(s=>s.source_channel_id));}
   await db.query(`INSERT INTO source_goal_bindings(id,space_id,goal_id,source_connection_id,spec_json,fixture_json) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(goal_id,source_connection_id) DO UPDATE SET spec_json=EXCLUDED.spec_json,fixture_json=jsonb_set(EXCLUDED.fixture_json,'{previous}',source_goal_bindings.fixture_json-'previous'),revision=source_goal_bindings.revision+1,status='active',previous_spec_json=source_goal_bindings.spec_json WHERE source_goal_bindings.lease_token IS NULL RETURNING id`,[randomUUID(),g.space_id,g.id,c.id,spec,fixture]);
  }
  await db.query(`UPDATE source_goal_bindings SET ${GOAL_CURSOR_RESET_SQL} WHERE goal_id=$1`,[g.id]);
  await db.query(`UPDATE source_goal_bindings SET status='paused' WHERE goal_id=$1 AND NOT(source_connection_id=ANY($2::varchar[]))`,[g.id,plan.sources.map(s=>s.source_connection_id)]);
  const interval=plan.interval_seconds??g.budget_json.interval_seconds;
  const bootstrapNow=input.mode==='continuous'&&reused.length<plan.sources.length;
- await new PgSchedulerTaskStore(db).upsert({taskType:'source_goal_tick',taskKey:g.id,scopeType:'space',scopeId:g.space_id,spaceId:g.space_id,userId:g.owner_user_id,status:input.mode==='manual'?'paused':'active',nextRunAt:input.mode==='manual'?null:new Date(bootstrapNow?Date.now():Date.now()+interval*1000).toISOString(),metadataJson:{version_id:input.versionId}});
+ await new PgSchedulerTaskStore(db).upsert({taskType:'source_goal_tick',taskKey:g.id,scopeType:'space',scopeId:g.space_id,spaceId:g.space_id,userId:g.owner_user_id,status:input.mode==='manual'?'paused':'active',nextRunAt:input.mode==='manual'?null:bootstrapNow?new Date().toISOString():nextGoalCollection({...g,budget_json:{...g.budget_json,interval_seconds:interval}},new Date())?.toISOString()??null,metadataJson:{version_id:input.versionId}});
  await db.query(`UPDATE source_goals SET compatibility_json=COALESCE(compatibility_json,'{}'::jsonb)||jsonb_build_object('execution_mode',$5::text),active_version_id=$2,start_key=$3,budget_json=jsonb_set(budget_json,'{interval_seconds}',to_jsonb($4::int)),status='running',updated_at=now() WHERE id=$1`,[g.id,input.versionId,input.key,interval,input.mode]);
  if(input.mode==='manual')await stageManualSearch(db,identity,g.id,input.versionId,preview!.id);
  else if(reused.length)await stagePreviewBootstrap(db,g,input.versionId,preview!.id,reused);

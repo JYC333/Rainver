@@ -2,12 +2,12 @@ import { ComposerSuggestions } from './ComposerSuggestions'
 import { hasSkillReference, skillReferenceRanges, skillReferenceText, SkillMenuEmptyHint, useAvailableSkills, type SkillReferenceRange } from './conversationSkills'
 import { useAppTranslation } from '../../i18n'
 import { Textarea } from '../../components/ui/textarea'
-import { forwardRef, useEffect, useLayoutEffect, useState, useRef, type ReactNode } from 'react'
+import { forwardRef, useEffect, useLayoutEffect, useState, useRef, type ChangeEvent, type ReactNode } from 'react'
 import type { ConversationInputPart, ConversationInputSkillPart } from '@rainver/protocol'
 import { useConversationInputSendGuard } from './ConversationInputComposer'
 
 export function ConversationTextEditor({ input, onInputChange, onSend, placeholder, disabled, inputParts, onInputPartsChange, sessionId, projectId, agentId, maxLength, ariaLabel }: {
-  input: string; onInputChange: (value: string) => void; onSend: () => void; placeholder: string; disabled: boolean
+  input: string; onInputChange: (value: string, caret: number, event?: ChangeEvent<HTMLTextAreaElement>) => void; onSend: () => void; placeholder: string; disabled: boolean
   inputParts: ConversationInputPart[]; onInputPartsChange?: (parts: ConversationInputPart[]) => void
   sessionId?: string | null; projectId?: string | null; agentId?: string | null; maxLength?: number; ariaLabel?: string
 }) {
@@ -26,7 +26,10 @@ export function ConversationTextEditor({ input, onInputChange, onSend, placehold
   // when restored, while newly selected references are inserted at the caret.
   useEffect(() => {
     const missing = inputParts.filter((part): part is ConversationInputSkillPart => part.kind === 'skill' && !hasSkillReference(input, part))
-    if (missing.length) onInputChange([input, ...missing.map(skillReferenceText)].filter(Boolean).join(' '))
+    if (missing.length) {
+      const restored = [input, ...missing.map(skillReferenceText)].filter(Boolean).join(' ')
+      onInputChange(restored, restored.length)
+    }
   }, [input, inputParts, onInputChange])
   useLayoutEffect(() => {
     if (pendingCaret.current === null) return
@@ -64,10 +67,10 @@ export function ConversationTextEditor({ input, onInputChange, onSend, placehold
   }
   const selectedSkills = inputParts.filter((part): part is ConversationInputSkillPart => part.kind === 'skill')
   const references = skillReferenceRanges(input, selectedSkills)
-  function changeText(text: string, caret: number) {
+  function changeText(text: string, caret: number, event?: ChangeEvent<HTMLTextAreaElement>) {
     const nextParts = inputParts.filter(part => part.kind !== 'skill' || hasSkillReference(text, part))
     if (nextParts.length !== inputParts.length) onInputPartsChange?.(nextParts)
-    onInputChange(text)
+    onInputChange(text, caret, event)
     updateRange(text, caret)
   }
   // A reference is one token, like an @mention: Backspace or Delete next to it
@@ -87,7 +90,7 @@ export function ConversationTextEditor({ input, onInputChange, onSend, placehold
     onInputPartsChange([...inputParts, skill])
     const reference = skillReferenceText(skill) + (/^\s/u.test(input.slice(range.to)) ? '' : ' ')
     pendingCaret.current = range.from + reference.length
-    onInputChange(input.slice(0, range.from) + reference + input.slice(range.to))
+    onInputChange(input.slice(0, range.from) + reference + input.slice(range.to), pendingCaret.current)
     setRange(null)
     textarea.current?.focus()
   }
@@ -102,7 +105,7 @@ export function ConversationTextEditor({ input, onInputChange, onSend, placehold
     </div></ComposerSuggestions>}
     {references.length > 0 && <SkillReferenceBackdrop ref={backdrop} text={input} references={references} />}
     <Textarea ref={textarea} value={input} maxLength={maxLength} aria-label={ariaLabel}
-      onChange={event => changeText(event.target.value, event.target.selectionStart)}
+      onChange={event => changeText(event.target.value, event.target.selectionStart, event)}
       onScroll={event => { if (backdrop.current) backdrop.current.scrollTop = event.currentTarget.scrollTop }}
       onClick={event => updateRange(event.currentTarget.value, event.currentTarget.selectionStart)}
       onKeyDown={event => {

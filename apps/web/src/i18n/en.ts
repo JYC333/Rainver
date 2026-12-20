@@ -127,6 +127,9 @@ export const en = {
     creating: 'Creating…', created: 'Space "{{name}}" created',
   },
   login: {
+    check_unavailable: 'Can’t check your sign-in right now',
+    check_retrying: 'We’ll retry automatically and return you to this page when connected.',
+    retry_now: 'Retry now',
     continue: 'Sign in to continue', csrf: 'Login was cancelled or took too long. Please try again.',
     google_failed: 'Could not connect to Google. Please try again.',
     incomplete_profile: 'Google did not provide a complete profile. Please try again.',

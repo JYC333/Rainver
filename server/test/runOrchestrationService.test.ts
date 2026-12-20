@@ -50,7 +50,7 @@ async function completeCodexProtocol(
   sessionId = "session-1",
   version: string | null = null,
   metering: Record<string, unknown> = { usage: { inputTokens: 12, outputTokens: 3, totalTokens: 20, cachedReadTokens: 4, cachedWriteTokens: 0, thoughtTokens: 1 } },
-): Promise<void> {
+): Promise<string> {
   if (!controller) throw new Error("expected ACP stdio controller");
   const sent: Record<string, unknown>[] = [];
   const send = (message: Record<string, unknown>) => { sent.push(message); };
@@ -117,6 +117,7 @@ async function completeCodexProtocol(
   if (!result.completed || result.error) {
     throw new Error(`fake ACP turn did not complete: ${JSON.stringify({ result, sent })}`);
   }
+  return session.method;
 }
 
 function run(overrides: Partial<AgentRunRecord> = {}): AgentRunRecord {
@@ -898,6 +899,39 @@ describe("RunOrchestrationService", () => {
       "get:space-1:run-1",
       "lock:run-1:worker-1:none",
     ]);
+  });
+
+  it.each([
+    { approved: "session-1", expected: "session/resume" },
+    { approved: null, expected: "session/new" },
+  ])("uses the Room claim's session decision for ACP $expected", async ({ approved, expected }) => {
+    const repo = new FakeRepo();
+    repo.run = run({
+      host_task_thread_id: "thread-1",
+      model_override_json: { host_thread: { runtime_session_id: "session-1", pending_room_prompt: {} } },
+    });
+    repo.claimRunExecution = async input => {
+      repo.run = { ...repo.run!, prompt: "Prepared by claim", model_override_json: {
+        host_thread: { runtime_session_id: approved, fresh: !approved },
+      } };
+      return { outcome: "started", run: (await repo.markRunRunning(input))! };
+    };
+    let method: string | undefined;
+    const service = orchestration(repo, {
+      policyEnforcer: allowPolicy,
+      ...daemonCli({
+        async runCommand(input) {
+          method = await completeCodexProtocol(input.stdio_controller, "done");
+          return { returncode: 0, stdout: "done", stderr: "", timed_out: false };
+        },
+      }),
+    });
+    const result = await service.executeRun({
+      run_id: "run-1", space_id: "space-1", worker_id: "worker-1", command_source: "job",
+      adapter_config: { remote_resume_session_id: approved ? null : "session-1" },
+    });
+    expect(result.status).toBe("succeeded");
+    expect(method).toBe(expected);
   });
 
   describe("when the locked claim does not start the Run", () => {
@@ -2495,6 +2529,36 @@ describe("RunOrchestrationService", () => {
       command_source: "job",
     })).resolves.toMatchObject({ status: "succeeded" });
     expect(repo.runEvents.some((event) => event.error_code === "managed_tool_degraded")).toBe(false);
+  });
+
+  it.each([
+    ["conversation.search", "succeeded"],
+    ["conversation.read", "succeeded"],
+    // Only the bounded history tools: the same code from another tool is still a refusal.
+    ["retrieval.search", "degraded"],
+  ])("settles a Run whose %s call answered the retryable 503 as %s", async (tool, status) => {
+    const repo = new FakeRepo();
+    // The event the dispatcher records for a history call past its bounds (`HistoryBusy`).
+    repo.actionEvents = [{
+      event_type: "action_completed",
+      status: "failed",
+      error_code: "operation_temporarily_unavailable",
+      attempt_number: 1,
+      metadata_json: { action_id: tool, ok: false, error_code: "operation_temporarily_unavailable" },
+    }];
+    const service = orchestration(repo, {
+      policyEnforcer: allowPolicy,
+      ...daemonCli({
+        async runCommand(input) {
+          await completeCodexProtocol(input.stdio_controller, "answered");
+          return { returncode: 0, stdout: "answered", stderr: "", timed_out: false };
+        },
+      }),
+    });
+    await expect(service.executeRun({
+      run_id: "run-1", space_id: "space-1", worker_id: "worker-1", command_source: "job",
+    })).resolves.toMatchObject({ status });
+    expect(repo.runEvents.some((event) => event.error_code === "managed_tool_degraded")).toBe(status === "degraded");
   });
 
   it("records per-model ACP usage even when the response omits aggregate usage", async () => {

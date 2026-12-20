@@ -19,7 +19,8 @@ caller's own included (`excludePersonalVisibility`).
 
 Primary code paths:
 
-- Route: `server/src/modules/memory/routes.ts`
+- Command adapters and request reader: `server/src/modules/retrieval/contentRequests.ts`
+- Durable job metadata route: `server/src/modules/memory/routes.ts`
 - Scan service: `server/src/modules/memory/maintenance.ts`
 - Durable job runner: `server/src/modules/memory/maintenanceJobs.ts`
 - Artifact and packet helpers:
@@ -36,27 +37,36 @@ Primary code paths:
 - Proposal applier registration:
   `server/src/modules/proposals/applierRegistry.ts`
 - Web API client and UI:
-  `apps/web/src/api/client.ts`, `apps/web/src/modules/memory/MemoriesPage.tsx`
+  `apps/web/src/api/knowledge.ts`, `apps/web/src/modules/memory/MemoriesPage.tsx`
 - Report artifacts are opened through the generic Artifacts pages
   (`apps/web/src/modules/artifacts/`)
 
 ## HTTP Surface
 
-Implemented endpoints:
+The operation core exposes these commands at `POST /api/v1/actions/:id` and
+through retained POST adapters:
 
-`POST /api/v1/memory/maintenance/scan`
+| Command | Retained POST path |
+| --- | --- |
+| `memory.maintenance.scan` | `/api/v1/memory/maintenance/scan` |
+| `memory.maintenance.job.create` | `/api/v1/memory/maintenance/jobs` |
+| `memory.maintenance.job.run` | `/api/v1/memory/maintenance/jobs/:jobId/run` |
 
-`POST /api/v1/memory/maintenance/jobs`
+The keyed POST returns a 202 queue receipt. Poll
+`GET /api/v1/memory/retrieval/requests/:jobId` using `data.job_id` and
+`data.space_id` from that receipt. The requester gets the completed result only
+after current authority and the report's referenced objects and Source lineage
+are rechecked. A refused reference withholds the full result; generic Jobs
+omit the result body.
 
-`GET /api/v1/memory/maintenance/jobs/:jobId`
+`GET /api/v1/memory/maintenance/jobs/:jobId` reads durable job metadata. Use
+the durable job ID returned in the completed create result, or the ID of an
+existing durable job. That ID is also the target for the page-run command.
+The metadata route requires `SERVER_DATABASE_URL` and returns 502 without it.
 
-`POST /api/v1/memory/maintenance/jobs/:jobId/run`
-
-The route resolves the authenticated user and current space through the normal
-Memory route identity path. It requires `SERVER_DATABASE_URL`; without it the
-route returns 502. Scan initiation is gated by
-`retrieval.space.settings` `context_ops_scan_mode`: `admins` permits owners/admins;
-`members` also permits active members/reviewers. This gate is separate from
+The commands use the authenticated person and current Space. The
+`context_ops_scan_mode` setting permits owners/admins in `admins` mode and
+also active members/reviewers in `members` mode. This gate is separate from
 `context_ops_review_mode`, which controls shared packet review.
 
 Request schema (`MemoryMaintenanceScanRequestSchema`):
@@ -78,8 +88,8 @@ packets point at a persisted report artifact. `review_scope=space_ops` is
 rejected unless `retrieval.space.settings` `context_ops_review_mode` allows the
 current reviewer.
 
-Response schema (`MemoryMaintenanceReportSchema`) contains findings, counts,
-bounded-scan counters, `truncated`, optional `artifact_id`, optional
+The completed scan result (`MemoryMaintenanceReportSchema`) contains findings,
+counts, bounded-scan counters, `truncated`, optional `artifact_id`, optional
 `proposal_id`, `scan_mode`, optional `next_cursor`, optional `job_id`,
 optional `job_status`, and `access_safety`.
 
@@ -94,9 +104,12 @@ space/user pointers, `status`, `review_scope`, normalized scan options, stored
 cursor, accumulated scanned/finding totals, last report/proposal ids, bounded
 error message, and timestamps. `GET` returns jobs owned by the caller, or
 `space_ops` jobs visible to a reviewer allowed by Context Ops review settings.
-`POST .../:jobId/run` advances one page inside a DB transaction and returns the
-updated job plus the page report, or `report = null` when the job was already
-terminal.
+The page-run command requires the job owner, current scan permission and, for
+`space_ops`, current review permission. The completed request result contains
+the durable job and its page report. It contains `report = null` if the job was
+already `completed` or if page processing failed and the failure was recorded
+as `job.status = failed`. In both cases the outer request can reach
+`status = completed`. Polling still applies the result release checks above.
 
 Memory has no domain-wide access-log inspector. Owners inspect cross-person
 reads on an individual Memory through the common Content Access control, backed
@@ -126,18 +139,17 @@ The web API client also exposes durable job create/get/run helpers. There is no
 first-class job console on the Memory page yet; the page's visible product
 surface remains manual scan/cursor continuation.
 
-The Memory page reads Space retrieval settings and keeps `space_ops` review
-scope unavailable when `context_ops_review_mode = private_only`, so the UI fails
-early instead of relying only on the route's 403. Context Ops summary reports
+The Memory page reads Space retrieval settings and disables `space_ops` review
+scope when `context_ops_review_mode = private_only`. Context Ops summary reports
 `memory_provenance.inspector_available = true` and links to the Memory page;
 per-Memory access logs are read through the Content Access control
 (`apps/web/src/components/ContentAccessControl.tsx`).
 
-## Route Flow
+## Worker Flow
 
 When `persist_report=true`:
 
-1. Open one DB transaction with `withDbTransaction`.
+1. Check current authority and the Job claim in the worker transaction.
 2. Run `MemoryMaintenanceService.scan`.
 3. Insert a `memory_maintenance_report` artifact. It is private by default, or
    `space_shared` only when `review_scope=space_ops` is explicitly requested and
@@ -145,7 +157,8 @@ When `persist_report=true`:
 4. Optionally insert a `memory_maintenance_packet` proposal when
    `create_packet=true`, with the same review scope as the report.
 5. Write `maintenance_scan` memory access logs for final contributing memories.
-6. Commit and return the report plus `artifact_id` and optional `proposal_id`.
+6. Commit the transaction. The worker result contains the report, `artifact_id`
+   and optional `proposal_id`.
 
 If any step fails, the transaction rolls back artifact, proposal, read logs, and
 memory `access_count` updates together.
@@ -156,9 +169,9 @@ created, but final contributing memories are still logged with
 
 Durable jobs wrap the same scan flow:
 
-1. `POST /memory/maintenance/jobs` inserts a `memory_maintenance_jobs` row with
+1. The create worker inserts a `memory_maintenance_jobs` row with
    normalized full-scan options, `status = pending`, no cursor, and zero totals.
-2. `POST /memory/maintenance/jobs/:jobId/run` locks the visible job row
+2. The page-run worker locks the durable job row
    `FOR UPDATE` inside a DB transaction, marks it `running`, and runs one
    `scan_mode = full` page as the job owner.
 3. If configured, the run persists a report artifact and optional packet for
@@ -355,6 +368,11 @@ Inserted by `persistMemoryMaintenanceReportArtifact` with:
   - retention metadata
 
 Raw Memory content and snippets are not stored in the artifact.
+
+Stored reports, including older records, pass the current report release gate
+on read. The reader withholds the body and metadata and substitutes a type
+label for the title when authority is withdrawn or findings lack well-formed
+object references. An empty findings array is valid.
 
 ## Review Packet
 

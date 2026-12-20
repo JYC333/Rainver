@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, LogIn, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { hostsApi } from '../../api/client'
@@ -12,6 +12,9 @@ import { errMsg } from '../../lib/utils'
 import { SpaceLink } from '../../core/spaceNav'
 import { useAppTranslation } from '../../i18n'
 import { commandCenterHostPath } from './hostLinks'
+import { installationVersion } from './runtimeVersions'
+import { useIsInstanceAdmin } from '../../contexts/AuthContext'
+import type { NativeSourceCopy } from '../providers/nativeSource'
 
 export interface HostExecutionSelection {
   host_id: string
@@ -29,14 +32,15 @@ export interface HostExecutionSelection {
  * Returns null once the installed copy is the pinned one and healthy.
  */
 function serverProvisioningNote(
+  t: (key: string, values?: Record<string, unknown>) => string,
   installation: HostRuntimeProvisioningStatus['installation'],
 ): string | null {
-  if (installation.state === 'failed') return 'Rainver could not provision the Server Runtime\u2019s OpenCode copy.'
+  if (installation.state === 'failed') return t('execution_target.provision_failed')
   if (installation.state === 'queued' || installation.state === 'installing') {
-    return `Rainver is installing the Server Runtime\u2019s OpenCode copy (${installation.desired_version}). Agents here can be saved now and will run once it reports ready.`
+    return t('execution_target.provisioning', { version: installation.desired_version })
   }
   if (installation.active_version !== installation.desired_version) {
-    return `The Server Runtime is running ${installation.active_version ?? 'an unreported version'} while Rainver pins ${installation.desired_version}.`
+    return t('execution_target.provision_mismatch', { active: installation.active_version ?? t('execution_target.unreported'), desired: installation.desired_version })
   }
   return null
 }
@@ -55,6 +59,7 @@ export default function HostExecutionTargetPicker({
   managedOnly = false,
   optionalDefaultFolder = false,
   backendMode = 'runtime_native',
+  onCopyChange,
 }: {
   projectId?: string | null
   value: HostExecutionSelection | null
@@ -66,8 +71,11 @@ export default function HostExecutionTargetPicker({
   /** Offer only managed workspaces when a caller explicitly needs a private, Location-independent directory. */
   managedOnly?: boolean
   optionalDefaultFolder?: boolean
+  /** The chosen runtime copy as its Host reports it, so the model source beside this picker describes the same one. */
+  onCopyChange?: (copy: NativeSourceCopy | null) => void
 }) {
   const { t } = useAppTranslation()
+  const isInstanceAdmin = useIsInstanceAdmin()
   const [targets, setTargets] = useState<HostExecutionTarget[]>([])
   const [adapterCatalog, setAdapterCatalog] = useState<HostRuntimeDefinitionOption[]>([])
   // The target list is read on mount with or without a Project, so the first
@@ -84,6 +92,7 @@ export default function HostExecutionTargetPicker({
   const [draftRuntimeKey, setDraftRuntimeKey] = useState(value?.runtime_key ?? '')
   const [draftMode, setDraftMode] = useState<'location' | 'managed'>(value?.workspace_mode ?? 'location')
   const [serverProvisioning, setServerProvisioning] = useState<HostRuntimeProvisioningStatus | null>(null)
+  const [provisioningRound, setProvisioningRound] = useState(0)
 
   // This mount's lifetime. A parent remounts the picker (a new `key`) whenever
   // the value it edits is reseeded, so a request this mount started and that
@@ -103,7 +112,19 @@ export default function HostExecutionTargetPicker({
   // original choice is still a newer choice than the one the Install saw.
   const selectionGeneration = useRef(0)
 
+  // Every read of the target list is numbered when it is sent. An answer is
+  // shown only while it is newer than what is shown, whichever of the mount, a
+  // return to this tab, Install or Register asked for it.
+  const targetReads = useRef({ sent: 0, shown: 0, reload: 0 })
+  const showTargets = useCallback((read: number, next: HostExecutionTarget[]) => {
+    if (read <= targetReads.current.shown) return
+    targetReads.current.shown = read
+    setTargets(next)
+  }, [])
+
   const reload = useCallback(async () => {
+    const read = ++targetReads.current.sent
+    targetReads.current.reload = read
     setLoading(true)
     setError(null)
     try {
@@ -111,16 +132,21 @@ export default function HostExecutionTargetPicker({
         hostsApi.executionTargets(projectId || null),
         hostsApi.listRuntimeDefinitions(),
       ])
-      setTargets(targetResponse.targets)
+      showTargets(read, targetResponse.targets)
       setAdapterCatalog(adapterResponse.items)
     } catch (caught) {
-      setError(errMsg(caught))
+      if (targetReads.current.reload === read && targetReads.current.shown < read) setError(errMsg(caught))
     } finally {
-      setLoading(false)
+      // A later reload is still loading, and ends this itself.
+      if (targetReads.current.reload === read) setLoading(false)
     }
-  }, [projectId])
+  }, [projectId, showTargets])
 
-  useEffect(() => { void reload() }, [reload])
+  useEffect(() => {
+    void reload()
+    // Reads sent for one Project say nothing about the next one's.
+    return () => { targetReads.current.shown = targetReads.current.sent }
+  }, [reload])
 
   useEffect(() => {
     // Only a *bound* value re-seeds the drafts. A null value is what this
@@ -155,15 +181,19 @@ export default function HostExecutionTargetPicker({
     if (runtimeKey && !byType.has(runtimeKey)) {
       byType.set(runtimeKey, {
         runtime_key: runtimeKey,
-        display_name: `${runtimeKey} (not in runtime catalog)`,
+        display_name: t('execution_target.not_in_catalog', { runtime: runtimeKey }),
         installations: [],
       })
     }
     return [...byType.values()]
-  }, [adapterCatalog, runtimeKey, target])
+  }, [adapterCatalog, runtimeKey, t, target])
   const selectedAdapter = adapters.find(item => item.runtime_key === runtimeKey) ?? null
   const installations = selectedAdapter?.installations ?? []
   const selectedInstallation = installations.find(item => item.id === value?.installation) ?? null
+  const copy = useMemo<NativeSourceCopy | null>(() => target && selectedInstallation && selectedAdapter ? {
+    hostName: target.host_name, hostKind: target.host_kind, runtimeKey: selectedAdapter.runtime_key, runtimeName: selectedAdapter.display_name, installation: selectedInstallation,
+  } : null, [selectedAdapter, selectedInstallation, target])
+  useEffect(() => { onCopyChange?.(copy) }, [copy, onCopyChange])
   // Lifecycle, not label: a Server Runtime target is `hosts.kind === 'server'`.
   const isServerTarget = target?.host_kind === 'server'
   const selectedInstallationUnreported = Boolean(
@@ -189,10 +219,28 @@ export default function HostExecutionTargetPicker({
       }
     })()
     return () => { cancelled = true }
-  }, [serverProvisioningHostId])
+  }, [serverProvisioningHostId, provisioningRound])
   const provisioningNote = isServerTarget && serverProvisioning
-    ? serverProvisioningNote(serverProvisioning.installation)
+    ? serverProvisioningNote(t, serverProvisioning.installation)
     : null
+  const signedOut = backendMode === 'runtime_native' && value !== null && selectedInstallation?.logged_in === false
+
+  // Both notes lead to another tab, so what is being filled in here stays.
+  // Coming back reads the facts again and selects nothing.
+  const awaitingFix = provisioningNote !== null || signedOut
+  // A layout effect: it stops listening in the commit that takes the note away,
+  // not in a later task, where one more return would still ask again.
+  useLayoutEffect(() => {
+    if (!awaitingFix) return undefined
+    const reread = () => {
+      const read = ++targetReads.current.sent
+      setProvisioningRound(round => round + 1)
+      hostsApi.executionTargets(projectId || null)
+        .then(response => showTargets(read, response.targets), () => { /* what is shown stays; the next return tries again */ })
+    }
+    window.addEventListener('focus', reread)
+    return () => window.removeEventListener('focus', reread)
+  }, [awaitingFix, projectId, showTargets])
 
   function emitSelection(mode: 'location' | 'managed', nextLocationId: string | null, nextRuntimeKey: string, nextInstallationId: string) {
     if (!hostId || !nextRuntimeKey || !nextInstallationId || (mode === 'location' && !nextLocationId)) {
@@ -271,7 +319,7 @@ export default function HostExecutionTargetPicker({
     setRegistering(true)
     try {
       await hostsApi.registerWorkspace(hostId, { path: registerPath, project_id: projectId, name: registerName.trim() })
-      toast.success('Directory registered on the host')
+      toast.success(t('execution_target.registered'))
       if (!mounted.current) return
       setRegisterOpen(false)
       setRegisterName('')
@@ -289,7 +337,7 @@ export default function HostExecutionTargetPicker({
     const generation = selectionGeneration.current
     try {
       const result = await hostsApi.installRuntime(hostId, runtimeKey)
-      if (!result.ok) throw new Error(result.error ?? 'Runtime installation failed')
+      if (!result.ok) throw new Error(result.error ?? t('execution_target.install_failed'))
       // Installed on the Host either way; only a live mount rereads, and it
       // selects the copy only while the person's choice is still the one this
       // Install was for. A replaced mount, or a newer choice in this one, would
@@ -298,12 +346,18 @@ export default function HostExecutionTargetPicker({
         await reload()
         if (mounted.current && selectionGeneration.current === generation && result.installation) emitSelection(workspaceMode, workspaceMode === 'managed' ? null : locationId, runtimeKey, result.installation)
       }
-      toast.success(`${selectedAdapter?.display_name ?? runtimeKey} installed`)
+      toast.success(t('execution_target.installed', { runtime: selectedAdapter?.display_name ?? runtimeKey }))
     } catch (caught) {
       toast.error(errMsg(caught))
     } finally {
       setInstalling(null)
     }
+  }
+
+  function copyAccountNote(installation: NonNullable<NativeSourceCopy['installation']>): string | null {
+    if (installation.login_unshareable) return t('model_source.copy_unshareable')
+    if (installation.logged_in === null || installation.logged_in === undefined) return null
+    return t(installation.logged_in ? 'model_source.copy_signed_in' : 'model_source.copy_signed_out')
   }
 
   const serverTarget = targets.find(item => item.host_kind === 'server')
@@ -314,7 +368,7 @@ export default function HostExecutionTargetPicker({
     ...(serverTarget
       ? []
       // While the list loads nothing is known to be unavailable yet.
-      : [{ value: 'server', label: loading ? 'Server Runtime' : 'Server Runtime · not available yet', disabled: true }]),
+      : [{ value: 'server', label: t(loading ? 'execution_target.server' : 'execution_target.server_unavailable'), disabled: true }]),
     // A saved Host this viewer cannot list (another person's paired machine) is
     // named generically: its id is not a label, and its status is not guessed.
     // Only a list that loaded can say it is not there; while it loads or after
@@ -322,7 +376,7 @@ export default function HostExecutionTargetPicker({
     ...(value?.host_id && !targets.some(item => item.host_id === value.host_id)
       ? [{ value: value.host_id, label: t(loading || error ? 'management_ui.host_target.saved_host' : 'management_ui.host_target.unlisted_host'), disabled: true }]
       : []),
-    ...targets.map(item => ({ value: item.host_id, label: `${item.host_name} · ${item.host_online === false ? 'offline' : 'online'}` })),
+    ...targets.map(item => ({ value: item.host_id, label: `${item.host_name} · ${t(item.host_online === false ? 'execution_target.offline' : 'execution_target.online')}` })),
   ]
   const selectedHostValue = hostId || serverTarget?.host_id || 'server'
 
@@ -330,19 +384,19 @@ export default function HostExecutionTargetPicker({
     <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3" data-testid="host-execution-target-picker">
       <div className="flex items-center justify-between gap-2">
         <div>
-          <p className="text-xs font-medium">Where it runs</p>
+          <p className="text-xs font-medium">{t('execution_target.title')}</p>
           <p className="text-[11px] text-muted-foreground">
             {!projectId
-              ? 'Choose a host for a Space-level managed workspace, or select a Project Location when a Project is available.'
+              ? t('execution_target.hint_space')
               : !loading && targets.length === 0
-                ? 'None of your online hosts has a directory registered for this Project. Run `rainver-host workspace add <path>` there, then reload.'
-                : 'Server Runtime is provisioned by Rainver. A paired Host uses its owner-managed runtime installation.'}
+                ? t('execution_target.hint_no_location')
+                : t('execution_target.hint_hosts')}
           </p>
         </div>
         {loading && <Loader2 className="size-3.5 animate-spin text-muted-foreground" />}
       </div>
       <Select
-        ariaLabel="Execution host"
+        ariaLabel={t('execution_target.host')}
         value={selectedHostValue}
         onChange={selectHost}
         options={hostOptions}
@@ -356,7 +410,7 @@ export default function HostExecutionTargetPicker({
           high/critical-risk Agent. */}
       {target?.host_kind === 'remote' && (
         <p className="text-[11px] text-muted-foreground">
-          On a paired Host only its owner's own Runs route, up to medium risk; another member's Run and any high or critical risk Agent will not route here — use the Server Runtime for those.
+          {t('execution_target.paired_trust')}
         </p>
       )}
       {error && (
@@ -368,26 +422,26 @@ export default function HostExecutionTargetPicker({
       {target && (
         <>
           <Select
-            ariaLabel={optionalDefaultFolder ? t('management_ui.host_target.default_folder') : 'Workspace mode'}
+            ariaLabel={optionalDefaultFolder ? t('management_ui.host_target.default_folder') : t('execution_target.workspace_mode')}
             value={workspaceMode}
             onChange={mode => selectMode(mode as 'location' | 'managed')}
             options={[
               ...(target.managed_workspace_available ? [{ value: 'managed', label: optionalDefaultFolder
                 ? t('management_ui.host_target.no_default_folder')
-                : 'Managed workspace on this host (no Project files)' }] : []),
+                : t('execution_target.managed') }] : []),
               ...(locations.length > 0 ? [{ value: 'location', label: optionalDefaultFolder
                 ? t('management_ui.host_target.choose_default_folder')
-                : 'Project Location' }] : []),
+                : t('execution_target.location') }] : []),
             ]}
             disabled={disabled}
           />
           {workspaceMode === 'location' && <Select
-            ariaLabel="Execution Location"
+            ariaLabel={t('execution_target.location_label')}
             value={locationId}
             onChange={selectLocation}
             options={locations.map(location => ({
               value: location.id,
-              label: `${location.folder_name}${location.display_path ? ` · ${location.display_path}` : ''}${location.execution_ready ? '' : ' · not ready'}`,
+              label: `${location.folder_name}${location.display_path ? ` · ${location.display_path}` : ''}${location.execution_ready ? '' : ` · ${t('execution_target.not_ready')}`}`,
               disabled: !location.execution_ready,
             }))}
             disabled={disabled || locations.length === 0}
@@ -395,22 +449,22 @@ export default function HostExecutionTargetPicker({
           {projectId && !managedOnly && (
             <div className="space-y-2">
               <Button type="button" size="sm" variant="ghost" className="px-1 text-xs" disabled={disabled} onClick={() => setRegisterOpen(open => !open)}>
-                {registerOpen ? 'Hide directory registration' : 'Register a directory on this host…'}
+                {registerOpen ? t('execution_target.register_hide') : t('execution_target.register_show')}
               </Button>
               {registerOpen && hostId && (
                 <div className="space-y-2">
                   <HostDirectoryBrowser hostId={hostId} value={registerPath} onChange={setRegisterPath} disabled={disabled || registering} />
                   <div className="flex items-center gap-2">
                     <Input
-                      aria-label="Folder name"
-                      placeholder="Folder name"
+                      aria-label={t('execution_target.folder_name')}
+                      placeholder={t('execution_target.folder_name')}
                       value={registerName}
                       onChange={event => setRegisterName(event.target.value)}
                       className="h-8 text-xs"
                       disabled={disabled || registering}
                     />
                     <Button type="button" size="sm" disabled={disabled || registering || !registerPath || !registerName.trim()} onClick={() => void registerDirectory()}>
-                      {registering ? 'Registering…' : 'Register'}
+                      {registering ? t('execution_target.registering') : t('execution_target.register')}
                     </Button>
                   </div>
                 </div>
@@ -418,7 +472,7 @@ export default function HostExecutionTargetPicker({
             </div>
           )}
           <Select
-            ariaLabel="Runtime"
+            ariaLabel={t('execution_target.runtime')}
             value={runtimeKey}
             onChange={selectAdapter}
             options={adapters.map(adapter => ({ value: adapter.runtime_key, label: adapter.display_name }))}
@@ -426,7 +480,7 @@ export default function HostExecutionTargetPicker({
           />
           {selectedAdapter && (installations.length > 0 || selectedInstallationUnreported) ? (
             <Select
-              ariaLabel="Runtime installation"
+              ariaLabel={t('execution_target.installation')}
               // Only the bound selection is shown as chosen. With none bound —
               // an Install that answered after a newer choice lists its copy
               // without selecting it — the first copy is not the selection, and
@@ -438,11 +492,11 @@ export default function HostExecutionTargetPicker({
                   ? [{ value: '', label: t('management_ui.host_target.choose_installation'), disabled: true }]
                   : []),
                 ...(selectedInstallationUnreported && value?.installation
-                  ? [{ value: value.installation, label: `${value.installation} · not currently reported`, disabled: true }]
+                  ? [{ value: value.installation, label: `${value.installation} · ${t('execution_target.not_reported')}`, disabled: true }]
                   : []),
                 ...installations.map(installation => ({
                   value: installation.id,
-                  label: `${installation.id}${installation.version ? ` · ${installation.version}` : ''}${backendMode === 'runtime_native' && installation.logged_in === false ? ' · account not signed in' : backendMode === 'runtime_native' && installation.logged_in === true ? ' · logged in' : ''}`,
+                  label: [installation.id, installationVersion(installation, adapterCatalog.find(item => item.runtime_key === runtimeKey)), ...(backendMode === 'runtime_native' ? [copyAccountNote(installation)] : [])].filter(Boolean).join(' · '),
                 })),
               ]}
               disabled={disabled}
@@ -450,11 +504,11 @@ export default function HostExecutionTargetPicker({
           ) : (
             <div className="flex items-center justify-between gap-2 rounded border border-dashed border-border px-2 py-1.5 text-xs">
               {isServerTarget
-                ? <span className="text-muted-foreground">Server Runtime installation is managed by Rainver.</span>
+                ? <span className="text-muted-foreground">{t('execution_target.server_managed')}</span>
                 : <>
-                  <span className="text-muted-foreground">No copy of this runtime is installed on this host.</span>
+                  <span className="text-muted-foreground">{t('execution_target.none_installed')}</span>
                   <Button type="button" size="sm" variant="outline" disabled={disabled || Boolean(installing)} onClick={() => void install()}>
-                    {installing ? <Loader2 className="size-3 animate-spin" /> : 'Install'}
+                    {installing ? <Loader2 className="size-3 animate-spin" /> : t('execution_target.install')}
                   </Button>
                 </>}
             </div>
@@ -466,28 +520,30 @@ export default function HostExecutionTargetPicker({
             >
               <div className="flex flex-wrap items-center gap-2">
                 <Badge variant={serverProvisioning.installation.state === 'failed' ? 'destructive' : 'warning'}>
-                  {serverProvisioning.installation.state}
+                  {t(`execution_target.state_${serverProvisioning.installation.state}`, { defaultValue: serverProvisioning.installation.state })}
                 </Badge>
                 <span className="text-muted-foreground">{provisioningNote}</span>
               </div>
               {serverProvisioning.installation.error && (
                 <p className="text-destructive">{serverProvisioning.installation.error}</p>
               )}
-              <SpaceLink to={commandCenterHostPath(serverProvisioning.host_id, 'runtime')} className="underline underline-offset-2">
-                Open Command Center to retry provisioning
-              </SpaceLink>
+              {isInstanceAdmin ? <SpaceLink to={commandCenterHostPath(serverProvisioning.host_id, 'runtime')} target="_blank" rel="noreferrer" className="underline underline-offset-2"
+                aria-label={`${t('execution_target.retry_provisioning')} (${t('runtime_trial.new_tab')})`}>
+                {t('execution_target.retry_provisioning')}
+              </SpaceLink> : <p className="text-muted-foreground">{t('execution_target.ask_admin')}</p>}
             </div>
           )}
-          {backendMode === 'runtime_native' && value && selectedInstallation?.logged_in === false && (
+          {signedOut && value && (
             <div className="space-y-1 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <Badge variant="warning">Account not signed in</Badge>
+                <Badge variant="warning">{t('execution_target.signed_out')}</Badge>
                 {/* Each runtime signs in its own way (a CLI login, or one of
                     its ACP methods); Command Center offers the ones this host
                     and installation actually support. */}
-                <SpaceLink to={commandCenterHostPath(value.host_id, 'runtime')} className="inline-flex items-center gap-1 underline underline-offset-2">
+                {isServerTarget && !isInstanceAdmin ? <span className="text-muted-foreground">{t('model_source.sign_in_admin')}</span> : <SpaceLink to={commandCenterHostPath(value.host_id, 'runtime')} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline underline-offset-2"
+                  aria-label={`${t('management_ui.host_target.sign_in')} (${t('runtime_trial.new_tab')})`}>
                   <LogIn className="size-3.5" />{t('management_ui.host_target.sign_in')}
-                </SpaceLink>
+                </SpaceLink>}
               </div>
               <p className="text-muted-foreground">{t('management_ui.host_target.acp_models_hint')}</p>
             </div>

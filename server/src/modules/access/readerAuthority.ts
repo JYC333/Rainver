@@ -61,10 +61,11 @@ const RUN_OUTPUT: Readonly<Record<string, { table: string; column: string }>> = 
  */
 export async function pinReaderAuthority(
   db: Queryable, spaceId: string, userId: string, released: ReadonlyArray<{ resource_type: string; id: string }> = [],
+  scope?: { projectId: string | null; roomId: string | null },
 ): Promise<ReaderAuthority> {
-  const projectIds = (await readableProjects(db, spaceId, userId)).map(row => row.id);
+  const projectIds = scope ? (scope.projectId ? [scope.projectId] : []) : (await readableProjects(db, spaceId, userId)).map(row => row.id);
   await lockProjects(db, spaceId, userId, projectIds);
-  const roomIds = (await readableRooms(db, spaceId, userId, projectIds)).map(row => row.id);
+  const roomIds = scope ? (scope.roomId ? [scope.roomId] : []) : (await readableRooms(db, spaceId, userId, projectIds)).map(row => row.id);
   await lockRooms(db, spaceId, userId, roomIds);
   // Read again under the locks: a row locked after the snapshot changed has already failed the lock.
   return {

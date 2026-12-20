@@ -740,11 +740,11 @@ export function QuestionRefinementPanel({ projectId, thread, linkedDraftWorkflow
             <div key={`${message.role}-${index}`} className="space-y-2">
               <div
                 className={message.role === 'user'
-                  ? 'ml-8 rounded-lg rounded-tr-sm bg-primary p-3 text-sm text-primary-foreground'
+                  ? 'ml-8 rounded-2xl rounded-br-sm bg-accent p-3 text-sm text-foreground'
                   : 'mr-8 whitespace-pre-wrap rounded-lg rounded-tl-sm border border-border bg-background p-3 text-sm'}
               >
                 {message.content}
-                {message.status === 'failed' && <span className="mt-1 block text-xs opacity-70">This message was saved, but the assessment request failed.</span>}
+                {message.status === 'failed' && <span className="mt-1 block text-xs text-muted-foreground">This message was saved, but the assessment request failed.</span>}
               </div>
               {visibleProcessingEvents(message.processingEvents).map((event, eventIndex) => (
                 <div

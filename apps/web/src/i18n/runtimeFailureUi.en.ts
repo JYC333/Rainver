@@ -1,9 +1,8 @@
 export const runtimeFailureUiEn = {
   runtime_failure_ui: {
     guidance: 'Runtime recovery', open_login: 'Go to login', open_host: 'View execution Host',
-    refresh: 'Refresh Host status', refreshing: 'Refreshing…', details: 'Diagnostic details',
+    refresh: 'Refresh Host status', refreshing: 'Refreshing…',
     failed_during: 'Failed during {{phase}}.', reported_at: 'Host report: {{at}}',
-    phase_duration: 'Time in this stage: {{seconds}} seconds',
     located: 'Recovery target: {{runtime}} · {{installation}}. Check this copy’s status below and follow the original failure guidance.',
     target_missing: 'The installation used by this request is no longer reported. Check the installed copies below; no replacement was selected.',
     cause: {
@@ -21,7 +20,7 @@ export const runtimeFailureUiEn = {
       rate_limit: 'Wait briefly before retrying. Retrying immediately may meet the same limit.',
       transient: 'Check the execution Host and service status before retrying. Completed work may already be present.',
       configuration: 'Check the selected runtime, model and options before retrying.',
-      unknown: 'The available evidence does not identify the cause. Inspect the diagnostic details before retrying.',
+      unknown: 'The cause could not be identified. Completed work may already be present; check it before retrying.',
       host_unavailable: 'Reconnect the execution Host before retrying this request.',
       timeout: 'Review the time limit and any completed work before retrying.',
       session_invalid: 'Retry through the existing conversation controls. A fresh session may be needed; the earlier conversation remains in history.',

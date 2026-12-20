@@ -1,15 +1,40 @@
-import {render,screen,fireEvent,waitFor,within} from '@testing-library/react'
+import {act,render,screen,fireEvent,waitFor,within} from '@testing-library/react'
 import {MemoryRouter} from 'react-router-dom'
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {ConversationUsage,usageAccounts} from './ConversationUsage'
 import i18n from '../../i18n'
-import {hostsApi} from '../../api/client'
-vi.mock('../../api/client',()=>({hostsApi:{refreshUsage:vi.fn()}}))
+import {hostsApi,providersApi} from '../../api/client'
+import {__clearPlanUsageForTests} from './conversationPlanUsage'
+vi.mock('../../api/client',()=>({hostsApi:{refreshUsage:vi.fn()},providersApi:{refreshPlanUsage:vi.fn()}}))
 vi.mock('../../contexts/SpaceContext',()=>({useSpace:()=>({spaceId:'space-1',activeSpaceId:'space-1'})}))
 const now=new Date().toISOString()
 const login=(key:string,ids:string[],pct:number)=>({login_key:key,pool_key:'shared-account',account_label:'Shared account',agent_ids:ids,checked_at:now,window:{kind:'week' as const,utilization:pct,resets_at:null},windows:[{kind:'week' as const,utilization:pct,resets_at:null,checked_at:now}]})
 const quota={warn_pct:70,reserve_pct:90,holds:[],logins:[login('a',['a'],80),login('b',['b'],80)]}
-beforeEach(()=>{sessionStorage.clear();vi.clearAllMocks();vi.stubGlobal('matchMedia',()=>({matches:false,addEventListener:vi.fn(),removeEventListener:vi.fn()}))})
+beforeEach(()=>{sessionStorage.clear();vi.clearAllMocks();__clearPlanUsageForTests();vi.stubGlobal('matchMedia',()=>({matches:false,addEventListener:vi.fn(),removeEventListener:vi.fn()}))})
+it('drops an expired reading and re-reads the cache once without probing the account', () => {
+ vi.useFakeTimers()
+ try {
+   vi.setSystemTime(new Date('2026-12-19T12:00:00Z'))
+   const refresh = vi.fn()
+   const entry = login('a', ['a'], 80)
+   const windows = [{ ...entry.windows[0], resets_at: '2026-12-19T12:01:00Z' }]
+   render(<MemoryRouter><ConversationUsage quota={{...quota, logins:[{...entry, windows}]}}
+     selectedAgents={['a']} agents={[]} scope={{}} userId="u" onRefresh={refresh} /></MemoryRouter>)
+   const trigger = screen.getByRole('button', {name:'Usage: 80% used'})
+   expect(trigger.title).toContain('1m left')
+   act(() => { vi.advanceTimersByTime(60_000) })
+   expect(trigger.title).toContain('Reset time passed')
+   expect(trigger.title).not.toContain('elapsed')
+   expect(trigger).toHaveTextContent('—')
+   expect(refresh).not.toHaveBeenCalled()
+   act(() => { vi.advanceTimersByTime(3 * 60_000) })
+   act(() => { vi.advanceTimersByTime(5 * 60_000) })
+   expect(refresh).toHaveBeenCalledTimes(1)
+   expect(hostsApi.refreshUsage).not.toHaveBeenCalled()
+ } finally {
+   vi.useRealTimers()
+ }
+})
 it('groups copies by canonical account and unions their Agents without adding percentages',()=>{
  const accounts=usageAccounts(quota.logins)
  expect(accounts).toHaveLength(1);expect([...accounts[0].agents]).toEqual(['a','b']);expect(accounts[0].windows.get('week')?.utilization).toBe(80)
@@ -149,4 +174,118 @@ it('localizes the percentage toggle action in both states',async()=>{
  fireEvent.click(await screen.findByRole('button',{name:'在按钮上隐藏百分比'}))
  expect(screen.getByRole('button',{name:'在按钮上显示百分比'})).toBeInTheDocument()
  expect(screen.getByRole('button',{name:'用量: 已用 80%'})).not.toHaveTextContent('80%')
+})
+
+const plan=(id:string,agent_ids:string[],via:Array<'model_provider'|'cli_link'>=['model_provider'])=>({key:`provider:${id}`,state:'available' as const,provider_id:id,label:`Plan ${id}`,agent_ids,via})
+const snapshot=(id:string,used:number)=>({provider_id:id,checked_at:new Date().toISOString(),windows:[
+ {id:'session-0',label:'5h',used_pct:used,resets_at:new Date(Date.now()+3600_000).toISOString()},
+ {id:'week-0',label:'7d',used_pct:12,resets_at:new Date(Date.now()+3*86400_000).toISOString()}]})
+const usageView=(q:typeof quota&{plan_sources?:unknown[]},selected:string[],spaceId='space-1',userId='u')=>
+ <MemoryRouter><ConversationUsage key={`${userId}:${spaceId}`} quota={q as never} selectedAgents={selected} agents={[{id:'a',name:'Writer'},{id:'b',name:'Reviewer'}]} scope={{spaceId}} userId={userId} onRefresh={()=>{}}/></MemoryRouter>
+it('reads each plan the conversation uses once on entry, in its Space, and shares it across its Agents',async()=>{
+ vi.mocked(providersApi.refreshPlanUsage).mockResolvedValue(snapshot('p1',64))
+ const q={...quota,logins:[],plan_sources:[plan('p1',['a','b'],['cli_link','model_provider'])]}
+ const view=render(usageView(q,['a'],'space-2'))
+ const trigger=await screen.findByRole('button',{name:'Usage: 64% used'})
+ expect(providersApi.refreshPlanUsage).toHaveBeenCalledExactlyOnceWith('p1',undefined,{spaceId:'space-2'},undefined)
+ // A later quota re-read with the same sources asks no vendor.
+ view.rerender(usageView({...q},['a'],'space-2'))
+ fireEvent.click(trigger)
+ expect(await screen.findByText('Plan p1')).toBeInTheDocument()
+ expect(screen.getByText(/API plan · your CLI copy's linked source · used by the Agents' model service/)).toBeInTheDocument()
+ expect(screen.getByText('2 Agents share this account')).toBeInTheDocument()
+ expect(screen.getByText('Short window')).toBeInTheDocument();expect(screen.getByText('Weekly window')).toBeInTheDocument()
+ // Refresh pressed right after the entry reading reuses it; later it asks again.
+ fireEvent.click(screen.getByRole('button',{name:'Refresh plan'}))
+ await waitFor(()=>expect(screen.getByRole('button',{name:'Refresh plan'})).toBeEnabled())
+ expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(1)
+ const later=Date.now()+20_000;vi.spyOn(Date,'now').mockReturnValue(later)
+ try{
+   vi.mocked(providersApi.refreshPlanUsage).mockResolvedValue(snapshot('p1',70))
+   fireEvent.click(screen.getByRole('button',{name:'Refresh plan'}))
+   await waitFor(()=>expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(2))
+   expect(await screen.findByRole('button',{name:'Usage: 70% used'})).toBeInTheDocument()
+ }finally{vi.mocked(Date.now).mockRestore()}
+})
+it('shows failure, a lost link and a manual-link hint without inventing a reading',async()=>{
+ vi.mocked(providersApi.refreshPlanUsage).mockRejectedValue(new Error('vendor down'))
+ const q={...quota,logins:[],plan_sources:[plan('p1',['a']),
+   {key:'copy:1',state:'unavailable' as const,provider_id:null,label:'MiniMax Code · Laptop',agent_ids:['b'],via:[]},
+   {key:'copy:2',state:'unlinked' as const,provider_id:null,label:'MiniMax Code · Desk',agent_ids:['a'],via:[]}]}
+ render(usageView(q,['a','b']))
+ const trigger=screen.getByRole('button',{name:'Usage: No current reading'})
+ await waitFor(()=>expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(1))
+ fireEvent.click(trigger)
+ expect(await screen.findByRole('alert')).toHaveTextContent('Plan reading failed')
+ expect(screen.getByText(/no longer available/)).toBeInTheDocument()
+ expect(screen.getByText(/has no quota reader/)).toBeInTheDocument()
+ expect(screen.getAllByRole('link',{name:'Manage on the Usage page'})[0]).toHaveAttribute('href','/spaces/space-1/usage')
+ expect(screen.queryByText(/% used/)).toBeNull()
+})
+it('drops a plan answer that arrives after the viewer moved to another Space or person',async()=>{
+ let answer!:(value:ReturnType<typeof snapshot>)=>void
+ vi.mocked(providersApi.refreshPlanUsage).mockReturnValueOnce(new Promise(resolve=>{answer=resolve}))
+ const q={...quota,logins:[],plan_sources:[plan('p1',['a'])]}
+ const view=render(usageView(q,['a'],'space-1','u'))
+ await waitFor(()=>expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(1))
+ view.rerender(usageView({...quota,logins:[]},['a'],'space-2','v'))
+ await act(async()=>{answer(snapshot('p1',99))})
+ expect(screen.getByRole('button',{name:'Usage: No current reading'})).toBeInTheDocument()
+ // Another viewer of the same Space never reuses the first viewer's reading.
+ vi.mocked(providersApi.refreshPlanUsage).mockResolvedValue(snapshot('p1',50))
+ view.rerender(usageView(q,['a'],'space-1','w'))
+ expect(await screen.findByRole('button',{name:'Usage: 50% used'})).toBeInTheDocument()
+ expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(2)
+})
+const revised=(id:string,used:number,revision:string)=>({...snapshot(id,used),source_revision:revision})
+it('hides the old key reading at once, reads the new revision and never lets the old answer through',async()=>{
+ let oldAnswer!:(value:ReturnType<typeof revised>)=>void
+ vi.mocked(providersApi.refreshPlanUsage).mockReturnValueOnce(new Promise(resolve=>{oldAnswer=resolve}))
+ const at=(revision:string)=>({...quota,logins:[],plan_sources:[{...plan('p1',['a']),revision}]})
+ const view=render(usageView(at('rev:1'),['a']))
+ await waitFor(()=>expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(1))
+ // The key changes while the first reading is still on the wire.
+ vi.mocked(providersApi.refreshPlanUsage).mockResolvedValueOnce(revised('p1',20,'rev:2'))
+ view.rerender(usageView(at('rev:2'),['a']))
+ expect(await screen.findByRole('button',{name:'Usage: 20% used'})).toBeInTheDocument()
+ expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(2)
+ await act(async()=>{oldAnswer(revised('p1',90,'rev:1'))})
+ expect(screen.getByRole('button',{name:'Usage: 20% used'})).toBeInTheDocument()
+ // Going back to a kept young revision reuses its own reading only.
+ view.rerender(usageView(at('rev:1'),['a']))
+ expect(await screen.findByRole('button',{name:'Usage: 90% used'})).toBeInTheDocument()
+ expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(2)
+})
+it('reads again when a revoked source comes back, and ignores a reading of another revision',async()=>{
+ const onRefresh=vi.fn()
+ const at=(sources:unknown[])=><MemoryRouter><ConversationUsage quota={{...quota,logins:[],plan_sources:sources} as never} selectedAgents={['a']} agents={[{id:'a',name:'Writer'}]} scope={{spaceId:'space-1'}} userId="u" onRefresh={onRefresh}/></MemoryRouter>
+ vi.mocked(providersApi.refreshPlanUsage).mockResolvedValueOnce(revised('p1',30,'rev:1'))
+ const view=render(at([{...plan('p1',['a']),revision:'rev:1'}]))
+ expect(await screen.findByRole('button',{name:'Usage: 30% used'})).toBeInTheDocument()
+ view.rerender(at([]))
+ expect(screen.getByRole('button',{name:'Usage: No current reading'})).toBeInTheDocument()
+ // Restored grant: a new revision, so a new reading; the server already sees a newer key.
+ vi.mocked(providersApi.refreshPlanUsage).mockResolvedValueOnce(revised('p1',55,'rev:3'))
+ view.rerender(at([{...plan('p1',['a']),revision:'rev:2'}]))
+ await waitFor(()=>expect(onRefresh).toHaveBeenCalled())
+ expect(screen.getByRole('button',{name:'Usage: No current reading'})).toBeInTheDocument()
+ // The conversation's next read names rev:3; its kept reading is shown without asking the vendor.
+ view.rerender(at([{...plan('p1',['a']),revision:'rev:3'}]))
+ expect(await screen.findByRole('button',{name:'Usage: 55% used'})).toBeInTheDocument()
+ expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(2)
+})
+it('re-reads the sources once when its own plan read was refused for a moved connection, and keeps other failures as they are',async()=>{
+ const onRefresh=vi.fn()
+ const refusal=(code:string)=>Object.assign(new Error('Plan usage refresh did not complete'),{payload:{error:{metadata:{code}}}})
+ const at=(revision:string)=><MemoryRouter><ConversationUsage quota={{...quota,logins:[],plan_sources:[{...plan('p1',['a']),revision}]} as never} selectedAgents={['a']} agents={[]} scope={{spaceId:'space-1'}} userId="u" onRefresh={onRefresh}/></MemoryRouter>
+ vi.mocked(providersApi.refreshPlanUsage).mockRejectedValueOnce(refusal('plan_source_changed'))
+ const view=render(at('rev:1'))
+ await waitFor(()=>expect(onRefresh).toHaveBeenCalledTimes(1))
+ expect(providersApi.refreshPlanUsage).toHaveBeenCalledWith('p1',undefined,{spaceId:'space-1'},'rev:1')
+ // The re-read names a new revision: its own slot is read once.
+ vi.mocked(providersApi.refreshPlanUsage).mockRejectedValueOnce(refusal('provider_unavailable'))
+ view.rerender(at('rev:2'))
+ await waitFor(()=>expect(providersApi.refreshPlanUsage).toHaveBeenCalledTimes(2))
+ await act(async()=>{})
+ expect(onRefresh).toHaveBeenCalledTimes(1)
 })

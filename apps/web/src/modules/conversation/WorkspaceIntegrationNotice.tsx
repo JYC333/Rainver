@@ -2,8 +2,6 @@ import {WorkspaceVerificationAction} from '../runs/WorkspaceVerificationAction'
 import {WorkspaceIntegrationNoticeSchema} from '@rainver/protocol'
 import type {RoomMessage} from '../../types/api'
 import {useAppTranslation} from '../../i18n'
-import {Button} from '../../components/ui/button'
-import {ConversationLink} from './ConversationScope'
 
 export function isWorkspaceIntegrationNotice(message:RoomMessage){
  return message.role==='system'&&message.metadata_json?.room_display==='system_notice'&&message.metadata_json.execution_event==='workspace_integration'
@@ -30,7 +28,6 @@ export function WorkspaceIntegrationNotice({message}:{message:RoomMessage}){
   </>:<p>{t('conversation_ui.integration.result_unavailable')}</p>}
   <div className="flex flex-wrap gap-2">
    {details?.integration_id&&(details.verification_status==='unconfigured'||['verification_failed','conflict'].includes(details.outcome))&&<WorkspaceVerificationAction integrationId={details.integration_id}/>}
-   {details?.run_id&&<Button asChild size="sm" variant="outline"><ConversationLink to={`/runs/${details.run_id}`}>{t('workspace_ui.execution.details')}</ConversationLink></Button>}
   </div>
  </div>
 }

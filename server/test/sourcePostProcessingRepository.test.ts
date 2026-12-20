@@ -2137,6 +2137,54 @@ describe("source post-processing repository (real Postgres)", () => {
     expect(await jobs()).toBe("1");
   });
 
+  it("fires a due slot once across concurrent sweeps and a reschedule, and a run never moves the slot", async () => {
+    if (!db.available) return;
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: null, name: "Scheduled digest",
+      triggerType: "schedule", triggerConfig: normalizeTriggerConfig({ cron: "0 9 * * *", timezone: "UTC" }, "schedule"),
+      inputConfig: normalizeInputConfig(null), actions: normalizeActions(null), createdByUserId: OWNER,
+    });
+    const slot = async () => (await db.pool.query<{ next_run_at: Date | null; last_run_at: Date | null }>(
+      `SELECT next_run_at,last_run_at FROM scheduler_tasks WHERE task_type=$1 AND task_key=$2`, [SOURCE_POST_PROCESSING_TASK_TYPE, rule.id])).rows[0]!;
+    const jobs = async () => Number((await db.pool.query<{ n: string }>(
+      `SELECT count(*)::text AS n FROM jobs WHERE job_type='source_post_processing_event' AND payload_json->>'rule_id'=$1`, [rule.id])).rows[0]!.n);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "test" });
+    await db.pool.query(`UPDATE scheduler_tasks SET next_run_at=now()-interval '1 minute' WHERE task_type=$1 AND task_key=$2`, [SOURCE_POST_PROCESSING_TASK_TYPE, rule.id]);
+
+    // Two sweeps read the same due slot at once: one fire.
+    const counts = await Promise.all([enqueueDueSourcePostProcessingRules(config), enqueueDueSourcePostProcessingRules(config), enqueueDueSourcePostProcessingRules(config)]);
+    expect(counts.reduce((a, b) => a + b, 0)).toBe(1);
+    expect(await jobs()).toBe(1);
+    const advanced = await slot();
+    expect(advanced.next_run_at!.getTime()).toBeGreaterThan(Date.now());
+
+    // A sweep that read a slot a reschedule then replaced claims nothing.
+    const stale = new Date(Date.now() - 60_000);
+    expect(await repo().claimDueRule(SPACE, rule.id, stale, new Date().toISOString())).toBeNull();
+
+    // A run (manual, new items, or the fire's own execution) records only when it ran.
+    await repo().recordRuleRun(SPACE, rule.id);
+    const after = await slot();
+    expect(after.next_run_at!.toISOString()).toBe(advanced.next_run_at!.toISOString());
+    expect(after.last_run_at).not.toBeNull();
+
+    // A single run at a later time keeps its slot through a manual run, then fires once and leaves nothing due.
+    const at = new Date(Math.ceil(Date.now() / 60_000) * 60_000 + 3_600_000).toISOString();
+    await repo().updateRule(SPACE, rule.id, { triggerConfig: normalizeTriggerConfig({ schedule: { kind: "once", at } }, "schedule") });
+    expect((await slot()).next_run_at!.toISOString()).toBe(at);
+    await repo().recordRuleRun(SPACE, rule.id);
+    expect((await slot()).next_run_at!.toISOString()).toBe(at);
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(Date.parse(at) + 1000) });
+    try {
+      expect(await enqueueDueSourcePostProcessingRules(config)).toBe(1);
+      expect((await slot()).next_run_at).toBeNull();
+      expect(await enqueueDueSourcePostProcessingRules(config)).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await jobs()).toBe(2);
+  });
+
   it("settles a due task whose rule was paused behind the scheduler's back", async () => {
     if (!db.available) return;
     const rule = await repo().createRule({

@@ -806,16 +806,30 @@ describe("hosts routes", () => {
     });
     const { token } = register.json();
 
+    // A fresh control plane has not seen the old page. The authenticated
+    // reporting Host retains it across the previous socket's loss.
+    const revoked = { grant: randomUUID(), task: randomUUID() };
     const socket = hostSocket(token);
+    const stopped = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const deadline = AbortSignal.timeout(5000);
+      deadline.addEventListener("abort", () => reject(new Error("timed out reconciling retained browser binding")), { once: true });
+      socket.addEventListener("message", (event) => {
+        const frame = JSON.parse(String(event.data));
+        if (frame.type !== "browser_request") return;
+        socket.send(JSON.stringify({ type: "browser_reply", request_id: frame.request_id, reply: { status: "released" } }));
+        resolve(frame.request);
+      }, { signal: deadline });
+    });
     const helloAck = await new Promise<Record<string, unknown>>((resolve, reject) => {
       socket.addEventListener("open", () => {
-        socket.send(JSON.stringify({ type: "hello", token, ...HELLO_INFO, platform: "linux", arch: "x64" }));
+        socket.send(JSON.stringify({ type: "hello", token, ...HELLO_INFO, browser_bindings: [revoked] }));
       });
-      socket.addEventListener("message", (event) => resolve(JSON.parse(String(event.data))));
+      socket.addEventListener("message", (event) => resolve(JSON.parse(String(event.data))), { once: true });
       socket.addEventListener("error", (event) => reject(event));
       setTimeout(() => reject(new Error("timed out waiting for hello_ack")), 5000);
     });
     expect(helloAck).toMatchObject({ type: "hello_ack", host_id: hostId });
+    expect(await stopped).toEqual({ kind: "stop", host: hostId, ...revoked });
     // The daemon asks each runtime for its options exactly as the adapter
     // spec launches it, so the spec is the only place a runtime is added.
     const probes = helloAck.runtime_probes as Array<{ runtime_key: string; runtime: string | null; argv: string[]; login: unknown }>;

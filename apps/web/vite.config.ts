@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, type PluginOption } from 'vite'
 import react from '@vitejs/plugin-react'
@@ -6,7 +7,14 @@ import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import { BUILD_INPUTS_FILE, collectBuildInputs } from './buildInputs.ts'
 import { bundledPluginAliases } from './bundledPluginDeps.ts'
+import { sqliteWorkerAddress, sqliteWorkerPolicy } from './sqliteWorkerAddress.ts'
+import { isQuotaError } from './src/modules/knowledge/offline/storageFailure.ts'
+import { sqliteWorkerBlocked } from './src/modules/knowledge/offline/workerPolicy.ts'
 import release from './release.json'
+
+// The runtimeCaching callbacks below run in the service worker, after
+// notesStaticWorker.js has put this function on its global scope.
+declare const self: ServiceWorkerGlobalScope & { sqliteWorkerBlocked: typeof sqliteWorkerBlocked }
 
 // Browser code calls same-origin /api/v1/*; in dev the Vite proxy forwards
 // those requests to the server service inside the compose network. API_URL is
@@ -27,6 +35,7 @@ const projectRoot = process.cwd()
 const repoRoot = resolve(projectRoot, '../..')
 
 function pwaPlugins(): PluginOption[] {
+  const notesWorker = `notes-static-${appBuild.id}.js`
   const shellFiles = new Set(['index.html'])
   return [
     {
@@ -53,6 +62,48 @@ function pwaPlugins(): PluginOption[] {
             shellFiles.add(asset)
           }
         }
+        const noteEntry = Object.values(bundle).find(file => file.type === 'chunk' &&
+          Object.keys(file.modules).some(id => id.endsWith('/knowledge/NotesWorkbench.tsx')))
+        if (!noteEntry) this.error('The Notes workbench is missing from the build output')
+        const files = new Set<string>()
+        const notes = [noteEntry.fileName, ...Object.values(bundle).flatMap(file =>
+          file.type === 'chunk' && (
+            /\/i18n\/resources\.(?:en|zh-CN)\.ts$/.test(file.facadeModuleId ?? '') ||
+            Object.keys(file.modules).some(id => id.endsWith('/knowledge/offline/engine.ts'))
+          ) ? [file.fileName] : [])]
+        for (const name of notes) {
+          if (files.has(name) || shellFiles.has(name)) continue
+          const chunk = bundle[name]
+          if (chunk?.type !== 'chunk') continue
+          files.add(name)
+          notes.push(...chunk.imports, ...chunk.dynamicImports)
+          for (const asset of chunk.viteMetadata?.importedCss ?? []) files.add(asset)
+          for (const asset of chunk.viteMetadata?.importedAssets ?? []) files.add(asset)
+        }
+        // Vite emits worker bundles separately from the main Rollup chunks.
+        for (const name of Object.keys(bundle)) {
+          if (/^assets\/(?:sqlite[^/]*\.wasm|[^/]*worker[^/]*\.js)$/i.test(name)) files.add(name)
+        }
+        const inventory = [...files].sort().map(name => {
+          const output = bundle[name]
+          if (!output) this.error(`Missing Notes asset: ${name}`)
+          return {
+            path: '/' + name,
+            sha256: createHash('sha256').update(output.type === 'asset' ? output.source : output.code).digest('hex'),
+          }
+        })
+        if (!inventory.some(asset => asset.path.endsWith('.wasm'))) this.error('SQLite WASM is missing from the offline Notes inventory')
+        const manifest = JSON.stringify({ build: appBuild.id, assets: inventory })
+        this.emitFile({ type: 'asset', fileName: notesWorker,
+          source: readFileSync(resolve(projectRoot, 'notesStaticWorker.js'), 'utf8')
+            .replace('__NOTES_MANIFEST__', () => manifest)
+            .replace('__SQLITE_WORKER_BLOCKED__', () => sqliteWorkerBlocked.toString())
+            .replace('__IS_QUOTA_ERROR__', () => isQuotaError.toString()) })
+        this.emitFile({
+          type: 'asset',
+          fileName: 'notes-offline-assets.json',
+          source: manifest,
+        })
       } },
     },
     VitePWA({
@@ -63,8 +114,8 @@ function pwaPlugins(): PluginOption[] {
         name: 'Rainver',
         short_name: 'Rainver',
         description: 'Agent-first memory system',
-        theme_color: '#0f1117',
-        background_color: '#0f1117',
+        theme_color: '#161619',
+        background_color: '#161619',
         display: 'standalone',
         orientation: 'portrait',
         start_url: '/',
@@ -75,6 +126,7 @@ function pwaPlugins(): PluginOption[] {
         ],
       },
       workbox: {
+        importScripts: ['/' + notesWorker],
         // A waiting worker must leave the current tab's drafts and recordings
         // intact. Settings explicitly asks it to activate before reloading.
         // A full-page navigation to /api/... (the Google sign-in start and
@@ -106,10 +158,27 @@ function pwaPlugins(): PluginOption[] {
           // JavaScript, CSS and fonts. Only same-origin hashed files qualify.
           {
             urlPattern: ({ sameOrigin, url }) => sameOrigin && !url.search
-              && /^\/assets\/[^/]+-[\w-]{8}\.(?:js|css|woff2?)$/.test(url.pathname),
+              && /^\/assets\/[^/]+-[\w-]{8}\.(?:js|css|woff2?|wasm)$/.test(url.pathname),
             handler: 'CacheFirst',
             options: {
               cacheName: 'hashed-static-v1',
+              // Both caches and the HTTP cache can hold the SQLite worker with
+              // a policy that stops it, first fetched while an older release
+              // was back. Skip such a copy, ask the server itself, and keep
+              // only an answer that can run. The answer is passed on as sent.
+              // Hashed files never redirect. A redirected answer is a page
+              // from a sign-in proxy whose session ended, so neither keep it
+              // nor use one an earlier worker kept.
+              plugins: [{
+                cachedResponseWillBeUsed: async ({ request, cachedResponse }) => {
+                  const notes = await caches.match(request, { cacheName: 'rainver-notes-static-v1' })
+                  return [notes, cachedResponse].find(copy => copy && !copy.redirected && !self.sqliteWorkerBlocked(request.url, copy))
+                },
+                requestWillFetch: async ({ request }) =>
+                  request.url.includes('/assets/sqlite.worker-') ? new Request(request, { cache: 'reload' }) : request,
+                cacheWillUpdate: async ({ request, response }) =>
+                  response.redirected || self.sqliteWorkerBlocked(request.url, response) ? null : response,
+              }],
               cacheableResponse: { statuses: [200] },
               expiration: {
                 maxEntries: 120,
@@ -129,6 +198,7 @@ export default defineConfig(({ mode }) => ({
       input: { app: resolve(projectRoot, 'index.html'), viewportTest: resolve(projectRoot, 'viewport-test/index.html') },
     },
   },
+  worker: { plugins: () => [sqliteWorkerAddress(sqliteWorkerPolicy(projectRoot))] },
   resolve: {
     alias: [
       ...(mode === 'plugin-acceptance' ? [{

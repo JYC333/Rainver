@@ -1,4 +1,7 @@
+import { hasPendingRoomPrompt, hostThreadDispatchInputs } from "../hosts/threadDispatchInputs.js";
+import { ResumeCheckBusy } from "./resumeCheck.js";
 import { RevokedResumeResourceError } from "../runtimeContext/resumedResources.js";
+import { recordAfterCommitPhase } from "../systemActions/operations/timing.js";
 import {admitExecutionWorkspaces,type ExecutionWorkspaceScopes} from '../projectFolders/workspaceAdmission.js';
 import {checkpointWorkspaceRun} from "../hosts/workspaceCheckpoints.js";
 import {ExecutionWorkspaceRefSchema} from "@rainver/protocol";
@@ -100,6 +103,7 @@ import type {
   VerificationResultRecord,
 } from "./verification/index.js";
 import { assembleRunInputEnvelope } from "./runInputEnvelope.js";
+import { interruptedUsage, usageCheckpointSink } from "./interruptedUsage.js";
 import { withCliUsageDiagnostics } from "./cliUsageDiagnostics.js";
 import {
   createRunInvocationAttemptLifecycle,
@@ -119,6 +123,7 @@ import { mergeRunQuota } from "../hosts/usageService.js";
 import { redactEvidenceText } from "./evidenceRedaction.js";
 import { resolveExecutionHost } from "./executionHostResolution.js";
 import { finalizedForPostRun } from "./finalizationOutcome.js";
+import { BOUNDED_HISTORY_TOOLS } from "../sessions/conversationHistoryTools.js";
 
 export interface RunExecutionRepositoryPort {
   readOnlyHostCapabilities?(run:RunRecord):Promise<unknown>;
@@ -139,6 +144,7 @@ export interface RunExecutionRepositoryPort {
     run_id: string;
     space_id: string;
     started_at: string;
+    pendingRoomPrompt?: boolean;
     required_sandbox_level?: string | null;
   }): Promise<RunExecutionClaim>;
   checkRunExecutionAuthorization?(run: Pick<
@@ -713,6 +719,7 @@ export class RunOrchestrationService {
     let preparedRuntime: PreparedRuntimeContext | null = null;
     let dependencyWaited = false;
     let interruptedAttemptNumber: number | null = null;
+    let receiptStatus: "unknown" | "recorded" | "partial" | undefined;
     const releaseExecutionAuthority = async (): Promise<void> => {
       await this.cleanupRuntimeContext(preparedRuntime, run);
       if (!executionLockHeld) return;
@@ -779,6 +786,19 @@ export class RunOrchestrationService {
         const stopped = await this.executionControl.stop(run, true);
         if (!stopped.confirmed_exit) throw new JobDeferredError("Waiting for the interrupted Run attempt to confirm exit", 30_000);
         interruptedAttemptNumber = stopped.attempt_number;
+        if (run.runtime_key === "claude_code" && this.config.databaseUrl && interruptedAttemptNumber !== null && this.usageRecorder) {
+          receiptStatus = "unknown";
+          try {
+            const receipt = await interruptedUsage(getDbPool(this.config.databaseUrl), {
+              spaceId: run.space_id, runId: run.id, number: interruptedAttemptNumber,
+            });
+            if (receipt === "recorded") receiptStatus = "recorded";
+            else if (receipt) {
+              await this.recordLocalCliUsage(run, receipt.result, receipt.id, interruptedAttemptNumber);
+              receiptStatus = "partial";
+            }
+          } catch { /* A failed measurement must not prevent stop settlement. */ }
+        }
         throw new RunPreparationError(EXECUTION_CONTROLLER_LOST, "The previous worker lost this Run's execution controller; its Host attempt has stopped.");
       }
       if (run.mode === "dry_run" && run.run_type === "agent" && recordValue(recordValue(run.contract_snapshot_json).source).kind === "task") {
@@ -926,7 +946,9 @@ export class RunOrchestrationService {
       const workspaceScopes = this.config.databaseUrl && dispatchesToHostDaemon(resolved.runtime_key)
         ? await admitExecutionWorkspaces(getDbPool(this.config.databaseUrl), routedRun, executionPort, this.config, this.adapters.hostCli?.connectionRegistry)
         : undefined;
+      const pendingRoomPrompt = hasPendingRoomPrompt(routedRun);
       const claim = await this.repository.claimRunExecution({
+        ...(pendingRoomPrompt ? { pendingRoomPrompt } : {}),
         run_id: run.id,
         space_id: run.space_id,
         started_at: startedAt,
@@ -1024,7 +1046,10 @@ export class RunOrchestrationService {
       const effectiveInput: RunExecutionInput = {
         ...input,
         workspace_scopes: workspaceScopes,
-        adapter_config: resolved.adapter_config,
+        adapter_config: pendingRoomPrompt ? {
+          ...resolved.adapter_config,
+          remote_resume_session_id: hostThreadDispatchInputs(running).resume_session_id,
+        } : resolved.adapter_config,
         risk_level: resolved.risk_level,
         ...(executionPort.workspaceMounts && executionPort.workspaceMounts.length > 0
           ? { workspace_mounts: executionPort.workspaceMounts }
@@ -1598,6 +1623,7 @@ export class RunOrchestrationService {
         ),
       };
     } catch (error) {
+      if (error instanceof ResumeCheckBusy) error = new JobDeferredError(error.message, 5_000);
       // An offline Host or a missing exit confirmation is a wait, never proof
       // that the old process stopped. Keep the Run and return the job attempt.
       if (error instanceof JobDeferredError) {
@@ -1651,7 +1677,7 @@ export class RunOrchestrationService {
         error_code: errorCode,
         error_message: message,
         project_folder_id: run.project_folder_id,
-        metadata_json: { orchestration_failure: true },
+        metadata_json: { orchestration_failure: true, ...(receiptStatus ? { interrupted_usage: receiptStatus } : {}) },
       });
       await this.cleanupRuntimeContext(preparedRuntime, run);
       let failedRun = await this.repository.publishRunTerminal({
@@ -1754,7 +1780,9 @@ export class RunOrchestrationService {
     reason?: string | null;
   }, recoverConfirmedStop?: (launchId: string) => Promise<void>): Promise<RunJobResult> {
     const requestedAt = new Date().toISOString();
+    const loadStart = performance.now();
     const run = await this.repository.getRun(input.space_id, input.run_id);
+    recordAfterCommitPhase("cancel_load", performance.now() - loadStart);
     if (!run) {
       return {
         run_id: input.run_id,
@@ -1787,6 +1815,7 @@ export class RunOrchestrationService {
       };
     }
 
+    const markCancelStart = performance.now();
     const cancellationRequested = this.repository.markRunCancelling
       ? await this.repository.markRunCancelling({
           run_id: run.id,
@@ -1796,6 +1825,7 @@ export class RunOrchestrationService {
           requested_by_user_id: input.requested_by_user_id,
         })
       : null;
+    recordAfterCommitPhase("cancel_mark_cancelling", performance.now() - markCancelStart);
     if (this.repository.markRunCancelling && !cancellationRequested) {
       const current = await this.repository.getRun(input.space_id, run.id);
       return {
@@ -1821,6 +1851,7 @@ export class RunOrchestrationService {
     // cancelling until the Host process has confirmed exit, so a late
     // adapter result cannot be mistaken for a clean
     // cancellation.
+    const stopStart = performance.now();
     const {
       process_terminated: processTerminated,
       confirmed_exit: confirmedExit,
@@ -1828,6 +1859,7 @@ export class RunOrchestrationService {
       force_kill_escalated: forceKillEscalated,
       attempt_number: stoppedAttemptNumber,
     } = await this.executionControl.stop(run);
+    recordAfterCommitPhase("cancel_stop_process", performance.now() - stopStart);
 
     if (!confirmedExit) {
       return {
@@ -1838,6 +1870,7 @@ export class RunOrchestrationService {
       };
     }
 
+    const terminalStart = performance.now();
     const updated = await this.repository.markRunTerminal({
       run_id: run.id,
       space_id: run.space_id,
@@ -1860,6 +1893,7 @@ export class RunOrchestrationService {
       exit_code: 1,
       completed_at: new Date().toISOString(),
     });
+    recordAfterCommitPhase("cancel_mark_terminal", performance.now() - terminalStart);
     if (!updated) {
       const current = await this.repository.getRun(input.space_id, run.id);
       if (current?.status === "cancelling") {
@@ -1873,9 +1907,11 @@ export class RunOrchestrationService {
         skip_reason: "run_already_terminal",
       };
     }
+    const finalizeStart = performance.now();
     const finalization = await this.finalizeTerminalRunBestEffort(
       updated ?? { ...run, status: "cancelled", ended_at: new Date().toISOString() },
     );
+    recordAfterCommitPhase("cancel_finalize", performance.now() - finalizeStart);
     if (finalization && !finalizedForPostRun(finalization)) {
       return {
         run_id: run.id,
@@ -2308,7 +2344,7 @@ export class RunOrchestrationService {
     try {
       prepared.execution_port = executionPort;
       // The vendor session a Run resumes is the host thread's
-      // (`hosts/threadDispatchInputs.ts`), read by the job handler into
+      // (`hosts/threadDispatchInputs.ts`), read after any pending claim into
       // `adapter_config.remote_resume_session_id`. The CLI holds the
       // conversation; the Context Event ledger is audit, not prompt.
       // Unreachable. Every `local_cli` adapter is a daemon run, so this
@@ -2581,6 +2617,10 @@ export class RunOrchestrationService {
           // Serialized per run (see createSerializedThreadEventSink) since stdout
           // and stderr chunks can arrive back-to-back through un-awaited
           // callbacks.
+          usage_checkpoint_sink: this.config.databaseUrl && input.run_attempt_number && run.runtime_key === "claude_code"
+            ? usageCheckpointSink(getDbPool(this.config.databaseUrl), {
+                spaceId: run.space_id, runId: run.id, number: input.run_attempt_number,
+              }) : undefined,
           thread_event_sink: threadEvents
             ? createSerializedThreadEventSink(threadEvents, threadId!, run.id, input.run_attempt_number ?? null)
             : undefined,
@@ -2972,7 +3012,10 @@ export class RunOrchestrationService {
       // Permission denials and unrelated failures remain governance failures.
       && !(recoveredWorkspaceOperation
         && ['workspace.change.get','workspace.change.complete','workspace.integration.retry','workspace.integration.verification.configure'].includes(String(recordValue(event.metadata_json).action_id))
-        && ['operation_conflict','operation_invalid_input','operation_not_found'].includes(String(event.error_code??recordValue(event.metadata_json).error_code))));
+        && ['operation_conflict','operation_invalid_input','operation_not_found'].includes(String(event.error_code??recordValue(event.metadata_json).error_code)))
+      // A history call that gave up at its bounds was refused nothing; it answered a retryable 503 (`HistoryBusy`).
+      && !(BOUNDED_HISTORY_TOOLS.has(String(recordValue(event.metadata_json).action_id))
+        && String(event.error_code??recordValue(event.metadata_json).error_code)==='operation_temporarily_unavailable'));
     if (refused.length === 0) return null;
     const unique = (values: unknown[]): string[] =>
       [...new Set(values.filter((value): value is string => typeof value === "string" && value.length > 0))];

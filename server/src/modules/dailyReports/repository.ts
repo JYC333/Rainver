@@ -10,6 +10,11 @@ import {
 } from "../settings/index.js";
 import { PgSchedulerTaskStore, type SchedulerTaskRow } from "../scheduler/taskStore.js";
 import { addLocalDays, isValidTimezone, zonedLocalToUtc, zonedParts } from "../scheduler/localDay.js";
+import { InvalidScheduleError, nextScheduleSlot, normalizeScheduleSpec, parseScheduleSpec } from "../scheduler/scheduleSpec.js";
+import type { ScheduleSpec } from "@rainver/protocol";
+
+/** How many complete local days one trigger of a time rule reports at most (oldest first; one report per day). */
+export const DAILY_REPORT_RULE_DAYS = 7;
 
 
 export interface DailyReportSettingRow {
@@ -19,6 +24,12 @@ export interface DailyReportSettingRow {
   enabled: boolean;
   local_time: string;
   timezone: string;
+  /**
+   * When set, the reports are triggered by this recurring time rule instead of daily at `local_time` (`timezone` is the
+   * rule's zone). The data window stays the complete local day: each trigger reports the complete local days not yet
+   * reported, at most `DAILY_REPORT_RULE_DAYS` back, one report per day.
+   */
+  schedule: ScheduleSpec | null;
   include_source_types_json: unknown;
   create_experience_proposals: boolean;
   create_memory_proposals: boolean;
@@ -36,6 +47,7 @@ interface DailyReportSettingsValue {
   enabled: boolean;
   local_time: string;
   timezone: string;
+  schedule: ScheduleSpec | null;
   include_source_types: string[];
   create_experience_proposals: boolean;
   create_memory_proposals: boolean;
@@ -53,6 +65,7 @@ const DEFAULT_DAILY_REPORT_SETTINGS: DailyReportSettingsValue = {
   enabled: false,
   local_time: "09:00",
   timezone: "UTC",
+  schedule: null,
   include_source_types: ["user_capture"],
   create_experience_proposals: true,
   create_memory_proposals: true,
@@ -133,8 +146,13 @@ export class PgDailyReportSettingsRepository {
       body.enabled !== undefined ? requiredBoolean(body.enabled, "enabled") : row.enabled;
     const localTime =
       body.local_time !== undefined ? requiredLocalTime(body.local_time) : row.local_time;
-    const timezone =
-      body.timezone !== undefined ? requiredTimezone(body.timezone) : row.timezone;
+    // A time rule replaces the daily time; a daily time (or zone) given again replaces the rule.
+    const asked = body.schedule !== undefined ? requiredReportRule(body.schedule)
+      : body.local_time !== undefined || body.timezone !== undefined ? null : row.schedule;
+    const plainZone = body.timezone !== undefined ? requiredTimezone(body.timezone) : row.timezone;
+    // An elapsed interval given without a zone keeps the report's zone (its slots do not depend on one).
+    const schedule = asked?.kind === "interval" && !asked.timezone ? { ...asked, timezone: plainZone || "UTC" } : asked;
+    const timezone = schedule ? ruleZone(schedule) : plainZone;
     const includeSourceTypes =
       body.include_source_types !== undefined
         ? requiredSourceTypes(body.include_source_types)
@@ -177,7 +195,7 @@ export class PgDailyReportSettingsRepository {
           )
         : row.max_memory_proposals_per_day;
     const scheduleChanged =
-      body.enabled !== undefined || body.local_time !== undefined || body.timezone !== undefined;
+      body.enabled !== undefined || body.local_time !== undefined || body.timezone !== undefined || body.schedule !== undefined;
     if (scheduleChanged) {
       requiredLocalTime(localTime);
       requiredTimezone(timezone);
@@ -187,6 +205,7 @@ export class PgDailyReportSettingsRepository {
       enabled,
       local_time: localTime,
       timezone,
+      schedule,
       include_source_types: includeSourceTypes,
       create_experience_proposals: createExperienceProposals,
       create_memory_proposals: createMemoryProposals,
@@ -205,7 +224,7 @@ export class PgDailyReportSettingsRepository {
       ? await this.setNextRunAt(
           spaceId,
           userId,
-          computeInitialNextRunAt({ enabled, local_time: localTime, timezone }),
+          computeInitialNextRunAt({ enabled, local_time: localTime, timezone, schedule }),
           now,
         )
       : await this.getSchedulerTask(spaceId, userId);
@@ -279,6 +298,7 @@ export class PgDailyReportSettingsRepository {
       enabled: row.enabled,
       local_time: row.local_time,
       timezone: row.timezone,
+      schedule: row.schedule,
       include_source_types: row.include_source_types_json,
       create_experience_proposals: row.create_experience_proposals,
       create_memory_proposals: row.create_memory_proposals,
@@ -349,6 +369,7 @@ function settingRowFromRead(
     enabled: value.enabled,
     local_time: value.local_time,
     timezone: value.timezone,
+    schedule: value.schedule,
     include_source_types_json: value.include_source_types,
     create_experience_proposals: value.create_experience_proposals,
     create_memory_proposals: value.create_memory_proposals,
@@ -375,6 +396,7 @@ function parseDailyReportSettings(value: unknown): DailyReportSettingsValue {
       typeof record.timezone === "string" && record.timezone.trim()
         ? record.timezone
         : DEFAULT_DAILY_REPORT_SETTINGS.timezone,
+    schedule: storedRule(record.schedule),
     include_source_types: sourceTypesFromStored(
       record.include_source_types ?? record.include_source_types_json,
     ),
@@ -418,6 +440,7 @@ function dailyReportSettingsJson(value: DailyReportSettingsValue): Record<string
     enabled: value.enabled,
     local_time: value.local_time,
     timezone: value.timezone,
+    ...(value.schedule ? { schedule: value.schedule } : {}),
     include_source_types: value.include_source_types,
     create_experience_proposals: value.create_experience_proposals,
     create_memory_proposals: value.create_memory_proposals,
@@ -472,8 +495,37 @@ function stringValue(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function storedRule(value: unknown): ScheduleSpec | null {
+  if (value === undefined || value === null) return null;
+  try { return parseScheduleSpec(value); } catch { return null; }
+}
+
+function ruleZone(spec: ScheduleSpec): string {
+  return ("timezone" in spec && spec.timezone) || "UTC";
+}
+
+/**
+ * A report trigger rule as stored, normalized (an interval anchored, a local time resolved), with a slot still ahead. Any
+ * gap is accepted (every 17 minutes as well as monthly) and so is a single trigger at a later time: the data stays whole
+ * local days, so a trigger that finds every complete day already reported requests nothing new (the day before it is
+ * found completed), and one after the local midnight reports the day that just ended. `null` clears it (back to the
+ * daily time).
+ */
+export function requiredReportRule(value: unknown): ScheduleSpec | null {
+  if (value === null) return null;
+  try { return normalizeScheduleSpec(value); } catch (error) {
+    throw new HttpError(422, error instanceof InvalidScheduleError ? error.message : "schedule is invalid");
+  }
+}
+
 function computeNextRunAfterSlot(setting: DailyReportSettingRow, slotUtcIso: string): string | null {
   if (!setting.enabled) return null;
+  // A rule's next slot after this one, never one already past (missed slots are not replayed one by one: the next
+  // trigger reports every complete day not yet reported).
+  if (setting.schedule) {
+    const after = new Date(Math.max(Date.parse(slotUtcIso), Date.now()));
+    try { return nextScheduleSlot(setting.schedule, after)?.toISOString() ?? null; } catch { return null; }
+  }
   const localTime = parseLocalTime(setting.local_time);
   if (!localTime) return null;
   try {
@@ -561,10 +613,13 @@ export function assertValidLocalDate(localDate: string): void {
 }
 
 function computeInitialNextRunAt(
-  setting: Pick<DailyReportSettingRow, "enabled" | "local_time" | "timezone">,
+  setting: Pick<DailyReportSettingRow, "enabled" | "local_time" | "timezone" | "schedule">,
   after: Date = new Date(),
 ): string | null {
   if (!setting.enabled) return null;
+  if (setting.schedule) {
+    try { return nextScheduleSlot(setting.schedule, after)?.toISOString() ?? null; } catch { return null; }
+  }
   const localTime = parseLocalTime(setting.local_time);
   if (!localTime) return null;
   try {

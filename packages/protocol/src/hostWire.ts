@@ -1,3 +1,4 @@
+import { BrowserReplySchema, BrowserRequestSchema } from "./browserPage.js";
 import { DevelopmentVerificationResultSchema, HostDevelopmentVerificationSchema } from "./developmentVerification.js";
 import { ExecutionWorkspaceRefSchema } from "./executionWorkspaces.js";
 import { HostSourceRejectedFrameSchema, HostSourceExecuteFrameSchema, HostSourceCancelFrameSchema, HostSourceResponseFrameSchema, HostSourceRequestFrameSchema, HostSourceResultFrameSchema } from "./sourceExecution.js";
@@ -46,6 +47,7 @@ import {
   OrdinaryAccountResultSchema,
   OrdinaryAccountSessionEventSchema,
 } from "./ordinaryToolAccounts.js";
+import { GuidedLoginFlowSchema, GuidedLoginOutcomeSchema, GuidedLoginPromptSchema } from "./guidedLogin.js";
 import { HostSkillScanSchema, HostSkillFilesSchema, HostSkillCandidateSchema } from "./skills.js";
 
 /**
@@ -104,6 +106,26 @@ export function parseLoopbackCallbackUrl(raw: string, port: number): { path: str
 export const WORK_SKILL_PATH_PLACEHOLDER = "rainver:work-skill-path";
 
 /**
+ * Reviewed login layouts for CLIs whose account identity includes the
+ * absolute state path. Only the layout name crosses the launch wire, never
+ * arbitrary mount sources. Paths below are relative to the installation HOME
+ * (root/cache), state root (locks), or lock directory (accounts).
+ */
+export const PATH_BOUND_LOGINS = {
+  "minimax-code-v1": {
+    runtime: "acp_minimax_code",
+    root: ".minimax",
+    selectors: ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"],
+    locks: "auth",
+    accounts: ["prod/cn/mcode-public", "prod/en/mcode-public"],
+    files: ["auth.json", "auth-state.json"],
+    cache: ".minimax-code/acp-releases",
+    cacheEnv: "MCODE_ACP_CACHE_DIR",
+  },
+} as const;
+const PathBoundLoginSchema = z.enum(["minimax-code-v1"]);
+
+/**
  * A runtime's state boundary: how one copy's state root is relocated to a
  * per-Agent profile, and where inside it the login credential lives. This is
  * what lets the daemon give every Agent its own sessions and memory while
@@ -117,6 +139,7 @@ export const RuntimeStateBoundarySchema = z.object({
   /** Where the credential file sits under a login home or a profile root. */
   home_subdir: z.string(),
   credential_file: z.string(),
+  path_bound_login: PathBoundLoginSchema.optional(),
   /** Native credential-directory selector, separate from the sessions/memory root. */
   shared_credential_env: z.string().regex(/^[A-Z_][A-Z0-9_]*$/).optional(),
   /**
@@ -125,8 +148,33 @@ export const RuntimeStateBoundarySchema = z.object({
    * `type`. Only ids and types are ever read from it, never secrets.
    */
   accounts_format: z.literal("json_object_by_provider").optional(),
+  /**
+   * The first CLI version that keeps its login in its own state store, next
+   * to its sessions, instead of in `credential_file` (OpenCode 2.0.0). No
+   * profile can reference such a login without sharing the whole store, so
+   * from that version on the Host shares none (B68).
+   */
+  login_embedded_since: z.string().regex(/^\d+\.\d+\.\d+$/).optional(),
 });
 export type RuntimeStateBoundary = z.infer<typeof RuntimeStateBoundarySchema>;
+
+/**
+ * Whether this copy keeps its login inside its own state store. `version` is
+ * whatever the CLI prints (`opencode v2.5.1`). A version that cannot be read
+ * counts as embedded: linking a credential file into a CLI that imports it
+ * would leave a copy that a logout no longer reaches.
+ */
+export function loginEmbeddedInState(
+  boundary: Pick<RuntimeStateBoundary, "login_embedded_since"> | null | undefined,
+  version: string | null | undefined,
+): boolean {
+  const since = boundary?.login_embedded_since?.split(".").map(Number);
+  if (!since) return false;
+  const current = /(\d+)\.(\d+)\.(\d+)/.exec(version ?? "")?.slice(1).map(Number);
+  if (!current) return true;
+  const differs = since.findIndex((part, index) => part !== current[index]);
+  return differs === -1 || current[differs]! > since[differs]!;
+}
 
 /**
  * How a runtime is logged into from a terminal, when its CLI has such a
@@ -231,6 +279,11 @@ export const HostHelloInfoSchema = z.object({
   managed_workspaces: z.array(ManagedWorkspaceHeartbeatSchema),
   /** Counts only, never content: whether an import is worth offering. */
   ambient_sessions: z.array(AmbientSessionCountSchema),
+  /**
+   * False before hello_ack supplies the catalog. No probe means no evidence
+   * of an uninstall. Legacy empty hellos are provisional, heartbeats complete.
+   */
+  runtime_probes_applied: z.boolean().optional(),
 });
 export type HostHelloInfo = z.infer<typeof HostHelloInfoSchema>;
 
@@ -281,15 +334,24 @@ export const HostLaunchProviderBindingSchema = z.object({
   /**
    * For a `host_login` run: the credential location in this installation's
    * login home. A native shared-directory selector keeps credential writes
-   * and refresh locks there; otherwise the daemon links the named file into
-   * the profile. Neither path reads its contents (ADR 0008). Null for a
-   * provider-bound run, which uses its lease configuration instead.
+   * and refresh locks there. Other profiles reference login files via
+   * links or process-local mounts. The daemon reads no credential bytes.
+   * A path-bound login omits credential_file so old Hosts reject the
+   * launch rather than trying an ordinary link. Null for provider leases.
    */
-  login_link: z.object({
+  login_link: z.union([z.object({
+    path_bound_login: PathBoundLoginSchema,
+    credential_file: z.never().optional(),
+    shared_credential_env: z.never().optional(),
+    login_embedded_since: z.never().optional(),
+  }), z.object({
+    path_bound_login: z.never().optional(),
     home_subdir: z.string().min(1),
     credential_file: z.string().min(1),
     shared_credential_env: RuntimeStateBoundarySchema.shape.shared_credential_env,
-  }).nullable(),
+    /** The daemon knows the copy's version, so it decides; see the state boundary. */
+    login_embedded_since: RuntimeStateBoundarySchema.shape.login_embedded_since,
+  })]).nullable(),
 });
 export type HostLaunchProviderBinding = z.infer<typeof HostLaunchProviderBindingSchema>;
 
@@ -914,8 +976,13 @@ export const HostLoginOpenFrameSchema = z.object({
   argv: z.array(z.string()).optional(),
   /** Selected from this installation's last ACP initialize response. */
   auth_method: RuntimeAuthMethodSchema.nullable().optional(),
-  /** Rainver-owned fixed actions (CLI login, or the vendor's logout); mutually exclusive with `auth_method`. */
-  login_action: z.enum(["cli", "logout"]).nullable().optional(),
+  /**
+   * Rainver-owned fixed actions (CLI login, the vendor's logout, or a guided
+   * login); mutually exclusive with `auth_method`. `guided` is sent only to a
+   * daemon that reports `guided_login`.
+   */
+  login_action: z.enum(["cli", "logout", "guided"]).nullable().optional(),
+  guided_flow: GuidedLoginFlowSchema.optional(),
 });
 export const HostAmbientImportFrameSchema = z.object({
   type: z.literal("ambient_import"),
@@ -1136,6 +1203,7 @@ export const HostServerFrameSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("login_callback"), session_id: IdSchema, url: z.string().max(LOGIN_CALLBACK_URL_MAX_CHARS) }),
   z.object({ type: z.literal("login_close"), session_id: IdSchema }),
   HostAmbientImportFrameSchema,
+  z.object({type:z.literal("browser_request"),request_id:IdSchema,request:BrowserRequestSchema}),
   HostFolderReadFrameSchema,
   HostFolderReadCancelFrameSchema,
   HostFolderWriteFrameSchema,
@@ -1159,8 +1227,13 @@ export type HostServerFrameOf<T extends HostServerFrame["type"]> = Extract<HostS
 // ---------------------------------------------------------------------------
 
 /** `hello` and `heartbeat` carry the whole `HostHelloInfo`; the daemon's `helloInfo()` is typed as it. */
-export const HostHelloFrameSchema = HostHelloInfoSchema.extend({ type: z.literal("hello"), token: z.string() });
-export const HostHeartbeatFrameSchema = HostHelloInfoSchema.extend({ type: z.literal("heartbeat") });
+const BrowserBindingsSchema = z.array(z.object({ grant: IdSchema, task: IdSchema }).strict()).max(128).optional();
+export const HostHelloFrameSchema = HostHelloInfoSchema.extend({
+  type: z.literal("hello"), token: z.string(), browser_bindings: BrowserBindingsSchema,
+});
+export const HostHeartbeatFrameSchema = HostHelloInfoSchema.extend({
+  type: z.literal("heartbeat"), browser_bindings: BrowserBindingsSchema,
+});
 
 export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("run_reconnect_state"), run_id: IdSchema, launch_id: IdSchema,
@@ -1304,7 +1377,14 @@ export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("login_output"), session_id: IdSchema, data: z.string() }),
   /** The login waits for an OAuth redirect to a loopback port of the host; the browser may be elsewhere. */
   z.object({ type: z.literal("login_callback_wanted"), session_id: IdSchema, port: z.number().int().min(1).max(65535), authorize_url: z.string().max(LOGIN_CALLBACK_URL_MAX_CHARS) }),
-  z.object({ type: z.literal("login_exit"), session_id: IdSchema, exit_code: z.number(), logged_in: z.boolean().nullable() }),
+  /** What a guided login asks of the person (`guidedLogin.ts`). */
+  z.object({ type: z.literal("login_prompt"), session_id: IdSchema, prompt: GuidedLoginPromptSchema }),
+  z.object({
+    type: z.literal("login_exit"), session_id: IdSchema, exit_code: z.number(), logged_in: z.boolean().nullable(),
+    /** Guided logins only. `detail` carries no link, code or host path. */
+    outcome: GuidedLoginOutcomeSchema.optional(),
+    detail: z.string().max(512).nullable().optional(),
+  }),
   /** One frame per session: a folder's history is megabytes even trimmed. */
   z.object({ type: z.literal("ambient_import_session"), request_id: IdSchema, session: AmbientSessionImportSchema }),
   z.object({
@@ -1318,6 +1398,7 @@ export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
     candidates: z.array(AmbientSessionCandidateSchema).max(AMBIENT_DEFAULT_MAX_SESSIONS).optional(),
     next_cursor: AmbientHistoryCursorSchema.nullable().optional(),
   }),
+  z.object({type:z.literal("browser_reply"),request_id:IdSchema,reply:BrowserReplySchema}),
   /**
    * Shape only. `result` is validated by the server against the folder-read
    * limits and path policy, which is policy rather than wire shape.

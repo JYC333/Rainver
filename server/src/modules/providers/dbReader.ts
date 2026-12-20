@@ -15,7 +15,7 @@ import { providerDeployment } from "./deployment.js";
 import { getDbPool } from "./db.js";
 import * as protocol from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
-import { defaultBaseUrlFor } from "./commands/helpers.js";
+import { defaultBaseUrlFor, storedBaseUrl } from "./commands/helpers.js";
 
 export interface ProvidersDbPort {
   listProviders(spaceId: string, userId: string): Promise<unknown[]>;
@@ -96,7 +96,7 @@ export function mapProviderRowToDto(row: ProviderRow): Record<string, unknown> {
     grant_id: row.grant_id ?? null,
     name: row.name,
     provider_type: providerType,
-    base_url: row.base_url ?? defaultBaseUrlFor(providerType) ?? "",
+    base_url: storedBaseUrl(providerType, row.base_url) ?? defaultBaseUrlFor(providerType) ?? "",
     deployment: providerDeployment(row.config_json),
     network_profile_id: row.network_profile_id ?? null,
     claude_compatible_base_url: stringConfig(row.config_json, "claude_compatible_base_url"),

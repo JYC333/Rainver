@@ -1,5 +1,6 @@
+import { LayoutDashboard } from 'lucide-react';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { Link, Navigate, Outlet, Route, Routes, useLocation, useOutletContext, useParams } from 'react-router-dom';
+import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useOutletContext, useParams } from 'react-router-dom';
 import { pluginFrontendEntries } from '@rainver/protocol';
 import { projectsApi } from '../../api/client';
 import { useSpace } from '../../contexts/SpaceContext';
@@ -11,7 +12,9 @@ import { Button } from '../../components/ui/button';
 import type { Project } from '../../types/api';
 import { bundledPlugin } from './manifestCatalog';
 import { PluginSlot } from './PluginSlot';
-import { ProjectPluginNavLink, projectPluginEntryPath, useProjectPluginLayout } from './ProjectPluginNavigation';
+import { layoutIcon } from '../projects/projectNavigationItems';
+import { ProjectPageHeading } from '../projects/ProjectPageHeading';
+import { projectNavClass, ProjectPluginNavLink, projectPluginEntryPath, useProjectPluginLayout } from './ProjectPluginNavigation';
 
 /**
  * The standalone entry a package declares in its Project layout: the same
@@ -34,8 +37,8 @@ const workspacePath = (path: string, spaceId: string, projectId: string, entry?:
 function Frame({ home, title, project, action, navigation, children }: {
   home: string; title: string; project?: string; action?: ReactNode; navigation?: ReactNode; children: ReactNode;
 }) {
-  return <div className="min-h-dvh bg-background text-foreground" data-plugin-standalone>
-    <header className="reading-touch border-b border-border bg-card pt-[var(--app-safe-top)] pr-[var(--app-safe-right)] pl-[var(--app-safe-left)]">
+  return <div className="min-h-dvh bg-canvas text-foreground" data-plugin-standalone>
+    <header className="reading-touch sticky top-0 z-20 border-b border-border bg-card pt-[var(--app-safe-top)] pr-[var(--app-safe-right)] pl-[var(--app-safe-left)]">
       <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3">
         <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm">
           <Link to={home} className="inline-flex items-center font-semibold underline-offset-4 hover:underline focus-visible:underline">{title}</Link>
@@ -95,6 +98,8 @@ export function StandaloneProjects({ pluginId }: { pluginId: string }) {
 }
 
 interface WorkspaceOutlet {
+  /** Only while the slot shows its view; the page's own heading waits for it like the frame does. */
+  project: Project | null;
   pluginLayout: ReturnType<typeof useProjectPluginLayout>;
   entryPath: (entry: string) => string;
   onAvailability: (available: boolean) => void;
@@ -145,23 +150,33 @@ function WorkspaceFrame({ pluginId }: { pluginId: string }) {
   const pluginLayout = useProjectPluginLayout(readable ? projectId : null, readable?.overview_template ?? null);
   const project = shown?.scope === scope && shown.available ? readable : null;
   const entryPath = useCallback((entry: string) => workspacePath(standalone.path, spaceId, projectId, entry), [standalone.path, spaceId, projectId]);
-  const full = project && projectPluginEntryPath(spaceId, projectId, pluginId, entryId);
+  const full = project && (entryId === layout.overview
+    ? spacePath(spaceId, `/projects/${encodeURIComponent(projectId)}`)
+    : projectPluginEntryPath(spaceId, projectId, pluginId, entryId));
   const areaEntries = pluginFrontendEntries(bundle.manifest).filter(entry => entry.placements.includes('project.area')).map(entry => entry.entry_id);
-  const navigation = layout.primary.flatMap(item => 'entry' in item && areaEntries.includes(item.entry) ? [item.entry] : []);
+  const navigation = layout.primary.filter(item => areaEntries.includes(item.entry));
   return <Frame home={`/${standalone.path}`} title={t(standalone.title)} project={project?.name}
     action={full && <Button asChild size="sm" variant="outline"><Link to={{ pathname: full, search }}>{t('plugin_ui.standalone.open_full')}</Link></Button>}
     navigation={project && <nav aria-label={t('plugin_ui.standalone.navigation')} className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-4 pb-2">
-      {navigation.map(entry => <ProjectPluginNavLink key={entry} pluginId={pluginId} entryId={entry} to={entryPath(entry)} onNavigate={() => {}}
-        className="flex shrink-0 items-center whitespace-nowrap" />)}
+      {standalone.home === layout.overview && <NavLink to={entryPath(layout.overview)} className={({ isActive }) => projectNavClass(isActive, 'shrink-0 whitespace-nowrap')}>
+        <LayoutDashboard className="size-4 shrink-0" aria-hidden />{t(layout.overviewLabel)}
+      </NavLink>}
+      {navigation.map(item => <ProjectPluginNavLink key={item.entry} pluginId={pluginId} entryId={item.entry} icon={layoutIcon(item.icon)} to={entryPath(item.entry)} onNavigate={() => {}}
+        className="shrink-0 whitespace-nowrap" />)}
     </nav>}>
-    <Outlet context={{ pluginLayout, entryPath, onAvailability } satisfies WorkspaceOutlet} />
+    <Outlet context={{ project, pluginLayout, entryPath, onAvailability } satisfies WorkspaceOutlet} />
   </Frame>;
 }
 
 function WorkspaceEntry({ pluginId, home }: { pluginId: string; home: ReactNode }) {
   const { bundle } = declared(pluginId)!;
+  const { t } = useAppTranslation();
   const { entryId = '' } = useParams();
-  const { entryPath, onAvailability } = useOutletContext<WorkspaceOutlet>();
+  const { project, entryPath, onAvailability } = useOutletContext<WorkspaceOutlet>();
+  if (entryId === bundle.projectLayout?.overview && entryId === bundle.projectLayout?.standalone?.home) return <div className="space-y-6 p-4 pb-12 md:py-6" data-plugin-page>
+    {project && <ProjectPageHeading title={t(bundle.projectLayout.overviewLabel)} archived={project.status !== 'active'} />}
+    <PluginSlot pluginId={pluginId} entryId={entryId} placement="project.overview.card" entryPath={entryPath} onAvailability={onAvailability} />
+  </div>;
   if (!bundle.manifest.web?.entries.some(entry => entry.id === entryId && entry.placements.includes('project.area'))) return home;
   return <div data-plugin-page><PluginSlot pluginId={pluginId} entryId={entryId} placement="project.area" entryPath={entryPath} onAvailability={onAvailability} /></div>;
 }

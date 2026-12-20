@@ -515,6 +515,46 @@ describe("cursor and source identifier isolation", () => {
   });
 });
 describe("ten thousand persisted Runs", () => {
+  it("reopens a five-work current window without touching historical Runs and preserves every notice", async () => {
+    const seed = await run();
+    await db.pool.query(`WITH rooms AS (
+      INSERT INTO sessions(id,space_id,user_id,status,created_at,updated_at)
+      SELECT gen_random_uuid(),$1,$2,'active',now(),now() FROM generate_series(1,50) RETURNING id
+    ), windows AS (
+      SELECT id, CASE WHEN row_number() OVER () <= 5 THEN now() ELSE now()-interval '7 days' END AS at FROM rooms
+    )
+    INSERT INTO runs(id,space_id,agent_id,agent_version_id,run_type,trigger_origin,status,mode,
+      runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,visibility,
+      created_at,updated_at,execution_kind,ended_at,session_id)
+    SELECT gen_random_uuid(),r.space_id,r.agent_id,r.agent_version_id,r.run_type,r.trigger_origin,r.status,r.mode,
+      r.runtime_profile_id,r.runtime_profile_selection_source,r.runtime_key,r.runtime_profile_snapshot_json,r.owner_user_id,r.visibility,
+      w.at,w.at,r.execution_kind,w.at,w.id FROM runs r CROSS JOIN windows w CROSS JOIN generate_series(1,200)
+    WHERE r.id=$3`, [space,user,seed]);
+    await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,ended_at,created_at,updated_at)
+      SELECT gen_random_uuid(),space_id,id,1,status,ended_at,created_at,updated_at FROM runs WHERE space_id=$1 AND session_id IS NOT NULL`, [space]);
+    await db.pool.query("UPDATE run_attempts SET ended_at=now()-interval '7 days' WHERE run_id=$1", [seed]);
+    await db.pool.query("UPDATE runs SET ended_at=now()-interval '7 days' WHERE id=$1", [seed]);
+    const start = performance.now();
+    const active = {};
+    const original = await readAttentionSnapshot(db.pool, user, undefined, active);
+    const built = performance.now();
+    expect(original.page.items).toHaveLength(5);
+    expect(original.page.items.every(i => i.runs.length === 100 && i.runs_next_cursor)).toBe(true);
+    expect(original.signals.size).toBe(10001);
+    const reconnectAt = performance.now();
+    const reopened = await readAttentionSnapshot(db.pool, user);
+    const reopenedMs = performance.now()-reconnectAt;
+    await db.pool.query("UPDATE runs SET status='running',ended_at=NULL WHERE id=$1", [seed]);
+    const updateAt = performance.now();
+    const changed = await readAttentionSnapshot(db.pool, user, undefined, active);
+    console.info("Agent attention reopened sample", JSON.stringify({ build_ms: built-start, reopen_ms: reopenedMs, progress_ms: performance.now()-updateAt }));
+    expect(changed.page.counts.working).toBe(1);
+    expect(changed.page.items).toHaveLength(6);
+    expect(reopened.page.items).toEqual(original.page.items);
+    expect(reopened.signals).toEqual(original.signals);
+    expect(reopened.version).toBe(original.version);
+  });
+
   it("measures SQL + projection + JSON end to end, while item/PATCH load only their work", async () => {
     const id = await run();
     await db.pool.query(`INSERT INTO runs(id,space_id,agent_id,agent_version_id,run_type,trigger_origin,status,mode,
@@ -643,8 +683,29 @@ describe("workflow and autonomy origin joins", () => {
 });
 
 describe("dense Session target cost", () => {
+  it("filters private channels by the Run's own Session in list, detail and receipt reads", async () => {
+    const ordinary = await run(), detached = await run(), privateRunId = await run(), wechat = await run();
+    const visibleSession = await session([ordinary]);
+    const privateSession = await session([privateRunId]);
+    const wechatSession = await session([wechat]);
+    await db.pool.query(`UPDATE sessions SET metadata_json=jsonb_build_object(
+        'private_participant', id=$1, 'wechat_personal', id=$2, 'extra', repeat('x', 1000000))
+      WHERE id=ANY($3::varchar[])`, [privateSession, wechatSession, [visibleSession, privateSession, wechatSession]]);
+    // Sharing a group with an ordinary Session cannot admit either private
+    // channel. Detached Runs have no channel flags to exclude them.
+    const groupId = await group(ordinary);
+    await db.pool.query("UPDATE runs SET run_group_id=$1 WHERE id=ANY($2::varchar[])", [groupId, [ordinary, privateRunId, detached, wechat]]);
+    const target = { space_id: space, identity: { kind: "agent_group" as const, source_id: groupId } };
+    const reader = repository();
+    for (const facts of [await reader.facts(user), await reader.facts(user, target), await reader.facts(user, target, "read_state")]) {
+      expect(facts.runs.map(row => row.id).sort()).toEqual([ordinary, detached].sort());
+    }
+    await db.pool.query("UPDATE sessions SET metadata_json='{}' WHERE id=$1", [privateSession]);
+    expect((await reader.facts(user, target)).runs.map(row => row.id)).toContain(privateRunId);
+  });
+
   it.each([{ total: 10000, members: 200 }, { total: 2000, members: 2000 }])(
-    "measures item/PATCH three times for $members Session members among $total Runs", async ({ total, members }) => {
+    "measures item/PATCH and view receipts for $members Session members among $total Runs", async ({ total, members }) => {
       const id = await run();
       await db.pool.query(`INSERT INTO runs(id,space_id,agent_id,agent_version_id,run_type,trigger_origin,status,mode,
         runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,visibility,
@@ -664,9 +725,19 @@ describe("dense Session target cost", () => {
         const state = selected.read_states.find(state => state.subject.kind === "run_result" && state.subject.run_id === id)!;
         const patchStart = performance.now();
         JSON.stringify(await changeReadState(db.pool, user, { ...target, subject: state.subject,
-          state_version: state.state_version, action: iteration % 2 ? "unread" : "read" }));
+          state_version: state.state_version, action: iteration % 2 ? "read" : "unread" }));
         console.info("Agent attention dense sample", JSON.stringify({ total, members, iteration, item_ms: itemMs, patch_ms: performance.now() - patchStart }));
       }
+      const work = findWork(await loadWorks(db.pool, user, undefined, target), space, target.identity);
+      const result = work.read_states.find(state => state.subject.kind === "run_result" && state.subject.run_id === id)?.subject;
+      if (result?.kind !== "run_result") throw new Error("Expected a Run result");
+      const { run_id, attempt_id, revision } = result;
+      const start = performance.now();
+      const receipt = await recordViews(db.pool, user, { space_id: space, session_id: sessionId, message_ids: [],
+        run_results: [{ run_id, attempt_id, revision }] });
+      console.info("Agent attention view sample", JSON.stringify({ total, members, views_ms: performance.now() - start }));
+      expect(receipt.read_count).toBe(1);
+      expect(receipt.read_states[0]).toMatchObject({ subject: result, unread: false, state_version: 4 });
       // Diagnose the actual seed/frontier SQL, outside the pipeline timing.
       const traced: Queryable = { query: async <Row,>(sql: string, params?: readonly unknown[]) => {
         const result = await db.pool.query(sql, params as unknown[]);

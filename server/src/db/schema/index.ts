@@ -85,6 +85,7 @@ export * from "./machines.js";
 export * from "./hosts.js";
 export * from "./hostThreads.js";
 export * from "./hostThreadEvents.js";
+export * from "./hostCliCopyGenerations.js";
 export * from "./hostRuntimeChanges.js";
 export * from "./hostRuntimeProvisioning.js";
 export * from "./hostRuntimeUsage.js";
@@ -95,6 +96,10 @@ export * from "./agentAttention.js";
 export * from './projectInformationMonitoring.js';
 
 export * from "./sourceGoals.js";
+export * from "./informationCenter.js";
+export * from "./informationLibrary.js";
+export * from "./informationRecommendation.js";
+export * from "./informationAlerts.js";
 
 export * from "./readerNotes.js";
 export * from './projectReadingRounds.js';
@@ -109,5 +114,8 @@ export * from './projectFolderIo.js';
 export * from './hostCommands.js';
 export * from './systemCommands.js';
 export * from "./gmail.js";
+export * from "./projectResourceGrants.js";
 
 export * from "./notifications.js";
+export * from "./privateThreadState.js";
+export * from "./upgradeRetirements.js";

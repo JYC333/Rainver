@@ -12,6 +12,6 @@ export {
   __setSessionServicesFactoryForTests,
 } from "./routes.js";
 
-export { visibleRoomTranscriptSql, visibleMessagePathSql } from "./messagePath.js";
+export { visibleRoomTranscriptSql, visibleRoomTranscriptAgainstHeadSql, visibleMessagePathSql, visibleMessagePathAgainstHeadSql } from "./messagePath.js";
 export { openHumanQuestionSql } from "./messagePath.js";
 export { attentionSessionReadSql, assertConversationReadable } from "./attentionRead.js";

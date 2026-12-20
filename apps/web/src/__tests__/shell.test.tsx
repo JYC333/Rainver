@@ -66,9 +66,10 @@ describe('Shell scene sidebar collapse', () => {
     const sidebar = screen.getByLabelText('Agents navigation')
     expect(within(sidebar).getByRole('link', { name: 'My agents' })).toHaveAttribute('href', '/my-agents')
     expect(within(sidebar).getByRole('link', { name: 'My agents' })).toHaveAttribute('aria-current', 'page')
-    for (const [name, href] of [['Chat history', '/sessions'], ['Runs', '/runs'], ['Plans', '/plans'], ['Automations', '/automations'], ['Skills', '/skills']]) {
+    for (const [name, href] of [['Chat history', '/sessions'], ['Plans', '/plans'], ['Automations', '/automations'], ['Skills', '/skills']]) {
       expect(within(sidebar).getByRole('link', { name })).toHaveAttribute('href', `/spaces/personal-1${href}`)
     }
+    expect(within(sidebar).queryByRole('link', { name: 'Runs' })).not.toBeInTheDocument()
   })
 
   it('keeps Home-scope pages other than My Agents without a scene', () => {
@@ -96,7 +97,7 @@ describe('Shell mobile tab bar', () => {
 
     const tabs = screen.getByRole('navigation', { name: 'Primary' })
     expect(within(tabs).getByRole('link', { name: 'Home' })).toBeInTheDocument()
-    expect(within(tabs).getByRole('link', { name: /Agent Work/ })).toBeInTheDocument()
+    expect(within(tabs).getByRole('link', { name: /Conversations/ })).toBeInTheDocument()
     expect(within(tabs).getByRole('link', { name: 'Projects' })).toHaveAttribute('href', '/spaces/personal-1/projects')
     fireEvent.click(within(tabs).getByRole('button', { name: 'More' }))
     const more = screen.getByRole('dialog')
@@ -115,8 +116,8 @@ it('keeps one account aggregate stream across navigation and updates the Agent W
     items: [], next_cursor: null, counts: { needs_you: 3, recently_finished: 0, working: 0, waiting: 0, idle: 0 }, as_of: '2026-10-21T00:00:00Z',
   } }
   act(() => callback(frame))
-  const link = within(screen.getByRole('navigation', { name: 'Global navigation' })).getByRole('link', { name: /Agent Work/ })
-  const mobileLink = within(screen.getByRole('navigation', { name: 'Primary' })).getByRole('link', { name: /Agent Work/ })
+  const link = within(screen.getByRole('navigation', { name: 'Global navigation' })).getByRole('link', { name: /Conversations/ })
+  const mobileLink = within(screen.getByRole('navigation', { name: 'Primary' })).getByRole('link', { name: /Conversations/ })
   expect(within(mobileLink).getByRole('status', { name: /3 need you.*42 unread/ })).toBeEmptyDOMElement()
   expect(within(link).getByRole('status', { name: /3 need you.*42 unread/ })).toBeVisible()
   fireEvent.click(link)

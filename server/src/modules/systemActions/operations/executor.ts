@@ -1,4 +1,4 @@
-import {workspaceSensitiveReadBlocker} from '../../projectFolders/workspaceSensitiveReadBlocker.js';
+import { boundStatements } from "../../../db/boundStatements.js";
 import {assertPluginRoleAgentAdmitted,assertPluginRoleAgentAdmittedLocked} from '../../plugins/agentRoleAdmission.js';
 import {assertDaemonWorkspaceActor} from '../../hosts/workspaceActor.js';
 import {safeInputErrors} from '../inputErrors.js';
@@ -9,27 +9,22 @@ import {withOperationProposalDecisionOwner,prepareOperationRunTerminalOwner} fro
 import {withPolicyAuditRecovery} from '../../policy/auditWriter.js';
 import { getOperationAuditPool } from "../../../db/pool.js";
 import { ContentAccessAuditService } from "../../contentAccess/audit.js";
-import type { Pool } from '../../../db/pool.js';
+import type { Pool, PoolClient } from '../../../db/pool.js';
 import type { OperationActor, OperationResponse, OperationOutcome } from '@rainver/protocol';
-import { DUPLICATE_TASK_CANCELLATION_REASON, OperationActorSchema, type PolicyCheckRequest } from '@rainver/protocol';
+import { OperationActorSchema, type PolicyCheckRequest } from '@rainver/protocol';
 import type { ServerConfig } from '../../../config.js';
 import { withTransaction } from '../../../db/tx.js';
-import { operationTransaction, runOperationWork } from '../../../db/operationTransaction.js';
+import { observeOperationQuery, operationTransaction, roomSendTransaction, runOperationWork } from '../../../db/operationTransaction.js';
 import { enforce } from '../../policy/service.js';
 import { loadActionRegistry } from '../../policy/actionRegistry.js';
 import { assertCurrentActor, assertOperationGrant } from './actor.js';
-import { OperationError, OperationInputError, OperationBusinessError, OperationRefusal, OperationReleaseRefusal, hidden } from './errors.js';
+import { OperationError, OperationInputError, OperationBusinessError, OperationRefusal, OperationReleaseRefusal, hidden, policyDenied } from './errors.js';
 import { reserve, record, reconcile, requestScope, fingerprint } from './repository.js';
 import type { OperationRegistration } from './types.js';
-import { classifyRegisteredError, executeRegistered, gmailDerivedPolicyRefusal, registeredPolicyRequest, resolveRegisteredInput } from './registrationSteps.js';
+import { classifyRegisteredError, executeRegistered, registeredPolicyRequest, resolveRegisteredInput } from './registrationSteps.js';
+import { isTimedOperation, OperationTimingTracker, runWithAfterCommitTiming, type OperationTimingInput, type OperationTimingPhase } from './timing.js';
 
-const taskStatusSensitiveReadMessages = new Map([
-  ['task_status_not_cancellation', 'Only eligible duplicate-task cancellations can change Task status from this conversation after a restricted data read. Review the status change on the Project Board.'],
-  ['task_cancellation_requires_fixed_reason', `For an eligible duplicate Task, cancel with the exact reason "${DUPLICATE_TASK_CANCELLATION_REASON}" and omit extra details.`],
-  ['task_not_shared', 'This Task is private. Cancellation from this conversation after a restricted data read is limited to shared Project Tasks. Review the Task on the Project Board.'],
-  ['task_already_started_or_closed', 'This Task is outside its initial pending statuses or has already been closed. Review its current status on the Project Board before changing it.'],
-  ['task_has_work_history', 'This Task has work history or execution or publication dependencies. Review its activity on the Project Board before cancelling it.'],
-]);
+const SEND_LIMITS = { lockTimeoutMs: 1_000, statementTimeoutMs: 3_000, deadlineMs: 5_000 };
 
 /** Stateless per invocation; registry/executors are composed once and retain no caller. */
 export class OperationExecutor {
@@ -81,7 +76,18 @@ export class OperationExecutor {
       return {ok: false, response: {http_status: e.httpStatus, request_id: requestId, replayed: false, policy_decision_record_id: null, body: e.body(requestId)}};
     }
   }
-  async execute(id: string, raw: unknown, actor: OperationActor, requestId: string, key?: string, version?: number, signal?: AbortSignal): Promise<OperationResponse> {
+  async execute(id: string, raw: unknown, actor: OperationActor, requestId: string, key?: string, version?: number, signal?: AbortSignal, timing?: OperationTimingInput): Promise<OperationResponse> {
+    const tracker = timing && isTimedOperation(id) ? new OperationTimingTracker(id, timing) : undefined;
+    const phase = <T>(name: OperationTimingPhase, fn: () => Promise<T>): Promise<T> =>
+      tracker ? tracker.measurePhase(name, fn) : fn();
+    const emitResult = (result: OperationResponse): OperationResponse => {
+      tracker?.emit({
+        httpStatus: result.http_status,
+        replayed: result.replayed,
+        outcome: 'status' in result.body ? result.body.status : 'error',
+      });
+      return result;
+    };
     let decisionId: string | null = null;
     let failureAudit: PolicyCheckRequest | undefined;
     let notification: (() => Promise<void>) | undefined;
@@ -99,28 +105,37 @@ export class OperationExecutor {
       body
     });
     try {
-      const admitted = await this.admit(id, raw, actor, key);
+      const admitted = await phase('admit', () => this.admit(id, raw, actor, key));
       const {item, command} = admitted;
       const d = item.definition;
       const personScoped=item.admission?.kind==='person';
       const assertActor=(db:Parameters<typeof assertCurrentActor>[0],lock=false)=>personScoped?assertCurrentPerson(db,actor,lock):item.admission?.kind==='daemon_workspace'?assertDaemonWorkspaceActor(db,actor,lock):assertCurrentActor(db,actor,lock);
       let input = admitted.input;
       const requestActor = actor;
-      const transaction = () => withTransaction(this.pool, async client => {
+      const txTiming = tracker ? {
+        onConnect: (ms: number) => tracker.recordConnect(ms),
+        onBegin: (ms: number) => tracker.recordBegin(ms),
+        onCommit: (ms: number, outcome: 'committed' | 'rolled_back') => tracker.recordCommit(ms, outcome),
+        onTotal: (ms: number) => tracker.recordTxTotal(ms),
+      } : undefined;
+      const transact = async (client: PoolClient) => {
         if (!command) await client.query('SET TRANSACTION READ ONLY');
-        const tx = operationTransaction(client);
+        const observeSql = tracker ? (sql: string, ms: number) => tracker.recordSql(sql, ms) : undefined;
+        // Observe the branded port; keep the raw client as the transaction identity for guards and rollback.
+        const tx = id === 'room.message.send' ? roomSendTransaction(client, observeSql) : operationTransaction(client, observeSql);
+        const hostQuery = (sql: string) => observeOperationQuery(client, sql, undefined, observeSql);
         let terminalOwner:Awaited<ReturnType<typeof prepareOperationRunTerminalOwner>>|undefined;
         try {
           const placing = !!item.userContentCreation && requestActor.principal.kind === 'user';
           if (placing) actor = await resolveUserCreationActor(tx.db, input, requestActor,id);
           const storageSpace=personScoped?await personalReceiptSpace(tx.db,actor.principal.id):actor.space_id;
           const receiptActor={...actor,space_id:storageSpace};
-          const resolved = await resolveRegisteredInput(item, tx.db, input, actor, {requestId,idempotencyKey:key??null});
+          const resolved = await phase('resolve', () => resolveRegisteredInput(item, tx.db, input, actor, {requestId,idempotencyKey:key??null}));
           const scope = resolved.scope;
           input = resolved.input;
           const identity = command ? requestScope(receiptActor, scope.authority, id, key!) : null;
           const work = async () => {
-          let previous = identity ? await reserve(client, identity) : null;
+          let previous = identity ? await phase('reserve', () => reserve(tx.db, identity)) : null;
           if (placing) {
             await assertCurrentActor(tx.db, requestActor, true);
             const current = await resolveUserCreationActor(tx.db, input, requestActor,id);
@@ -132,57 +147,44 @@ export class OperationExecutor {
           if(item.lockBeforeActor&&actor.principal.kind==='agent')await runOperationWork(()=>item.lockBeforeActor!(tx.db,input,actor,scope));
           if(item.domainAuthorizationFirst){
             if(item.approval||placing||item.runTerminalOwner)throw new OperationError('operation_internal_error',500);
-            await assertActor(tx.db);
-            await assertOperationGrant(tx.db,actor,id);
+            await phase('actor', async () => {
+              await assertActor(tx.db);
+              await assertOperationGrant(tx.db,actor,id);
+            });
             const body=previous?.result_json;
             if(body&&'data' in body){
               if(!d.output_schema.safeParse(body.data).success)throw new OperationError('operation_result_unavailable',410);
-              await runOperationWork(async()=>item.authorizeResult?.(tx.db,body.data,actor));
-            }else await runOperationWork(()=>item.authorize(tx.db,input,actor,scope));
+              await phase('authorize', () => runOperationWork(async()=>item.authorizeResult?.(tx.db,body.data,actor)));
+            }else await phase('authorize', () => runOperationWork(()=>item.authorize(tx.db,input,actor,scope)));
           }
-          await assertActor(tx.db, command);
-          if(personScoped && await personalReceiptSpace(tx.db,actor.principal.id)!==storageSpace)throw new OperationError('operation_conflict',409);
-          await assertOperationGrant(tx.db, actor, id);
+          await phase('actor', async () => {
+            await assertActor(tx.db, command);
+            if(personScoped && await personalReceiptSpace(tx.db,actor.principal.id)!==storageSpace)throw new OperationError('operation_conflict',409);
+            await assertOperationGrant(tx.db, actor, id);
+          });
           if(item.runTerminalOwner&&!previous){
             terminalOwner=await runOperationWork(()=>prepareOperationRunTerminalOwner(client,tx.db,actor.space_id,
               db=>item.runTerminalOwner!.discover(db,input,actor)));
           }
-          if(!item.domainAuthorizationFirst)await runOperationWork(()=>item.authorize(tx.db, input, actor, scope));
-          const policyRequest = await registeredPolicyRequest(tx.db, item, input, actor, scope, {space: storageSpace, metadata: {
+          if(!item.domainAuthorizationFirst)await phase('authorize', () => runOperationWork(()=>item.authorize(tx.db, input, actor, scope)));
+          const policyRequest = registeredPolicyRequest(item, input, actor, scope, {space: storageSpace, metadata: {
             operation_request_id: requestId,
             ...(placing ? {request_space_id:requestActor.space_id} : {})
           }});
           if (command) failureAudit = policyRequest;
-          const policy = await enforce({
+          const policy = await phase('policy', async () => enforce({
             ...this.config,
             auditTransaction: command ? tx.db : getOperationAuditPool(this.config.databaseUrl!)
-          }, await loadActionRegistry(this.config), policyRequest);
+          }, await loadActionRegistry(this.config), policyRequest));
           decisionId = policy.policy_decision_record_id ?? null;
           // A missing data-owner consent is requestable through authorization.request (ADR 0030).
           if (policy.decision?.decision === 'deny' && policy.decision.policy_rule_id === 'plugin_data_consent_required') throw new OperationError('operation_consent_required', 403);
-          if ((id === 'workspace.change.complete' || id === 'workspace.integration.retry')
-            && policy.decision?.decision === 'deny'
-            && policy.decision.policy_rule_id === 'hard_invariant_sensitive_plugin_read_egress') {
-            throw new OperationRefusal(409, 'workspaces', workspaceSensitiveReadBlocker.message, {code: workspaceSensitiveReadBlocker.code});
-          }
-          if (id === 'task.set_status' && actor.principal.kind === 'agent'
-            && policy.decision?.decision === 'deny'
-            && policy.decision.policy_rule_id === 'hard_invariant_sensitive_plugin_read_egress') {
-            // Authorization already established full access and Project write authority.
-            const blocker = scope.policyFacts?.task_status_sensitive_read_blocker;
-            const message = typeof blocker === 'string' ? taskStatusSensitiveReadMessages.get(blocker) : undefined;
-            throw new OperationRefusal(409, 'tasks',
-              message ?? 'This conversation cannot change the Task status under its current data-access restrictions. Review the Task on the Project Board.',
-              {code: message ? blocker : 'task_status_restricted_context'});
-          }
-          // Project write authority passed. This refusal depends on the Run's context, never on the target record.
-          const gmailRefusal = gmailDerivedPolicyRefusal(id, actor, policyRequest, policy.decision);
-          if (gmailRefusal) throw gmailRefusal;
-          if (policy.decision?.decision === 'deny') throw hidden();
+          // `authorize` already established the target's visibility and the caller's write authority.
+          if (policy.decision?.decision === 'deny') throw policyDenied(policy.decision);
           if (policy.status === 'error' || !decisionId) throw new OperationError('operation_audit_unavailable', 503, true);
           const hash = fingerprint(version ?? d.version, item.fingerprintInput ? await runOperationWork(async()=>item.fingerprintInput!(input)) : input, scope.targets);
           if (previous) {
-            previous = await reconcile(client, previous);
+            previous = await reconcile(tx.db, previous);
             if (previous.operation_version !== d.version) throw new OperationError('operation_version_unsupported', 409);
             if (previous.fingerprint !== hash) {
               const legacyHash = item.legacyFingerprintInput
@@ -219,20 +221,20 @@ export class OperationExecutor {
               status: 'pending_approval',
               proposal_id: proposalId
             };
-            await record(client, identity, d.version, hash, 'pending_approval', body, 202, proposalId, {
+            await phase('record', () => record(tx.db, identity, d.version, hash, 'pending_approval', body, 202, proposalId, {
               actor,
               input,
               targets: scope.targets,
               preconditions,
               payload: proposal.payload_json,
               gate_rule: policy.decision?.policy_rule_id ?? null,
-              mapping: {mode:item.approval.mode, gate:item.approval.gate, proposal_type:item.approval.proposalType,requires_live_run:item.approval.requiresLiveRun??false}
-            });
+              mapping: {mode:item.approval!.mode, gate:item.approval!.gate, proposal_type:item.approval!.proposalType,requires_live_run:item.approval!.requiresLiveRun??false}
+            }));
             return finish(response(body, 202));
           }
-          if (command) await client.query('SAVEPOINT operation_work');
+          if (command) await hostQuery('SAVEPOINT operation_work');
           try {
-            const {output, data} = await executeRegistered(item, tx.db, input, actor, Object.freeze({requestId,idempotencyKey:key??null,...(signal?{signal}:{})}));
+            const {output, data} = await phase('execute', () => executeRegistered(item, tx.db, input, actor, Object.freeze({requestId,idempotencyKey:key??null,...(signal?{signal}:{})})));
             const releaseFacts = item.releaseGate ? item.releaseFacts?.(output) ?? null : undefined;
             if (!command && item.readAudit) await withTransaction(getOperationAuditPool(this.config.databaseUrl!), audit => item.readAudit!({
               hostTransaction: audit,
@@ -254,7 +256,7 @@ export class OperationExecutor {
               data: data
             };
             const successStatus=typeof item.successStatus==='function'?item.successStatus(data):item.successStatus??200;
-            if (identity) await record(client, identity, d.version, hash, 'succeeded', body, successStatus, null, item.releaseGate ? {release: releaseFacts} : null);
+            if (identity) await phase('record', () => record(tx.db, identity, d.version, hash, 'succeeded', body, successStatus, null, item.releaseGate ? {release: releaseFacts} : null));
             if (item.releaseGate) release = {data: data, facts: releaseFacts, replayed: false};
             await terminalOwner?.finish();
             if (command && item.afterCommit) notification = () => item.afterCommit!(data, actor);
@@ -263,9 +265,9 @@ export class OperationExecutor {
             // Domain adapters explicitly classify deterministic, safe failures. Unknown errors stay internal.
             const error = classifyRegisteredError(item, caught);
             if (identity && error instanceof OperationBusinessError) {
-              await client.query('ROLLBACK TO SAVEPOINT operation_work');
+              await hostQuery('ROLLBACK TO SAVEPOINT operation_work');
               const body = error.body(requestId);
-              await record(client, identity, d.version, hash, 'failed', body, error.httpStatus);
+              await phase('record', () => record(tx.db, identity, d.version, hash, 'failed', body, error.httpStatus));
               return finish(response(body, error.httpStatus));
             }
             throw error;
@@ -283,7 +285,13 @@ export class OperationExecutor {
           terminalOwner?.close();
           tx.close();
         }
-      });
+      };
+      // Apply limits on the host client before exposing the restricted operation port.
+      const deadline = Date.now() + SEND_LIMITS.deadlineMs;
+      const transaction = () => withTransaction(this.pool, client => id === 'room.message.send'
+        ? boundStatements(client, SEND_LIMITS, deadline,
+          () => new OperationError('operation_temporarily_unavailable', 503, true), () => transact(client))
+        : transact(client), txTiming);
       const committed=await(item.runTerminalOwner||item.policyAuditRecovery?withPolicyAuditRecovery(this.config.databaseUrl,transaction):transaction());
       if (release) {
         // Nothing leaves the server before its release gate commits; a command's committed
@@ -303,16 +311,18 @@ export class OperationExecutor {
             await item.releaseGate!(audit, {input, data: pending.data, facts: pending.facts, actor, replayed: pending.replayed});
           });
         } catch (error) {
-          if (unadmitted) return response(unadmitted.body(requestId), unadmitted.httpStatus);
+          if (unadmitted) return emitResult(response(unadmitted.body(requestId), unadmitted.httpStatus));
           // The gate named why it withheld the result (its transaction rolled back): answer with that refusal.
-          if (error instanceof OperationReleaseRefusal) return response(error.refusal.body(requestId), error.refusal.httpStatus);
-          return response(new OperationError('operation_audit_unavailable', 503, true).body(requestId), 503);
+          if (error instanceof OperationReleaseRefusal) return emitResult(response(error.refusal.body(requestId), error.refusal.httpStatus));
+          return emitResult(response(new OperationError('operation_audit_unavailable', 503, true).body(requestId), 503));
         }
       }
       try {
-        await notification?.();
+        if (notification) {
+          await phase('after_commit', () => runWithAfterCommitTiming(tracker, notification!));
+        }
       } catch {/* Notifications are rebuildable; never turn committed business work into failure. */}
-      return committed;
+      return emitResult(committed);
     } catch (error) {
       const e = operationFailure(error, readyToCommit);
       if (failureAudit) {
@@ -332,7 +342,7 @@ export class OperationExecutor {
           }
         } catch {/* A failed audit never releases business output or grants admission. */}
       }
-      return response(e.body(requestId), e.httpStatus);
+      return emitResult(response(e.body(requestId), e.httpStatus));
     }
   }
 }

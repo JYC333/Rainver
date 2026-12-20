@@ -500,6 +500,54 @@
   },
   {
     "request": {
+      "action": "automation.update",
+      "context": {
+        "membership_role": "member",
+        "target_type": "workflow",
+        "project_id": "project-1",
+        "project_writer": true
+      }
+    },
+    "decision": {
+      "decision": "allow",
+      "risk_level": "high",
+      "reason_code": "automation_project_writer_allow",
+      "required_approver_role": null,
+      "policy_rule_id": "automation_project_writer_allow",
+      "policy_source": "builtin",
+      "approval_capability": null,
+      "audit_code": "automation_project_writer_allowed",
+      "resource_type": "automation",
+      "message": "automation.update allowed for project writer",
+      "action": null
+    }
+  },
+  {
+    "request": {
+      "action": "automation.create",
+      "context": {
+        "membership_role": "member",
+        "target_type": "workflow",
+        "project_id": "project-1",
+        "project_writer": false
+      }
+    },
+    "decision": {
+      "decision": "deny",
+      "risk_level": "high",
+      "reason_code": "automation_insufficient_role",
+      "required_approver_role": null,
+      "policy_rule_id": "automation_insufficient_role",
+      "policy_source": "builtin",
+      "approval_capability": null,
+      "audit_code": "automation_denied",
+      "resource_type": "automation",
+      "message": "automation.create requires admin or owner authority; role=member",
+      "action": null
+    }
+  },
+  {
+    "request": {
       "action": "automation.fire",
       "context": {
         "membership_role": "owner"

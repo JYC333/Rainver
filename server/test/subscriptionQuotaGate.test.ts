@@ -1,11 +1,12 @@
-import { SUBSCRIPTION_QUOTA_POLICY_DEFAULTS } from "@rainver/protocol";
+import { SUBSCRIPTION_QUOTA_POLICY_DEFAULTS, SUBSCRIPTION_USAGE_PROBES, subscriptionBillingName, subscriptionUsageProbe } from "@rainver/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { classifyRuntimeFailure, isRetryableRunErrorCode, SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
 import { quotaVerdict } from "../src/modules/rooms/quotaGate.js";
 import { fullerWindow, liveQuotaSource, refusedWindow, resetsAtOf } from "../src/modules/rooms/subscriptionLogins.js";
 import { runtimeQuotaResetAt } from "../src/modules/runtimeAdapters/quotaReset.js";
 
-import { hasSubscriptionQuota, hasSubscriptionQuotaAdmission } from "../src/modules/hosts/capabilities.js";
+import { hasSubscriptionQuota, hasSubscriptionQuotaAdmission, hasSubscriptionRefusalAdmission, normalizeHostCapabilities } from "../src/modules/hosts/capabilities.js";
+import { refreshHostUsage } from "../src/modules/hosts/usageService.js";
 import { usageFailureEndsReading } from "../src/modules/hosts/usageService.js";
 
 describe("subscription quota capabilities", () => {
@@ -17,6 +18,48 @@ describe("subscription quota capabilities", () => {
   it("keeps Cursor's meter for display only", () => {
     expect(hasSubscriptionQuota("acp_cursor")).toBe(true);
     expect(hasSubscriptionQuotaAdmission("acp_cursor")).toBe(false);
+    expect(hasSubscriptionRefusalAdmission("acp_cursor")).toBe(false);
+  });
+
+  it("declares exactly four readers, each with its own probe and billing account", () => {
+    expect(Object.keys(SUBSCRIPTION_USAGE_PROBES).sort()).toEqual(["acp_antigravity_acp", "acp_cursor", "claude_code", "codex_cli"]);
+    const probes = Object.values(SUBSCRIPTION_USAGE_PROBES).map(spec => spec.probe);
+    const products = Object.values(SUBSCRIPTION_USAGE_PROBES).map(spec => spec.billing_product);
+    expect(new Set(probes).size).toBe(4);
+    expect(new Set(products).size).toBe(4);
+    expect(subscriptionBillingName("claude")).toBe("Claude");
+    expect(subscriptionBillingName("minimax")).toBeNull();
+    // Only Claude rechecks a rejected login on an explicit refresh and keeps model windows.
+    expect(Object.entries(SUBSCRIPTION_USAGE_PROBES).filter(([, spec]) => "force_refresh" in spec).map(([key]) => key)).toEqual(["claude_code"]);
+    expect(Object.entries(SUBSCRIPTION_USAGE_PROBES).filter(([, spec]) => "model_windows" in spec).map(([key]) => key)).toEqual(["claude_code"]);
+  });
+
+  it("admits on refusals only where the CLI's refusal concerns the whole account", () => {
+    expect(hasSubscriptionRefusalAdmission("claude_code")).toBe(true);
+    expect(hasSubscriptionRefusalAdmission("codex_cli")).toBe(true);
+    expect(hasSubscriptionRefusalAdmission("acp_antigravity_acp")).toBe(false);
+  });
+
+  it("does not mistake an inherited property for a reader", () => {
+    expect(subscriptionUsageProbe("__proto__")).toBeNull();
+    expect(subscriptionUsageProbe("toString")).toBeNull();
+  });
+
+  it.each(["acp_minimax_code", "opencode", "constructor"])("gives %s no reader, admission or installation quota flag", runtime => {
+    expect(subscriptionUsageProbe(runtime)).toBeNull();
+    expect(hasSubscriptionQuota(runtime)).toBe(false);
+    expect(hasSubscriptionQuotaAdmission(runtime)).toBe(false);
+    const caps = normalizeHostCapabilities({ runtimes: [], installations: { [runtime]: [{ id: "own", logged_in: true }] } });
+    expect(caps.installations[runtime]?.[0]?.reports_subscription_quota).toBe(false);
+  });
+
+  it("refuses to probe a runtime without a reader, before asking its Host", async () => {
+    const requestUsageProbe = vi.fn();
+    const pool = { query: vi.fn() };
+    await expect(refreshHostUsage(pool as never, "host", "acp_minimax_code", "managed:0.8.8", { requestUsageProbe } as never))
+      .rejects.toMatchObject({ statusCode: 422 });
+    expect(requestUsageProbe).not.toHaveBeenCalled();
+    expect(pool.query).not.toHaveBeenCalled();
   });
 
   it("does not consult refusal history for a display-only Cursor reading", async () => {

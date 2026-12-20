@@ -137,9 +137,9 @@ export const MODULE_REGISTRY: Module[] = [
     component: lazy(() => import('./calendar/CalendarPage')),
   },
   {
-    id: 'agent-work', label: 'Agent Work', path: '/agent-work',
+    id: 'agent-work', label: 'Conversations', path: '/agent-work',
     section: 'agents', group: 'work', icon: 'bot',
-    description: 'Discover and handle your Agent work across Spaces.',
+    description: 'Continue conversations and review Agent work across Spaces.',
     source: 'built_in', enabled: true, visible: true, planned: false,
     perspectiveType: 'personal',
     component: lazy(() => import('./agent_work/AgentWorkPage')),
@@ -227,7 +227,7 @@ export const MODULE_REGISTRY: Module[] = [
     component: lazy(() => import('./sources/SourcesModule')),
   },
 
-  // ── Work (task → run → outputs → review) ───────────────────────────────────
+  // ── Work (task → outputs → review) ───────────────────────────────────
   {
     id: 'projects', label: 'Projects', path: '/projects',
     section: 'agents', group: 'work', icon: 'folder-kanban', accent: true,
@@ -242,7 +242,7 @@ export const MODULE_REGISTRY: Module[] = [
   {
     id: 'tasks', label: 'Tasks', path: '/tasks',
     section: 'agents', group: 'work', icon: 'list-todo',
-    description: 'Plan work, start runs, and review linked outputs.',
+    description: 'Plan work, follow its progress, and review its outputs.',
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
@@ -271,11 +271,12 @@ export const MODULE_REGISTRY: Module[] = [
     component: lazy(() => import('./command_center/CommandCenterModule')),
   },
   {
-    id: 'runs', label: 'Runs', path: '/runs',
+    // No navigation entry: these addresses only lead old links to the work they belong to.
+    id: 'runs', label: 'Agent work', path: '/runs',
     section: 'agents', group: 'work', icon: 'cpu', accent: true,
-    description: 'Inspect agent runs, status, activities, artifacts, and proposals.',
+    description: 'Opens the Task or conversation that a link to Agent work belongs to.',
     source: 'built_in',
-    enabled: true, visible: true, planned: false,
+    enabled: true, visible: false, planned: false,
     perspectiveType: 'space-scoped',
     order: 20,
     hasSubRoutes: true,
@@ -295,7 +296,7 @@ export const MODULE_REGISTRY: Module[] = [
   {
     id: 'artifacts', label: 'Artifacts', path: '/artifacts',
     section: 'agents', group: 'work', icon: 'package',
-    description: 'Browse and export outputs produced by runs.',
+    description: 'Browse and export the outputs of your work.',
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
@@ -387,6 +388,7 @@ export const MODULE_REGISTRY: Module[] = [
     section: 'agents', group: 'agents', icon: 'list-checks',
     description: 'Inspect infrastructure jobs, retries, and worker status.',
     source: 'built_in',
+    requiresInstanceAdmin: true,
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     component: lazy(() => import('./job_queue/JobQueuePage')),
@@ -473,6 +475,17 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     component: lazy(() => import('./data_packs/DataPacksPage')),
+  },
+  {
+    // One person's followed topics and what they collected, across every Space and Project they read.
+    // Separate from Knowledge: reading here never writes the Knowledge base.
+    id: 'information_center', label: 'Information', path: '/information',
+    section: 'capture', group: 'daily', icon: 'radar',
+    description: 'Followed topics and their collected material across all your Spaces.',
+    source: 'built_in',
+    enabled: true, visible: true, planned: false,
+    perspectiveType: 'personal',
+    component: lazy(() => import('./information_center/InformationCenterPage')),
   },
   {
     // One person's Agents across every Space; each entry opens in its own Space.

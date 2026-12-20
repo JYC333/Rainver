@@ -58,10 +58,10 @@ export const inquiryApi = {
    * Raise a note passage as a Question. Creates the Thread and the link
    * back to the note, so the Question keeps a route to its reasoning.
    */
-  raiseFromNote: async (projectId: string, data: { note_object_id: string; statement: string; kind?: 'question' | 'hypothesis' },key:string=crypto.randomUUID()) => {
-    const result=await callOperation('note.raise_as_question',{...data,project_id:projectId},key);
+  raiseFromNote: async (projectId: string, data: { note_object_id: string; statement: string; kind?: 'question' | 'hypothesis' },key:string=crypto.randomUUID(), options?: RequestOptions) => {
+    const result=await callOperation('note.raise_as_question',{...data,project_id:projectId},key,options);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Question creation did not complete');
-    return get<InquiryThread>(`/projects/${encodeURIComponent(projectId)}/inquiry/threads/${encodeURIComponent(result.data.thread_id)}`);
+    return get<InquiryThread>(`/projects/${encodeURIComponent(projectId)}/inquiry/threads/${encodeURIComponent(result.data.thread_id)}`, options);
   },
   recordIteration:async(projectId:string,threadId:string,data:Record<string,unknown>,key:string=crypto.randomUUID())=>inquiryCommand('inquiry.iteration.record',{...data,project_id:projectId,thread_id:threadId},key),
   listOpenSteps: (projectId: string) =>

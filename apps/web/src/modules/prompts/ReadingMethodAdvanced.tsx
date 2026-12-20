@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../agent_work/workLinks'
 import {useLocation} from 'react-router-dom';
 import { useEffect, useId, useRef } from 'react';
 import type { ReadingMethodContext } from '@rainver/protocol';
@@ -59,8 +60,8 @@ export function ReadingMethodAdvanced({ data, execution, open, onOpen, editReque
         </section>}
         {data.result_provenance && <section aria-labelledby={`${id}-source`} className="space-y-2 border-t border-border pt-4">
           <h2 id={`${id}-source`} className="font-semibold">{t('readingMethod.technical_source_information')}</h2>
-          <dl className="space-y-1 text-sm text-muted-foreground"><dt>{t('readingMethod.result_version')}</dt><dd className="break-all">v{data.result_provenance.version} · {data.result_provenance.version_id}</dd></dl>
-          {data.result_provenance.run_id && <Button size="sm" variant="ghost" asChild><SpaceLink to={`/runs/${data.result_provenance.run_id}`}>{t('readingMethod.view_originating_run')}</SpaceLink></Button>}
+          <dl className="space-y-1 text-sm text-muted-foreground"><dt>{t('readingMethod.result_version')}</dt><dd className="break-all">v{data.result_provenance.version}</dd></dl>
+          {data.result_provenance.run_id && <Button size="sm" variant="ghost" asChild><SpaceLink to={sourceWorkPath(data.result_provenance.run_id)}>{t('work_ui.view_source')}</SpaceLink></Button>}
         </section>}
         <section aria-labelledby={`${id}-management`} className="space-y-2 border-t border-border pt-4">
           <h2 id={`${id}-management`} className="font-semibold">{t('readingMethod.advanced_prompt_management')}</h2>

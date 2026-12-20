@@ -6,7 +6,7 @@ import { buildSpaceObjectInsert } from "../../db/spaceObjectWriter.js";
 import { assertProjectWriter } from "../projects/access.js";
 import { RetrievalProjectionService } from "../retrieval/index.js";
 import { knowledgeRetrievalRegistry } from "./retrievalAdapter.js";
-import { stripNoteAtomPayloads } from "./noteBlockReferences.js";
+import { containsReference, stripNoteAtomPayloads } from "./noteBlockReferences.js";
 import { blockIds, withBlockIds } from "./noteBlockIds.js";
 import { normalizePmText, type NoteOp } from "./noteDocument.js";
 import { ensureProjectNotesFolder, projectOwningCollection } from "./noteProjectFolders.js";
@@ -74,6 +74,7 @@ function actingUserId(actor: NoteActor): string | null {
 }
 
 export interface NoteInsert {
+  offlineId?: string;
   spaceId: string;
   actor: NoteActor;
   title: string;
@@ -118,6 +119,7 @@ export interface NoteContentInput {
 }
 
 export interface NoteOpsInput {
+  routineOnly?: boolean;
   spaceId: string;
   noteId: string;
   baseVersion: number;
@@ -293,13 +295,13 @@ async function insertNote(
   if (projectId && actorUserId) {
     await assertProjectWriter(db, input.spaceId, projectId, actorUserId);
   }
-  const objectId = randomUUID();
+  const objectId = input.offlineId ?? randomUUID();
   // Creation does not pass through `writeNote`, so it stamps its own ids —
   // otherwise a note's first blocks would be the only ones in the system
   // without identity, and a capture that creates its marginalia note would
   // have nothing to anchor on.
   const doc = withBlockIds(stripNoteAtomPayloads(input.doc));
-  const plainText = input.plainText !== undefined ? input.plainText : normalizePmText(doc);
+  const plainText = !containsReference(doc) && input.plainText !== undefined ? input.plainText : normalizePmText(doc);
   const ownerUserId = input.ownerUserId !== undefined ? input.ownerUserId : actorUserId;
   const createdByUserId = input.createdByUserId !== undefined ? input.createdByUserId : actorUserId;
   const object = buildSpaceObjectInsert({
@@ -351,6 +353,9 @@ async function insertNote(
     doc,
     at,
     userId: createdByUserId,
+    // A notebook workflow first seeds an empty document and then applies
+    // its operations. Attribute only the revision that carries the content.
+    runId: plainText?.trim() ? input.createdByRunId : null,
   });
   // A Project note's first entry is in its Project: a caller that names no
   // folder gets the Project's notes folder, and a folder it does name has to

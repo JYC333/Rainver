@@ -100,6 +100,34 @@ it('surfaces terminal Folder refusal with private conflict hydration and never r
   await expect(projectFoldersApi.restoreRevisionAsDraft('project/one','folder/one','revision','restore-event')).rejects.toMatchObject({code:'operation_conflict',currentDraft:{version:3},payload:{error:{metadata:{code:'draft_version_conflict',intent_id:'intent',job_id:'job'}}}});
   expect(vi.mocked(fetch).mock.calls.filter(call=>call[1]?.method==='POST')).toHaveLength(1);
 });
+it.each([
+  {
+    code: 'draft_quota_exceeded',
+    metadata: { used_bytes: 52_428_800, requested_bytes: 6, limit_bytes: 52_428_800 },
+  },
+  { code: 'draft_revision_too_large', metadata: {} },
+])('reports restore refusal $code from the status response as a 422 client error', async ({ code, metadata }) => {
+  vi.mocked(fetch)
+    .mockResolvedValueOnce(new Response(JSON.stringify(ioReceipt()), {
+      status: 202, headers: { 'Content-Type': 'application/json' },
+    }))
+    .mockResolvedValueOnce(response({
+      ...ioStatus(null, 'failed', { code, metadata }),
+      kind: 'restore_revision',
+    }));
+
+  await expect(projectFoldersApi.restoreRevisionAsDraft('project/one', 'folder/one', 'revision', 'restore-event'))
+    .rejects.toMatchObject({
+      status: 422,
+      code: 'operation_invalid_input',
+      payload: { error: { metadata: { ...metadata, code, io_status: 'failed' } } },
+    });
+  const calls = vi.mocked(fetch).mock.calls;
+  expect(calls.map(([url, init]) => [String(url), init?.method])).toEqual([
+    ['/api/v1/actions/project.folder.revision.restore', 'POST'],
+    ['/api/v1/projects/project%2Fone/folder-io/intent', 'GET'],
+  ]);
+});
 it('returns durable scan candidates and refuses unknown outcomes without another command',async()=>{
   vi.mocked(fetch).mockResolvedValueOnce(response(ioReceipt())).mockResolvedValueOnce(response(ioStatus({kind:'scan',items:[{name:'Candidate',path:'/private/workspace'}]})));
   await expect(projectFoldersApi.scan('project/one','scan-event')).resolves.toEqual({items:[{name:'Candidate',path:'/private/workspace'}]});

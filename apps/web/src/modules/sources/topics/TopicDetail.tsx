@@ -120,6 +120,8 @@ export function TopicDetail({spaceId,userId,id,navigate}:{spaceId:string;userId:
  const projectId=goal?.project_id??null
  const back=projectId?`/projects/${projectId}/sources`:'/library/reading'
  const canManage=!!goal&&goal.owner_user_id===userId&&detail?.can_manage!==false
+ // A Project topic's timing is every Project writer's; its content and scope stay its owner's.
+ const canManageTiming=canManage||!!goal&&!!goal.project_id&&detail?.can_manage_timing===true
  const manual=goal?.compatibility_json?.execution_mode==='manual'
  // Unfollowed topics and manual-save-only topics offer the one follow confirmation.
  const needsConfirm=!!goal&&canManage&&(state?.intent==='unconfirmed'||manual)
@@ -159,7 +161,7 @@ export function TopicDetail({spaceId,userId,id,navigate}:{spaceId:string;userId:
    :<p role="status">{t('topics.collectionProgress.stopping')}</p>)}
   {goal&&detail&&<>
    <Card className="mb-0 min-w-0 space-y-4 p-4">
-    {state?<TopicStatus state={state} refreshing={busy} onRefresh={()=>void act()} actions={canManage&&<TopicCheckButton compact key={`${spaceId}:${goal.id}:${goal.active_version_id}`} goal={goal} spaceId={spaceId} busy={busy} act={act}/>}/>:canManage&&<TopicCheckButton goal={goal} spaceId={spaceId} busy={busy} act={act}/>}
+    {state?<TopicStatus state={state} refreshing={busy} onRefresh={()=>void act()} actions={canManageTiming&&<TopicCheckButton compact key={`${spaceId}:${goal.id}:${goal.active_version_id}`} goal={goal} spaceId={spaceId} busy={busy} act={act}/>}/>:canManageTiming&&<TopicCheckButton goal={goal} spaceId={spaceId} busy={busy} act={act}/>}
     {collection&&<TopicCollectionProgress key={`${spaceId}:${collection.id}`} run={collection} spaceId={spaceId} onReload={reloadAutomatically} stopState={collectionStop?.runId===collection.id?collectionStop.state:undefined} onStop={()=>void stopCollection(collection.id)}/>}
    </Card>
    {!adjustOpen&&confirmation}
@@ -168,7 +170,7 @@ export function TopicDetail({spaceId,userId,id,navigate}:{spaceId:string;userId:
    <Card className="mb-0 min-w-0 p-4"><TopicExecutions detail={detail}/></Card>
    <Card className="mb-0 space-y-3 p-4"><h2 className="text-sm font-semibold">{t('topics.collected')}</h2><p className="text-sm text-muted-foreground">{t('topics.collectedHint')}</p><Button size="sm" variant="outline" asChild><SpaceLink to={projectId?`${back}?tab=materials&view=all&topic=${encodeURIComponent(goal.id)}`:`${back}?view=all&topic=${encodeURIComponent(goal.id)}&topic_selection=${params.get('selection')==='important'?'important':'all'}`}>{t('topics.viewArticles')}</SpaceLink></Button><details><summary className="cursor-pointer text-xs text-muted-foreground">{t('topics.changes')}</summary><div className="mt-3"><TopicChanges changes={detail.changes??[]}/></div></details></Card>
      {projectId&&userId&&<ThemeAnalysis space={spaceId} user={userId} goal={goal.id} version={goal.active_version_id} canManage={canManage}/>}
-   <Card className="mb-0 p-4"><TopicManage goal={goal} spaceId={spaceId} canManage={canManage} busy={busy} act={act} onDeleted={()=>navigate(readingGoalsPath(projectId))}/></Card>
+   <Card className="mb-0 p-4"><TopicManage goal={goal} spaceId={spaceId} canManage={canManage} canManageTiming={canManageTiming} busy={busy} act={act} onDeleted={()=>navigate(readingGoalsPath(projectId))}/></Card>
    {adjustOpen&&canManage&&<TopicAdjustmentDialog spaceId={spaceId} userId={userId} detail={detail} canManage={canManage} busy={busy} error={error} setError={setError} act={act} reload={reload} planning={planning} confirmation={confirmation} returnFocus={()=>adjustTrigger.current?.focus()} onClose={()=>setAdjustOpen(false)} onSaved={()=>{setAdjustOpen(false);void act()}}/>}
   </>}
  </div>

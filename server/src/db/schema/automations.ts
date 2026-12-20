@@ -11,7 +11,19 @@ import { evolvableAssetVersions } from "./evolvableAssets.js";
 export const automations = pgTable("automations", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),
+	/**
+	 * The responsible person: whose authority and credential grant an unattended
+	 * fire runs under (ADR 0003 §5). On a Project-bound Automation it moves to the
+	 * Project manager who last changed what or when it runs.
+	 */
 	ownerUserId: varchar("owner_user_id", { length: 36 }).notNull(),
+	/** Who created it: provenance only, never an authority. Every create records it. */
+	createdByUserId: varchar("created_by_user_id", { length: 36 }),
+	/**
+	 * Optional explicit restriction of who among the Project's writers may manage
+	 * a Project-bound Automation; null means every current Project writer.
+	 */
+	managerUserIds: varchar("manager_user_ids", { length: 36 }).array(),
 	agentId: varchar("agent_id", { length: 36 }).notNull(),
 	projectFolderId: varchar("project_folder_id", { length: 36 }),
 	projectId: varchar("project_id", { length: 36 }),
@@ -42,6 +54,11 @@ export const automations = pgTable("automations", {
 			name: "automations_owner_user_id_fkey"
 		}),
 	foreignKey({
+			columns: [table.createdByUserId],
+			foreignColumns: [users.id],
+			name: "automations_created_by_user_id_fkey"
+		}),
+	foreignKey({
 			columns: [table.projectId],
 			foreignColumns: [projects.id],
 			name: "automations_project_id_delete_fkey"
@@ -62,6 +79,7 @@ export const automations = pgTable("automations", {
 			name: "automations_project_folder_id_fkey"
 		}),
 	check("ck_automations_status", sql`(status)::text = ANY (ARRAY[('active'::character varying)::text, ('paused'::character varying)::text, ('archived'::character varying)::text])`),
+	check("ck_automations_manager_user_ids", sql`manager_user_ids IS NULL OR cardinality(manager_user_ids) BETWEEN 1 AND 50`),
 	check("ck_automations_trigger_type", sql`(trigger_type)::text = ANY (ARRAY[('manual'::character varying)::text, ('schedule'::character varying)::text])`),
 ]);
 

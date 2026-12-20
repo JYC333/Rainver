@@ -1,4 +1,5 @@
-import { ConversationSessionConfigSaveSchema, TurnStreamFrameSchema } from "../src/index.js";
+import { AGENT_OPERATION_SCHEMAS } from "../src/agentOperations.js";
+import { ConversationModelSourcesSchema, ConversationSessionConfigSaveSchema, RuntimeOptionsSchema, TurnStreamFrameSchema } from "../src/index.js";
 import { describe, expect, it } from "vitest";
 import {
   ChatTurnPrepareRunRequestSchema,
@@ -402,6 +403,30 @@ describe("saved conversation options and model observation", () => {
     expect(ConversationSessionConfigSaveSchema.safeParse({ ...body, allow_quota_model_switch: "true" }).success).toBe(false);
     expect(ConversationSessionConfigSaveSchema.safeParse({ ...body, session_config: Array(33).fill(selection) }).success).toBe(false);
     expect(ConversationSessionConfigSaveSchema.safeParse({ ...body, agent_id: "another" }).success).toBe(false);
+    const source = { source: "native_free" as const, model: "opencode/big-pickle" };
+    const service = { source: "service" as const, model: "vendor-a", provider_id: "provider-a" };
+    const settings = AGENT_OPERATION_SCHEMAS["conversation.session_config.save"].input;
+    expect(settings.parse({ agent_id: "agent", session_id: "session", runtime_profile_id: "profile", model_source: source }).model_source).toEqual(source);
+    expect(settings.parse({ agent_id: "agent", session_id: "session", runtime_profile_id: "profile", model_source: service }).model_source).toEqual(service);
+    expect(settings.safeParse({ agent_id: "agent", session_id: "session", runtime_profile_id: "profile", model_source: { source: "service", model: "vendor-a" } }).success).toBe(false);
+    expect(settings.safeParse({ agent_id: "agent", session_id: "session", runtime_profile_id: "profile", model_source: { ...source, provider_id: "provider-a" } }).success).toBe(false);
+    expect(settings.safeParse({ agent_id: "agent", session_id: "session", runtime_profile_id: "profile", session_config: [selection], model_source: source }).success).toBe(false);
+    expect(settings.safeParse({
+      agent_id: "agent", session_id: "session", runtime_profile_id: "profile", model_source: source,
+      adopt_backend: { backend_mode: "runtime_native", model_provider_id: null, model_name: null },
+    }).success).toBe(false);
+    expect(settings.safeParse({ agent_id: "agent", session_id: "session", model_source: source }).success).toBe(false);
+  });
+  it("says why no OpenCode free model is offered, and carries a copy's own free-model prices on its options", () => {
+    const sources = (unavailable: unknown) => ({ current: "service", service: null, native_free: { models: [], unavailable } });
+    expect(ConversationModelSourcesSchema.parse(sources("prices_unverified")).native_free?.unavailable).toBe("prices_unverified");
+    expect(ConversationModelSourcesSchema.parse(sources("none_listed")).native_free?.unavailable).toBe("none_listed");
+    expect(ConversationModelSourcesSchema.safeParse(sources("free_by_name")).success).toBe(false);
+    const options = { config_options: [], native_free_models: ["opencode/big-pickle", "opencode/tidepool-alpha-free"] };
+    expect(RuntimeOptionsSchema.parse(options).native_free_models).toEqual(options.native_free_models);
+    expect(RuntimeOptionsSchema.parse({ config_options: [], native_free_models: null }).native_free_models).toBeNull();
+    expect(RuntimeOptionsSchema.parse({ config_options: [] }).native_free_models).toBeUndefined();
+    expect(RuntimeOptionsSchema.safeParse({ config_options: [], native_free_models: [""] }).success).toBe(false);
   });
   it("carries model observations independently of text and tool frames", () => {
     const frame = { type: "turn.model_changed", run_id: "run", model_selection: {

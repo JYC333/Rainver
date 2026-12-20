@@ -53,6 +53,9 @@ export async function endProjectDataConsents(db: Queryable, input: {spaceId?: st
     [input.spaceId ?? null, input.projectId ?? null, input.userId, input.endedByUserId]);
   // A pending card asking for such a consent ends with it, so being re-admitted never lets it be approved.
   await endPendingCoreConsentRequests(db, {ownerUserId: input.userId, spaceId: input.spaceId, projectId: input.projectId});
+  // The Project resource grants they gave there end, and so do the tasks they were responsible for under others' (ADR 0039 §2).
+  const {endProjectResourceGrantsOf} = await import('../projectResources/grants.js');
+  await endProjectResourceGrantsOf(db, input);
   // Gmail read delegations this person gave or received there end too (ADR 0035 §4).
   const {endPersonGmailDelegations} = await import('../sources/gmail/gmailDelegations.js');
   await endPersonGmailDelegations(db, input);
@@ -143,16 +146,20 @@ export class PluginDataGrantRepository {
    * that card's applier — has already rechecked, under the owner's locks, everything the card showed.
    * Expansion and identity come from the core tool's pin, as for every core consent. Returns the id.
    */
-  async createCoreProjectConsent(identity: Identity, input: {consentId: string; projectId: string; connectionId: string; generation: number; purpose: string}): Promise<string> {
+  /**
+   * `subjectId`: the task this consent authorizes (a Gmail digest, ADR 0039 §3), so each task holds its own consent;
+   * omitted for the reusable on-demand read scope.
+   */
+  async createCoreProjectConsent(identity: Identity, input: {consentId: string; projectId: string; connectionId: string; generation: number; purpose: string; subjectId?: string}): Promise<string> {
     const core = coreDataToolByConsentId(input.consentId);
     if (!core) throw new HttpError(404, 'Plugin not found');
     const {manifest, hash} = this.manifest(input.consentId);
     const expanded = currentExpansion({manifest}, 'read', 'sensitive');
     const id = randomUUID();
     await this.db.query(`INSERT INTO plugin_data_grants (id,space_id,plugin_id,toolset,data_class,scope,data_owner_user_id,granted_by_user_id,target_run_id,plugin_version,authority_hash,expanded_json,status,expires_at,
-        project_id,connection_id,connection_generation,purpose,created_at,updated_at)
-      VALUES ($1,$2,$3,'read','sensitive','project',$4,$4,NULL,$5,$6,$7::jsonb,'active',NULL,$8,$9,$10,$11,now(),now())`,
-      [id, identity.spaceId, input.consentId, identity.userId, manifest.version, hash, JSON.stringify(expanded), input.projectId, input.connectionId, input.generation, input.purpose])
+        project_id,connection_id,connection_generation,purpose,subject_id,created_at,updated_at)
+      VALUES ($1,$2,$3,'read','sensitive','project',$4,$4,NULL,$5,$6,$7::jsonb,'active',NULL,$8,$9,$10,$11,$12,now(),now())`,
+      [id, identity.spaceId, input.consentId, identity.userId, manifest.version, hash, JSON.stringify(expanded), input.projectId, input.connectionId, input.generation, input.purpose, input.subjectId ?? null])
       .catch((error: {code?: string}) => {
         if (error?.code === '23505') throw new HttpError(409, 'A consent for this scope already exists');
         throw error;

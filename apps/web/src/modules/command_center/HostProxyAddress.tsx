@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { hostsApi } from '../../api/client'
+import { useAppTranslation } from '../../i18n'
 import { errMsg } from '../../lib/utils'
 import type { Host } from '../../types/api'
 import { Button } from '../../components/ui/button'
@@ -8,11 +9,8 @@ import { Input } from '../../components/ui/input'
 import { Label } from '../../components/ui/label'
 
 /**
- * Where this host reaches the provider proxy. This setting decides whether a
- * binding on this host can work at all.
- *
- * The effective address is computed by the server with the same function a
- * dispatched run uses. Do not re-derive it here.
+ * Where this host reaches the provider proxy. The effective address is the
+ * one a dispatched run uses. This screen does not derive a second answer.
  */
 export default function HostProxyAddress({
   host,
@@ -21,6 +19,7 @@ export default function HostProxyAddress({
   host: Host
   onChanged: () => void
 }) {
+  const { t } = useAppTranslation()
   const [editing, setEditing] = useState(false)
   const [value, setValue] = useState(host.provider_proxy_base_url ?? '')
   const [busy, setBusy] = useState(false)
@@ -42,21 +41,19 @@ export default function HostProxyAddress({
   if (!editing) {
     return (
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="text-muted-foreground">Proxy address:</span>
+        <span className="text-muted-foreground">{t('command_center.proxy_label')}</span>
         {effective ? (
           <>
-            <code className="font-mono">{effective}</code>
+            <code className="max-w-full break-all font-mono">{effective}</code>
             <span className="text-muted-foreground">
-              {host.provider_proxy_base_url ? '(set for this host)' : '(instance setting or derived)'}
+              {host.provider_proxy_base_url ? t('command_center.proxy_set_for_host') : t('command_center.proxy_derived')}
             </span>
           </>
         ) : (
-          <span className="text-destructive">
-            none — a bound run on this host will fail until you set one here or for the instance
-          </span>
+          <span className="max-w-full text-destructive">{t('command_center.proxy_missing')}</span>
         )}
         <Button size="sm" variant="ghost" onClick={() => { setValue(host.provider_proxy_base_url ?? ''); setEditing(true) }}>
-          {host.provider_proxy_base_url ? 'Change' : 'Override'}
+          {host.provider_proxy_base_url ? t('command_center.proxy_change') : t('command_center.proxy_override')}
         </Button>
       </div>
     )
@@ -64,27 +61,24 @@ export default function HostProxyAddress({
 
   return (
     <div className="w-full space-y-1">
-      <Label className="text-xs">Proxy address for this host</Label>
+      <Label className="text-xs">{t('command_center.proxy_address_for_host')}</Label>
       <div className="flex flex-wrap items-center gap-2">
         <Input
-          className="max-w-sm"
+          className="w-full max-w-sm"
           value={value}
           disabled={busy}
-          placeholder={effective ?? 'http://<reachable-address>:8021'}
+          placeholder={effective ?? 'https://example.invalid/api/v1/provider-proxy'}
           onChange={e => setValue(e.target.value)}
         />
-        <Button size="sm" onClick={() => save(value.trim())} disabled={busy}>Save</Button>
-        <Button size="sm" variant="ghost" onClick={() => setEditing(false)} disabled={busy}>Cancel</Button>
+        <Button size="sm" onClick={() => save(value.trim())} disabled={busy}>{t('command_center.proxy_save')}</Button>
+        <Button size="sm" variant="ghost" onClick={() => setEditing(false)} disabled={busy}>{t('command_center.proxy_cancel')}</Button>
         {host.provider_proxy_base_url && (
           <Button size="sm" variant="ghost" onClick={() => save('')} disabled={busy}>
-            Use derived
+            {t('command_center.proxy_use_derived')}
           </Button>
         )}
       </div>
-      <p className="text-xs text-muted-foreground">
-        Leave this alone unless the derived address is wrong — a reverse proxy in front of the API,
-        or the proxy published somewhere other than the API's host.
-      </p>
+      <p className="text-xs text-muted-foreground">{t('command_center.proxy_help')}</p>
     </div>
   )
 }

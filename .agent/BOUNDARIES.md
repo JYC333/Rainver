@@ -475,8 +475,14 @@ Other direct chats are scoped to their owner. Workspace runs use the WorkspaceLo
 Agent in two Rooms, share none of it. The machine's login still serves them
 all: it stays in one login home per host × installation, reached through the
 vendor's separate credential-directory selector when declared, otherwise a
-credential-file link. A native selector shares the vendor's credential writes
-and refresh locks without sharing sessions or auto-memory. The profile is
+credential-file link. When the account depends on its absolute path, the
+link can be a process-local, read-only mount of the declared files at their
+original paths over private Agent state. A native selector shares the vendor's credential writes
+and refresh locks without sharing sessions or auto-memory. A CLI version that
+keeps its login inside the store that also holds its sessions (OpenCode 2.0.0
+and later, `login_embedded_since`) has neither, so its native login serves no
+Agent: the store is not shared, exported or mounted, and such an Agent needs a
+ModelProvider binding. The profile is
 reached through that runtime's own state-root
 variable rather than by moving `HOME`, so an unbound run keeps the machine's
 git and ssh configuration — never copied, never passed through a subprocess
@@ -565,7 +571,7 @@ a code contract, not an optional library package.
 
 **B38A** — An authenticated browser account and its active WeChat binding
 invoke the same managed Assistant in the owner's dedicated, project-free
-Personal Space Session. Both resolve the Agent and Session from the account. This turn uses the personal Assistant with no Agent-specific tool
+primary Personal Space Session. Additional browser-only private Sessions use the same owner and Assistant checks and cannot be selected or delivered by WeChat. Both resolve the Agent and Session from the account. This turn uses the personal Assistant with no Agent-specific tool
 permission overrides and runs inside the existing direct conversation tool
 allowance. Browser personal turns may use existing managed search tools within
 the owner’s Personal Space when that Space enables model egress.

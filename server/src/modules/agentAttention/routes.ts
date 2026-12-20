@@ -5,10 +5,10 @@ import { AgentAttentionConversationQuerySchema, AgentAttentionItemResultsQuerySc
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { dbPool, parseBody, resolveIdentity, resolvePerson, sendRouteError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { assertConversationReadable } from "../sessions/index.js";
-import { framePage, readAttentionSnapshot } from "./snapshot.js";
+import { framePage, readAttentionPage, readAttentionSnapshot } from "./snapshot.js";
 import { AgentAttentionRepository } from "./repository.js";
 import { boundWork, conversationSlice, resultPage } from "./readModel.js";
-import { findWork, loadWorks } from "./readStateService.js";
+import { findOwningWork, findWork, loadWorks } from "./readStateService.js";
 const itemQuery = z.object({
   space_id: IdSchema,
   kind: z.enum(['task', 'session', 'agent_group', 'run']),
@@ -30,13 +30,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (!identity) return reply;
     try {
       const query = parseBody(AgentAttentionQuerySchema, request.query);
-      const baseline = await new AgentAttentionRepository(dbPool(context.config)).baseline(identity.userId);
-      return await withQueryableTransaction(dbPool(context.config), async db => {
-        await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-        const candidates = await loadWorks(db, identity.userId, baseline, undefined, query.view === 'current' ? 'current_list' : 'display');
-        const result = await new AgentAttentionRepository(db).page(candidates, query, new Date().toISOString());
-        return reply.send(result);
-      });
+      return reply.send(await readAttentionPage(dbPool(context.config), identity.userId, query));
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -56,7 +50,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
             source_id: query.source_id
           }
         });
-        return reply.send(boundWork(findWork(items, query.space_id, {
+        return reply.send(boundWork(findOwningWork(items, query.space_id, {
           kind: query.kind,
           source_id: query.source_id
         }), query.runs_cursor));

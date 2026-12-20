@@ -1,8 +1,8 @@
 import type { SpaceWithMembership } from '../types/api'
 import {
-  Home, Inbox, CheckCircle, BookOpen, ListTodo, Bot, Folder, FolderKanban, Settings,
+  Home, Inbox, CheckCircle, BookOpen, ListTodo, MessagesSquare, Bot, Folder, FolderKanban, Settings,
   GitBranch, Building2, ServerCog, Server,
-  Library, Rss, Share2, Plug, CalendarDays,
+  Library, Share2, Plug, CalendarDays, Radar,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -52,7 +52,7 @@ export function calendarSpaceAvailable(space: Pick<SpaceWithMembership, 'type' |
 /** Major destinations. Home is always first and stable. */
 export const RAIL_ITEMS: RailItem[] = [
   { id: 'home',       label: 'Home',       to: '/home',        icon: Home,        scope: 'home',  mobile: true },
-  { id: 'agent-work', label: 'Agent Work', to: '/agent-work', icon: Bot, scope: 'home', mobile: true },
+  { id: 'agent-work', label: 'Conversations', to: '/agent-work', icon: MessagesSquare, scope: 'home', mobile: true },
   // ADR 0016 D11: Command Center is the default landing page for a Space
   // (see AuthenticatedApp.tsx's `spaces/:spaceId` index redirect) — placed first among
   // the space-scoped rail items so it reads as the space's home surface.
@@ -60,7 +60,10 @@ export const RAIL_ITEMS: RailItem[] = [
   { id: 'calendar', label: 'Calendar', to: '/calendar', icon: CalendarDays, scope: 'space', supportsSpace: calendarSpaceAvailable },
   { id: 'inbox',      label: 'Inbox',      to: '/activity',    icon: Inbox,       scope: 'space' },
   { id: 'library',    label: 'Reading',    to: '/library',     icon: Library,     scope: 'space' },
-  { id: 'source',     label: 'Sources',    to: '/sources',      icon: Rss,         scope: 'space' },
+  // Personal: followed topics and their material across every Space; separate from Knowledge.
+  // It replaced the manual Sources rail entry: `/sources/*` routes and their deep links (Source detail, access,
+  // history) stay registered and permission-checked; the Information Center and Project reading link to them.
+  { id: 'information', label: 'Information', to: '/information', icon: Radar,      scope: 'home' },
   { id: 'review',     label: 'Review',     to: '/proposals',   icon: CheckCircle, scope: 'space' },
   { id: 'knowledge',  label: 'Knowledge',  to: '/knowledge',   icon: BookOpen,    scope: 'space' },
   { id: 'publications', label: 'Shared', to: '/publications', icon: Share2, scope: 'space' },
@@ -190,7 +193,6 @@ export const SCENES: Scene[] = [
       { label: 'My agents',  to: '/my-agents' },
       { label: 'Chat history', to: '/sessions' },
       { label: 'Roles',  to: '/agents/roles' },
-      { label: 'Runs',       to: '/runs' },
       { label: 'Plans',      to: '/plans' },
       { label: 'Automations', to: '/automations' },
       { label: 'Skills',     to: '/skills' },

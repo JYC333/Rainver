@@ -29,10 +29,19 @@ persisted policy that governs runs is the Runtime Context Policy
 (`runtime_context_policy.change`).
 
 **Policy service / gateway** (`server/src/modules/policy/service.ts` and `gateway.ts`) is the enforcement entry point for sensitive actions. It composes hard invariants, `engineCheck`, and PolicyDecisionRecord persistence. Business enforcement code must call one of:
-- **`enforce(req)`** — direct-action path. Returns blocked on DENY/REQUIRE_APPROVAL and writes durable audit on ALLOW when required. Used by runtime, context, Project Folder read/patch, artifact, proposal creation, and automation sensitive gates. Agent config routes do not call it.
+- **`enforce(req)`** — returns `blocked` for DENY or REQUIRE_APPROVAL and
+  attempts an audit write when required for ALLOW. Runtime execution, Project
+  Folder reads and patches, artifacts, proposal creation and Automation management use
+  this path. The [Agent edit routes](../../server/src/modules/agents/routes.ts) dispatch
+  `agent.update` and `agent.config.update`. Both [map to `agent.definition.manage`](../../packages/protocol/src/systemActions.ts).
+  [Registration](../../server/src/modules/systemActions/operations/registrationSteps.ts)
+  sets `force_record: true` and the [operation executor](../../server/src/modules/systemActions/operations/executor.ts)
+  calls `enforce()` in the command transaction. The legacy `agent.config_update`
+  policy entry has no business caller.
 - **`enforceProposalApply(...)`** — proposal application path. Used by `PgProposalApplyService`.
 
-Direct use of `engineCheck` or `checkHardInvariants` outside documented non-mutating simulations is a boundary violation. No automated test detects it; it is held by review.
+Business code must never use `computeDecision`, `engineCheck` or
+`checkHardInvariants` directly to authorize or perform a sensitive action.
 
 ### System actions and agent tools
 
@@ -45,7 +54,10 @@ agent-tool gateway. A Run is offered an action only when `buildRunToolGrants`
 put it in the permission snapshot.
 
 Managed retrieval actions continue through their retrieval policy adapter;
-delegation uses `run.spawn_child` / `runtime.execute`. Generic managed source
+[`agent.delegate`](../modules/policy.md#room-system-actions-and-policy-actions) uses
+`run.spawn_child`. The Room dispatcher uses `runtime.execute` via
+`declared_resource` with `force_record: true` for `agent.wait_for_results`,
+`agent.list_runs` and `agent.cancel_run`. Generic managed source
 actions (`source.channel.propose_activation`, `project.source.propose_bind`,
 `source.backfill.propose_start`) force a PolicyDecisionRecord and can create
 only proposals. Project and plan associations are revalidated inside their
@@ -62,11 +74,18 @@ authorization transactionally. Payload/action/type/Project/resource mismatch
 leaves the proposal pending. Grant-management and proposal-apply actions are
 not agent-visible.
 
-**Non-mutating simulation exceptions (no PolicyDecisionRecord):** preflight simulation may call pure decision helpers only — it must not persist `PolicyDecisionRecord` and must not perform the action. The only current simulation call site is the automation policy preflight, which calls `computeDecision` (`server/src/modules/automations/service.ts`).
+**Read-only policy checks.** The [current direct callers of `computeDecision()`](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#4-enforcement-enforce--enforceproposalapply)
+outside the policy package are [Automation preflight](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#automation-policy-preflight)
+and [Deep Reading cancellation eligibility](../../server/src/modules/sources/deepReading/routes.ts).
+Neither simulation executes the action or writes a `PolicyDecisionRecord`.
+The GET uses the [cancellation registration](../../server/src/modules/sources/deepReading/operations.ts)
+to resolve the target. The POST goes through the [executor](../../server/src/modules/systemActions/operations/executor.ts)
+for domain authorization, policy enforcement and mandatory command audit.
 
 **Hard invariant guard** (`checkHardInvariants` in `server/src/modules/policy/decisionCore.ts`) runs before `engineCheck` and enforces non-overridable security/privacy invariants.
 
-**PolicyDecisionRecord** is an append-only durable audit table for sensitive policy decisions. Created for: audit_required and `fail_closed` actions, DENY, REQUIRE_APPROVAL, CRITICAL risk, `automation`/`autonomous` trigger origins, and forced records (`isDurableAuditRequired` in `policy/gateway.ts`).
+**PolicyDecisionRecord** is the append-only audit table for sensitive decisions.
+See [audit attempts and transaction outcomes](#policy-decision-tracing-and-durable-records).
 
 `authorization_requests` references one same-Space PolicyDecisionRecord and
 Run. Only the built-in `managed_system_action_grant_required` deny for an exact
@@ -81,21 +100,20 @@ is not requestable; it also covers a sensitive tool whose Run has no
 server-recorded network-isolated launch (`plugin_data_isolated: false`), which
 consent cannot cure. Plugin result release (`plugins/releaseGate.ts`) and the
 `artifact.plugin_create` core-port action (`plugins/corePorts.ts`) fail closed
-when their audit cannot be written. Hard invariant `hard_invariant_sensitive_plugin_read_egress`
-(`sensitivePluginReadBlocksOutward`) refuses outward Agent writes once the
-Run's taint holds an egress-restricted sensitive read; its context keys
-`sensitive_plugin_read_taint`/`outward_action` are host-computed for both the
-OperationExecutor and declared-resource dispatcher paths. A selected browser-tab
-read keeps its sensitive provenance for visibility and audit. It does not on its
-own trigger the outward-operation restriction, including for workspace integration
-or public-original collection.
-For `task.set_status`, the core may treat an explicitly requested cancellation
-as confined to the verified Gmail Project when the locked Task is shared,
-unstarted and free of execution or publication dependencies. Manual origin,
-live original mailbox consents and current Project-writer authority are
-required. The fixed reason `Duplicate task` bounds event text. The person's
-request supplies the intent and the server performs no duplicate check.
-See [Core Task lifecycle boundary](PROJECT_WORK.md#core-task-lifecycle-boundary).
+when their audit cannot be written. A sensitive read the Run made or inherited
+is not an input to any other action's decision
+([ADR 0030](../decisions/0030-plugin-agent-data-access.md) decision 7).
+
+**Policy denial and missing permission are answered differently.** A caller
+that failed identity, visibility, grant or write-authority checks gets the
+uniform hidden 404. Once `authorize` has proven that the caller may read and
+write the target, a policy denial is `operation_policy_denied` (403, not
+retryable) with the fixed `metadata.code = policy_denied` and the deciding
+`policy_rule_id`, and never the target's content
+(`systemActions/operations/errors.ts`, `policyDenied`). Rules whose existence is
+itself private stay hidden: `space_boundary`,
+`hard_invariant_cross_space_memory`, `plugin_data_scenario_refused` and
+`unknown_action_deny`.
 
 Space membership role checks remain separate from persisted Policy rows.
 Canonical roles (ascending authority): `guest < member < reviewer < admin <
@@ -108,13 +126,31 @@ levels, admin=low/medium/high, reviewer=low/medium, member/guest=none.
 
 ## Policy decision tracing and durable records
 
-**Structured log traces:** the server logger emits JSON log lines for domain policy decisions. Memory content is never included.
+The policy service returns structured results without logging each decision
+through the server JSON logger. See [Policy Decision Tracing](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#policy-decision-tracing)
+for independent logging, Run events and Automation snapshots.
 
-**Durable records:** `PolicyDecisionRecord` table persists sensitive policy decisions. `writePolicyAudit` (`server/src/modules/policy/auditWriter.ts`) writes only a `PolicyDecisionRecord`.
+For DENY and REQUIRE_APPROVAL, [`enforce()`](../../server/src/modules/policy/service.ts)
+attempts one [audit write](../../server/src/modules/policy/auditWriter.ts) per call.
+It returns `blocked` even if the write fails. DENY stops the operation.
+REQUIRE_APPROVAL blocks direct execution, but with a decision record ID and
+a matching approval mapping the [executor](../../server/src/modules/systemActions/operations/executor.ts)
+can submit a pending proposal for review.
 
-A blocking decision is audited by `writePolicyAudit` as one `PolicyDecisionRecord`. The operation fails, and no business row is committed merely to keep that audit.
+At acceptance, [`enforceProposalApply()`](../modules/policy.md#proposalapply-gate-wired)
+attempts an audit write for every decision. A failed write leaves a refusal
+in force and turns an ALLOW into `error` (`policy_audit_persist_failed`).
 
-Metadata is sanitized before persistence — no credentials, prompts, patch bodies, stdout, stderr, raw memory, or `personal_context_block`.
+A returned record ID can refer to an insert that later rolls back. Never
+commit business changes just to retain an audit row. [Transaction recovery](../modules/policy.md#audit-transactions-and-recovery)
+is best effort and can produce duplicates when no ID was returned.
+
+Only committed inserts yield durable policy records. See [PolicyDecisionRecord](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#6-policydecisionrecord)
+for the policy service's ALLOW rules and metadata mappings. Direct calls to
+`writePolicyAudit()` outside the module and direct SQL inserts can also create
+records without the service's metadata sanitizer. Even where applied,
+key redaction and size limits cannot guarantee safe values. Callers must
+keep raw content and credentials out of audit metadata.
 
 Persisted `policies` rows are not an enforcement input, and nothing writes
 them: the generic `policy_change` proposal type was closed rather than left to
@@ -126,15 +162,16 @@ What the code does instead:
 - Private memory requires `owner_user_id`. It is valid in any Space, matching
   `docs/SPACE_MODEL.md`. The apply path rejects a private row with no owner
   (`memory/memoryApplyRepository.ts`). There is no personal-Space placement check.
-- Cross-space memory reads on `context.inject_memory`, `context.use_personal_grant`,
-  and `context.render_for_runtime` are denied by `hard_invariant_cross_space_memory`
-  in `policy/decisionCore.ts` when the two space ids differ, unless
-  `has_personal_memory_grant` is set. That denial does not consult a `policies` row.
+- For `context.inject_memory` and `context.render_for_runtime`,
+  [`hard_invariant_cross_space_memory`](../modules/policy.md#cross-space-memory-reads)
+  denies when both Space IDs are truthy and differ. `has_personal_memory_grant === true` skips
+  only that invariant. `ruleSpaceBoundary` still denies the mismatch.
+  The gateway rejects `context.use_personal_grant` as `reserved` first.
 - Targeted publication copies an immutable snapshot. It is not a cross-space memory read.
-  `PersonalMemoryGrant` is the exception the hard invariant recognizes; see
-  `docs/PERSONAL_MEMORY_GRANT.md`.
+- [PersonalMemoryGrant summaries](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#run-context-isolation)
+  use a separate [Run-scoped grant](../../docs/PERSONAL_MEMORY_GRANT.md).
 
-Policy traces are log lines and `PolicyDecisionRecord` rows. Context packages do not carry a `retrieval_trace_json` column.
+Context packages do not carry a `retrieval_trace_json` column.
 
 ---
 
@@ -182,138 +219,113 @@ Policy traces are log lines and `PolicyDecisionRecord` rows. Context packages do
 
 ## PolicyGateway enforcement points (wired)
 
-`PolicyGateway` is the **only enforcement** entry point for sensitive policy decisions.
-`engineCheck` is internal to the policy package — calling it directly is not
-enforcement and must not be used to authorize sensitive actions outside the policy
-package. Business services must not call `engineCheck` or the
-hard invariant guard (`checkHardInvariants`) directly. The documented direct-call exceptions are non-mutating preflight
-simulations: they perform no action, mutate no state, and create no
-`PolicyDecisionRecord`.
+Sensitive actions require the [policy service](#canonical-policy-query).
+The [read-only checks](#system-actions-and-agent-tools) confer no authority
+to execute them.
 
 **The action registry is not full RBAC/ABAC.** It is a lightweight code-owned
 permission manifest that routes risk and enables unknown-action fail-closed behaviour.
 
-**Registry structure**: The registry has three lifecycle states, distinguished by `lifecycle_status`:
-- **wired_direct**: `lifecycle_status=wired_direct` — have a preferred `PolicyGateway.enforce()` or `enforceProposalApply()` call site. `agent.config_update` is registered in this state and has no call site; owner agent routes append `AgentVersion` directly.
-  Actions: `authorization.request.create`, `runtime.execute`, `run.spawn_child`,
-  `runtime.use_credential`, `runtime_context_policy.change`, `work_context_setup.change`,
-  `context.inject_memory`, `context.render_for_runtime`, `project_folder.write_patch`,
-  `artifact.persist`, `proposal.create`, `proposal.apply`, `agent.config_update`,
-  `project_folder.read`, `input_resource.read`, `input_resource.search`,
-  `conversation.history.read`, `project_folder.apply_patch`, `automation.create`, `automation.fire`,
-  `automation.update`, `source.goal.manage`, `source.connection.manage`, `source.item_create`, `source.item_update`,
-  `evidence.create`, `evidence.update`, `evidence.link`, `source.custom.create`,
-  `source.custom.generate`, `source.custom.test`, `source.custom.activate`, `source.custom.repair`,
-  `source.custom.rollback`, `source.custom.credential_create`, `source.recipe.create`,
-  `source.recipe.activate`, `source.recipe.dry_run`, `source.custom.settings_update`,
-  `project.source.bind`, `inquiry.thread.create`, `project.monitoring.configure`,
-  `project.operation.manage`, `research.result.read`, `research.result.adopt`,
-  `research.acquisition.start`, `research.acquisition.cancel`, `retrieval.search`,
-  `retrieval.brief`, `memory.retrieval.search`, `memory.retrieval.brief`, `project.summary.search`,
-  `project.summary.brief`, `source.retrieval.search`, `source.retrieval.brief`,
-  `source.retrieval.request`, `source.retrieval.reindex`,
-  `policy.action_grant.create`, `policy.action_grant.revoke`, `source.backfill.plan`,
-  `source.backfill.manage`, `task.plan.propose`, `project.brief.propose`, `task.list`,
-  `proposal.list`, `research.operation.list`, `memory.write`,
-  `inquiry.thread.list`, `inquiry.problem.read`, `inquiry.work.record`, `inquiry.round.close`,
-  `inquiry.iteration.record`, `inquiry.knowledge.promote`, `task.create`,
-  `proposal.decide`, `task.report`, `task.handoff`, `task.status.set`, `task.delete`, `artifact.declare`,
-  `task.complete`, `handoff.write`, `task.request_review`.
-- **wired_via_proposal**: `lifecycle_status=wired_via_proposal` — enforced exclusively via the `proposal.apply`
-  gate (`PolicyGateway.enforceProposalApply()`).
-  Actions: `memory.create`, `memory.update`, `memory.archive`, `knowledge.create`,
-  `knowledge.update`, `knowledge.archive`, `claim.create`, `claim.update`, `claim.archive`,
-  `object_relation.create`, `object_relation.delete`, `object_profile.create`,
-  `object_profile.update`, `object_profile.deprecate`, `object_profile.archive`,
-  `claim_candidate_packet`, `retrieval_maintenance_packet`, `memory_maintenance_packet`,
-  `retrieval_diagnostics_packet`, `relation_discovery_packet`, `skill.import`,
-  `runtime_skill.binding_update`,
-  `source.connection.activate`, `source.backfill.start`.
-- **reserved**: `lifecycle_status=reserved` — registered for vocabulary completeness and fail-closed
-  defence-in-depth. `PolicyGateway` always denies reserved actions.
-  `current_enforcement_point="not_implemented"` is a human-readable marker.
-  Actions: `context.use_personal_grant`, `artifact.export`, `proposal.approve`,
-  `memory.read_private`, `memory.promote_shared`, `tool_binding.enable`,
-  `evidence.export`, `deployment.propose`, `deployment.execute`.
+**Registry and lifecycle.** [`loadActionRegistry(config)`](../../server/src/modules/policy/actionRegistry.ts)
+combines the cached [core definitions](../../packages/protocol/src/policy.ts)
+with [plugin operation and Job policies](../../server/src/modules/plugins/operationRegistry.ts)
+registered for that server configuration. Without a configuration or plugin
+contributions, only core definitions apply. The [gateway](../../server/src/modules/policy/gateway.ts)
+uses `lifecycle_status` for standalone requests.
 
-**record_failure_mode** (`PolicyRecordFailureModeEnum` in `packages/protocol/src/policy.ts`): Each action definition carries a typed `record_failure_mode` field:
-- `best_effort` (default) — if `PolicyDecisionRecord` persistence fails, log a warning and continue.
-- `fail_closed` — preferred enforcement raises `PolicyAuditPersistError` if durable persistence fails; the sensitive action must not proceed.
-  Actions with `fail_closed`: `authorization.request.create`, `run.spawn_child`, `runtime.use_credential`,
-  `runtime_context_policy.change`, `work_context_setup.change`, `project_folder.write_patch`,
-  `artifact.persist`, `proposal.apply`, `skill.import`,
-  `runtime_skill.binding_update`,
-  `input_resource.read`, `input_resource.search`, `conversation.history.read`,
-  `project_folder.apply_patch`, `automation.create`, `automation.fire`, `automation.update`,
-  `source.goal.manage`, `inquiry.thread.create`, `project.monitoring.configure`,
-  `research.result.adopt`, `research.acquisition.start`,
-  `research.acquisition.cancel`, `retrieval.search`, `retrieval.brief`, `memory.retrieval.search`,
-  `memory.retrieval.brief`, `project.summary.search`, `project.summary.brief`,
-  `source.retrieval.search`, `source.retrieval.brief`, `policy.action_grant.create`,
-  `source.connection.activate`, `policy.action_grant.revoke`, `source.backfill.plan`,
-  `source.backfill.start`, `source.backfill.manage`, `task.plan.propose`, `project.brief.propose`,
-  `memory.write`, `inquiry.work.record`, `inquiry.round.close`, `inquiry.iteration.record`,
-  `inquiry.knowledge.promote`, `task.create`, `proposal.decide`, `task.report`, `task.handoff`, `task.status.set`, `task.delete`,
-  `artifact.declare`, `task.complete`, `handoff.write`, `task.request_review`.
-  Dynamic escalation to `fail_closed` also occurs for:
-  - `force_record=True` on the request.
-  - `trigger_origin` `automation` or `autonomous` + `audit_required=True` on the action — **regardless of ALLOW/DENY/REQUIRE_APPROVAL**.
-  - CRITICAL risk level + `audit_required=True` on the action — **regardless of ALLOW/DENY/REQUIRE_APPROVAL**.
-  - `trigger_origin` `automation` or `autonomous` + non-ALLOW on non-audit-required actions.
-  - CRITICAL risk level + non-ALLOW on non-audit-required actions.
+- `wired_direct` checks hard invariants before rules and defaults. Verify
+  callers separately from `current_enforcement_point`. Examples include
+  [`note.link.create`](../modules/policy.md#canonical-action-registry) and
+  [`agent.definition.manage`](#canonical-policy-query).
+- `wired_via_proposal` returns DENY (`policy_action_via_proposal_only`).
+  At acceptance the [`proposal.apply` gate](#wired_via_proposal-action-inventory)
+  controls approval and audit. The individual entry's failure mode is declarative.
+- [`reserved`](../modules/policy.md#reserved-actions--lifecycle_statusreserved)
+  returns DENY (`policy_action_not_implemented`) regardless of the default.
+  `current_enforcement_point: "not_implemented"` labels these entries.
 
-Actions completely absent from the registry (`agent.delegate`)
-fail closed via `unknown_policy_action` DENY if ever passed to `engineCheck` or
-`enforce`.
+For names absent from the loaded registry, `requireActionDefinition()` throws
+`UnknownPolicyActionError`. The gateway and `engineCheck` deny unknown names
+(`unknown_policy_action`). For example, the [Room System Action](../modules/policy.md#room-system-actions-and-policy-actions)
+`agent.delegate` maps to `run.spawn_child` via `AgentGroupRunService`.
+Passing `agent.delegate` itself as a policy action yields that denial.
+
+**ALLOW audit failures.** Only on ALLOW does `enforce()` check
+`isDurableAuditRequired()` and, if a write is required, `resolveFailureMode()`.
+The [ALLOW table](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#record_failure_mode-policyrecordfailuremodeenum-in-packagesprotocolsrcpolicyts)
+shows when to attempt a write and how `record_failure_mode` applies.
+`force_record: true` forces fail-closed audit. An automated trigger or critical
+risk escalates a best-effort write only with `audit_required: true`. [Blocking decisions](#policy-decision-tracing-and-durable-records)
+return before this logic.
+
+- `best_effort` returns `allow` with a null record ID on write failure.
+  The service makes no logging guarantee.
+- `fail_closed` returns `error` (`policy_audit_persist_failed`) and stops the
+  protected action. The service catches audit writer errors, including
+  `PolicyAuditPersistError`.
 
 ### context vs metadata_json semantics
 
 | Field | Where it belongs | Why |
 |-------|-----------------|-----|
-| `context` | Decision inputs consumed by `checkHardInvariants` and `engineCheck` | Keys are flattened into the guard context. Fields such as `agent_status`, `tool_name`, `trigger_origin`, `derived_from_personal_memory_grant`, `raw_private_memory_included`, `target_visibility`, `target_space_id` must appear here. |
-| `metadata_json` | Sanitized audit-only metadata written to `PolicyDecisionRecord` | Never grants permission or satisfies approval. Forbidden sentinel fields in this audit bag may still trigger defensive hard-DENY behavior, such as `personal_context_block` or approval-proof flags. Dangerous fields are stripped by `sanitizePolicyMetadata()` (`policy/sanitizer.ts`). |
-| `payload` | Proposal payload | Only `checkHardInvariants` inspects payload (approval-proof flag check for `proposal.apply`). Not a decision input for any other action. |
+| `context` | Decision fields as needed by the action | The [gateway](../../server/src/modules/policy/gateway.ts) merges supplied fields into both guard and engine inputs. The guard also receives the original object as `context`. |
+| `metadata_json` | Audit data excluded from engine inputs | Never grants permission or proves approval. [Applicable hard invariants](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#hard-invariants) can deny before audit sanitization. [`sanitizePolicyMetadata()`](../../server/src/modules/policy/sanitizer.ts) replaces values under dangerous keys with `[REDACTED]`. |
+| `payload` | Guard input for `proposal.apply` approval flags | See [request fields and the dedicated apply guard](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#policycheckrequest-field-semantics) for the distinction between `computeDecision()` and `enforceProposalApply()`. |
 
 ### WIRED_DIRECT action inventory
 
 | Action | File | Gate |
 |--------|------|------|
-| `browser.page.interact` | `server/src/modules/runs/browserPageOperation.ts` | Manual Run and live launch grant, normal outward-write policy and fail-closed audit. Delivery requires an interactively enabled attachment for the instructor. Control lists and prepare outcomes pass the browser read release gate as match observations scoped to this Run, launch and attachment; they keep the outward-write gate. The instructing person's own ordinary tab reads (direct or inherited) do not block interaction; another source's or person's sensitive read, or this Run's matches on a replaced attachment, refuse with an explained 409. The extension verifies the document, origin and one-use target. |
-| `runtime.execute` | `server/src/modules/runs/orchestrationService.ts` | Uses `enforce()` before credentials, Runtime Context Delivery, and adapter execution. Decision fields are in `context`; safe duplicates are in `metadata_json`. |
+| `browser.page.use`, `browser.page.interact` | `server/src/modules/runs/browserPageOperation.ts` | Live launch, instructor, owned Agent, both Hosts and personal browser grant. Host checks exact site and operation. Sensitive results recheck the grant and audience and record taint and audit. Shared interaction requires explicit labels and summary consent. Interaction is refused while the Run holds another person's private content or a personal Memory grant (`browser_interaction_other_source`). See [Browser connector](../modules/client-server-protocol.md#browser-connector). |
+| `runtime.execute` | [Run orchestration](../../server/src/modules/runs/orchestrationService.ts) and [Room dispatch](../../server/src/modules/systemActions/systemActionDispatcher.ts) | A matching `policy_requires_approval_runtime_execute` grant in the Run permission snapshot skips this orchestration check. Otherwise orchestration calls `enforce()` before credentials, Runtime Context Delivery and adapter execution. Its `metadata_json` repeats `runtime_key`, `command_source` and `required_sandbox_level` from `context`, omitting `risk_level`. [Room actions](#system-actions-and-agent-tools) have a separate dispatch check. [Automation preflight](../../server/src/modules/automations/service.ts) only simulates the decision with `computeDecision()`. |
 | `runtime.use_credential` | `server/src/modules/policy/credentialSpend.ts` (`authorizeCredentialSpend`), called by provider invocation, proxy lease minting (`runs/remoteProviderBinding.ts`) and the Run executor (`runs/orchestrationService.ts`) | Uses `enforce()` before any ModelProvider key is resolved or proxy lease minted. The spend names its basis: a person (`manual`); a Run, decided on its root, whose `automation`/`autonomous` root needs the firing Automation's active grant read live through `automation_runs`; or an unattended setup re-read at spend time. A bound CLI proxy lease that depends on an Automation grant locks a qualifying current grant for the verified root at each send admission, before selecting the key. Unattended spend with no authorization record is DENY, never approval. A CLI runtime fetches no secret here — its login is held by its copy on the execution host (ADR 0016), so this gate applies to the provider channel only. **fail_closed**. |
-| `context.inject_memory` | execution-control preflight and `server/src/modules/runtimeContext/` | Memory acquisition is bounded by the immutable control snapshot and live same-Space/user authorization. |
-| `context.render_for_runtime` | `server/src/modules/runtimeContext/` and `server/src/modules/runs/` | Accepted Delivery is authorized before adapter execution; cross-space drift fails closed. |
+| `context.inject_memory` | [Automation preflight](../../server/src/modules/automations/service.ts) only | `computeDecision()` simulation. [Memory retrieval](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#run-context-isolation) checks Space and viewer access independently. |
+| `context.render_for_runtime` | [Automation preflight](../../server/src/modules/automations/service.ts) only | `computeDecision()` simulation. The [Runtime Context gateway](../../server/src/modules/runtimeContext/gateway.ts) revalidates Delivery separately. |
 | `project_folder.write_patch` | `server/src/modules/projectFolders/` and proposal appliers | Uses `enforce()` before Project Folder file writes, including `code_patch` rollback. **fail_closed**. |
 | `project_folder.apply_patch` | `server/src/modules/projectFolders/repository.ts` | Uses `enforce()` for explicit user Save to Folder after draft/version and Host SHA validation. Requires `actor_type=user`, `direct_user_write=true`, and `file_operation=write`; history restore is draft-only. There is no direct browser-content write or user-facing rollback route, and a missing route is not a policy path. It never creates or applies a Proposal. **fail_closed**. |
-| `project_folder.read` | `server/src/modules/projectFolders/repository.ts` | Uses `enforce()` before Project Folder tree/file/status/diff reads. Uses actual `ProjectFolder.space_id` as `resource_space_id`. Normal project reads default allow; protected-Folder, external-root, protected/restricted, full diff, and secret-like path reads use `force_record=True`. PathPolicy still blocks traversal and secret-like paths before content is returned. Full diff is bounded and secret-like diff values are redacted; secret-like diff paths are denied. |
-| `artifact.persist` | `server/src/modules/runs/materializationService.ts` | Uses `enforce()` before persistence. Blocked decisions are audited once and write no file or row. **fail_closed**. |
-| `proposal.create` | `server/src/modules/proposals/` and target modules | Uses `enforce()` for user-created proposals. |
-| `proposal.create` | `server/src/modules/projectFolders/codePatch.ts` | Uses `enforce()` with `force_record=True` for system-created code_patch proposals. |
-| `proposal.apply` | `server/src/modules/proposals/applyService.ts` | Uses `enforceProposalApply()` on accept and `code_patch` rollback; unsupported types deny first. An owner-only private type (`OWNER_ONLY_PROPOSAL_TYPES`: `gmail_monitor_create`, `gmail_digest_create`, `gmail_private_read`, `gmail_private_check`) is decided by its `owner_user_id` alone (others: hidden 404); for that owner the gate's `proposal_apply_private_owner_allow` branch (audit `approved_private_owner`) replaces the role rank, only with an active membership and no explicit required approver role. Such a card is decided only by its owner acting directly (`isPersonActingDirectly` → `ownerCardDecision`); `assertOwnerCardDecision` refuses any other path (Agent `proposal.decide`, which also never lists one, an action-grant auto-accept, a bundle) with a hidden 404 before anything is written, and the monitor, digest and check appliers refuse without it. **fail_closed**. |
-| `agent.config_update` | registered in `packages/protocol/src/policy.ts`; not called from `server/src/modules/agents/` | Owner `PATCH /api/v1/agents/:agentId` and `POST /api/v1/agents/:agentId/config` append an `AgentVersion` directly. There is no `agents/service.ts`. `agent_config_update` has a `PROPOSAL_TYPE_RISK` entry and is an evolution review-artifact-only type (`evolution/prompt.ts`), but no applier is registered, so accepting one is denied as an unsupported type. |
-| `automation.create` | `server/src/modules/automations/service.ts` | **Uses server `enforce()`**. Runtime preflight and policy preflight simulation must pass before the Automation row is written. `membership_role`, `agent_id`, `trigger_type` in `context`. **fail_closed** — persistence failure blocks creation. |
-| `automation.update` | `server/src/modules/automations/service.ts` | **Uses server `enforce()`**. `membership_role`, `agent_id` in `context`. **fail_closed**. |
-| `automation.fire` | `server/src/modules/automations/service.ts` | **Uses server `enforce()`**. Runtime preflight and policy preflight simulation rerun. `membership_role`, `agent_id`, `trigger_origin="automation"` in `context`. Creates a queued Run, an `agent_run` job, and an AutomationRun record; scheduled fire advances the schedule in the same transaction as the Run/Job/AutomationRun writes. **fail_closed**. |
-| `retrieval.search` / `retrieval.brief` | `server/src/modules/retrieval/tool/service.ts` | Uses `enforce()` before managed-run Knowledge search/brief execution. Domain must be enabled, an instructed-user viewer must exist, and audit is pointer-only. **fail_closed**. |
-| `memory.retrieval.search` / `memory.retrieval.brief` | `server/src/modules/retrieval/tool/service.ts`, `server/src/modules/runs/managedRetrievalTools.ts` | Uses `enforce()` before explicitly opted-in managed-run Memory retrieval. Disabled-domain calls are denied/audited before returning a model-visible domain-not-enabled tool result. **fail_closed**. |
-| `project.summary.search` / `project.summary.brief` | `server/src/modules/retrieval/tool/service.ts`, `server/src/modules/runs/managedRetrievalSendGuard.ts` | Uses `enforce()` before explicitly opted-in Project public-summary retrieval. Disabled-domain calls are denied and audited. Each server-side Provider fetch rechecks Space egress for its destination, the instructing person's account and Space/Project access, and the tool launch. Physical rerank and synthesis also pin the exact publication, compare candidate content and recheck indirect Source consent for that destination in the same transaction. The reply pins the returned page's release closure, then the tool launch, and rechecks each returned publication's exact version, text and lineage in one transaction; withdrawn objects and any answer synthesized from them are withheld. See [Managed Project summary tool sends](CONTEXT_AND_RETRIEVAL_LAYER.md#managed-project-summary-tool-sends). **fail_closed**. |
-| `source.retrieval.request` / `source.retrieval.reindex` | `server/src/modules/sources/retrievalOperations.ts` | Human-only core commands behind the retained Source search/brief/reindex URLs. Request admission and its single-attempt Job intent are audited in the operation transaction; provider work runs in the Job. Reindex requires Space owner/admin. **fail_closed**. The Custom Source and recipe actions (`source.custom.*`, `source.recipe.activate`, `source.recipe.dry_run`) are now enforced by `sources/customSources/operations.ts` / `sources/sourceRecipeOperations.ts`, fail-closed. |
-| `source.gmail.connection.manage` | `server/src/modules/sources/gmail/gmailOperations.ts` | Human-only core commands `source.gmail.connection.disconnect` / `source.gmail.connection.forget` for the caller's own private Gmail connection (owner + Space; anyone else gets the hidden 404). Disconnect deletes the `gmail_oauth` credential with the audit and receipt for every entry and sends nothing to Google (receipt `remote_revocation: "not_requested"` plus the manual Google Account revocation URL). No Agent tool, no approval mapping. **fail_closed**. |
+| `project_folder.read` | [PgProjectFolderRepository](../../server/src/modules/projectFolders/repository.ts) | `enforceFolderRead` gates tree, file, Git status and diff, current-file reads for drafts and revision previews. Local `getFile` and scoped diff paths can fail validation before policy. See [read order, PathPolicy and bounded diff checks](../modules/policy.md#wired-enforcement-points). |
+| `artifact.persist` | [RunMaterializationService](../../server/src/modules/runs/materializationService.ts) | `insertArtifact` requires ALLOW from `enforce()` before INSERT. File outputs (including `run_exchange`) are already copied and hashed. Inline outputs skip the copy. See [per-item failure and best-effort cleanup](EXECUTION_MODEL.md#runtime-policy-gates). |
+| `proposal.create` | [Command registration](../../server/src/modules/systemActions/operations/registrationSteps.ts), [executor](../../server/src/modules/systemActions/operations/executor.ts) and [Memory repository](../../server/src/modules/memory/proposalRepository.ts) | The operation core forces a record before dispatch for commands mapped to `proposal.create`. The Memory repository separately requires ALLOW for create, update and archive proposals, with `target_scope` and `target_visibility` in `context` and `force_record: false`. The outer `memory.archive` command uses `memory.own.status`. |
+| `proposal.create` | [Run output materialization](../../server/src/modules/runs/materializationService.ts) and [Project Folder worktree collection](../../server/src/modules/projectFolders/codePatch.ts) | Materialization sets `force_record: true` for every type in the `SUPPORTED_PROPOSAL_TYPES` set defined in `materializationService.ts`. Worktree collection independently forces a record for `code_patch`. Both pass `proposal_type` in `context` and block insertion on ALLOW audit failure. |
+| `proposal.apply` | [PgProposalApplyService](../../server/src/modules/proposals/applyService.ts) | Accept and `code_patch` rollback use [enforceProposalApply](../modules/policy.md#proposal-apply-gate) after required-owner and effective-role resolution. The payload guard precedes live registration, risk parsing, membership and required rank. Only a private card in [`OWNER_ONLY_PROPOSAL_TYPES`](../../server/src/modules/ontology/entities.ts) with matching `owner_user_id`, a non-null effective role and no required role qualifies for `approved_private_owner` before ordinary risk ceilings. [Direct owner action](../modules/policy.md#proposalapply-gate-wired) is required to accept or reject these cards. Reject uses separate authorization. On public accept and rollback routes, a blocked gate's service 403 becomes a hidden 404. Invalid risk maps to 422 and an ALLOW audit write failure to 500. **fail_closed**. |
+| `agent.config_update` | Registry only. Human commands [`agent.update` and `agent.config.update`](../../server/src/modules/agents/operations.ts) use `agent.definition.manage`. | An `agent.update` limited to `name`, `description`, `role_instruction` or `status` updates `agents` without a version. Versioned configuration changes through either command append an immutable `AgentVersion`. Neither creates an `agent_config_update` proposal. `agent_config_update` has a `PROPOSAL_TYPE_RISK` entry and is an evolution review-artifact-only type (`evolution/prompt.ts`), but no applier is registered, so accepting one is denied as an unsupported type. |
+| `automation.create` | [Configuration operations](../../server/src/modules/automations/operations.ts) and [AutomationService](../../server/src/modules/automations/service.ts) | Both `automation.create` and `automation.autonomy.configure` use this policy. After operation authorization and outer enforcement, `create()` or `enableAutonomy()` calls `enforceAction()` with a null resource ID. Generic creation requires a readable Agent and selectable target. Only `agent_run` and `workflow` accept a Project binding here. Both require write access, and the [Project writer rule](../modules/policy.md#stateless-engine-rules) covers both for a person who manages that Project Automation. [Target preflight](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#automation-policy-preflight) precedes persistence. |
+| `automation.update` | [Configuration authority](../../server/src/modules/automations/configurationAuthority.ts) and `AutomationService.update()` | Both layers enforce against the Automation ID. The owner needs writer access to both old and new Projects on a move. Clearing the binding still uses the old Project for authority. Regardless of [policy](../modules/policy.md#stateless-engine-rules), only Space admins and owners can change another person’s Automation. They can set only `paused` or `archived`, without target preflight. |
+| `automation.fire` | [Manual operation and worker](../../server/src/modules/automations/fireRequests.ts) and `AutomationService.prepareFire()` | Manual authorization calls `prepareFire()` before outer enforcement, and fresh execution calls it again before enqueue. It requires an active, readable Automation (personal owner or Project reader with write access). The operations view cannot fire. [Admission](../../server/src/modules/automations/configurationAuthority.ts) also checks Agent access for the responsible person and Project write access for both people when bound. Scheduler and worker reuse service admission outside the HTTP operation. |
+| `retrieval.search` / `retrieval.brief` | [Dispatcher](../../server/src/modules/systemActions/systemActionDispatcher.ts) → [retrieval/tool/policy.ts](../../server/src/modules/retrieval/tool/policy.ts) | Knowledge is the base domain. All eight tools share the [Run grant, input, viewer and audit checks](../modules/policy.md#wired-enforcement-points) before execution. ALLOW is **fail_closed**. |
+| `memory.retrieval.search` / `memory.retrieval.brief` | [retrieval/tool/policy.ts](../../server/src/modules/retrieval/tool/policy.ts) | Memory requires explicit domain opt-in. An unlisted tool fails before tool policy. ALLOW is **fail_closed**. |
+| `project.summary.search` / `project.summary.brief` | [retrieval/tool/policy.ts](../../server/src/modules/retrieval/tool/policy.ts), then [send and reply guards](../../server/src/modules/runs/managedRetrievalSendGuard.ts) | Project public summaries require explicit domain opt-in. [Run binding](../../server/src/modules/runs/managedRetrievalTools.ts) installs both guards only for ordinary Project summary tools (`launchBound`). On this path, each server-side Provider fetch rechecks the destination against Space egress settings, the instructing person's account and Space/Project access, and the tool launch. Rerank and synthesis also pin the exact publication, compare candidate content and recheck indirect Source consent for that destination in the same transaction. Separately, the reply guard pins the returned page's release closure, then the tool launch, and rechecks each publication's exact version, text and lineage in one transaction. Withdrawn objects and any answer synthesized from them are withheld. The browser personal Assistant uses its own [local search and release checks](../../server/src/modules/runs/personalLexicalSearch.ts). See [Managed Project summary tool sends](CONTEXT_AND_RETRIEVAL_LAYER.md#managed-project-summary-tool-sends). **fail_closed**. |
+| `source.retrieval.search` / `source.retrieval.brief` | [retrieval/tool/policy.ts](../../server/src/modules/retrieval/tool/policy.ts) | Source items and extracted evidence require explicit Source domain opt-in. Human requests use the separate commands below. ALLOW is **fail_closed**. |
+| `source.retrieval.request` / `source.retrieval.reindex` | [Command mappings](../../packages/protocol/src/noteSourceBlockOperations.ts) and [Source retrieval operations](../../server/src/modules/sources/retrievalOperations.ts) | The retained Source URLs invoke human-only core commands. The `source.retrieval.request` policy covers `source.retrieval.search.request` and `source.retrieval.brief.request`. Each returns a 202 receipt for a single-attempt `source_retrieval_request` Job. Admission, policy audit and Job intent commit together. The worker performs provider calls outside the transaction. `source.retrieval.reindex` requires a Space owner or admin and rebuilds the projection in the same transaction that queues the embedding backfill Job. Both policies require **fail_closed** audit. The Custom Source and recipe actions (`source.custom.*`, `source.recipe.activate`, `source.recipe.dry_run`) are enforced by `sources/customSources/operations.ts` / `sources/sourceRecipeOperations.ts`, fail-closed. |
+| `source.gmail.connection.manage` | [Gmail operations](../../server/src/modules/sources/gmail/gmailOperations.ts) → [connection writers](../../server/src/modules/sources/gmail/gmailConnections.ts) | For disconnect and forget, only the [`/api/v1/sources/gmail/connections/...` adapters](../../server/src/modules/sources/gmail/gmailRoutes.ts) and `/api/v1/actions/:opId` use this policy. Human-only `public_api` core commands require the caller's own private connection in the acting Space (hidden 404 otherwise). [`source.gmail.connection.disconnect` and `source.gmail.connection.forget`](../modules/sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-legacy-project-selections) affect that owner's mailbox across Spaces. Disconnect clears all the owner's Gmail OAuth attempts and removes local credentials without contacting Google. [`source.gmail.connection.set_agent_read`](../modules/sources.md#on-demand-agent-reads) affects only the target connection. No Agent tool or approval mapping. Required audit is **fail_closed**. The Connectors page uses separate [`/api/v1/me/connectors/gmail/...` routes](../../server/src/modules/sources/gmail/gmailConnectorRoutes.ts) that check the active owner and `connected_at`. They share the writers but do not use this core policy, its audit or its idempotency receipts. |
 | `source.gmail.selection.manage` | `server/src/modules/sources/gmail/gmailOperations.ts` | Human-only core command `source.gmail.selection.remove` for the caller's own legacy Gmail thread references in a Project (owner-private even in a shared Project; Project owners, Space admins and members get the hidden 404). `source.gmail.selection.add` was retired with the manual search (Gmail V2); existing rows stay. Ids only, no mail content. No Agent tool, no approval mapping. **fail_closed**. |
-| `source.gmail.monitor.manage` | `server/src/modules/sources/gmail/gmailOperations.ts` | Human-only core commands `source.gmail.monitor.set_status` / `source.gmail.monitor.delete` for the caller's own Gmail monitor (person → owner + Space mutex → monitor row; anyone else, Project owners and Space admins included, gets the hidden 404). Resume restarts from now. No Agent tool, no approval mapping. **fail_closed**. |
+| `source.gmail.monitor.manage` | `server/src/modules/sources/gmail/gmailOperations.ts` | Human-only core commands `source.gmail.monitor.set_status` / `source.gmail.monitor.delete` for the caller's own Gmail monitor (person → owner + Space mutex → monitor row; anyone else, Project owners and Space admins included, gets the hidden 404). Resume restarts from now. Also `source.gmail.monitor.mailbox_options` (query) / `.select_mailbox` (command, `gmailMonitorCardChoice.ts`): only the owner of a pending monitor card reads its mailbox choice and saves one of the offered, still active connections (proposal transitions → person → mutex); anyone else gets the hidden 404. No Agent tool, no approval mapping. **fail_closed**. |
 | `source.gmail.mail.read` | `server/src/modules/sources/gmail/gmailAgentReadOperation.ts` | An on-demand Agent read or search of mail (ADR 0033 §6): operation-core query on ADR 0030's sensitive path as a Project-bound core tool (`core:gmail` pin and the owner's standing Project consent bound to the connection generation, `rulePluginDataConsent`, data-owner approver; core consent requests are listed and decided by the mailbox owner alone), in any ordinary conversation of a Project (private, Room, mainline) in the owner's own `manual` turn after their opt-in, on the conversation's own runtime (no isolation proof); the conversation must be in the consent's Project and every reader must read it (`audienceWithinProject`, else 409 `gmail_agent_read_audience_outside_project`; without a consent the conversation's Project is checked the same way, so no card is offered, and the request, card projection and approval recheck it via `gmailAgentReadConsentTarget`); release gate rechecks under lock and writes taint, `agent_data_read_logs` and the `agent_read` Gmail audit row before release. **fail_closed**. |
+| `source.gmail.delegation.manage` | [Agent dispatcher](../../server/src/modules/systemActions/systemActionDispatcher.ts) → [delegation tools and card applier](../../server/src/modules/sources/gmail/gmailDelegations.ts) · [operation core](../../server/src/modules/systemActions/operations/executor.ts) → [human revoke](../../server/src/modules/sources/gmail/gmailOperations.ts) | For `source.gmail.delegation.propose`, `.list` and `.end`, the dispatcher calls `enforceDeclaredResourcePolicy` through `SystemActionGateway`. The tools require the owner's own manual Project turn. Only the owner can directly approve the private [read-only delegation card](../modules/sources.md#shared-project-scope) for one member with a fixed search scope or the whole Project without one. The explicit Project-wide `include_application_updates` option also requires owner write access and creates the first Project automation offer via `saveGrant` in that same approval transaction. No action approval grant. The human-only `public_api` command `source.gmail.delegation.revoke` checks ownership in the acting Space (hidden 404). Both use the same writer to end one delegation without a card. Required audit is **fail_closed**. The separate [`PUT /api/v1/me/connectors/gmail/:connectionId/projects`](../../server/src/modules/sources/gmail/gmailConnectorRoutes.ts) runs a [direct transaction](../../server/src/modules/sources/gmail/gmailConnector.ts) that checks the active human owner, read access to each Project and the mailbox version (`connected_at`). It does not use the `source.gmail.delegation.manage` core policy, its audit or core idempotency receipts. |
+| `source.gmail.delegated.read` | [Operation core](../../server/src/modules/systemActions/operations/executor.ts) → [delegated read registration and release gate](../../server/src/modules/sources/gmail/gmailDelegatedReadOperation.ts) | The dispatcher routes this Agent query through `dispatchRunOperation` for core policy enforcement. In the member's own manual turn, [delegated read gates](../modules/sources.md#shared-project-scope) check the Project audience and selected share at the call, before each Gmail request and at release. A Project-wide share takes precedence for the same mailbox. Release commits owner-attributed taint, read logs, audit and usage before returning mail. **fail_closed**. |
 | `gmail_private_read` proposal (withdrawn hand-off) | `server/src/modules/sources/gmail/gmailPrivateReadHandoff.ts` | No Agent tool creates one; migration `0038_gmail_private_checks` closes any still pending (`superseded`). The applier hides it from anyone but its owner (404) and refuses the owner (409) without writing a consent, conversation or Run; the preview projection never offers one, and Proposal lists and details show it without Accept / Reject. A Run carrying such a card's binding is refused every Gmail read (`gmailPrivateReadBinding.ts`). **fail_closed**. |
 | `gmail_private_check` proposal (withdrawn in-place check) | `server/src/modules/sources/gmail/gmailPrivateCheck.ts` | ADR 0033 §6 (*Withdrawn paths*). `source.gmail.private_check.request`/`.get` are removed; migration `0039_gmail_private_check_withdrawn` closes pending cards (`superseded`) and ends unfinished checks. The applier hides a card from anyone but its owner (404) and refuses the owner (409) without writing anything; the preview projection never offers one. A Run a check started is refused before dispatch and at launch (`gmail_private_check_withdrawn`). **fail_closed**. |
 | `source.gmail.digest.propose` | `server/src/modules/sources/gmail/gmailDigestProposal.ts` | Drafts one owner-only confirmation for a digest in the mailbox owner's own turn of a Project conversation (private, Room or mainline; a Room only while every reader reads the Project). Acceptance rechecks owner, Project, conversation and its audience, and connection generation, and writes the scoped grant with the digest (or reactivates a digest paused for re-confirmation by migration 0040). **fail_closed**. |
 | `source.gmail.digest.read` | `server/src/modules/sources/gmail/gmailDigestReadOperation.ts` | A delivery Run, on its delivery conversation's own runtime (an owner-only turn, or one scheduled Room turn), reads its pinned inbox window or the frozen monitor matches under the corresponding standing grant. Admission, the Run's claim, each send, model release and reply persistence recheck authority and the audience by one rule (`gmailDigestConversationAdmits`: Project readers, every active Room roster row and the Run's own audience, all inside the Project). The read is audited before release. **fail_closed**. |
 | `source.gmail.digest.manage` | `server/src/modules/sources/gmail/gmailOperations.ts` | Human-only pause, resume, time edit or revoke for the owner's private digest. Pausing or ending invalidates its in-flight delivery. An application-update automation (ADR 0034) is never resumed here (409): a shared one paused by hand resumes through `source.gmail.application_updates.project_set_status`, any other on a new card. **fail_closed**. |
-| `source.gmail.application_updates.propose` / `.manage` (`.list`, `.set_status`) | `server/src/modules/sources/gmail/gmailApplicationUpdates.ts` | ADR 0034. Drafting is the owner-only `gmail_digest_create` card of kind `application` (effects and the frozen Agent/model binding) under `source.gmail.digest.propose`; list and pause/end under `source.gmail.application_updates.manage`. Each executor admits only the requesting person's own `manual` turn in a conversation of the Project whose readers all read it (`ownerTurn`); `.list` returns per-message outcomes only where the owner alone reads, and other members' shared automations content-free; `.set_status` pauses or ends the person's own, and lets a Project editor pause a shared automation or resume one paused by hand under its live consent (`gmailProjectApplicationUpdates.ts`, ADR 0034 §8) — ending another's or resuming a private one is refused; drafting also needs Application management enabled, bound and writable for them. Acceptance (owner deciding directly) rechecks the Project, conversation, connection generation and writes or changes the automation with its `application_update` consent. Allowed after a mail read (`TAINTED_RUN_WRITES`): they widen nothing and publish nothing to others. **fail_closed**. |
-| `source.gmail.application_updates.project_manage` (`.project_list`, `.project_set_status`) | `server/src/modules/sources/gmail/gmailProjectApplicationUpdates.ts` | ADR 0034 §8. Human API only. Lists a Project's shared automations (enabled from a Room or the mainline) whose consent is live for exactly that Project and mailbox (`applicationDigestConsentLive`) to any Project reader, content-free (no mailbox, counts, per-message outcomes or ledger); others get the hidden 404. A Project editor (`canWriteProject` with `lockAuthority`) pauses one, or resumes one paused by hand (`resumeApplicationDigestIn`: no pause reason, the same card, Agent, model and consent; rechecks the owner's write access, package binding, Agent and private execution conversation); viewers get `gmail_digest_project_edit_required`, an ended consent `gmail_digest_consent_ended`/`gmail_reauth_required`, a reason pause `gmail_digest_owner_card_required`. Private automations and other Projects' are the hidden 404. **fail_closed**. |
-| `source.gmail.application_updates.flag` | `server/src/modules/sources/gmail/gmailApplicationUpdates.ts` | Only the automation's running delivery Run, for a message frozen for it and released to it; writes `review`, a fixed reason and at most five application ids. **fail_closed**. |
-| `plugin.phd_application.mail_fact.apply` | `server/src/modules/plugins/operationRegistry.ts`, `server/src/modules/plugins/egress.ts` → `gmailApplicationFactAdmitted` | ADR 0034. The host refuses (hidden 404) everything but the owner's application-update automation Run: the running delivery of an active automation in the targeted Project, live consent and owner-only audience (`gmailDigestRunAdmits`), the frozen runtime and model and the current rule version, a frozen message released to the Run with exactly its receipt time, an effect the rule allows, and no sensitive read besides the owner's own mail of this Project (an inherited on-demand read only with its verified scope and live consent); the same gate lifts the outward refusal after the mail read for this one action. The package then decides replay, revision and ordering under the application row lock. The gate locks person and Run (`FOR SHARE`, the actor pin) → Gmail mutex → connection → digest and reads taint `FOR SHARE`, never upgrading. `plugin.phd_application.mail_fact.list` passes `gmailApplicationFactsAudienceAdmitted` in the same `authorize` and again in `releasePluginResult`: the owner directly, or an Agent only in a Run of the owner's private conversation of the Project, whose taint then records a `core:gmail_digest` sensitive read of the owner (outward writes refused). **fail_closed**. |
-| `source.gmail.summary.share` | `server/src/modules/sources/gmail/gmailSummaryShare.ts` | A human posts their edited preview under their own identity to a conversation in the same Project. The preview resolves effective readers. Posting rechecks the reviewed audience, source owner and destination membership and records provenance with the command receipt and policy audit. **fail_closed**. |
-| `source.gmail.monitor.propose` | `server/src/modules/sources/gmail/gmailMonitorProposal.ts` | Drafts a private `gmail_monitor_create` proposal (visibility `private`, owner = the instructing person, no Project on the row). The executor refuses unless the stored Run is the person's own `manual` turn (not delegated, continuation or unattended) and `runAudience` is that person alone (ADR 0030 decision 4). It reads no mail and returns no criteria. Only the owner's acceptance applies it (`registerGmailMonitorProposalApplier`); scenario check, replay lookup and insert share one transaction behind the owner's locks. **fail_closed**. |
-| `memory.write` | `server/src/modules/systemActions/systemActionDispatcher.ts` | An Agent's own bounded write (ADR 0003 §2). In `ORIGIN_GATED_PROJECT_WRITES`: allowed from a person's turn, `require_approval` from an unattended origin — **except** a persona write on an `agent`-scope entry, the single exception ADR 0003 §5 and ADR 0017 §1–§2 name, whose origin test runs the other way round. The exemption is scoped to that one write, never to the action: `memoryPolicyContext` resolves it server-side from the input for a create and from the target row for a revision, and `ruleUnattendedProjectWrite` reads only that flag. What the exemption grants is passage past the *origin* boundary; `decidePersonaWrite` then applies ADR 0003 §5's table, so an unattended Run whose responsible person is not the Agent's owner leaves a proposal for the owner rather than applying. Reach changes become proposals in `memoryDirectWriteExecutors.ts`. **fail_closed**. |
+| `source.gmail.digest.manage` (also shared by `source.gmail.application_updates.execution_options` and `source.gmail.application_updates.select_execution`) | [Operation core](../../server/src/modules/systemActions/operations/executor.ts) → [card operations](../../server/src/modules/sources/gmail/gmailApplicationExecution.ts) | Both target the owner's private `proposal` through the human-only `public_api`. The read-only metadata query audits the policy decision through the separate operation audit pool. The keyed command commits its policy audit and receipt with the [in-place Agent/model choice](../modules/sources.md#agent-and-model-chosen-on-the-card). Approval remains separate (ADR 0034 §3). **fail_closed**. |
+| `source.gmail.digest.propose` (Agent tool `source.gmail.application_updates.propose`) / `source.gmail.application_updates.manage` (Agent tools `.list`, `.set_status`) | [Agent executors](../../server/src/modules/sources/gmail/gmailApplicationUpdates.ts) | [Gateway and dispatcher](#system-actions-and-agent-tools) enforce the mapped policies. `ownerTurn` requires the requester's own `manual` turn in a Project conversation whose readers all read the Project. Drafting requires Project edit access and PhD Application enabled and bound. Only the owner can accept the `gmail_digest_create` application card (effects, Agent and model). Acceptance rechecks Project, conversation and connection generation and creates or changes the rule with its `application_update` consent. `.list` (`side_effects: none`) records a sensitive read only when `ownerOnlyConversation` holds and the result includes a requester-owned rule or a backfill report. Other members' shared status alone records none. `.set_status` uses owner commands for the requester's own pause/end. Pausing another member's shared rule or resuming any shared rule calls `setProjectApplicationAutomationStatus` (`lockAuthority: false`). [After a sensitive read](../modules/sources.md#automatic-application-updates-adr-0034), `TAINTED_RUN_WRITES` includes `.propose` and `.set_status`. **fail_closed**. |
+| `source.gmail.monitoring.status` | [Status tool](../../server/src/modules/sources/gmail/gmailMonitoringStatusTool.ts) | Agent query of Rainver's own monitoring state, only in the requesting person's own `manual` turn: their private conversation (of a Project or not) or a Project conversation whose readers all read it. Address, counts and mailbox times only where that person alone reads; elsewhere the summary's content-free `owner_view` offers that person (only them) an in-place panel read through `monitoring.status.mine`. Other members' shared automations are content-free under `.project_list`'s rule, including ended ones (no times). Sends Google nothing, reads no mail and needs no Gmail consent. **fail_closed**. |
+| `monitoring.status.read` (Agent tool `monitoring.status.list`; HTTP query `monitoring.status.mine`) | [Status tool](../../server/src/modules/monitoringStatus/monitoringStatusTool.ts) | Agent query of the status of every kind of monitoring, schedule and automatic follow-up ([System Actions](SYSTEM_ACTIONS.md#monitoring-and-schedule-status)). Only in the requesting person's own `manual` turn (also at its lineage root; delegated, scheduled and system Runs refused) where the Run's whole audience is that person (`private`) or every reader reads its Project (`project_shared`). Each kind is read under its owning module's read rule; a shared audience gets only Project-visible kinds and the rest as `withheld`, which its person reads (only they, user principal) in place through `monitoring.status.mine` — the private view of that Project, to their browser, never an Agent tool. Reads no mail, Source item, prompt, configuration, output or log; writes nothing. **fail_closed**. |
+| `library.link.save` | [Save operation](../../server/src/modules/sources/libraryLinks/saveOperation.ts) | Agent core command, only the person's own Web personal Assistant `manual` turn (Rooms, Project/direct conversations, WeChat, delegated and scheduled Runs refused). The exact link (no dropped path, query or fragment; CJK punctuation ends a link) and any title must be in the person's current `user` message. Only the person's own hand-saved personal item in the Assistant Space (a slot taken by a Source subscription item is refused, `library_link_other_source`); refused, with receipt replay, while the Space's model egress is off; a named readable Project of that Space gets only a private link visible to them (`source_item_private_project_links`); another Space is refused without copies; no share parameter. Refused when the Run context holds sensitive or another owner's restricted material. Receipt/replay without oversight. Body fetch reuses the extraction job, retention and outbound guard ([Library](../modules/library.md#saving-links-from-a-conversation)). **fail_closed**. |
+| `library.link.read` (Agent tool `library.link.status`) | [Status tool](../../server/src/modules/sources/libraryLinks/statusTool.ts) | Agent query of links the person saved by hand (by id or URL, at most five) in the Assistant Space, only in their Web personal Assistant launch. Any item not saved by hand (Source subscription, Project, another person) is answered as no match, by URL and id alike. Released through the personal model channel: Space model egress, each item's own read and Source release (`personalSourceRelease`), recorded as Session model context and Agent reads, so revocation retires the context. Returns the conversation's `space_id`, save/fetch state codes from the item's own fetch jobs only (`ITEM_FETCH_JOB_SQL`), the Reader path and still-readable private Project links, never page text. Writes no Library state. **fail_closed**. |
+| `information.center.read` (Agent tool `information.center.read`) | [Assistant read](../../server/src/modules/informationCenter/assistantRead.ts) | Agent query of the person's follows and collected items, only in their Web personal Assistant launch. Every row is re-checked in one repeatable-read transaction under the personal Assistant lock and each Space's egress fence: launch re-authorization, goal and item read gates, Source consent for external model egress, and `personalSourceRelease` per item (`reader` at `summary`). Failures are counted as withheld, never named. Released Sources are recorded as Session model context and Agent reads. Returns pointers, times and reason kind only. **fail_closed**. |
+| `information.follow.propose` (Agent tool `information.follow.propose`) | [Follow proposal](../../server/src/modules/informationCenter/followProposal.ts) | Owner-only private `information_follow` card from the personal Assistant: duplicate check and reuse of a compatible readable personal topic, adjust only a personal topic the person owns, idempotent per key; the executor (the person's own Agent, never the managed Assistant) is bound and shown when drafted. Nothing changes until the owner accepts; the applier, under a per-person-and-Space lock, re-checks that exact executor (no substitution) and equivalent or similar topics accepted since (no second topic, no fuzzy merge), then begins (`SourceGoalConversation`), follows or adjusts. **fail_closed**. |
+| `information.relation.manage` (Agent tool `information.topic_relation.manage`) | [Assistant relations](../../server/src/modules/informationCenter/assistantRelations.ts) | Agent creates or revokes the person's topic relations through the page's repository and read checks, recorded `created_by='agent'` with the run, at most 20 creations plus revocations per person per day; unreadable ends refused. **fail_closed**. |
+| `information.alert.manage` (Agent tool `information.alert.manage`) | [Assistant alerts](../../server/src/modules/informationCenter/alerts/assistant.ts) | Agent lists, creates, updates, pauses and cancels the person's own alert rules and sets their alert settings through the page's store, only in their Web personal Assistant launch; recorded as the agent with the run, at most 30 changes per person per day; a topic the person cannot read, or a Source they do not read themselves (consent, not archived or deleted, its own Project-scoped content gate — not merely bound to a topic they read), is refused; reads no result content and gives the model rules by id only (`target_name` null). Queueing, every quiet-hours retry and the WeChat send re-check the person, rule (and that it still covers this alert's topic and own Source), result, topic, Source, Project, follow and, for a summary-only copy, that what alerted is visible from the title; any loss withdraws. **fail_closed**. |
+| `schedule.manage` (Agent tools `schedule.preview`, `schedule.update`, `schedule.set_status`, `schedule.run_now`, `schedule.create_automation`, `schedule.request_own`, `schedule.request_status`; user queries/commands `schedule.request.options`, `schedule.request.choose`) | [Schedule control](../../server/src/modules/monitoringStatus/scheduleControl.ts) | Operation-core commands (policy-audited, keyed by the tool call, one transaction) for an Agent principal only, in the requesting person's own direct turn (`assertDirectInstructionActor` + `monitoringTurn`; scheduled, delegated, continuation and Automation Runs refused, so a timer cannot change a schedule or raise its own authority). A `project_shared` audience addresses only that Project's own items of Project-visible kinds; personal kinds are refused without being named, and `schedule.request_own` drafts an owner-only `schedule_request` card instead (only its owner reads its options, chooses an item, whose adapter `prepare` checks it, and accepts the shown revision; acceptance rechecks the active person and Project read access and runs the adapter as that person; `schedule.request_status` returns only the state, to the same person's direct turn in the same Project). Workflow Automations resolve the Workflow among those the person may use (`canReadAssetOwnerScope`) and the service pins its approved version. Each category's adapter calls its owning domain's own locks and write path (Automations: `lockAutomationConfiguration`/`lockAutomationFire`, `AutomationService` with its owner, Project writer, preflight and credential-grant rules). A kind or request the domain cannot take is refused with its reason. **fail_closed**. |
+| `source.gmail.application_updates.project_manage` (`.project_list`, `.project_set_status`, `.project_set_schedule`) | [Project operations](../../server/src/modules/sources/gmail/gmailProjectApplicationUpdates.ts) | Human-only `public_api` ([ADR 0034 §8](../decisions/0034-gmail-application-updates.md#8-management-and-results)). Project readers see active or paused shared rules with live `application_update` consent for that Project and mailbox, and (`ended`) shared rules that a lost authorization or consent ended in the last 30 days and that no live rule of the same owner replaced: owner, reason and the owner's next action only. Status includes coverage start (`covered_until`) and `failure_count`. It excludes mailbox address, message counts, per-message outcomes, Gmail links and ledger. Non-readers, private rules and out-of-scope targets get a hidden 404. Editors (`canWriteProject`, `lockAuthority: true`) may pause an active shared rule or resume a paused one whose current `last_error_code` is null under the same live consent, card, Agent and model. Resume rechecks owner edit access, package enablement and binding, Agent and private execution conversation. Viewers get `gmail_digest_project_edit_required`, ended consent yields `gmail_digest_consent_ended` or `gmail_reauth_required`, and a reason-paused rule requires a new owner card (`gmail_digest_owner_card_required`). `.project_set_schedule` lets the same editors change only a shared rule's missed-mail check in place under the owner's live Project consent, no card, no mailbox read ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md)). **fail_closed**. |
+| `source.gmail.application_updates.flag` | [`flagGmailApplicationMessage`](../../server/src/modules/sources/gmail/gmailApplicationUpdates.ts) | Owner review only (`TAINTED_RUN_WRITES`). Shares the [delivery, current launch, consent, audience and message checks](../modules/sources.md#automatic-application-updates-adr-0034) with `mail_fact.apply`. Updates a `pending` or `review` item to `review` with a fixed reason and up to five distinct candidate application IDs. `conflict` requires a recorded conflict for the same Space, user, Project and source message. **fail_closed**. |
+| Shared mail item Task projection | `plugins/corePorts.ts`, `policy/decisionCore.ts` | ADR 0034 §5a. An accepted item effect on the current locked rule is required. The host supplies the nested authorization only for Task creation, status or date inside the verified mail fact transaction. The automation retains Agent identity, Project authority checks and Task fan-out limits. Ordinary unattended Task operations still require approval. |
+| `plugin.phd_application.mail_fact.apply` / `plugin.phd_application.mail_fact.list` | [Authorization](../../server/src/modules/plugins/operationRegistry.ts) · [release](../../server/src/modules/plugins/releaseGate.ts) | Only the owner's application-update delivery Run can apply facts to its Project. `gmailApplicationFactAdmitted` gates authorization (hidden 404). See [Sources, Writes](../modules/sources.md#automatic-application-updates-adr-0034) for release to the current launch, fact checks, digest versus on-demand provenance and lock order. The ledger admits the owner directly or an Agent only in a private conversation of that Project whose sole reader is the owner. Agent release rechecks that audience and records sensitive `core:gmail_digest` taint, so the Run's outputs stay private. **fail_closed**. |
+| `source.gmail.summary.share` (also governs `source.gmail.summary.preview`) | [Gmail summary operations](../../server/src/modules/sources/gmail/gmailSummaryShare.ts) · [executor](../../server/src/modules/systemActions/operations/executor.ts) | Both human-only actions check the owner's private reply and Gmail read log, Project access and active membership in the destination Room with an active conversation in that Project. The metadata preview and each new post compute the [audience version](../modules/sources.md#sharing-a-private-gmail-summary) using Room-level reader IDs and `session_id`. Listing readers excluded from a frozen conversation grants no access. A new keyed command rechecks access, audience version and provenance under transaction locks. Only a new post checks the owner's conversation read access via `addRoomUserMessage` → `getRoomConversation` (hidden 404 on denial). The transaction commits the post, provenance, receipt and policy audit together and starts no Agent Run. **fail_closed**. |
+| `source.gmail.monitor.propose` | `server/src/modules/sources/gmail/gmailMonitorProposal.ts` | With a shared Gmail context it returns guidance alone unless the person explicitly wants reminders for their own mailbox (`personal_reminder: true`). The personal path drafts a private `gmail_monitor_create` proposal (visibility `private`, owner = the instructing person, no Project on the row). The executor admits only the person's own `manual` turn (not delegated, continuation or unattended) in a Project conversation whose readers all read the Project (`ownerTurn`: private, Room or mainline) or in a conversation outside a Project whose `runAudience` is that person alone (ADR 0030 decision 4). It reads no mail and returns no criteria; where others read, its result names no mailbox, rule or address and the owner chooses among several mailboxes on the card. Only the owner's acceptance applies it (`registerGmailMonitorProposalApplier`); scenario check, replay lookup and insert share one transaction behind the owner's locks. **fail_closed**. |
+| `memory.write` | [Dispatcher](../../server/src/modules/systemActions/systemActionDispatcher.ts) · [gateway](../../server/src/modules/systemActions/gateway.ts) | For `ORIGIN_GATED_PROJECT_WRITES`, [`ruleUnattendedProjectWrite`](../modules/policy.md#stateless-engine-rules) passes `manual` through the origin check without authorizing direct writes. The sole exception for unattended or missing origins requires policy action `memory.write`, `memory_persona_write=true` and `memory_action_id` of `memory.remember` or `memory.revise`. Otherwise `require_approval` stops dispatch before execution and creates no proposal. [`memoryPolicyContext`](../../server/src/modules/memory/memoryPolicyContext.ts) identifies an `agent`-scope persona by `memory_type` from validated create input (default `semantic`) or the Agent’s own active, undeleted `agent`-scope target in the same Space on revision. After policy allows execution, [executors](../../server/src/modules/memory/memoryDirectWriteExecutors.ts) route reach changes and `requires_proposal` writes to proposals. Under [Memory’s write limits](../modules/memory.md#main-write-flows), `decidePersonaWrite` permits direct persona writes only for the Agent owner’s unattended work. Other persona writes require a proposal for the owner (ADR 0003 §5, ADR 0017 §§1–2). **fail_closed**. |
 
 ### Non-PolicyGateway revalidation guards
 
@@ -323,23 +335,23 @@ Delivery persistence; there is no manual context-artifact attachment guard.
 
 #### Shared authorizers
 
-One authorizer per kind of decision, so a new route inherits the rule instead of
-restating it. None of these is an action-registry entry; each is the single
-function every caller of its kind goes through. Listing them here is how a
-reviewer finds every enforcement point: by finding the function's callers.
+This table lists reusable checks and their main call paths. To review an
+entry point, follow the checks its caller combines, including any separate
+Space or Project authorization. Callers may embed a predicate in a query,
+call an assertion or filter a batch.
 
 | Authorizer | Where | What it decides |
 |---|---|---|
-| `bodyWithheld` (`access/contentAccessTypes.ts`) | every body serializer | Whether a row's body is returned or withheld, from a computed `ContentAccessLevel`. Base rows carry no level, so a read path that forgets it cannot compile. |
-| `assertAgentOwner` (`agents/agentAccess.ts`) | every Agent mutation | Who may change an Agent; an unowned system Agent belongs to the Space owner/admin. |
-| `assertThreadReadable` (`inquiry/threadAccess.ts`) | every Thread path | Read, change, or publish on a Thread, with the purpose named at the call site. |
+| [`bodyWithheld`](../../server/src/modules/access/contentAccessTypes.ts) | [`agentOut`](../../server/src/modules/agents/agentRepositoryHelpers.ts) and [Run mappers](../../server/src/modules/runs/runReadModel.ts) | Withholds guarded fields for any level other than `full`, including unexpected values. The compile-time check is local to mapper signatures. `agentOut` requires `effective_access_level` via `WithAccessLevel<AgentRecord>`. Run output uses `VisibleRunRecord` and detail mappers take an explicit level. |
+| [Agent checks](../../server/src/modules/agents/agentAccess.ts) | [Operations](../../server/src/modules/agents/operations.ts) and [repository](../../server/src/modules/agents/repository.ts) | For definition/config edits and version restores, `canChangeAgent` checks content ownership or, for an unowned Agent, active Space owner/admin membership. It rejects `system_assistant`. `assertAgentOwner` turns refusal into a 404. For managed Assistant settings, `canConfigureAssistant` requires the personal Space’s active owner, the shared Space’s creator or the active, undeleted Project’s owner. Resource-only edits require the current version. `canConfigureAgentResources` and `canWriteRuntimeProfiles` use the Assistant rule for managed Assistants and `canChangeAgent` otherwise. |
+| [`threadReadableSql`](../../server/src/modules/inquiry/threadAccess.ts) | [Problem queries](../../server/src/modules/inquiry/problemReadModel.ts) and [signals](../../server/src/modules/inquiry/signalService.ts) | The Thread root predicate counts Space oversight for `read` and `read_content`. Only `read_content` requires `full`. Both `change` and `publish` exclude oversight, and `publish` also requires `space_shared`. `assertThreadReadable` checks one Thread in the given Space and Project (404 on refusal). `readableThreadIds` filters same-Space Thread IDs without a Project filter. Callers separately authorize Project reads or writes. |
 | `authorizeCredentialSpend` (`policy/credentialSpend.ts`) | every ModelProvider spend | See `runtime.use_credential` above. |
-| `effectiveRunTrigger` (`systemActions/effectiveRunTrigger.ts`) | persona writes | A Run's origin **and** the person responsible for it, from one row. `authorizeCredentialSpend` uses the same resolver, which follows parent and continuation-cause links to the verified root. |
-| `createOutboundGuard` / `fetchGuarded` (`@rainver/outbound-guard`, `sources/outboundUrlSafety.ts`) | every server-side fetch of a member-supplied URL | Which addresses may be dialled, pinned against DNS rebinding, with the redirect, credential and body rules. ModelProvider calls are deliberately outside it (D2). |
-| `contentReadSql` + `runReadSql` / `proposalReadSql` / `artifactReadSql` / `runInheritedReadSql` (`access/contentAccessSql.ts`) | the cross-domain readers: tasks, projectWork, agentGroups, sources, plans, frontendSupport | The read predicate for its data class. Lives in `access/` rather than a product module so those domains can import it without coupling (B33). Not every reader: the canonical `runs`, `proposals`, `artifacts` and `projects` repositories still compose the same pair by hand beside their own predicates, which `contentAccessSql.ts` records at its own definition. A term added here does not reach them. |
-| `assertWritableSpaceObject` (`knowledge/knowledgeWriteAccess.ts`) | every note and Knowledge-source mutation | Who may change a shared object: anything but `space_shared` belongs to its owner, and a Project-bound object also needs Project write. |
-| `helperProcessEnv` (`packages/host-daemon/src/providerBinding.ts`) | every daemon helper that runs a vendor runtime | What a spawned helper inherits: the machine's environment minus that runtime's vendor credentials. |
-| `csrfOriginAllowed` / `stateChangingReadAllowed` (`gateway/csrfOrigin.ts`) | every cookie-authenticated write, and the seven GETs whose effects reach past their response | Whether another site caused this request. The two are deliberately not the same rule: the write check refuses an explicit cross-site `Sec-Fetch-Site` or a foreign `Origin` and otherwise allows, leaving the rest to `SameSite=Lax`; the read check **fails closed**, because a top-level cross-site navigation carries no `Origin` at all. |
+| `effectiveRunTrigger` (`systemActions/effectiveRunTrigger.ts`) | System action origin checks, persona writes and Run-based credential spend (`authorizeCredentialSpend`) | Follows `parent_run_id` or, for a `continuation`, `cause_run_id` within the Space. Reads origin (`trigger_origin`) and responsible person (`instructed_by_user_id`) together from the verified root. A continuation without a recorded cause stays `continuation`. Broken, cyclic or overlong chains yield `unverified`. Neither case identifies a responsible person or inherits `manual`. |
+| [`createOutboundGuard`](../../packages/outbound-guard/src/guard.ts) / [`fetchGuarded`](../../server/src/modules/sources/outboundUrlSafety.ts) | Control-plane HTTP callers such as Source fetches. The [Folder clone proxy](../../server/src/modules/projectFolders/ioDomain.ts) reuses address checks and pinning only. | [Guarded HTTP](SECURITY_AND_ACCESS_BOUNDARIES.md#outbound-http) also enforces redirect, credential and body rules. ModelProvider calls use a separate transport. A private address alone does not establish [local egress](../modules/provider-policy.md#local-deployments). |
+| [Shared read predicates](../../server/src/modules/access/contentAccessSql.ts) in `access/` avoid cross-domain imports from `runs/` (B33). | [`listActiveRoomRunIds`](../../server/src/modules/runs/repository.ts) uses `runReadSql`, as does [`lastUsedConversationModel`](../../server/src/modules/projects/projectAgents.ts) with oversight disabled. [Pending Proposal and decision lookups](../../server/src/modules/proposals/proposalDecisionExecutor.ts) use `proposalReadSql`. [Task Artifact and evaluation lists](../../server/src/modules/tasks/repository.ts) use `artifactReadSql` and `runInheritedReadSql` respectively. [`listRuns`](../../server/src/modules/runs/repository.ts), [Project summary Run, Proposal and Artifact counts](../../server/src/modules/projects/repository.ts) and [`loadDetailRow`](../../server/src/modules/artifacts/repository.ts) combine `contentReadSql` and `roomRunReadAccessSql` directly. | `contentReadSql` checks active Space membership, resource scope and content visibility. Run, Proposal and Artifact reads through the wrappers also require `roomRunReadAccessSql` on `id`, `created_by_run_id` and `run_id` respectively. For a Room-backed Run the viewer must be an active member of an active Room, read its Project and belong to any frozen conversation audience. `runInheritedReadSql` leaves a NULL Run reference to the parent checks. Otherwise a same-Space Run must exist and pass `runReadSql`. Only callers of a wrapper inherit changes specific to it. |
+| [`assertWritableSpaceObject`](../../server/src/modules/knowledge/knowledgeWriteAccess.ts) | Examples include [Knowledge Source updates, Note rollback and placement changes](../../server/src/modules/knowledge/repository.ts), [tree reorder](../../server/src/modules/knowledge/notesTreeReorder.ts) and [capture relocation](../../server/src/modules/capture/relocationService.ts). | Looks up an existing `space_objects` row by ID in the caller’s Space. Missing or out-of-Space rows always yield 404. The owner passes the object check. Non-owners need both `space_shared` visibility and `full` access computed without oversight. If `primary_project_id` is set, everyone including the owner also needs [Project write access](../../server/src/modules/projects/access.ts). The check includes soft-deleted rows so Notes can be deleted again or rolled back. Permission refusals default to 404. After disclosing the object, callers such as `addNotePlacement` explicitly select 403. |
+| [`helperProcessEnv`](../../packages/host-daemon/src/providerBinding.ts) | Examples include ACP probes, ambient history and the Source capability check. | Filters the supplied environment by runtime-specific vendor prefixes. OpenCode and missing or unknown runtimes use the full configured prefix list. [`keepStateRoots`](../modules/hosts.md#helper-process-env) restores only named state roots present in the input. |
+| [`csrfOriginAllowed` / `stateChangingReadAllowed`](../../server/src/gateway/csrfOrigin.ts) | [Gateway `onRequest` hook](../../server/src/gateway/appShell.ts) and [individually guarded GET routes](SECURITY_AND_ACCESS_BOUNDARIES.md#guarded-get-routes) | The gateway origin check skips GET, HEAD and OPTIONS. For other methods it rejects any nonempty `Sec-Fetch-Site` outside `same-origin`, `same-site` and `none`, then rejects a nonempty `Origin` if malformed or foreign to `PUBLIC_BASE_URL`. It allows both headers to be absent. The separate GET check gives `Origin` precedence and fails closed without a recognized signal. The gateway or route responds with 403 on refusal. |
 
 ### WIRED_VIA_PROPOSAL action inventory
 
@@ -350,19 +362,31 @@ The `record_failure_mode` field on WIRED_VIA_PROPOSAL actions is **declarative i
 the expected audit posture of the action but does not drive direct enforcement. The `proposal.apply` gate
 is the actual fail_closed audit and approval boundary for all of these actions.
 
+The three Memory [policy names](../../packages/protocol/src/policy.ts) describe
+proposal paths. The [Memory repository](../modules/policy.md#proposal-creation-and-application)
+checks `proposal.create` for all three. The [outer commands](../../packages/protocol/src/memoryOperations.ts)
+use `proposal.create` for create and update proposals and `memory.own.status`
+for archive. At acceptance, [`proposal.apply`](../../server/src/modules/policy/gateway.ts)
+checks support for the `proposal_type`. The [registry](../../server/src/modules/proposals/applierRegistry.ts)
+maps all three types to `applyMemoryProposal`, and [`applyByType`](../../server/src/modules/memory/memoryApplyRepository.ts)
+selects create, update or archive by `proposal_type`. The [canonical applier](../modules/memory.md#ownership-and-invariants)
+also handles permitted owner actions, manual publication imports and bounded Agent
+writes. Agent writes remain subject to [ADR 0003](../decisions/0003-memory-proposal-flow.md)
+(including §5 for persona) and retained-Project isolation.
+
 | Action | Protected via | Notes |
 |--------|--------------|-------|
-| `memory.create` | `proposal.apply` gate | The proposal route. No direct PolicyGateway call site. |
-| `memory.update` | `proposal.apply` gate | Memory updates require proposal approval. No direct PolicyGateway call site. |
-| `memory.archive` | `proposal.apply` gate | Memory archive requires proposal approval. No direct PolicyGateway call site. |
-| `knowledge.create` | `proposal.apply` gate | `knowledge_create` creates active KnowledgeItem rows only after proposal acceptance. No direct PolicyGateway call site. |
+| `memory.create` | `proposal.apply` gate | `memory.propose_create` submits a `memory_create` proposal for a new entry. |
+| `memory.update` | `proposal.apply` gate | Human content edits through the Memory API use `memory.propose_update` to submit a `memory_update` proposal, even for the owner. |
+| `memory.archive` | `proposal.apply` gate | The [`memory.archive` command](../../server/src/modules/memory/humanOperations.ts) uses `memory.own.status`. Owners can directly archive their active entries. A standalone owner archive of an Agent persona returns 409. For a [visible active entry with another owner or no owner](../modules/memory.md#main-write-flows), the command submits or reuses a `memory_archive` proposal. |
+| `knowledge.create` | `proposal.apply` gate | `knowledge_create` creates an active KnowledgeItem on approval. [Manual snapshot import](#knowledge-policy-and-proposal-boundary) uses a separate action. |
 | `knowledge.update` | `proposal.apply` gate | `knowledge_update` creates a new KnowledgeItem version and marks the previous row superseded. No direct PolicyGateway call site. |
 | `knowledge.archive` | `proposal.apply` gate | `knowledge_archive` archives an item. No direct PolicyGateway call site. |
 | `claim.create` | `proposal.apply` gate | `claim_create` creates a global Claim atom. No direct PolicyGateway call site. |
 | `claim.update` | `proposal.apply` gate | `claim_update` updates a global Claim atom. No direct PolicyGateway call site. |
 | `claim.archive` | `proposal.apply` gate | `claim_archive` archives a global Claim atom. No direct PolicyGateway call site. |
 | `object_relation.create` | `proposal.apply` gate | `object_relation_create` creates an FK-backed ObjectRelation. No direct PolicyGateway call site. |
-| `object_relation.delete` | `proposal.apply` gate | `object_relation_delete` archives an ObjectRelation. No direct PolicyGateway call site. |
+| `object_relation.delete` | `proposal.apply` gate | `knowledge.relation.propose_archive` submits `object_relation_delete`, which archives the relation on approval. |
 | `memory_maintenance_packet` | `proposal.apply` gate | Private packets remain creator-only. Explicit `visibility = space_shared` + `review_scope = space_ops` packets are reviewable only when the `retrieval.space.settings` `context_ops_review_mode` field permits the reviewer role. No canonical Memory writes and no direct PolicyGateway call site. |
 | `retrieval_maintenance_packet` | `proposal.apply` gate | Private packets remain creator-only. Explicit `visibility = space_shared` + `review_scope = space_ops` packets are reviewable only when the `retrieval.space.settings` `context_ops_review_mode` field permits the reviewer role. May create child ObjectRelation proposals for supported findings. No direct PolicyGateway call site. |
 | `retrieval_diagnostics_packet` | `proposal.apply` gate | Private packets remain creator-only. Explicit `visibility = space_shared` + `review_scope = space_ops` packets are reviewable only when the `retrieval.space.settings` `context_ops_review_mode` field permits the reviewer role. No canonical Knowledge or Memory writes and no direct PolicyGateway call site. |
@@ -380,79 +404,123 @@ reuse the user detail read model.
 
 ### Knowledge policy and proposal boundary
 
-Knowledge durable writes are implemented through `ProposalApplyService` and
-protected by `proposal.apply`. The action registry marks `knowledge.create`,
-`knowledge.update`, and `knowledge.archive` as `WIRED_VIA_PROPOSAL`. The same proposal-gated
-boundary protects Claim/ObjectRelation writes through `claim.create`,
-`claim.update`, `claim.archive`, `object_relation.create`, and
-`object_relation.delete`.
+**Proposal submission and application.** The [eight KnowledgeItem, Claim and ObjectRelation actions](#wired_via_proposal-action-inventory)
+are `wired_via_proposal` in the [policy registry](../../packages/protocol/src/policy.ts).
+The [operation definitions](../../packages/protocol/src/systemActions.ts) map the
+[Item, Claim and relation commands](../../packages/protocol/src/knowledgeProposalOperations.ts)
+to `proposal.create`. [Submission](../../server/src/modules/knowledge/proposalOperations.ts)
+creates pending proposals. The `proposal.accept` command has a separate policy check.
+Before dispatch, the [apply service](../../server/src/modules/proposals/applyService.ts)
+checks the decider and calls `enforceProposalApply()` with the
+[live applier registry](../../server/src/modules/proposals/applierRegistry.ts).
+The [apply gate](../modules/policy.md#proposal-apply-gate) denies unsupported
+types (`unsupported_proposal_type`) and fails closed on ALLOW audit failure.
+The eight actions' `best_effort` declarations do not control that audit.
 
-The `proposal.apply` gate's supported set is the live applier registry
-(`PgProposalApplyService.supportedProposalTypes()`), which registers
-`knowledge_create`, `knowledge_update`, `knowledge_archive`, plus `claim_create`,
-`claim_update`, `claim_archive`, `object_relation_create`, and
-`object_relation_delete`. Unsupported proposal types still deny at the
-`proposal.apply` gate with `unsupported_proposal_type`.
+[Knowledge appliers](../../server/src/modules/knowledge/proposalApplier.ts) implement
+the three item, three Claim and two ObjectRelation proposal types listed above.
+When the proposal identifies a human creator or the human owner of an Agent-authored proposal,
+`withKnowledgeAuthority` [rechecks that person's authority](../../server/src/modules/knowledge/proposalAuthority.ts)
+under lock, including current Project reads, full access to resolved references
+without oversight and ownership of target items and claims. Submission requires
+Project write for the named Project or target's primary Project. Apply checks
+Project read there and evaluates the approver separately. Relation creation
+and archival also require the proposal creator to read and own both endpoints.
 
-Knowledge read endpoints use canonical content access: `space_shared` is
-member-readable after scope checks, `private` has owner base access, and
-ordinary `selected_users` readers require an active explicit grant. Eligible
-Space oversight is the sole additional read path. Proposal creation and apply
-retain their separate mutation/ownership checks; oversight alone grants no
-durable-write authority.
-Relation reads omit rows unless both endpoints are visible to the viewer.
-`ProposalApplyService` also performs domain-specific Knowledge authorization
-after `proposal.apply` allows acceptance, so malformed proposals cannot mutate
-or relate Knowledge the actor cannot read.
+**Manual snapshot import.** The [publication route](../../server/src/modules/publications/routes.ts)
+reaches a [registered](../../server/src/modules/systemActions/operations/runtime.ts)
+human-only [import command](../../server/src/modules/publications/operations.ts).
+Both publication creation and `publication.import` use `content.access.manage`
+with [`force_record: true`](../../server/src/modules/systemActions/operations/registrationSteps.ts).
+The [executor](../../server/src/modules/systemActions/operations/executor.ts)
+requires a policy decision record in the command transaction before execution.
+The [`space_object` registration](../../server/src/modules/ontology/entities.ts)
+permits [publication](../../packages/protocol/src/publications.ts). Its adapter
+serializes active KnowledgeItems only. The publisher must own the source,
+have full access without oversight, pass any primary Project read check and
+hold active membership in the source and every target Space.
+The [service](../../server/src/modules/publications/service.ts) checks active
+membership in an explicit target and locks the publication. An existing import
+for that publication and Space returns the prior import details even after revocation.
+Only the importer sees the copy ID. A new import requires an active publication,
+matching snapshot version and SHA-256 hash. The [`space_object` adapter](../../server/src/modules/publications/publicationRegistry.ts)
+validates the snapshot and inserts an independent, importer-owned `private`
+SpaceObject and active version-1 KnowledgeItem without a Knowledge proposal.
+The copy, import provenance and receipt [commit together](SECURITY_AND_ACCESS_BOUNDARIES.md#8c-targeted-publications).
+This grants no live source access or general direct Wiki write authority.
+[Later updates and archival](../modules/knowledge-base.md#canonical-lifecycle-ownership)
+still require approved proposals.
 
-Knowledge source monitoring is not complete. The apply service has an explicit
-Knowledge branch in source monitoring to document the boundary. There is no
-evaluator for external or untrusted Activity/Artifact-derived Knowledge.
+**Source trust.** The [Memory applier](../../server/src/modules/memory/memoryApplyRepository.ts)
+calls [`evaluateMemoryProposal()`](../../server/src/modules/memory/sourceMonitoring.ts).
+The proposal apply service has no Knowledge source-monitoring branch. Item create/update pass
+recognized `source_refs` to the [provenance writer](../../server/src/modules/memory/memoryApplyProvenance.ts).
+The item command accepts optional string `source_trust` and the
+[database](../../server/src/db/schema/memory.ts) constrains stored trust values.
+Claim evidence has a [separate trust enum](../../server/src/db/schema/knowledge.ts)
+checked by the applier. For `knowledge.claim.propose_create` and
+`knowledge.claim.propose_update`, each supplied [evidence entry](../../packages/protocol/src/knowledge.ts)
+accepts two optional snapshot objects. The [repository](../../server/src/modules/knowledge/repository.ts)
+sets the proposal's `source_policy_snapshot` from `source_policy_snapshot` first,
+then `source_policy_snapshot_json`, defaulting to `{}`. If `source_connection_id`
+is present, submission verifies an undeleted connection in the same Space and
+the [applier](../../server/src/modules/knowledge/proposalApplier.ts) queries its
+current policy even when the payload supplies a snapshot. Apply checks the
+payload fields in the same order and stores the first object, including the
+normalized `{}`, in `claim_sources.source_policy_snapshot_json`. Only if neither
+field holds an object does it fall back to the connection snapshot (or `{}`
+without a connection).
+These checks do not evaluate the trustworthiness of Activity or Artifact
+content. [B24](../BOUNDARIES.md) still requires the proposal and Sources flow
+for extraction from editor documents. Knowledge writes must never automatically
+enter Memory or an accepted Runtime Context Delivery.
 
-Knowledge must not automatically enter Memory or Runtime Context. A Knowledge
-write does not create Memory.
+**Reads.** [Knowledge queries](../../server/src/modules/knowledge/repository.ts)
+apply [content access](../../server/src/modules/access/contentAccessSql.ts).
+Active Space membership and applicable Project and folder scope are required.
+A Project share can satisfy Project scope only. Owners have object-level
+`full` access, including to `private` rows. For ordinary non-owners,
+`space_shared` admits scoped members and `selected_users` requires an unrevoked
+grant. Read access may be summary only. Eligible Space oversight can widen
+reads without granting write authority.
+For KnowledgeItem and Claim lists and details, `withSourceLineage` also checks
+that the viewer can read the [entire Source lineage](../../server/src/modules/retrieval/objectSourceConnections.ts).
+If that check fails, even an owner's row becomes `summary` with `excerpt` set
+to `null`. The [response mappers](../../server/src/modules/knowledge/knowledgeRepositoryMappers.ts)
+withhold the body and return `null` for the item's `content_preview`.
+[Item references and Claim evidence](../../server/src/modules/knowledge/claimEvidenceAccess.ts)
+have their own current access and lineage checks. Relation queries require
+both ends readable. [Relation filtering](../../server/src/modules/knowledge/relationAccess.ts)
+also checks Note lineage and withholds evidence summaries and metadata unless
+both ends and any source Claim or object are readable in full and lineage passes.
 
-The automation policy preflight calls `computeDecision` directly (non-mutating
-simulation only — no `PolicyDecisionRecord`). It is absent from the wired
-action inventories because it is not enforcement and must not emit
-`PolicyDecisionRecord`.
-**Real enforcement runs exclusively in `RunOrchestrationService`.**
+For the simulated checks in the [wiring summary](#policy-table-wiring-summary),
+see [Automation preflight](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#automation-policy-preflight)
+and [snapshot persistence](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#policy-decision-tracing).
 
-Automation supports manual and schedule-triggered fire. Policy preflight is not
-enforcement: it does not call `PolicyGateway.enforce()`, decrypt credentials, or
-mutate Run, Automation, MemoryEntry, Proposal, Policy, Credential, or Artifact
-rows.
-The selected `AgentRuntimeProfile` is the only source of a Run's ModelProvider,
-so there is nothing for a runtime-requirements registry to decide. A
-`model_provider` Profile names an enabled Provider granted to the Space **and** an
-explicit model — `runtimeProfileAdmission.ts` answers either half alone with
-422 — while a `runtime_native` Profile stores no binding at all and relies on
-the login its runtime copy holds on its execution Host. No runtime adapter,
-AgentVersion, or Space default supplies a provider a Profile did not name: the
-Space runtime default is a provisioning template for Profiles that do not exist
-yet, and dispatch never reads it. Automation policy preflight reads exactly one
-field for this, `agent_runtime_profiles.model_provider_id` of the Agent's
-enabled default Profile (`AutomationsService.runPreflight` in
-`server/src/modules/automations/service.ts`), and simulates
-`runtime.use_credential` only when that field is set.
+[Automation management](#wired_direct-action-inventory) enforces create,
+update and fire separately. At [execution](../modules/policy.md#wired-enforcement-points),
+Run orchestration and selected Room actions check `runtime.execute`.
+`authorizeCredentialSpend()` checks `runtime.use_credential` before
+ModelProvider key resolution or proxy lease issuance.
 
 ## Policy table wiring summary
 
 | Domain | Runtime wired | Tracing |
 |--------|---------------|---------|
-| `runtime.execute` | `server/src/modules/runs/orchestrationService.ts` PolicyGateway (decision fields in `context`; audit duplicates in `metadata_json`) | PolicyDecisionRecord |
+| `runtime.execute` | [Run execution, Room dispatch and Automation preflight](../modules/policy.md#wired-enforcement-points) | When checked, orchestration sets `force_record: false`. The [registry](../../packages/protocol/src/policy.ts) requires an audit attempt (`audit_required: true`). Orchestration omits `trigger_origin`, so ALLOW audit [escalates](#policygateway-enforcement-points-wired) from `best_effort` to `fail_closed` only at critical decision risk. Room dispatch always requires `fail_closed` audit on ALLOW. Preflight writes no `PolicyDecisionRecord`. |
 | `runtime.use_credential` | `authorizeCredentialSpend` for every ModelProvider spend (root Run origin, live Automation grant, or re-read setup in `context`) | PolicyDecisionRecord on every decision |
-| `context.inject_memory` | context/runs PolicyGateway (`trigger_origin` in `context`) | PolicyDecisionRecord on DENY |
-| `context.render_for_runtime` | runs PolicyGateway (`has_context_taint` in `context`) | PolicyDecisionRecord on DENY |
-| `project_folder.read` | projectFolders PolicyGateway (`read_kind`, `relative_path`, Folder posture in `context`) | PolicyDecisionRecord on DENY/REQUIRE_APPROVAL and forced audit for protected-Folder/external-root/restricted/full-diff/secret-like reads |
-| `artifact.persist` | run materialization PolicyGateway (`artifact_type`, `visibility`, project_folder/project IDs, storage shape in `context`) | PolicyDecisionRecord (audit_required=True) |
-| `proposal.create` | proposals + target modules (`target_visibility`, `target_scope` in `context` for memory proposals) | PolicyDecisionRecord (force_record=True for code_patch) |
-| `proposal.apply` | proposal apply service PolicyGateway | PolicyDecisionRecord (audit_required=True). Unsupported proposal types deny at gate (`audit_code="unsupported_proposal_type"`) before any role check. Role matrix: owner=all, admin=low/medium/high, reviewer=low/medium. |
-| `knowledge.*` | proposals + knowledge proposal appliers via `proposal.apply` | No direct write gate. Accepted `knowledge_*` proposals create/version/archive KnowledgeItem or create/archive ObjectRelation rows. |
-| `agent.config_update` | Registry entry only. Agent config routes do not call it | No proposal and no PolicyDecisionRecord on the owner write |
-| `automation.create` | `server/src/modules/automations/service.ts` PolicyGateway | PolicyDecisionRecord (audit_required=True, fail_closed). `membership_role` in context; requires admin/owner. Runtime preflight + policy preflight snapshots are stored in `preflight_snapshot_json`. |
-| `automation.update` | `server/src/modules/automations/service.ts` PolicyGateway | PolicyDecisionRecord (audit_required=True, fail_closed). `membership_role` in context; requires admin/owner. |
-| `automation.fire` | `server/src/modules/automations/service.ts` PolicyGateway | PolicyDecisionRecord (audit_required=True, fail_closed). `membership_role`, `trigger_origin="automation"` in context. Runtime preflight + policy preflight snapshots are stored in `AutomationRun.preflight_snapshot_json`. |
+| `context.inject_memory` | [Automation simulation only](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#automation-policy-preflight) | No `PolicyDecisionRecord` from simulation, including DENY. |
+| `context.render_for_runtime` | [Automation simulation only](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#automation-policy-preflight) | No `PolicyDecisionRecord` from simulation. [Delivery metadata and snapshots](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#run-context-isolation) are separate. |
+| `project_folder.read` | [Folder read context](../modules/policy.md#wired-enforcement-points) | Ordinary low-risk ALLOW needs no record. `system_managed`, `protected_folder`, `full_diff` or `secret_like_path` forces `fail_closed` ALLOW audit. Remote reads and remote revision previews force it even without reasons and include `host_id`. [Blocked decisions stand if audit fails](#policy-decision-tracing-and-durable-records). |
+| `artifact.persist` | [Run output context and metadata](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#wired_direct-actions) | `audit_required: true` and `force_record: true`. ALLOW audit failure returns `error` (`fail_closed`). DENY and REQUIRE_APPROVAL remain `blocked` even if the audit attempt fails. |
+| `proposal.create` | [Command and insertion checks by source](../modules/policy.md#proposal-creation-and-application) | Mapped commands and both Run paths require a record on ALLOW (`force_record: true`). The inner Memory check follows normal audit rules (`audit_required: false`, `best_effort`). |
+| `proposal.apply` | [Proposal policy service](../../server/src/modules/policy/service.ts) | Each decision requires a `PolicyDecisionRecord` write attempt. A payload approval flag denies at critical risk (`audit_code=payload_flag_as_approval_proof`). An unregistered type denies at high risk (`unsupported_proposal_type`). Invalid declared risk on a registered type throws before this audit. Non-ALLOW stays blocked on write failure. ALLOW write failure returns `error` without a decision. [Transaction rollback and recovery](../modules/policy.md#audit-transactions-and-recovery) affect persistence. |
+| `knowledge.*` | [Wiki create, update and archive](#knowledge-policy-and-proposal-boundary) use `knowledge_create`, `knowledge_update`, `knowledge_archive` via `proposal.apply`. Claim and ObjectRelation have their own proposal types. Manual snapshot import uses `content.access.manage`. | These three retrieval policy actions are `wired_direct` with fail-closed ALLOW audit. [Search, brief and explain requests](../../server/src/modules/retrieval/contentRequests.ts) use `knowledge.retrieval.request`. [Feedback and owner/admin reindex](../../server/src/modules/retrieval/feedbackReindexOperations.ts) use `knowledge.retrieval.feedback` and `knowledge.retrieval.reindex`. |
+| `agent.config_update` | Registry only. Human `agent.update` and `agent.config.update` use `agent.definition.manage`. | The operation core forces a `PolicyDecisionRecord` for both commands (`force_record: true`, fail-closed ALLOW audit). No `agent_config_update` proposal. |
+| `automation.create` | [Operation request](../../server/src/modules/systemActions/operations/registrationSteps.ts) and `enforceAction()` | For these three actions the outer commands combine [locked facts](../../server/src/modules/automations/configurationAuthority.ts) with principal, `action_id`, effective `trigger_origin` (`manual` for sessions) and `instructed_by_user_id`. They set `force_record: true`, include `operation_request_id` in audit metadata and require a decision record ID. Service `enforce()` uses the acting user, [action-specific context](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#wired_direct-actions), no audit metadata and `force_record: false`. The [registry](../../packages/protocol/src/policy.ts) sets `audit_required: true` and **fail_closed** for all three on ALLOW. Blocking decisions stand even if audit fails. See [rollback and recovery](../modules/policy.md#audit-transactions-and-recovery). |
+| `automation.update` | Configuration command and manager (`canManageAutomation`) or administrator stop-loss service path | **fail_closed** ALLOW audit. Ordinary updates leave the [stored snapshot](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#policy-decision-tracing) unchanged. Reconfiguring a tick via `enableAutonomy()` replaces it under `automation.create`. |
+| `automation.fire` | Manual command, scheduled admission and worker rechecks | The outer check uses the stored `trigger_type`. Service checks use the actual trigger and [fire responsibility](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#automation-policy-preflight), with **fail_closed** ALLOW audit. The [queued intent](../../server/src/modules/automations/fireIntent.ts) carries a [hash](../../server/src/modules/automations/fireSnapshot.ts). Target handlers that write `automation_runs` store the execution preflight snapshot there. See [trigger and transaction boundaries](../modules/automations.md#trigger-model). |
 
 No server path loads `policies` while making a decision, so a malformed effect on a stored row is not a deny input.
 
@@ -486,7 +554,7 @@ No server path loads `policies` while making a decision, so a malformed effect o
 ### Grant API (`server/src/modules/personalMemoryGrants/`)
 
 - Preview, create, list, revoke, and audit endpoints are active.
-- Cross-space memory reads covered by `hard_invariant_cross_space_memory` stay denied unless the grant flag is set. The grant is that exception. It is not a `policies` domain.
+- [Run-scoped grants](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#run-context-isolation) authorize a summary independently of the [Space boundary rules](../modules/policy.md#cross-space-memory-reads). No `policies` row opens cross-Space access.
 
 ### Resolver and ephemeral context (`server/src/modules/personalMemoryGrants/`)
 

@@ -174,6 +174,13 @@
       "version": "7",
       "when": 1796914874314,
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "tag": "0025_information_notes_and_automation",
+      "version": "7",
+      "when": 1797796287325,
+      "breakpoints": true
     }
   ],
   "version": "7",

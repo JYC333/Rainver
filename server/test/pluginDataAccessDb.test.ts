@@ -324,11 +324,10 @@ describe('ADR 0030 plugin data access', () => {
     expect(mine.json()).toMatchObject({status: 'succeeded', data: {items: [{run_id: run.id, data_class: 'sensitive'}]}});
     asUser(owner);
     expect((await userQuery('agent_data_read.list', {run_id: run.id})).json()).toMatchObject({data: {items: []}});
-    // Outward write after a sensitive read is a hard refusal; a merge-only taint survives later reads.
-    const outward = await call(run, id('note', 'write'), {value: 'leak'});
-    expect(outward.httpStatus).toBe(404);
-    expect((await db.pool.query(`SELECT policy_rule_id FROM policy_decision_records WHERE id=$1`, [outward.body.policy_decision_record_id])).rows[0]).toEqual({policy_rule_id: 'hard_invariant_sensitive_plugin_read_egress'});
-    expect((await db.pool.query(`SELECT value FROM plugin_${pid}.records WHERE user_id=$1 AND key='note'`, [member])).rows).toEqual([{value: 'note text'}]);
+    // The read never limits the Run's other authorized writes; its merge-only record survives later reads.
+    const later = await call(run, id('note', 'write'), {value: 'later'});
+    expect(later.httpStatus, JSON.stringify(later.body)).toBe(200);
+    expect((await db.pool.query(`SELECT value FROM plugin_${pid}.records WHERE user_id=$1 AND key='note'`, [member])).rows).toEqual([{value: 'later'}]);
     await call(run, id('note', 'list'));
     expect(await taint(run.id)).toMatchObject({plugin_reads: [{plugin_id: pid, data_class: 'sensitive'}]});
     // Memory inherits the sensitivity and becomes a gated proposal for the person.

@@ -1,10 +1,12 @@
+import { hasQueuedRoomMessage, lockRoomConversationQueue } from "../rooms/messageQueue.js";
 import { ConversationExecutionContextError } from "./executionContextError.js";
 export { ConversationExecutionContextError } from "./executionContextError.js";
 import { prepareConversationParticipants } from "./conversationParticipantSelection.js";
 import { conversationRuntimeDefaults } from "./conversationDefaults.js";
 import { PgRoomRepository } from "../rooms/repository.js";
 import { PgConversationBackendRepository } from "./conversationBackendRepository.js";
-import { reconcileSavedSessionConfig } from "./sessionConfig.js";
+import { EXPLICIT_FREE_MODEL_UNAVAILABLE, explicitFreeOffer } from "./conversationModelSource.js";
+import { reconcileSavedSessionConfig, retainsBoundServiceModel, savedModelRuntime } from "./sessionConfig.js";
 import type {
   ConversationAttachmentMutation,
   ConversationAttachmentMutationResponse,
@@ -24,9 +26,12 @@ import type {
 import { isUniqueViolation, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { assertProjectWriter, lockProjectAudience } from "../projects/access.js";
 import { PgHostRepository } from "../hosts/repository.js";
-import {locationIsOnline,runtimeAvailability,hostInstallationAvailability} from "./executionRuntimeAvailability.js";
+import type { ServerConfig } from "../../config.js";
+import { hostProviderProxyBaseUrl, PROVIDER_PROXY_UNREACHABLE } from "../runs/hostProviderProxyAddress.js";
+import {locationIsOnline,profileForConversationWorkspace,runtimeAvailability,hostInstallationAvailability} from "./executionRuntimeAvailability.js";
 export {locationIsOnline} from "./executionRuntimeAvailability.js";
-import {rebindConversationRuntime,profileForConversationWorkspace} from "../hosts/conversationRuntimeBindings.js";
+import {rebindConversationRuntime} from "../hosts/conversationRuntimeBindings.js";
+import { pinnedConversationProviderUsable, sameBackend } from "./conversationBackendChange.js";
 import { PgHostThreadRepository } from "../hosts/threadRepository.js";
 import { getRuntimeAdapterSpec } from "../runtimeAdapters/index.js";
 import { PgWorkspaceLocationRepository } from "../projectFolders/workspaceLocations.js";
@@ -58,9 +63,15 @@ function draftContext(session: { space_id: string; id: string }): ExecutionConte
 }
 
 
+type PreviewBinding = Awaited<ReturnType<PgConversationExecutionContextRepository["listBindings"]>>[number];
+type PreviewRuntime = {
+  thread: Awaited<ReturnType<PgConversationExecutionContextRepository["getConversationThread"]>>;
+  profile: RuntimeProfileRow | null;
+};
+
 export class ConversationExecutionContextService {
   /** A Pool opens its own transactions; a client or core transaction port is joined. */
-  constructor(private readonly pool: Queryable) {}
+  constructor(private readonly pool: Queryable, private readonly config: ServerConfig | null = null) {}
 
   async preflight(
     identity: ConversationExecutionContextIdentity,
@@ -96,6 +107,7 @@ export class ConversationExecutionContextService {
     return withQueryableTransaction(this.pool, async (client) => {
       const admission = await new PgConversationExecutionContextRepository(client).getVisibleSession(identity,sessionId,{excludeWechatPersonal:true});
       if (!admission) throw new ConversationExecutionContextError(404,"Conversation not found");
+      if (request.chair_agent_id) await lockRoomConversationQueue(client, identity.spaceId, sessionId);
       if (admission.project_id) await lockProjectAudience(client,identity.spaceId,admission.project_id);
       if (admission.room_id && !await new PgRoomRepository(client).getVisibleRoom(identity.spaceId,identity.userId,admission.room_id,true)) throw new ConversationExecutionContextError(404,"Room not found");
       await new PgConversationRuntimeSessionRepository(client).lockConversation(
@@ -108,6 +120,25 @@ export class ConversationExecutionContextService {
       if (session.project_id) await assertProjectWriter(client, identity.spaceId, session.project_id, identity.userId);
       await new PgHostRepository(client).ensureServerHostId();
       const context = await repository.lockDraft(session);
+      if (request.chair_agent_id) {
+        const chair = request.chair_agent_id;
+        if (!session.room_id || context.state !== "initialized" || request.participant_changes ||
+            request.participant_agent_ids || request.additional_runtimes?.length || request.workspace_baseline) {
+          throw new ConversationExecutionContextError(422, "Change only the chair of an initialized Room conversation");
+        }
+        const snapshot = await repository.participationSnapshot(session);
+        if (request.participants_revision !== snapshot.participants_revision || context.dispatch_lock_id ||
+            await hasQueuedRoomMessage(client, identity.spaceId, sessionId)) {
+          throw new ConversationExecutionContextError(409, "Participants changed or work is pending. Refresh and retry.");
+        }
+        if (!snapshot.participant_agent_ids.includes(chair) || !await repository.canAgentParticipate(session, chair, identity.userId)) {
+          throw new ConversationExecutionContextError(403, "Choose an authorized participant");
+        }
+        await client.query(
+          `UPDATE sessions SET metadata_json=jsonb_set(COALESCE(metadata_json,'{}'::jsonb),'{chair_agent_id}',to_jsonb($3::text)),
+            updated_at=clock_timestamp() WHERE space_id=$1 AND id=$2`, [identity.spaceId,sessionId,chair]);
+        return this.buildSummary(repository, identity, session, context, request.runtime);
+      }
       const requestedRuntimes = requestedRuntimeSelections(request);
       const participantSelection = await prepareConversationParticipants(client, identity, session, context, request, requestedRuntimes);
       request = participantSelection.request;
@@ -243,7 +274,7 @@ export class ConversationExecutionContextService {
         const candidates = (await repository.listRuntimeProfiles(identity.spaceId, agentId, session.project_id, Boolean(session.room_id))).filter((candidate) =>
           candidate.execution_host_id === host.id
           && candidate.workspace_mode !== null
-          && hostInstallationAvailability(host, candidate.runtime_key, candidate.runtime_installation).usable,
+          && hostInstallationAvailability(host, candidate.runtime_key, candidate.runtime_installation, candidate.backend_mode).usable,
         );
         const preferred = candidates.find(candidate => candidate.id === defaultProfileId)
           ?? candidates.find(candidate => candidate.is_default);
@@ -290,7 +321,7 @@ export class ConversationExecutionContextService {
         });
         const initialDefault = defaults.find(item=>item.agent_id===participant.agent_id && item.runtime_profile_id===participant.id);
         if (initialDefault) {
-          const backends = new PgConversationBackendRepository(client);
+          const backends = new PgConversationBackendRepository(client, this.config);
           const option = (await backends.listOptions(identity.spaceId, identity.userId, participant.agent_id, session.project_id, {
             runtime_profile_id: participant.id,
             execution_host_id: host.id,
@@ -299,7 +330,7 @@ export class ConversationExecutionContextService {
           })).find(option => option.runtime_profile_id === participant.id);
           const selections = reconcileSavedSessionConfig(
             initialDefault.session_config, option?.session_config_options ?? [],
-            "participating" in initialDefault ? option?.runtime_key : undefined,
+            "participating" in initialDefault ? savedModelRuntime(participant) : undefined,
           ).selections;
           await backends.saveSessionConfig(identity.spaceId, session.id, participant.agent_id, selections);
         }
@@ -487,7 +518,7 @@ export class ConversationExecutionContextService {
       .filter((location) => !location.host_owner_user_id || location.host_owner_user_id === identity.userId);
     const activeLocations = locations.filter((location) => location.status === "active");
     const participantAgents = await repository.listConversationParticipantAgents(session, true);
-    const roomDefaults = session.room_id ? (await new PgRoomRepository(this.pool).getVisibleRoom(identity.spaceId,identity.userId,session.room_id))?.conversation_defaults_json??[] : [];
+    const roomDefaults = session.room_id && context.state !== "initialized" ? (await new PgRoomRepository(this.pool).getVisibleRoom(identity.spaceId,identity.userId,session.room_id))?.conversation_defaults_json??[] : [];
 
     const participantAgentIds = participantAgents.map((agent) => agent.agent_id);
     // Room membership determines who participates, while the canonical Agent
@@ -507,18 +538,26 @@ export class ConversationExecutionContextService {
     const rawRuntimeProfiles = (await Promise.all(
       visibleParticipantAgentIds.map((agentId) => repository.listRuntimeProfiles(identity.spaceId, agentId, session.project_id, workspaceIndependent)),
     )).flat();
+    const initializedBindings = context.state === "initialized" ? await repository.listBindings(identity.spaceId, session.id) : [];
+    const activeBindings = new Map(initializedBindings.map(binding => [binding.agent_id, binding]));
+    const previewRuntimes = new Map<string, PreviewRuntime>();
     const retainedBindings = new Map<string,string>();
     const retainedThreads = new Set<string>();
     const pinnedProfiles = new Set<string>();
     if (context.state==='initialized') for (const agentId of visibleParticipantAgentIds) {
-      const binding = await repository.getBinding(identity.spaceId,session.id,agentId);
+      // Available but inactive participants may still have a retained binding.
+      const binding = activeBindings.get(agentId) ?? await repository.getBinding(identity.spaceId,session.id,agentId);
       if (binding) {
         retainedBindings.set(agentId,binding.runtime_profile_id);
         const thread = await repository.getConversationThread(identity.spaceId,session.id,agentId);
-        if (!thread) continue;
+        if (!thread) {
+          previewRuntimes.set(agentId, { thread, profile: null });
+          continue;
+        }
         retainedThreads.add(agentId);
         const index = rawRuntimeProfiles.findIndex(profile => profile.agent_id === agentId && profile.id === binding.runtime_profile_id);
         const original = rawRuntimeProfiles[index] ?? await repository.getRuntimeProfile(identity.spaceId,agentId,binding.runtime_profile_id);
+        previewRuntimes.set(agentId, { thread, profile: original });
         const pinned = original && profileForConversationWorkspace(original,thread,context);
         if (pinned) pinnedProfiles.add(pinned.id);
         if (pinned && index >= 0) rawRuntimeProfiles[index] = pinned;
@@ -642,10 +681,7 @@ export class ConversationExecutionContextService {
       ? await this.runtimeForInitialized(repository, identity, session, context)
       : request.runtime ?? (suggestedRuntimeCandidate ? runtimeChoice(suggestedRuntimeCandidate) : null);
     const runtimes = context.state === "initialized"
-      ? await this.runtimesForInitialized(repository, identity, session)
-      : [];
-    const initializedBindings = context.state === "initialized"
-      ? await repository.listBindings(identity.spaceId, session.id)
+      ? await this.runtimesForInitialized(repository, identity, session, context, initializedBindings, previewRuntimes)
       : [];
     const initializedRuntimeAvailability = context.state === "initialized"
       ? await Promise.all(initializedBindings.map(async (binding) => {
@@ -660,12 +696,7 @@ export class ConversationExecutionContextService {
           // restored from its binding + Host thread. In particular, a server
           // or daemon restart must not turn a temporary catalog miss into a
           // claim that the pinned runtime disappeared.
-          const profile = await repository.getRuntimeProfile(
-            identity.spaceId,
-            binding.agent_id,
-            binding.runtime_profile_id,
-          );
-          const thread = await repository.getConversationThread(identity.spaceId, session.id, binding.agent_id);
+          const { profile, thread } = previewRuntimes.get(binding.agent_id) ?? {};
           if (!profile || !thread) {
             return { agentName, usable: false, reason: "The persisted runtime binding or Host thread is missing" };
           }
@@ -677,7 +708,20 @@ export class ConversationExecutionContextService {
           const pinnedLocation = thread.workspace_location_id
             ? locations.find((location) => location.id === thread.workspace_location_id) ?? null
             : null;
-          const availability = runtimeAvailability(pinned, pinnedHost, pinnedLocation, {
+          const switched = pinned.runtime_key !== thread.runtime_key;
+          if (switched && !sameBackend(binding, pinned)) {
+            return { agentName, usable: false, reason: "The Agent now uses another CLI with a different model backend; switch its backend in this Conversation's model settings or start a new Conversation" };
+          }
+          if (binding.backend_mode === "model_provider" && !await pinnedConversationProviderUsable(repository.db, {
+            spaceId: identity.spaceId, userId: identity.userId, sessionId: session.id, agentId: binding.agent_id,
+          })) {
+            return { agentName, usable: false, reason: "The pinned Conversation model Provider is unavailable in this Space" };
+          }
+          if (binding.backend_mode === "model_provider" && this.config && pinnedHost
+            && !hostProviderProxyBaseUrl(pinnedHost, this.config)) {
+            return { agentName, usable: false, reason: PROVIDER_PROXY_UNREACHABLE };
+          }
+          const availability = runtimeAvailability(switched ? pinned : { ...pinned, backend_mode: binding.backend_mode }, pinnedHost, pinnedLocation, {
             allowStaleLocation: context.primary_workspace_location_id === pinnedLocation?.id,
           });
           return { agentName, usable: availability.usable, reason: availability.reason };
@@ -721,13 +765,22 @@ export class ConversationExecutionContextService {
         ? managedGitSnapshot()
         : null;
     const summary = {...await repository.participationSnapshot(session), ...this.summaryFromParts(context, session.id, host ? hostSummary(host, session.id) : null, pinnedRuntimeChoice(runtime), primary, git, await repository.listAttachments(identity.spaceId, session.id), runtimes)};
-    const blockedReason = primary?.kind==='location'&&summary.host?.isolated_workspaces_available===false?'execution_workspace_host_upgrade_required':context.state === "initialized"
+    const structuralBlock = primary?.kind==='location'&&summary.host?.isolated_workspaces_available===false?'execution_workspace_host_upgrade_required':context.state === "initialized"
       ? initializedBlockReason(summary, initializedRuntimeAvailability)
       : draftBlockReason(host, defaultPrimary, primaryLocation, runtime, hosts, usableRuntimeCandidates, workspaceIndependent);
+    let blockedReason = structuralBlock ?? (context.state === "initialized" ? null : draftProxyReason(this.config, host, runtime, rawRuntimeProfiles));
     let dirtyAttachment=false;
     for(const a of summary.attachments)if(a.status==='active'&&a.git_dirty&&!await repository.hasOpenIsolatedWorkspace(identity.spaceId,session.id,a.workspace_location_id))dirtyAttachment=true;
     const needsBaseline=Boolean(!context.workspace_baseline&&((git?.dirty&&primary?.kind==='location'
       &&!(await repository.hasOpenIsolatedWorkspace(identity.spaceId,session.id,primary.workspace_location_id)))||dirtyAttachment));
+    if (!blockedReason && !needsBaseline && summary.runtime) {
+      const offer = await explicitFreeOffer(repository.db, { spaceId: identity.spaceId, sessionId: session.id, agentId: summary.runtime.agent_id });
+      if (offer) {
+        const saved = await new PgConversationBackendRepository(repository.db).sessionConfig(identity.spaceId, session.id, summary.runtime.agent_id);
+        const model = saved.find((item) => item.category === "model" || item.id === "model")?.value;
+        if (typeof model !== "string" || !offer.models.includes(model)) blockedReason = EXPLICIT_FREE_MODEL_UNAVAILABLE;
+      }
+    }
     return {
       summary: {
         ...summary,
@@ -765,7 +818,7 @@ export class ConversationExecutionContextService {
       ? await this.runtimeForInitialized(repository, identity, session, context, requestedRuntime)
       : requestedRuntime ?? null;
     const runtimes = context.state === "initialized"
-      ? await this.runtimesForInitialized(repository, identity, session)
+      ? await this.runtimesForInitialized(repository, identity, session, context, await repository.listBindings(identity.spaceId, session.id))
       : [];
     const primary = primarySummary(context, location, session.id);
     const git = primary?.kind === "location"
@@ -830,23 +883,33 @@ export class ConversationExecutionContextService {
     repository: PgConversationExecutionContextRepository,
     identity: ConversationExecutionContextIdentity,
     session: ExecutionSessionRow,
+    context: ExecutionContextRow,
+    bindings: PreviewBinding[],
+    preview?: ReadonlyMap<string, PreviewRuntime>,
   ): Promise<ConversationPinnedRuntime[]> {
-    const bindings = await repository.listBindings(identity.spaceId, session.id);
-    const context=await repository.getContext(identity.spaceId,session.id);
     const runtimes: ConversationPinnedRuntime[] = [];
+    // Saved models are retained for launch-time validation. Only local Host
+    // options are needed to reconcile modes, never the live provider catalog.
+    const backends = new PgConversationBackendRepository(repository.db);
     for (const binding of bindings) {
-      if (!await repository.canAgentParticipate(session, binding.agent_id, identity.userId)) continue;
-      const thread = await repository.getConversationThread(identity.spaceId, session.id, binding.agent_id);
+      const cached = preview?.get(binding.agent_id);
+      if (!cached && !await repository.canAgentParticipate(session, binding.agent_id, identity.userId)) continue;
+      const thread = cached ? cached.thread : await repository.getConversationThread(identity.spaceId, session.id, binding.agent_id);
       if (!thread) continue;
-      const profile=await repository.getRuntimeProfile(identity.spaceId,binding.agent_id,binding.runtime_profile_id);
-      const target=(profile&&context&&profileForConversationWorkspace(profile,thread,context))||thread;
+      const profile = cached ? cached.profile : await repository.getRuntimeProfile(identity.spaceId,binding.agent_id,binding.runtime_profile_id);
+      const candidate=(profile&&context&&profileForConversationWorkspace(profile,thread,context))||thread;
+      const blockedCliSwitch=Boolean(profile&&candidate.runtime_key!==thread.runtime_key&&!sameBackend(binding,profile));
+      const target=blockedCliSwitch?thread:candidate;
       const changed=target.runtime_key!==thread.runtime_key||target.runtime_installation!==thread.runtime_installation;
-      const backends = new PgConversationBackendRepository(repository.db);
-      const options = (await backends.listOptions(identity.spaceId,identity.userId,binding.agent_id,session.project_id,{
-        ...target, runtime_profile_id: binding.runtime_profile_id,
-      }))
-        .find(option=>option.runtime_profile_id===binding.runtime_profile_id)?.session_config_options??[];
-      const effectiveConfig = reconcileSavedSessionConfig(await backends.sessionConfig(identity.spaceId,session.id,binding.agent_id),options,target.runtime_key);
+      // Another CLI with the same backend takes the Profile's backend with it; otherwise the frozen one answers.
+      const backend = target.runtime_key === thread.runtime_key ? binding : { backend_mode: profile?.backend_mode };
+      const saved = await backends.sessionConfig(identity.spaceId, session.id, binding.agent_id);
+      const options = saved.length ? (await backends.listOptions(identity.spaceId, identity.userId, binding.agent_id, session.project_id, {
+        ...target, ...backend, runtime_profile_id: binding.runtime_profile_id,
+      }, binding.runtime_profile_id, session.id, "local"))[0]?.session_config_options ?? [] : [];
+      const source = { runtime_key: target.runtime_key, backend_mode: backend.backend_mode,
+        model_provider_id: "model_provider_id" in backend ? backend.model_provider_id : null };
+      const effectiveConfig = reconcileSavedSessionConfig(saved, options, savedModelRuntime(source), retainsBoundServiceModel(source));
       runtimes.push({
         session_config: effectiveConfig.selections,
         session_config_dropped: effectiveConfig.dropped.length>0,
@@ -956,7 +1019,7 @@ export class ConversationExecutionContextService {
     if (!profile.workspace_mode || (profile.workspace_mode === "location" && !profile.workspace_location_id)) {
       throw new ConversationExecutionContextError(409, "Selected runtime is not a host-bound conversation runtime");
     }
-    const installation = hostInstallationAvailability(host, profile.runtime_key, profile.runtime_installation);
+    const installation = hostInstallationAvailability(host, profile.runtime_key, profile.runtime_installation, profile.backend_mode);
     if (!installation.usable) throw new ConversationExecutionContextError(409, installation.reason!);
     if (!session.room_id && (profile.workspace_mode !== primary.kind
       || (primary.kind === "location" && profile.workspace_location_id !== primary.locationId))) {
@@ -1041,6 +1104,23 @@ function primarySelection(context: ExecutionContextRow): ConversationPrimarySele
   return context.primary_workspace_location_id ? { kind: "location", workspace_location_id: context.primary_workspace_location_id } : null;
 }
 
+function draftProxyReason(
+  config: ServerConfig | null,
+  host: ExecutionHostRow | null,
+  runtime: ConversationRuntimeChoice | null,
+  profiles: RuntimeProfileRow[],
+): string | null {
+  if (!config || !host || !runtime) return null;
+  const selected = profiles.find((profile) =>
+    profile.agent_id === runtime.agent_id
+    && profile.execution_host_id === host.id
+    && profile.runtime_key === runtime.runtime_key
+    && profile.runtime_installation === runtime.runtime_installation
+    && (runtime.runtime_profile_id === null || profile.id === runtime.runtime_profile_id));
+  if (!selected || selected.backend_mode !== "model_provider") return null;
+  return hostProviderProxyBaseUrl(host, config) ? null : PROVIDER_PROXY_UNREACHABLE;
+}
+
 function draftBlockReason(
   host: ExecutionHostRow | null,
   primary: ConversationPrimarySelection | null,
@@ -1084,6 +1164,7 @@ function initializedBlockReason(
   if (!summary.primary) return "The pinned Primary Workspace is unavailable";
   const unavailable = boundRuntimes.find((runtime) => !runtime.usable);
   if (unavailable) {
+    if (unavailable.reason === PROVIDER_PROXY_UNREACHABLE) return PROVIDER_PROXY_UNREACHABLE;
     return `Pinned CLI runtime for Agent '${unavailable.agentName}' is unavailable${unavailable.reason ? `: ${unavailable.reason}` : ""}`;
   }
   return null;

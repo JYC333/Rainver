@@ -110,8 +110,8 @@ export default function DeepResearchAreaPage() {
   async function generateReport() {
     setGeneratingReport(true)
     try {
-      const operation = await projectResearchApi.generateReportSnapshot(projectId)
-      toast.success(`Report snapshot queued · operation ${operation.id.slice(0, 8)}`)
+      await projectResearchApi.generateReportSnapshot(projectId)
+      toast.success('The report is being prepared')
     } catch (error) {
       toast.error(errMsg(error))
     } finally {

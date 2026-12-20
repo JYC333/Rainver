@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../agent_work/workLinks'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { useState, useEffect, useCallback, useRef } from 'react'
@@ -42,6 +43,7 @@ export default function ArtifactsPage() {
 }
 
 function ScopedArtifacts() {
+  const { t } = useAppTranslation()
   const { activeSpaceId, activeSpaceName } = useSpace()
   const [searchParams, setSearchParams] = useSearchParams()
   const projectFilter = searchParams.get('project_id') ?? ''
@@ -649,8 +651,8 @@ function ScopedArtifacts() {
                   <span className="text-xs text-muted-foreground">{formatDateTime(a.created_at, { timeStyle: 'medium' })}</span>
                 </div>
                 {a.run_id && (
-                  <Link to={`/runs/${a.run_id}`} className="text-xs text-accent-foreground hover:underline mt-2 inline-block">
-                    Run {a.run_id.slice(0, 10)}…
+                  <Link to={sourceWorkPath(a.run_id)} className="text-xs text-accent-foreground hover:underline mt-2 inline-block">
+                    {t('work_ui.view_source')}
                   </Link>
                 )}
               </div>

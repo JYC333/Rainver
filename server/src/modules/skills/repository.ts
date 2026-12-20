@@ -1,3 +1,5 @@
+import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
+import { PgRoomRepository } from "../rooms/repository.js";
 import {lockSkillReviewProposals} from '../systemActions/operations/proposalTransitions.js';
 import { roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { randomUUID } from "node:crypto";
@@ -192,7 +194,7 @@ export class PgSkillsRepository {
   /**
    * Skills a person may select for the next turn: each must be enabled for
    * every addressed recipient, as turn admission requires. A Room menu passes
-   * its addressed Agents (`recipient_agent_ids`); none means the manager, who
+   * its addressed Agents (`recipient_agent_ids`); none means the chair, who
    * receives an unaddressed Room message. Bindings for all recipients resolve
    * in one query.
    */
@@ -219,6 +221,16 @@ export class PgSkillsRepository {
         const requested = [...new Set(input.recipient_agent_ids ?? [])];
         if (requested.some(agentId => !members.some(member => member.agent_id === agentId))) {
           throw new HttpError(422, "Skill recipients must be active Room agents");
+        }
+        if (!requested.length) {
+          const chair = await new PgRoomRepository(this.db).conversationChair(identity.spaceId, input.session_id);
+          if (chair) {
+            const execution = new PgConversationExecutionContextRepository(this.db);
+            const target = await execution.getVisibleSession(identity, input.session_id);
+            if (!target || !(await execution.listConversationParticipantAgentIds(target)).includes(chair)
+                || !await execution.canAgentParticipate(target, chair, identity.userId)) return [];
+            requested.push(chair);
+          }
         }
         agentIds = requested.length ? requested
           : members.filter(member => member.role === "manager").map(member => member.agent_id).slice(0, 1);

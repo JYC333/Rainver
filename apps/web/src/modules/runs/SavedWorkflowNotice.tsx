@@ -7,9 +7,9 @@ import { evolutionAssetPath } from '../evolution/paths'
 /**
  * Where a Run saved as a Workflow goes next: the existing Proposal review
  * page when the save needs review, or the saved draft's version lifecycle
- * and promotion in Evolution. Neither destination is bypassed here.
+ * and promotion in Evolution, both in the Space the Run belongs to. Neither destination is bypassed here.
  */
-export function SavedWorkflowNotice({ result }: { result: SaveWorkflowFromRunResult }) {
+export function SavedWorkflowNotice({ result, spaceId }: { result: SaveWorkflowFromRunResult; spaceId: string }) {
   const { t } = useAppTranslation()
   const proposal = result.status === 'proposal_required'
   return (
@@ -24,8 +24,8 @@ export function SavedWorkflowNotice({ result }: { result: SaveWorkflowFromRunRes
       </div>
       <Button size="sm" variant="outline" asChild>
         {proposal
-          ? <Link to={`/proposals/${encodeURIComponent(result.proposal_id)}`}>{t('management_ui.run_workflow_save.review_proposal')}</Link>
-          : <Link to={evolutionAssetPath(result.asset_id)}>{t('management_ui.run_workflow_save.open_draft')}</Link>}
+          ? <Link to={`/spaces/${encodeURIComponent(spaceId)}/proposals/${encodeURIComponent(result.proposal_id)}`}>{t('management_ui.run_workflow_save.review_proposal')}</Link>
+          : <Link to={`/spaces/${encodeURIComponent(spaceId)}${evolutionAssetPath(result.asset_id)}`}>{t('management_ui.run_workflow_save.open_draft')}</Link>}
       </Button>
     </div>
   )

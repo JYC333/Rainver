@@ -20,9 +20,10 @@ export function useAutosave(
      *  pending save on switch, not just on full unmount — only fires if a
      *  debounced save is actually pending. */
     flushKey?: unknown
+    keyboardShortcut?: boolean
   } = {},
 ) {
-  const { delayMs = 800, flushKey } = options
+  const { delayMs = 800, flushKey, keyboardShortcut = true } = options
   const [state, setState] = useState<SaveState>('saved')
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const onSaveRef = useRef(onSave)
@@ -70,6 +71,7 @@ export function useAutosave(
 
   // Cmd/Ctrl+S forces an immediate save and suppresses the browser dialog.
   useEffect(() => {
+    if (!keyboardShortcut) return
     function onKeyDown(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
@@ -78,7 +80,7 @@ export function useAutosave(
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [performSave])
+  }, [performSave, keyboardShortcut])
 
   return { state, setState, scheduleSave, performSave, cancelScheduledSave }
 }

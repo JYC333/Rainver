@@ -13,13 +13,18 @@ import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 
 
+/** The data's source in words; the action that read it stays in the server's audit record. */
+function dataSource(resourceType: string, k: (key: string) => string): string {
+  return resourceType.includes('gmail') ? k('source_gmail') : resourceType.replace(/^plugin\./, '').replace(/[._]/g, ' ')
+}
+
 /**
  * The person a Run acts for sees, content-free, which plugin data its Agent
  * read on their behalf and the consents that allowed it, and revokes this
  * Run's data access in one step (ADR 0030). Hidden until there is something
  * to show; nobody else's reads are ever listed.
  */
-export function RunPluginDataPanel({ run, currentUserId }: { run: Run; currentUserId: string | null }) {
+export function RunPluginDataPanel({ run, currentUserId, onPresence }: { run: Run; currentUserId: string | null; onPresence?: (present: boolean) => void }) {
   const { t } = useAppTranslation()
   const k = (key: string, values?: Record<string, unknown>) => t(`plugin_ui.run_data.${key}`, values)
   const fmt = (dt: string | null | undefined) => dt ? formatDateTime(dt) : '-'
@@ -45,7 +50,7 @@ export function RunPluginDataPanel({ run, currentUserId }: { run: Run; currentUs
       setGrants((grantResult as { data: { items: PluginDataGrant[] } }).data.items)
       setError(null)
     } catch (cause) {
-      setError(errMsg(cause))
+      setError(k('unavailable'))
     }
     // scope is derived from run.space_id
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -53,7 +58,9 @@ export function RunPluginDataPanel({ run, currentUserId }: { run: Run; currentUs
 
   useEffect(() => { void load() }, [load])
 
-  if (!owner || (!error && reads.length === 0 && grants.length === 0)) return null
+  const present = owner && (Boolean(error) || reads.length > 0 || grants.length > 0)
+  useEffect(() => onPresence?.(present), [onPresence, present])
+  if (!present) return null
   const active = grants.filter(grant => grant.status === 'active' && grant.scope !== 'space')
 
   const revokeOne = async (grantId: string) => {
@@ -100,7 +107,7 @@ export function RunPluginDataPanel({ run, currentUserId }: { run: Run; currentUs
           {grants.map(grant => (
             <li key={grant.id} className="flex flex-wrap items-center gap-2 text-xs">
               <Badge variant={grant.data_class === 'sensitive' ? 'warning' : 'secondary'}>{k(`class_${grant.data_class}`)}</Badge>
-              <span className="font-medium">{grant.plugin_id === 'core:gmail' ? k('source_gmail') : grant.plugin_id === 'core:gmail_digest' ? k('source_gmail_digest') : grant.plugin_id} · {k(`toolset_${grant.toolset}`)}</span>
+              <span className="font-medium">{grant.plugin_id === 'core:gmail_digest' ? k('source_gmail_digest') : dataSource(grant.plugin_id, k)} · {k(`toolset_${grant.toolset}`)}</span>
               <StatusBadge status={grant.status} />
               <span className="text-muted-foreground">{grant.status === 'active' ? (grant.expires_at ? k('until', { time: fmt(grant.expires_at) }) : '') : grant.revoked_at ? k('revoked_at', { time: fmt(grant.revoked_at) }) : ''}</span>
               {grant.reconsent && <Badge variant="outline">{k('reconsent')}</Badge>}
@@ -116,7 +123,7 @@ export function RunPluginDataPanel({ run, currentUserId }: { run: Run; currentUs
         <ul className="divide-y divide-border rounded-md border border-border">
           {reads.map(read => (
             <li key={read.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
-              <span className="flex items-center gap-2"><Badge variant={read.data_class === 'sensitive' ? 'warning' : read.data_class === 'personal' ? 'secondary' : 'muted'}>{k(`class_${read.data_class}`)}</Badge><span className="font-mono">{read.action_id}</span></span>
+              <span className="flex items-center gap-2"><Badge variant={read.data_class === 'sensitive' ? 'warning' : read.data_class === 'personal' ? 'secondary' : 'muted'}>{k(`class_${read.data_class}`)}</Badge><span>{dataSource(read.resource_type, k)}</span></span>
               <span className="text-muted-foreground">{k('records', { count: read.resource_ids.length })} · {fmt(read.accessed_at)}</span>
             </li>
           ))}

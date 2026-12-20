@@ -61,6 +61,12 @@ user input, and places the current message last even when a Room recipient
 instruction is another `user_input` item. The ACP adapter preserves that
 Gateway-owned order.
 
+For a server-marked private Assistant excerpt, only the request is current
+user input and eligible as an instruction quote. The reviewed history is
+a separate required `room_quoted_history` reference with external untrusted
+status. The Gateway revalidates both against the same authorized Room
+message. An unreadable legacy excerpt cannot become a new instruction.
+
 For an ordinary `chat_turn.v1` Run, the current input is the canonical user
 message. Delivery includes the message text and descriptors for its claimed
 images, file snapshots, immutable input resources and explicitly selected
@@ -95,6 +101,17 @@ assembling code records `run_request_includes_instruction: true` on the child's
 canonical Run-request history read that recorded fact; they never infer
 assembly from matching text, so a prompt that merely ends with its instruction
 keeps both. Distinct instructions remain authoritative and intact.
+
+An explicit delegated continuation keeps the full prompt in canonical
+history. At claim, after workspace admission, the server verifies the
+reserved workspace and generation, dispatch lock, vendor session and
+identity digest. Only a matching placement can mark the existing prefix as
+held. Acquisition and delivery revalidation use the same `runRequestText`
+function to omit exactly `host_thread.identity_prefix_chars` and its separator
+after verifying the prefix digest. The writer fallback can also be omitted
+when its exact SHA-256 digest matches `delegated_write.fallback_digest`
+and the remaining text is exactly the unchanged instruction. A new suffix
+keeps the fallback. Fresh placement or a fork keeps the full request.
 
 ## Continuity
 
@@ -233,6 +250,59 @@ contracts remain in `acpRuntimeContextPrompt.test.ts`,
 `remoteHostCliAdapter.test.ts`, `conversationInputService.test.ts` and
 `runtimeContextDeliveryDb.test.ts`.
 
+### Run context traceability (`run_context_trace.v1`)
+
+For a visible Run, inspect `context_trace` on `GET /api/v1/runs/{id}/trace`.
+Start with `last_confirmed_stage`, then compare `attempts[].planned` with
+`attempts[].actual`. Check the Note offsets and reasons alongside the ACP
+section list. A prepared section alone does not establish transmission.
+An absent entry can reflect a visibility filter or size cap.
+
+The server keeps diagnostics per attempt in
+`invocation_deliveries.delivery_metadata_json.context_trace` without a migration.
+Historical deliveries lacking diagnostics have `recorded: false` and
+`last_confirmed_stage: "legacy_unrecorded"`. The response includes at most
+the newest 20 attempts and associated snapshots. Check `attempts_truncated`
+before interpreting the history.
+
+The fields cover three stages of investigation.
+
+  - `planned` records Project standing context (`sent` vs
+    `held_in_resumed_session`), Brief/Instruction status (non-oracle
+    `unavailable_or_withheld`), continuity skip reason (e.g.,
+    `vendor_cli_session_managed`), automatic retrieval execution/skip reason
+    and post-ACL candidate/omission reasons (`excluded_or_outside_ref_scope`,
+    `egress_or_version_ineligible`, `truncated_by_max_results`), explicit ref
+    counts, and `ContextWindowPlanner` before/after token & char lengths plus
+    `trim_side` (`head`/`tail`) for every planned/trimmed/blocked item.
+  - `actual` records attempt-bind `agents/noteRecall.ts` skip reasons, strictly
+    authorized candidate selection/omission reasons, and exact passage/block
+    truncation ranges (`original_text_chars`, `extracted_text_chars`,
+    `text_offset`, `text_end`, `text_limit`, `serialized_chars`,
+    `serialized_char_limit`, and the exact delivered `excerpts` ranges; for
+    several excerpts `text_offset`/`text_end` bound them and
+    `extracted_text_chars` is their total length; records written before
+    excerpts have no `excerpts` field), together with ACP prompt dispatch facts (section
+    kinds, char lengths, sha256 hashes, attachment/skill counts,
+    `frame_sent_to_host`, `acp_prompt_sent`, `acp_turn_completed`,
+    `acp_last_phase`, and `last_confirmed_stage`).
+  - `unobservable` explicitly declares that vendor-internal prompt compaction
+    and model attention/consumption are not observable; Rainver never claims
+    the model read or used delivered context.
+
+The new diagnostic fields exclude raw prompts, Note bodies, titles, and search
+terms. `readAuthorizedRunTraceBundle` in `runtimeContext/contextTrace.ts`
+projects diagnostics, snapshots, events and steps together. Summary viewers
+receive `withheld: true`, no attempts and no snapshots. Full Run access still
+requires current object and source permissions. If the selected Note becomes
+unreadable, the projection hides its recall event and ACP section, renumbers
+visible candidates and excludes unevaluated candidates whose presence would
+reveal the selection. Retrieval also excludes limit-only omissions when the
+selection cannot be shown. Counts reflect the viewer’s filtered projection. Stored
+audit records remain unchanged.
+
+See `server/test/runContextTraceDb.test.ts` and
+`packages/protocol/test/runtimeContext.test.ts` for regression coverage.
 
 A Project Brief restates what its `source_refs` cite, so it is a standing item
 only while its whole Source lineage reaches this Run's recipient
@@ -267,6 +337,44 @@ starts fresh without replaying it. The Room's
 internal Project guidance is built once per message for every recipient and is
 not gated per Agent or destination, so it states only whether a goal is
 defined, never the goal itself.
+### Automatic Note benchmark
+
+Run `server/test/contextBenchmarkDb.test.ts` from the server package using
+[COMMANDS](../COMMANDS.md#server). Each case uses an isolated Room and real
+PostgreSQL. The in-process ACP host captures the production prompt and replies
+with fixed text. The test compares the delivered Note section hash and passage
+range with the authorized trace. It measures automatic Note recall in a fresh
+session, separate from the knowledge retrieval switch, tool searches and model
+answer quality.
+
+The `Context benchmark` JSON line reports candidate hits, correct first selections
+and complete evidence sets over positive cases. For each target, `missing` lists
+one-based indices into its synthetic evidence phrases. Each phrase must occur
+verbatim inside one received excerpt, and each excerpt must equal the target
+text at its stated offsets; a phrase spanning two excerpts does not count. The
+trace's `excerpts` must equal the delivered ranges. A truncated passage may
+still cover all the evidence. Negative controls require no candidate or Note section and do not
+inflate recall. Access checks inspect both the full prompt and trace response.
+`estimatedTokens` covers the related Note section including its header and metadata.
+`ms` spans message submission through synthetic run completion, excluding setup
+and the trace read. Neither is a billing figure, and `ms` is not a gate.
+
+`estimatedTokens` is a regression gate on totals only, because the UUIDs in each
+section move a single case by a token or two. The test
+`Context benchmark usage stays within its ceilings` prints a `Context benchmark usage`
+line comparing each case and the totals with the same measure recorded at
+54579f4a6 (Node 24.22.2), before excerpts grew only by dependent text: the
+original ten cases went from 4,319 to about 1,311 and all thirteen from 5,637
+to about 1,719. It requires at most 3,100 for the original ten and 4,000 for
+all cases; it is skipped when only some cases run.
+
+Compare the same corpus and Node version before and after selection changes.
+The default suite enforces per-case floors and checks isolation and revision
+freshness. Set `CONTEXT_BENCHMARK_STRICT=true` to require every evidence phrase.
+Add synthetic examples in `server/test/support/contextBenchmarkCases.ts` and
+raise floors when improvements are confirmed. Keep expected answers out of
+questions and use separate paraphrases to check for overfitting.
+
 ## Knowledge retrieval switch
 
 Whether a conversation searches the knowledge base on its own is the person's
@@ -605,15 +713,23 @@ the same resolver. An unknown, unadmitted, unseeded or integrity-failing
 resource is withheld.
 
 A plugin's Role (`<plugin id>.<key>`, such as `phd_application.assistant`) also
-needs the plugin's companion admission (`pluginRoleAgentRefusal`, the rule Run
-claim, tool calls and operations use): the Run's Project is active and read by
-the instructing person, the plugin is enabled for them and bound to that
-Project, and the Run's Room admits the Agent. Without it acquisition and
-preview plan no Role resources; both gates take `lockPluginRoleAgentAdmission`
-after the envelope's Projects and Rooms and before the Run (Run claim's order),
-then refuse a plan made while admitted with 409. A disable, unbind, Room
-removal or a Run outside its Project therefore stops the next turn's or
-preview's resources, not only the next tool call. The admission is decided
+requires companion admission (`pluginRoleAgentRefusal`), as do Run claim,
+tool calls and operations. The instructing person must be able to read the
+Run's active Project. The plugin must be enabled for them and, for a
+Project-bound package, bound to that Project. Ordinarily the Run's own
+active Room in that Project must authorize the person to use the Agent.
+If the Run has a conversation, the person must also be in its audience.
+Only a recognized [recurring PhD search](../architecture/OFFICIAL_OPTIONAL_MODULES.md#recurring-opportunity-search-and-reminders)
+uses the current schedule slot, Project write access and Agent eligibility
+in place of the Room and audience checks. Direct chat and an automation
+trigger alone grant no access.
+
+On refusal, acquisition and preview plan no Role resources. The preview
+release and Delivery gates take `lockPluginRoleAgentAdmission` after the
+envelope's Projects and any Rooms and before the Run (Run claim's order).
+If admission has since lapsed through disablement, unbinding, loss of
+Room or audience access, or revocation of a scheduled search, the gates
+reject previously planned Role resources with 409. The admission is decided
 against the plugin packages the running server's config activated, so every
 gate passes that config: Delivery through the Gateway, and the preview through
 `releaseRuntimeContextPreview(db, identity, value, config)` both where the

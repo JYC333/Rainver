@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../../modules/agent_work/workLinks'
 import { useState } from 'react'
 import { History, Undo2 } from 'lucide-react'
 import type { NoteRevision, NoteRevisionSource } from '../../types/api'
@@ -82,7 +83,7 @@ export function NoteRevisionHistory({
             <span className="font-medium">v{revision.version}</span>
             <Badge variant={revision.source.startsWith('ai_') ? 'default' : 'outline'}>{SOURCES.includes(revision.source) ? t(`core_ui.editor.source.${revision.source}`) : revision.source}</Badge>
             <span className="text-muted-foreground">{formatDateTime(revision.created_at)}</span>
-            {revision.created_by_run_id && <Link className="text-muted-foreground hover:underline" to={`/runs/${revision.created_by_run_id}`}>{t('core_ui.editor.run')}</Link>}
+            {revision.created_by_run_id && <Link className="text-muted-foreground hover:underline" to={sourceWorkPath(revision.created_by_run_id)}>{t('work_ui.view_source')}</Link>}
             <span className="ml-auto flex gap-2">
               <Button size="sm" variant="ghost" onClick={() => setExpandedDiff(expandedDiff === revision.version ? null : revision.version)}>
                 {expandedDiff === revision.version ? t('core_ui.editor.hide') : t('core_ui.editor.changes')}
@@ -107,7 +108,7 @@ export function AiEditBanner({ runId, onUndo, busy }: { runId: string; onUndo: (
   const { t } = useAppTranslation()
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-primary/40 bg-primary/5 p-2.5 text-xs">
-      <span className="font-medium">{t('core_ui.editor.ai_edited_before')}<Link className="underline" to={`/runs/${runId}`}>{t('core_ui.editor.run')}</Link>{t('core_ui.editor.ai_edited_after')}</span>
+      <span className="font-medium">{t('core_ui.editor.ai_edited_before')}<Link className="underline" to={sourceWorkPath(runId)}>{t('core_ui.editor.ai_work')}</Link>{t('core_ui.editor.ai_edited_after')}</span>
       <Button size="sm" variant="outline" disabled={busy} onClick={onUndo}>
         <Undo2 className="size-3.5" />{t('core_ui.editor.undo_ai')}
       </Button>

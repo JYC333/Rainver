@@ -6,6 +6,7 @@ import { introspectIdentity,introspectPersonIdentity } from '../auth/identity.js
 import { resolveRequestId } from '../../gateway/requestContext.js';
 import { sessionActor } from './operations/actor.js';
 import { operationRuntime } from './operations/runtime.js';
+import { isTimedOperation } from './operations/timing.js';
 import { loadSystemActionRegistry } from './registry.js';
 import { OperationError } from './operations/errors.js';
 export function registerRoutes(app: FastifyInstance, config: ServerConfig): void {
@@ -21,9 +22,11 @@ export function registerRoutes(app: FastifyInstance, config: ServerConfig): void
         operationEntry: true
       },
       handler: async (request, reply) => {
+        const operationId=(request.params as {opId:string}).opId;
+        const timed = isTimedOperation(operationId);
+        const startedAt = timed ? performance.now() : 0;
         const requestId = resolveRequestId(request);
         reply.header('cache-control', 'private, no-store');
-        const operationId=(request.params as {opId:string}).opId;
         const resolved = await (PERSON_OPERATIONS.has(operationId)?introspectPersonIdentity(config,request,reply):introspectIdentity(config, request, reply));
         if (!resolved.ok) {
           const error = resolved.reason === 'denied' ? resolved.statusCode === 401 ? new OperationError('authentication_required', 401) : new OperationError('operation_not_found', 404) : new OperationError('operation_temporarily_unavailable', 503, true);
@@ -54,7 +57,8 @@ export function registerRoutes(app: FastifyInstance, config: ServerConfig): void
           }
         }
         const key = request.headers['idempotency-key'];
-        const result = await (await getExecutor()).execute(id, input, sessionActor(identity), requestId, typeof key === 'string' ? key : undefined);
+        const timing = timed ? { logger: request.log, entry: 'actions_route' as const, startedAt, authMs: performance.now() - startedAt } : undefined;
+        const result = await (await getExecutor()).execute(id, input, sessionActor(identity), requestId, typeof key === 'string' ? key : undefined, undefined, undefined, timing);
         return reply.code(result.http_status).send(result.body);
       }
     });

@@ -1,3 +1,5 @@
+import {roomConversationPath} from '../../core/spacePath'
+import { sourceWorkPath } from '../agent_work/workLinks'
 import {useCallback,useEffect,useRef,useState} from 'react'
 import {ChevronDown,ChevronRight} from 'lucide-react'
 import type {AgentWorkspaceGroup,AgentWorkspaceItem} from '@rainver/protocol'
@@ -32,7 +34,7 @@ export function AgentWorkspaceGroupCard({projectId,group,onChanged}:{projectId:s
  const [open,setOpen]=useState(false)
  const current=group.current
  const title=group.conversation?.title||group.task?.title||t(`agent_workspaces_ui.owner.${current.owner_kind}`)
- const conversationHref=group.conversation?.room_id?`/rooms/${encodeURIComponent(group.conversation.room_id)}?conversation=${encodeURIComponent(group.conversation.id)}`:null
+ const conversationHref=group.conversation?.room_id?roomConversationPath(projectId,group.conversation.room_id,group.conversation.id):null
  const result=group.latest_result
  return <Card className="space-y-3 p-3 sm:p-4" data-testid={`agent-workspace-group-${group.group_key}`}>
   <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
@@ -65,7 +67,7 @@ export function AgentWorkspaceGroupCard({projectId,group,onChanged}:{projectId:s
      {short(entry.source_commit)&&<code className="rounded bg-background px-1 font-mono text-[11px]">{short(entry.source_commit)}</code>}
      <span className="text-muted-foreground">{[entry.agent?.name,entry.owner_kind==='delegation'?t('agent_workspaces_ui.owner.delegation'):null,formatDateTime(entry.activity_at,{fallback:''})].filter(Boolean).join(' · ')}</span>
      {entry.same_commit_count>0&&<Badge variant="outline">{t('agent_workspaces_ui.group.unconfirmed.same_commit',{count:entry.same_commit_count})}</Badge>}
-     <SpaceLink className="text-primary underline-offset-2 hover:underline" to={`/runs/${entry.run.id}`}>{t('agent_workspaces_ui.open_run')}</SpaceLink>
+     <SpaceLink className="text-primary underline-offset-2 hover:underline" to={sourceWorkPath(entry.run.id)}>{t('work_ui.view_source')}</SpaceLink>
     </li>)}
    </ul>
    {group.unconfirmed_more&&<p className="text-xs text-muted-foreground">{t('agent_workspaces_ui.group.unconfirmed.more')}</p>}
@@ -78,7 +80,7 @@ export function AgentWorkspaceGroupCard({projectId,group,onChanged}:{projectId:s
    </Button>
    {conversationHref&&<Button size="sm" variant="ghost" asChild><SpaceLink to={conversationHref}>{t('agent_workspaces_ui.open_conversation')}</SpaceLink></Button>}
    {group.task&&<Button size="sm" variant="ghost" asChild><SpaceLink to={`/projects/${projectId}/tasks/${group.task.id}`}>{t('agent_workspaces_ui.open_task')}</SpaceLink></Button>}
-   <Button size="sm" variant="ghost" asChild><SpaceLink to={`/runs/${current.run.id}`}>{t('agent_workspaces_ui.open_run')}</SpaceLink></Button>
+   {!conversationHref&&!group.task&&<Button size="sm" variant="ghost" asChild><SpaceLink to={sourceWorkPath(current.run.id)}>{t('work_ui.view_source')}</SpaceLink></Button>}
   </div>
   {open&&<GroupHistory projectId={projectId} groupKey={group.group_key} delegations={group.delegation_count} onChanged={onChanged}/>}
  </Card>

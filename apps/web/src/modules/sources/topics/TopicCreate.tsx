@@ -10,12 +10,12 @@ import {SpaceLink,type useSpaceNavigate} from '../../../core/spaceNav'
 import {useAppTranslation} from '../../../i18n'
 import {sourceGoalErrorKind} from '../sourceGoalErrors'
 import {readingGoalPath,readingGoalsPath} from '../sourceGoalNavigation'
-import {DEFAULT_FOLLOW,followLimits,followRequest,type FollowChoice} from './followOptions'
+import {DEFAULT_FOLLOW,followLimits,type FollowChoice} from './followOptions'
 import {TopicFollowFields} from './TopicFollowFields'
 
 /** What the owner confirmed, kept only to finish or recover that same
  * confirmation: never the topic text (it may be sensitive). */
-type Confirmed={key:string;choice:FollowChoice;search_path:'agent'|'api';execution:AgentExecutionSelection;legacy_goal_id?:string}
+type Confirmed={key:string;choice:FollowChoice;search_path:'agent'|'api';execution:AgentExecutionSelection}
 /** One confirmation of topic, frequency and effort creates the topic and starts
  * following in one server transaction (`begin` with `follow`); preparation and
  * the first collection run in the background. The default Agent configuration
@@ -24,12 +24,13 @@ type Confirmed={key:string;choice:FollowChoice;search_path:'agent'|'api';executi
  * nothing. A lost response is recovered by looking the creation up by its key;
  * if nothing was committed the form keeps the confirmed choices and the same
  * key, so a late commit and a resubmission cannot create two topics. */
-export function TopicCreate({spaceId,userId,projectId,legacyChannel,navigate}:{spaceId:string;userId:string;projectId:string|null;legacyChannel:string|null;navigate:ReturnType<typeof useSpaceNavigate>}){
+export function TopicCreate({spaceId,userId,projectId,legacyChannel,navigate,initialRequest}:{spaceId:string;userId:string;projectId:string|null;legacyChannel:string|null;navigate:ReturnType<typeof useSpaceNavigate>;initialRequest?:string|null}){
  const {t}=useAppTranslation()
  const storage=`source-topic-create:${spaceId}:${projectId??''}:${legacyChannel??''}`
  const stored=useRef<Confirmed|null>(readConfirmed(storage))
  const key=useRef<string>(stored.current?.key??crypto.randomUUID())
- const [text,setText]=useState('')
+ // A request carried from the Information Center's duplicate check (`?request=`) is the starting text, never sent by itself.
+ const [text,setText]=useState(()=>(initialRequest??'').slice(0,2000))
  const [choice,setChoice]=useState<FollowChoice>(stored.current?.choice??DEFAULT_FOLLOW)
  const [advanced,setAdvanced]=useState(!!stored.current?.execution.agent_id)
  const [searchPath,setSearchPath]=useState<'agent'|'api'>(stored.current?.search_path??'agent')
@@ -42,13 +43,6 @@ export function TopicCreate({spaceId,userId,projectId,legacyChannel,navigate}:{s
  // Finish a confirmation interrupted before its response arrived. Only what
  // the server shows was committed is continued; nothing new is authorized.
  const recover=async(pending:Confirmed,signal?:AbortSignal):Promise<boolean>=>{
-  if(legacyChannel){
-   const mapped=await sourceGoalsApi.findLegacy(legacyChannel,{spaceId,signal});if(!mapped.goal_id)return false
-   const detail=await sourceGoalsApi.read(mapped.goal_id,{spaceId,signal})
-   const sent=(detail.messages??[]).some(m=>m.role==='user'&&m.metadata_json?.source_goal_message_key===pending.key)
-   if(!sent)return false
-   await sourceGoalsApi.follow(mapped.goal_id,followRequest(pending.choice,`follow:${pending.key}`),{spaceId,signal});open(spaceId,mapped.goal_id);return true
-  }
   const found=await sourceGoalsApi.findCreation(pending.key,projectId,{spaceId,signal});if(!found.goal_id)return false
   open(found.space_id??spaceId,found.goal_id);return true
  }
@@ -57,7 +51,7 @@ export function TopicCreate({spaceId,userId,projectId,legacyChannel,navigate}:{s
    if(pending&&await recover(pending,c.signal))return
    if(c.signal.aborted)return
    if(pending)setRecovered(true)
-   // A legacy Source that already has a topic opens it instead of creating another.
+   // An old Source link (`?channel_id=`) opens that Source's topic instead of creating another.
    else if(legacyChannel){const r=await sourceGoalsApi.findLegacy(legacyChannel,{spaceId,signal:c.signal});if(c.signal.aborted)return;if(r.goal_id){navigate(readingGoalPath(projectId,r.goal_id),{replace:true});return}}
    setResolving(false)
   })().catch(e=>{if(!c.signal.aborted){setError(e);setResolving(false)}})
@@ -74,20 +68,11 @@ export function TopicCreate({spaceId,userId,projectId,legacyChannel,navigate}:{s
   setBusy(true);setError(null)
   const agent=chosen?{agent_id:chosen.agent_id,runtime_profile_id:chosen.runtime_profile_id,...(chosen.session_config?{session_config:chosen.session_config}:{})}:{}
   try{
-   if(legacyChannel){
-    const goalId=pending.legacy_goal_id??(await sourceGoalsApi.legacy(legacyChannel,{spaceId})).goal_id!
-    stored.current={...pending,legacy_goal_id:goalId};sessionStorage.setItem(storage,JSON.stringify(stored.current))
-    // The described topic becomes the mapped goal's intent through its first message.
-    await sourceGoalsApi.message(goalId,intent,pending.key,{spaceId},{search_path:searchPath,...agent})
-    await sourceGoalsApi.follow(goalId,followRequest(choice,`follow:${pending.key}`),{spaceId})
-    open(spaceId,goalId)
-   }else{
-    const goal=await sourceGoalsApi.begin({intent,project_id:projectId,idempotency_key:pending.key,search_path:searchPath,...agent,follow:followLimits(choice)},{spaceId})
-    open(goal.space_id,goal.id)
-   }
+   const goal=await sourceGoalsApi.begin({intent,project_id:projectId,idempotency_key:pending.key,search_path:searchPath,...agent,follow:followLimits(choice)},{spaceId})
+   open(goal.space_id,goal.id)
   }catch(e){
    // The request may have committed before its response was lost.
-   if(!legacyChannel&&await recover(pending).catch(()=>false))return
+   if(await recover(pending).catch(()=>false))return
    setError(e);if(sourceGoalErrorKind(e)==='errorSetup'||sourceGoalErrorKind(e).startsWith('native'))setAdvanced(true)
   }finally{setBusy(false)}
  }

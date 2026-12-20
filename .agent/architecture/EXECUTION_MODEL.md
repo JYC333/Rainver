@@ -221,17 +221,27 @@ immutable Run contract; `read` resolves to `read_only` at runtime admission,
 independent of risk, Folder defaults or saved vendor session permissions.
 Task titles and instruction prose never determine permissions.
 
-For legacy contracts, different Agents' read-only children in the same Room are admitted together;
-a writer waits for earlier children, and later readers cannot overtake it.
-Same-Agent vendor threads and Host capacity retain their existing gates.
+The projector checks all active and queued siblings under one parent.
+If each has a version-1 contract, a Location and a delegation ID, all parent
+workspace bindings must have a saved checkpoint with a commit. The projector
+then attempts to admit every unadmitted child, including writers. Legacy,
+shared-directory or mixed sets use reader/writer FIFO. Readers at the head
+can be admitted together. A writer is admitted alone and later readers cannot
+pass it. Budget limits still apply. At admission, a subscription quota hold
+can leave a child queued without an `agent_run` Job. Actual concurrency
+depends on Host capacity, placement and leases.
+
 The server Host and personal Linux Hosts reporting verified `bwrap-v1` support
-can enforce this mode; unsupported Hosts fail closed. The Host uses shared
-read / exclusive write Location leases and OS
-read-only mounts, not a second scheduler or a prompt-only convention. See
-[Host leases and review basis](../modules/hosts.md#location-lease-task-worktrees-and-git_after).
-There is no new Task-form toggle: request read-only delegation explicitly;
-the Agent tool schema exposes the access choice. Review reports are ordinary
-outputs, while source diff collection is disabled for read-only Runs.
+can enforce read-only mounts. Unsupported Hosts fail closed. Enforced readers
+can share ordinary [Location leases](../modules/hosts.md#location-lease-task-worktrees-and-git_after).
+On a personal Host with verified read-only support and shared review enabled,
+a primary `review_commit` review can also share the coordinator's existing
+worktree key at the verified checkpoint. Regular Task worktree keys and
+worktree keys for `execution_workspace` attachments stay exclusive even for readers.
+Request read-only delegation through the Agent tool's access field. The Task
+form has no toggle. Reports remain ordinary outputs. The Host can collect
+and upload [review differences](../modules/hosts.md#review-diffs) without
+creating a `remote_diff` artifact for the read-only Run.
 
 In version-1 Location-backed Rooms, `review: {}` starts an independent code
 review. `review.previous_run_id` requests continuity for the same reviewer
@@ -244,21 +254,39 @@ In those Rooms a serial writer can request the same Agent's completed native
 session using `workspace_access: "write"` and `continuation.previous_run_id`.
 The previous write must have saved a checkpoint in the coordinator's same open
 batch. Session reuse remains optional and Host placement and launch checks
-still apply. The coordinator retains publication authority.
+still apply. The coordinator retains publication authority. An admitted Task
+match can automatically carry bounded progress inside that open batch.
+Cross-turn progress and implicit matches always use separate native sessions.
+See [writer continuity](../modules/agents.md) and the
+[Claude cache checks](../modules/runtime-adapters.md).
+
+A restricted child can qualify when its current provenance summary matches
+only the instructor's turn framing. The same checks apply to earlier work on
+the thread. The claim rechecks the reserved workspace generation and exact
+session before allowing delivery to omit an unchanged identity and rules
+prefix. A fresh placement keeps the full prefix.
 
 The coordinator creates every independent reader before yielding with
-`agent.wait_for_results`; children start only after the parent's execution
-has yielded or finished. Delegation tool results expose `workspace_access`
-and `workspace_concurrency` (`isolated_workspace` for version-1 isolated Run
-contracts, otherwise `shared_read` or `exclusive_write`), and
-`agent.list_runs` reads each authorized Run's immutable contract and current
-queue/parent/Host wait evidence. `waiting_for_parent` means the parent has not
-released execution; `waiting_for_delegation_admission` means the jobless child
-still awaits the existing FIFO admission, not that a worker has started it.
-Quota, conversation-turn and Host workspace waits retain their owning codes.
-No parallelism is promised beyond dependency, FIFO, vendor-thread and Host
-capacity constraints. Older Run contracts are not rewritten; an absent access
-on an existing Run retains its write meaning.
+`agent.wait_for_results`. Children start only after the parent yields or
+finishes. A successful live `agent.delegate` receipt returns the requested
+`workspace_access` and sets `workspace_concurrency` to `isolated_workspace`
+if the **parent** has a Location and `execution_workspace_version: 1`.
+Otherwise it maps `read` to `shared_read` and `write` to `exclusive_write`.
+`agent.list_runs` returns `runs[].scheduling` without prompts or results.
+For every listed Run, even an isolated one, `scheduling.workspace_concurrency`
+uses only the read/write mapping from its immutable contract. Older contracts
+remain unchanged and missing access still means `write`. Neither the labels
+nor queue status guarantee parallel execution.
+
+For `scheduling.wait_reason`, Host `workspace` takes precedence. Queued Runs
+then check `waiting_for_quota` before `waiting_for_turn`. Dependency waits
+use their recognized scope or `waiting_for_dependency`. Only a remaining
+generic `queued` wait can be refined for a delegated child with a known
+parent and no current pending, claimed or running `agent_run` Job.
+`waiting_for_parent` applies if the parent still holds an execution lock
+or its status is neither hard-terminal nor `waiting_for_dependency`.
+Otherwise the child shows `waiting_for_delegation_admission` under either
+admission model.
 
 A successful CLI dependency-wait receipt triggers an attempt-owned ACP cancel
 after the response flushes, rather than waiting for the model to finish its
@@ -515,7 +543,12 @@ Workspace, and attachments before initialization. The first message is
 accepted only for that initialized Conversation. Every human message then
 opens exactly one `agent_run_group` collaboration task; recipient Runs persist
 the Room session, Project, trigger message, task group, and the message sender
-as `instructed_by_user_id`. Terminal top-level results are projected back into
+as `instructed_by_user_id`. For an ordinary Host resume, the queued Run
+also holds a pending prompt marker. The Worker resolves the vendor session
+and composes the prompt under the same locks that admit the Run to execution.
+Only the committed claim supplies the adapter's resume target. See
+[Room message send](../modules/rooms.md#message-send-transaction).
+Terminal top-level results are projected back into
 the Room Conversation, while task trace and lifecycle evidence remain
 available on the canonical Run/group read surfaces.
 
@@ -549,10 +582,11 @@ by an initialized Conversation that already pins it as Primary or attachment.
 A healthy vendor session resumes only its own Conversation × Agent thread.
 Changing the Host or Primary Workspace requires a new Conversation. A CLI
 change on the same Host and workspace starts a new native session. Vendor
-state remains a disposable cache rather than a replay authority. One
-Conversation-wide dispatch admission keeps shared-workspace writers exclusive;
-explicitly read-only delegated children may share it. There is no Room-owned runtime thread or Room Folder
-fallback.
+state remains a disposable cache rather than a replay authority. Ordinary
+Conversation × Agent threads are exclusive. Independent version-1
+Location-backed delegations use separate Host threads outside the ordinary
+continuity index, even for the same Agent. There is no Room-owned runtime
+thread or Room Folder fallback.
 
 RunStep error/metadata is filtered by `server/src/modules/runs/evidenceRedaction.ts` before persisting. Raw credential values are never stored in RunStep rows.
 
@@ -647,10 +681,9 @@ the protections below. The implementation is `rooms/delegationBudget.ts`
   `max_fanout`/`soft_max_fanout` 10 × N and `hard_max_fanout` 20 × N.
   Explicit `delegation_budget` passed internally by the server takes
   precedence (there is no user-facing Room budget parameter); each subgroup
-  may narrow but never widen the container bound. The Conversation shares one
-  directory: ordinary turns and delegated writers run exclusively, while
-  explicitly declared read-only children use shared admission
-  (`lifecycleProjector.ts`).
+  may narrow but never widen the container bound. Ordinary multi-recipient
+  turns and discussions remain serial. Delegated siblings follow
+  [Room admission](../modules/rooms.md#isolated-delegated-execution).
 - **Person-authorized work: counted, reminded, never stopped on a total.** A
   container whose root Run is a person's own Room turn (`trigger_origin =
   'manual'`, no parent; `personAuthorizedRoot`) — outside a discussion —
@@ -669,6 +702,14 @@ the protections below. The implementation is `rooms/delegationBudget.ts`
   `…:collaboration:<epoch>:reminder:<n>`) key that is never written twice.
   Continuation, automation and scheduled roots are never upgraded to this; a
   continuation never becomes `manual`.
+- **Measured delegation usage.** On child settlement, the Room checks
+  provider-reported local Run events for the same conversation and immediate
+  parent across all its delegated children and attempts. The first notice
+  starts at 100,000 output tokens or 20 million cache-read tokens. The larger
+  fraction of its threshold determines a single reminder level, doubling
+  thereafter. A jump posts only the highest level reached. These notices and
+  the delegated ACP tool-count warnings do not stop work or estimate the
+  remaining subscription allowance.
 - **Bounded containers.** A container not rooted in a person's own turn keeps
   the cumulative bounds: temporary fanout counts all admitted delegations
   across its branches, its turn limits are twice the soft/hard counts (one
@@ -743,18 +784,41 @@ The runtime execution lifecycle uses this external-call pattern:
 
 ## Runtime Policy Gates
 
-The policy service `enforce()` (`server/src/modules/policy/service.ts`) is the
-only enforcement entry point for all policy gates. The decision function
-`computeDecision` (`policy/gateway.ts`) is internal to the policy package;
-business services must not call it directly to authorize or perform a
-sensitive action. The Automation
-execution preflight (`AutomationService.runPreflight` in
-`server/src/modules/automations/service.ts`) may call it only for non-mutating
-dry-run simulation, which does not persist a `PolicyDecisionRecord`. Actual runtime execution uses `enforce()`.
+Actual runtime execution must use the [policy service](../../server/src/modules/policy/service.ts)
+and call `enforce()` before sensitive actions. Proposal application uses
+`enforceProposalApply()`. Business code must never call `computeDecision()`
+directly to authorize or perform an action. [Policy and Privacy Boundaries §4](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#4-enforcement-enforce--enforceproposalapply)
+documents both read-only simulations, Automation preflight and Deep Reading
+cancellation eligibility. Neither simulation writes a `PolicyDecisionRecord`.
 
-Policy gates run in this order inside server run orchestration:
+Run orchestration checks runtime policy and prepares context as follows:
 
-1. **`runtime.execute`** — the policy service `enforce()` is called **before** credential resolution, Runtime Context Delivery preparation, and ACP dispatch. Rule-relevant fields (`agent_status`, `agent_tool_permissions`, `tool_name`, `runtime_key`, `trigger_origin`, etc.) are passed in `PolicyCheckRequest.context`; safe audit copies remain in `metadata_json`. Blocking decisions are audited once by `enforce()` and raise `RunPreparationError` (or `RunApprovalRequiredError` for an approval pause), failing the run.
+1. **`runtime.execute`** — [Run execution](../modules/policy.md#wired-enforcement-points)
+   checks this gate before credential resolution, Runtime Context Delivery
+   preparation and ACP dispatch. A grant in `permission_snapshot_json.policy_grants`
+   with `approval_code=policy_requires_approval_runtime_execute` satisfies this
+   gate alone. Otherwise `enforceRuntimePolicy` calls `enforce()`. The request
+   context contains only `runtime_key`, `command_source`, `risk_level` and
+   `required_sandbox_level`. Audit metadata repeats all except `risk_level`,
+   which the decision carries.
+
+   The current [built-in rules](../modules/policy.md#stateless-engine-rules)
+   and registry default do not produce `require_approval` for this request.
+   `enforce()` attempts one best-effort audit for a blocked decision.
+   For DENY, a returned `error` (such as an [audit failure at critical risk](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#wired_direct-actions)),
+   or an approval request without a decision, orchestration raises
+   `RunPreparationError` and attempts to mark the Run `failed` with
+   `policy_denied_runtime_execute`.
+
+   If the enforcer returns `policy_requires_approval` with a decision,
+   [orchestration](../../server/src/modules/runs/orchestrationService.ts)
+   raises `RunApprovalRequiredError` before `claimRunExecution`. The handler
+   passes the decision's risk to `markRunWaitingForReview` and returns
+   `waiting_for_review` without checking the update result. The
+   [repository](../../server/src/modules/runs/repository.ts) updates only
+   `running` Runs. For a still-`queued` Run it returns `null` and leaves the
+   row unchanged. The reported status alone establishes neither a persisted
+   pause nor the ability to resume.
 
 2. **`runtime.use_credential`** — decided by `authorizeCredentialSpend`
    **before** a server-owned ModelProvider key is fetched. The Run executor
@@ -769,9 +833,20 @@ Policy gates run in this order inside server run orchestration:
    credential grant, else DENY. DENY →
    `error_code=policy_denied_runtime_use_credential`.
 
-3. **`context.inject_memory`** — resolved into the immutable execution-control snapshot before Runtime Context acquires Memory candidates. Cross-space without grant → hard DENY. DENY → Delivery preparation fails closed.
+3. **Memory retrieval** — [production acquisition](../../server/src/modules/runtimeContext/productionAcquisition.ts)
+   applies the execution control snapshot and Work Context settings.
+   The [Memory adapter](../../server/src/modules/memory/retrievalAdapter.ts)
+   checks the Run's Space, viewer access and sensitivity.
 
-4. **`context.render_for_runtime`** — evaluated in the Automation execution preflight (`automations/service.ts`), whose `policy_preflight` snapshot refuses the request (422) when the decision is not `allow`, and carried by the cross-space personal-memory invariant in `policy/decisionCore.ts`, where a cross-space read without a PersonalMemoryGrant hard denies. It is not a second live gate in front of `adapter.execute()`. No other server path enforces it.
+4. **Delivery authorization** — the [Runtime Context gateway](../../server/src/modules/runtimeContext/gateway.ts)
+   rechecks live authority, egress and selected sources before rendering and
+   recording Delivery. [Run-scoped personal summaries](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#run-context-isolation)
+   require separate grant and content checks.
+
+   Only [Automation preflight](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#automation-policy-preflight)
+   simulates `context.inject_memory` and `context.render_for_runtime`.
+   A non-allow result fails that preflight (422). Neither action authorizes
+   retrieval or adapter dispatch.
 
 Context assembly also freezes each selected item's owner and visibility and
 updates the Run's `context_taint_json`. Materialization treats that summary as
@@ -787,9 +862,43 @@ data-flow boundary, independent of adapter behavior or prompt compliance.
    `agent.delegate`; callers may not directly forge agent-origin child-run
    spawns. Audit write failure is fail-closed and rolls back child-run creation.
 
-None of these gates may be bypassed. No secret material is resolved before `runtime.use_credential` passes. No context is injected before `context.inject_memory` passes. The gate in front of the adapter is `runtime.execute`, enforced by `runs/orchestrationService.ts`'s `enforceRuntimePolicy` before dispatch; a non-allowed decision raises `RunPreparationError` and the Run ends terminal-failed.
+Each applicable gate must be satisfied before its operation. No secret material is resolved before `runtime.use_credential` passes. Adapter dispatch requires an authorized Delivery. As described in step 1, a non-allow result from `runtime.execute` stops dispatch before the execution claim.
 
-**artifact.persist** — `RunMaterializationService` calls the policy service `enforce()` before the egress guard, filesystem write, or Artifact row creation. DENY and REQUIRE_APPROVAL are audited once by `enforce()` and then raise an error. `PolicyAuditPersistError` and blocked-decision audit write failures block artifact persistence.
+**artifact.persist** — [Run materialization](../../server/src/modules/runs/materializationService.ts)
+returns early from `materializeAdapterResult` if Run context taint contains
+a sensitive plugin read. The same applies to private deep reading and Reading
+method generation (truthy `deep_read` or `reading_method_generation` in the
+Run contract's `workflow_input_json`). In each case the method returns empty
+`items` before copying files or calling `artifact.persist`.
+It returns one error only if at least one of `produced_artifact_paths`,
+`exchange_artifact_paths`, `output_json.artifacts`, `output_json.proposed_changes`
+or `output_json.activities` is a nonempty array. Otherwise `errors` is empty.
+This early return applies only to adapter-result materialization.
+
+For other adapter results, the service checks relative paths, lexical
+containment and regular-file status for
+`produced_artifact_paths` and `exchange_artifact_paths` (`run_exchange`).
+It copies each file to Artifact storage and reads and hashes the copy
+before calling `insertArtifact`. File requests start at `space_shared`.
+Inline `output_json.artifacts` require content, use a null storage path
+and accept `private`, `selected_users` or `space_shared` (the fallback).
+
+`insertArtifact` [derives visibility](../../server/src/modules/runs/contextTaint.ts)
+before policy. Non-instructing owners in Run taint force `selected_users`.
+Otherwise the narrowest of request, Run and taint wins. The default enforcer
+calls [`enforce()`](../../server/src/modules/policy/service.ts) with the Run
+as actor, the new Artifact ID and [output metadata](../../docs/POLICY_AND_PRIVACY_BOUNDARIES.md#wired_direct-actions).
+The gateway evaluates hard invariants within that check. The service
+attempts an audit for each decision. A failed write leaves DENY and
+REQUIRE_APPROVAL blocked and turns ALLOW into `error` (`fail_closed`).
+Only ALLOW reaches the Artifact INSERT.
+
+If `insertArtifact` throws, the file caller tries to remove just the target
+copy and ignores removal errors. Earlier failures such as reading the copy
+fall outside that cleanup. For `selected_users`, grant inheritance or owner
+grants can fail after INSERT, so a row may remain even if cleanup succeeds.
+Both callers report `output_artifact_materialization_error` for the failed
+item and collection continues.
 
 ## Runtime Credential Resolver
 
@@ -1337,7 +1446,7 @@ Agent Run callers that ensure an active Job serialize on the Space and Run
 identity in PostgreSQL. The next caller reuses a pending, claimed, or running
 Job under that identity.
 
-### Generic Job cancellation (`job.cancel`)
+### Job status reads
 
 The Web Job Queue pages through Jobs by creation time and ID, both descending.
 Changing the status filter returns to the first page. The list keeps the latest
@@ -1347,6 +1456,21 @@ Manual refresh can supersede a read that has not returned. Event results and
 errors are discarded after the row unmounts or the session changes.
 Switching account or Space remounts the list. A cancellation completed
 in the current session refreshes the filter currently shown.
+
+Job list, detail and event reads are scoped to the requesting person in the
+current Space. For Job types with private diagnostics, list and detail return
+`null` payload and error fields, and events return the event type as the message
+and `null` data. List and detail also return `null` for private results. Digest
+backfill keeps its result summary visible on both routes while its diagnostics
+remain private.
+
+Jobs with domain-specific result reads also have `result: null` in both the
+generic list and detail responses by default. For a completed Project Summary
+Brief, the detail route returns the result only after validating it and
+rechecking the requesting person's current access to its contributing Project
+public summaries. The detail route returns 404 if the result cannot be released.
+
+### Generic Job cancellation (`job.cancel`)
 
 `POST /api/v1/jobs/:jobId/cancel` is the formal adapter of the core
 `job.cancel` command (explicit Idempotency-Key, one policy decision, receipt

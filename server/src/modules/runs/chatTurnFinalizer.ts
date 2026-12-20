@@ -1,6 +1,6 @@
 import { WECHAT_MODEL_UNAVAILABLE } from "./wechatReplyStatus.js";
 import { producingOutputRef } from "../hosts/runOutputDelivery.js";
-import { RUN_OUTPUT_LINK_PREFIX, TurnOutputRefSchema } from "@rainver/protocol";
+import { RUN_NOTICE_KEY, RUN_OUTPUT_LINK_PREFIX, TurnOutputRefSchema, roomFailurePrefix } from "@rainver/protocol";
 import type {
   AssistantMessage,
   ChatTurnCompletion,
@@ -253,7 +253,7 @@ export async function finalizeChatTurn(
       session_id: metadata.session_id,
       sender_agent_id: metadata.agent_id,
       run_id: run.id,
-      content: wechatReply ? outcome.error : `Room task failed (${outcome.errorCode}): ${outcome.error}`.slice(
+      content: wechatReply ? outcome.error : `${roomFailurePrefix(outcome.errorCode)}${outcome.error}`.slice(
         0,
         2_000,
       ),
@@ -261,6 +261,8 @@ export async function finalizeChatTurn(
         ...(run.run_group_id ? { task_group_id: run.run_group_id } : {}),
         status: run.status,
         error_code: outcome.errorCode,
+        // Not a reply: readers word it themselves. WeChat's text is already written for its reader.
+        ...(wechatReply ? {} : { [RUN_NOTICE_KEY]: "failed" }),
       },
     });
     if (!stored) {

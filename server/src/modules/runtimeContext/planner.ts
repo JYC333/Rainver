@@ -5,6 +5,7 @@ import type {
   TurnContextRequest,
 } from "@rainver/protocol";
 import { ContextWindowPlanner } from "./windowPlanner.js";
+import type { ContextWindowItemMetric } from "./contextTrace.js";
 import type { ModelWindowOverride } from "../usage/modelCatalog.js";
 
 export interface RuntimeContextPlanningInput {
@@ -24,6 +25,13 @@ export class RuntimeContextPlanner {
   constructor(private readonly windowPlanner = new ContextWindowPlanner()) {}
 
   plan(input: RuntimeContextPlanningInput): RuntimeContextEnvelope {
+    return this.planWithMetrics(input).envelope;
+  }
+
+  planWithMetrics(input: RuntimeContextPlanningInput): {
+    envelope: RuntimeContextEnvelope;
+    itemMetrics: ContextWindowItemMetric[];
+  } {
     const allItems = [
       ...input.directItems,
       ...(input.explicitItems ?? []),
@@ -43,13 +51,16 @@ export class RuntimeContextPlanner {
       modelWindowOverride: input.modelWindowOverride,
     });
     return {
-      id: randomUUID(),
-      execution_control_snapshot_id: input.executionControlSnapshotId,
-      setup_ref: input.setupRef,
-      turn_request: input.turn,
-      items: planned.items,
-      source_trace: planned.items.map((item) => item.source_ref),
-      window_plan: planned.windowPlan,
+      envelope: {
+        id: randomUUID(),
+        execution_control_snapshot_id: input.executionControlSnapshotId,
+        setup_ref: input.setupRef,
+        turn_request: input.turn,
+        items: planned.items,
+        source_trace: planned.items.map((item) => item.source_ref),
+        window_plan: planned.windowPlan,
+      },
+      itemMetrics: planned.itemMetrics,
     };
   }
 }

@@ -46,7 +46,7 @@ export function nativeWorkspaceRegistration(definitions:ReadonlyMap<string,Regis
    if(!actor.run_id)throw new OperationBusinessError('operation_invalid_input',422,'workspaces');
    const action=input.action??'prepare';
    if(c.revision!==input.expected_revision)throw workspaceStateRefusal('revision_moved');
-   const old=(await db.query<{progress:{status?:string}|null;request:{run_id?:string}|null}>("SELECT verification_json->'native_progress' AS progress,verification_json->'native_request' AS request FROM workspace_change_sets WHERE id=$1",[c.id])).rows[0];
+   const old=(await db.query<{progress:{status?:string}|null;request:{run_id?:string;saved_replay_id?:string}|null}>("SELECT verification_json->'native_progress' AS progress,verification_json->'native_request' AS request FROM workspace_change_sets WHERE id=$1",[c.id])).rows[0];
    const blocker=nativeAdmissionBlocker(c.state,['pending','waiting_for_target'].includes(old?.progress?.status??''));
    if(blocker)throw workspaceStateRefusal(blocker);
    if(action==='publish'&&!input.verification)throw new OperationBusinessError('operation_invalid_input',422,'workspaces');
@@ -60,7 +60,10 @@ export function nativeWorkspaceRegistration(definitions:ReadonlyMap<string,Regis
    const switched=isPlanSwitch(previous,publication);
    const privateCheckpoint=action==='checkpoint'&&!previous;
    const id=randomUUID(),progress={request_id:id,action,status:'pending',commit:null,onto_commit:null,conflicted_files:[],error:null};
-   await db.query(`UPDATE workspace_change_sets SET state=$5::varchar,revision=revision+1,summary=$2,completion_basis=$3,verification_json=(verification_json-'slot_recovery')||$4::jsonb,updated_at=now() WHERE id=$1`,[c.id,input.summary,privateCheckpoint?null:actor.run_id,JSON.stringify({native_request:{id,action,action_id:actionId,run_id:actor.run_id,user_id:actor.on_behalf_of_user_id,verification:input.verification??null,submitted_commit:input.commit??null,...(publication?{publication}:{})},native_progress:progress}),privateCheckpoint?'open':'integrating']);
+   // An earlier build prepared some batches in a journal of their own; their
+   // publication and lost-receipt inspection must keep using that journal.
+   const savedReplay=action==='publish'&&old?.request?.run_id===actor.run_id?old.request.saved_replay_id:undefined;
+   await db.query(`UPDATE workspace_change_sets SET state=$5::varchar,revision=revision+1,summary=$2,completion_basis=$3,verification_json=(verification_json-'slot_recovery')||$4::jsonb,updated_at=now() WHERE id=$1`,[c.id,input.summary,privateCheckpoint?null:actor.run_id,JSON.stringify({native_request:{id,action,saved_replay_id:savedReplay,action_id:actionId,run_id:actor.run_id,user_id:actor.on_behalf_of_user_id,verification:input.verification??null,submitted_commit:input.commit??null,...(publication?{publication}:{})},native_progress:progress}),privateCheckpoint?'open':'integrating']);
    if(previous)await db.query("UPDATE task_merges SET status='verifying',resolution_run_id=NULL,detail_json=CASE WHEN $3::boolean THEN detail_json-'publication' ELSE detail_json END||$2::jsonb WHERE change_set_id=$1",[c.id,JSON.stringify({native_integration:true,reply_owner_run_id:actor.run_id,...(switched?switchedPlanDetail(previous.detail_json,publication!,{user_id:actor.on_behalf_of_user_id!,run_id:actor.run_id}):{})}),switched]);
    await new PgJobQueueRepository(db).enqueue({job_type:'execution_workspace_native_integrate',space_id:actor.space_id,user_id:actor.on_behalf_of_user_id,payload:{change_set_id:c.id,request_id:id}});
    return {change_set_id:c.id,revision:c.revision+1,state:privateCheckpoint?'open':'integrating',integration_id:null,progress};

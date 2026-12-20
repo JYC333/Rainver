@@ -12,21 +12,59 @@ Context Delivery authorization. It does not convert the package into a canonical
 ability definition. `NormalizedSkill` is the parser and scan result, not a new
 content authority. The Skill library lives in `server/src/modules/skills/`
 and `/skills`; the legacy definitions, packs, conversion APIs and `/capabilities`
-page are removed. One resolver selects reviewed original packages for Delivery;
-Hosts materialize their authorized original bytes. Declared tools, hooks,
-scripts, dependencies and MCP servers install nothing and grant no permissions.
+page are removed. Runtime Context checks explicit message selections against
+effective Skill bindings. It resolves Role system Skills separately from the
+Agent's configuration. Both use the same authorized Delivery path for reviewed
+packages. Hosts materialize the original bytes. Declared tools, hooks, scripts,
+dependencies and MCP servers install nothing and grant no permissions.
 
-The required Rainver Work Skill is a code module defining the work-surface
-contract, not an optional library package. Auto Research's eight stage tags
-belong to its pipeline, not the Skill library. Its future process shape is a
-separate decision. Builtin library packages are not implemented by this cleanup.
+The required [Rainver Work Skill](../.agent/architecture/CAPABILITY_WORKFLOW_SKILL_SYSTEM.md#rainver-work-skill)
+defines the work-surface contract in code, independently of library packages
+and bindings. Auto Research's eight stage tags belong to its pipeline, not
+the Skill library. Its future process shape is a separate decision.
+
+## Built-in Role Skill
+
+The original cleanup shipped no built-in product packages. Rainver now ships
+one, `phd-opportunity-discovery`. The server syncs only the
+[current shipped release](../.agent/architecture/CAPABILITY_WORKFLOW_SKILL_SYSTEM.md#builtin-package-source)
+at startup for existing Spaces and during new Space creation. Each release
+enters the library as `reviewed` without an import, Proposal or Skill binding.
+Changed content requires a new release. Previously stored versions remain intact.
+
+The `phd_application.assistant` Role includes the key by default in
+`context_policy.system_resources.skills`. An authorized Agent configurer can
+remove or restore it. The Run's pinned AgentVersion must list the key, and
+the Agent's source Role must match the package's `agent_roles` allowlist.
+
+Runtime Context checks [companion Agent admission](../.agent/modules/runtime-context.md#role-system-skills-and-data-packs)
+and verifies the original files of the current shipped release in that Space
+before delivery. The Run must identify an instructing person who can read the
+active Project. The plugin must be enabled for that person and bound to that
+Project. Ordinarily, the person must be allowed to use the Agent in the
+Run's own active Room in that Project. If the Run has a conversation, the
+person must also be in its audience. The sole exception to these Room and
+audience checks is a recognized
+[recurring PhD search](../.agent/architecture/OFFICIAL_OPTIONAL_MODULES.md#recurring-opportunity-search-and-reminders)
+Run. The server then checks the active schedule's current slot, the
+person's Project write access and the Agent's eligibility.
+
+All releases of this [Role system Skill](../.agent/architecture/CAPABILITY_WORKFLOW_SKILL_SYSTEM.md#role-system-skills)
+are Role-internal. You cannot enable them through Skill bindings or select
+them with `/` or `@`. Existing bindings have no effect. The Skill grants no
+tool, network or credential access.
 
 ## Diagnostic catalog
 
-`catalog/capabilities/` retains read-only manifest metadata. Its routes are
-`GET /api/v1/server/catalog`, `/server/catalog/capabilities` and
-`/server/catalog/agent-roles`. It is not a callable registry or marketplace;
-no catalog manifest is executed. Session reflection writes a Memory proposal
+The server exposes three read-only views of its on-disk `catalog/`.
+
+- `GET /api/v1/server/catalog` returns availability and counts.
+- `GET /api/v1/server/catalog/capabilities` summarizes manifests in `catalog/capabilities/`.
+- `GET /api/v1/server/catalog/agent-roles` lists Agent Role definitions.
+
+These diagnostics grant no execution authority. The catalog is neither a
+callable registry nor a marketplace. Rainver never executes capability
+manifests. Session reflection writes a Memory proposal
 through its own service rather than executing the `memory.reflect` manifest.
 
 ## Using the unified Skill library
@@ -63,18 +101,21 @@ a name alone does not select a package. Historical messages that predate inline
 references keep their Skill chips. A Room's `@Agent` mention
 continues to choose the recipient. All addressed recipients must have the Skill
 enabled, so a Room menu lists only Skills enabled for everyone the message will
-reach (the manager when nobody is named). Up to four distinct Skills may accompany
-a turn, and no text is required. History and retries retain the selected version;
-when another Room member retries your turn, your selection must still be enabled
-for each recipient or the retry is refused. Updating a Skill means importing and
-reviewing a new package.
+reach (the manager when nobody is named). You can explicitly select up to four
+distinct Skills per turn without adding text. History and retries retain the
+selected version. When another Room member retries your turn, your selection
+must still be enabled for each recipient or the retry is refused. To update
+an imported Skill, import and review a new package.
 
 Limits: 200 files, 256 KiB per file, 2 MiB total; ZIP input up to 3 MiB. Original
 text and binary files are retained. Inventory-only older packages need reimport.
 Local CLI import follows the Host's folder-read policy and omits forbidden paths,
 symlinks and dependency directories. Arbitrary website/registry acquisition is
 not available. Hooks and dependencies are not installed automatically; existing
-runtime permissions continue to apply. Execution Hosts require daemon **0.4.3+**.
+runtime permissions continue to apply. Daemon 0.4.3 introduced owner-authorized
+global CLI Skill scanning and reading. At `hello`, the server enforces the
+current minimum defined by
+[`MIN_HOST_DAEMON_VERSION`](../server/src/modules/hosts/daemonCompatibility.ts).
 
 API and storage details:
 [Skill, Tool and Workflow architecture](../.agent/architecture/CAPABILITY_WORKFLOW_SKILL_SYSTEM.md).

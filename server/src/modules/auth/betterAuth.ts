@@ -5,6 +5,15 @@ import { rainverPgAdapter } from "../../db/betterAuthPgAdapter.js";
 import { PASSWORD_MAX_LENGTH, hashPassword, passwordMinimumLength, verifyPassword } from "./securityPolicy.js";
 import { storeManualResetLink } from "./recovery.js";
 
+/** getSession returns null for a missing/invalid session and can throw
+ * UNAUTHORIZED when the session disappears during renewal. No other failure
+ * establishes that the browser lost its session. Fail closed at the gateway
+ * without passing provider or database details into the response. */
+export function sessionReadFailure(error: unknown): null {
+  if (error && typeof error === "object" && "status" in error && error.status === "UNAUTHORIZED") return null;
+  throw Object.assign(new Error("Session verification unavailable"), { statusCode: 503 });
+}
+
 function authBaseUrl(config: ServerConfig): string {
   return config.frontendUrl.replace(/\/$/, "");
 }

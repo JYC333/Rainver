@@ -187,7 +187,7 @@ export function researchOperationDetail(operation: ProjectOperation): string {
     const since = typeof synthesis.started_at === 'string'
       ? ` · started ${relativeTime(synthesis.started_at)}`
       : typeof synthesis.queued_at === 'string' ? ` · queued ${relativeTime(synthesis.queued_at)}` : ''
-    return `Synthesis run ${synthesis.run_status}${since}`
+    return `Synthesis ${synthesis.run_status.replace(/_/g, ' ')}${since}`
   }
   return stage === 'backfill' && total > 0
     ? `${completed}/${total} history windows · ${uniqueItems > 0 ? `${uniqueItems.toLocaleString()} unique materials · ` : ''}${ingestionRecords.toLocaleString()} ingestion records${deferred > 0 ? ` · ${deferred} retrying in background` : ''}`
@@ -206,7 +206,7 @@ export function researchOperationNextStep(operation: ProjectOperation): string {
       // when the real gap is a provider that contributed nothing.
       return `${who} did not finish importing, so this conclusion is drawn from an incomplete corpus. Next: let the background retry finish, or retry the import, before broadening the search settings.`
     }
-    return 'Next: review the collected materials and adjust the research scope or search settings. This is a completed research outcome, not an execution failure.'
+    return 'Next: review the collected materials and adjust the research scope or search settings. This is a completed research outcome, not a failure.'
   }
   const stage = researchOperationStage(operation)
   const backfill = objectValue(operation.progress_json.backfill_progress)
@@ -227,8 +227,8 @@ export function researchOperationNextStep(operation: ProjectOperation): string {
   if (stage === 'screening' && screening.phase === 'ready_for_review') return 'Next: synthesis continues automatically over the screened corpus; the screening summary stays available for review.'
   if (stage === 'screening') return 'Next: finish all screening batches; synthesis continues automatically once every material is classified.'
   if (stage === 'comparison') return 'Next: finish comparing newly screened materials against the current understanding; synthesis starts automatically once done.'
-  if (stage === 'synthesis') return 'Next: read the generated research report; its idea candidates are recorded for review as the run completes.'
-  if (stage === 'idea_review') return 'Next: the run completes and activates monitoring automatically; the idea batch stays available for review on the report.'
+  if (stage === 'synthesis') return 'Next: read the generated research report; its idea candidates are recorded for review when it is finished.'
+  if (stage === 'idea_review') return 'Next: monitoring is activated automatically; the idea batch stays available for review on the report.'
   if (stage === 'monitor_setup') return 'Next: finish monitor setup, then import the selected history range.'
   return 'The research workflow is progressing automatically.'
 }

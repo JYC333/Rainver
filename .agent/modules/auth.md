@@ -48,6 +48,25 @@ The public `GET /api/v1/auth/config` returns instance settings even when a
 tab still names its old account after the browser has applied the sign-out
 cookies. Sign-in and account-scoped requests still enforce the account handle.
 
+### Session verification and recovery
+
+All three Better Auth session reads use `sessionReadFailure`. An absent session
+or explicit UNAUTHORIZED (including deletion during renewal) means no session.
+An exception while accessing the session store fails closed with 503 through
+the gateway. No cookie cleanup follows an inconclusive lookup. A genuine
+`GET /api/v1/me` refusal returns 401 with `code: authentication_required`
+alongside the existing detail.
+
+The browser treats a control-plane 401 as a request to check the current
+session. Concurrent refusals share one check. Only a current, definitive
+`/me` refusal clears authenticated state and announces expiry across tabs.
+Explicit logout still clears immediately, including offline. Checks end on
+logout, unmount or account replacement. A pending logout takes precedence.
+Identity reads time out after 12 seconds. Temporary failures retry with
+exponential backoff from 1 to 30 seconds, on reconnect or on manual retry.
+Only identity is retried by this mechanism. The original operation is never
+replayed. A 409 account switch retains its separate handling.
+
 ## Several accounts in one browser
 
 One browser may be signed in to up to five existing accounts and acts as one
@@ -99,9 +118,9 @@ the facade remains the only route surface.
   `GET /auth/google?add_account=1&next=...`. A refused password changes no
   cookie. A Google addition carries Better Auth's `errorCallbackURL` back to
   `next`, so a cancelled or failed Google step returns to the page still signed
-  in as before, never to Login; the avatar menu then shows why
-  (`?error=account_limit` or Better Auth's reason) once and drops it from the
-  address. An addition past the limit is refused and its new session revoked;
+  in as before, never to Login. The Shell shows a one-time account-limit or
+  generic failure toast and removes the error from the address. An addition
+  past the limit is refused and its new session revoked;
   an ordinary sign-in at the limit instead signs out the longest-unused account.
   A password sign-in or registration answers with the new `account_handle`.
 - Requests in flight together see only the cookies the browser had when they

@@ -11,8 +11,9 @@ item changes, change user states);
 migration `0005_project_reading_and_source_goals.sql` includes the goal Session association, compatibility identity,
 creation idempotency and the legacy extraction-job scheduling guard.
 The old Level 3 runner remains frozen and is never an execution fallback here.
-The conversation UI and explicit compatibility mapping are implemented; no
-running instance is migrated as part of a source change.
+The conversation UI is implemented. Every scheduled Channel collection runs
+through the one collection scheduler (`source_goal_tick`) as a Channel topic; see
+[Channel topics: one collection scheduler](#channel-topics-one-collection-scheduler).
 
 The HTTP entrypoint is `/api/v1/sources/goals`: POST creates a natural-language
 goal with an existing owned Agent/Profile and optional Project. GET lists goals
@@ -32,8 +33,9 @@ missing-topic, or account-switch refusal drops the snapshot and stops automatic
 reads until a fresh explicit read succeeds.
 POST suffixes `edit`, `explore`, `preview`, `save`,
 `follow`, `feedback`, `check`, `resume`, `pause`, `delete`, `rollback` operate
-the domain. All 21 goal-setup / goal control POST URLs (including
-`goal-setup/begin|message|legacy|compatibility_rollback`, binding
+the domain. All 19 goal-setup / goal control POST URLs, plus the two Source-choice
+commands below (including
+`goal-setup/begin|message`, binding
 source-confirmation, repair publish and the three theme commands) are core
 commands with an explicit transport key; see the Goals family in
 [Sources](../modules/sources.md#source-block-goals-family) for locks, receipts and
@@ -49,7 +51,7 @@ existing state, including a paused state; it never resurrects work. Activation
 (`goals/activation.ts#activateGoalVersion`, shared by both) locks the selected
 channels in one transaction, refuses pending legacy work, pauses their old
 scan/Project-monitoring tasks, and sets manual channel frequency before creating
-the single goal task. Mapping alone never transfers schedules.
+the single goal task. A Channel topic alone never transfers schedules.
 
 Project collection admission freezes the existing daily Automation's timezone
 and slot-local date in the collection Job payload. Optional analysis rounds and
@@ -309,7 +311,7 @@ route. The selected enabled owned non-system Agent/Profile must already exist;
 missing setup refuses rather than creating a credential/model fallback.
 Goal and message request keys make reconnect/replay idempotent. An interrupted
 queue leaves a recoverable pending message; another message cannot race it.
-Read projection returns `can_manage`; the server still rechecks every mutation.
+Read projection returns `can_manage` (the owner, who also writes in its Project) and `can_manage_timing` (also any writer of a Project topic's Project: pause, resume, check and a rule within the approved limit, [ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md) §1); the server still rechecks every mutation.
 
 This conversation is the topic page's adjustment dialog (see
 [Topic reading journey](#topic-reading-journey-ui)), not the setup path: it
@@ -330,53 +332,158 @@ well as before message persistence. The text-only goal composer does not expose
 unsupported attachment or Retrieval controls; ordinary conversation consumers
 keep their existing controls.
 
-## Compatibility ownership and safe rollback
+## Channel topics: one collection scheduler
 
-POST `/api/v1/sources/goal-setup/legacy` accepts `channel_id` and optional
-`dry_run:true`. It validates owner, Space, Project writer and full Source access,
-then maps each channel separately under a unique (Space,channel) identity.
-Unknown original intent is labelled with the existing source/channel name;
-unrelated sources are never combined. Repeated mapping is a no-op. Nullable
-Agent/Profile fields allow this metadata-only mapping without inventing an Agent;
-actual conversation still requires an existing enabled Profile.
+A Channel collected on its own rule is a **Channel topic**: a `source_goals` row
+with `legacy_channel_id`, no active version, `agent_id`/`runtime_profile_id`
+NULL and `compatibility_json {scheduler_owner:'legacy', collector:'channel',
+channel_label}` (unique per Space and Channel). Until a plan names it, the topic
+is titled by `channel_label` ("Source — Monitor", refreshed on each sync), never
+by message text. Its stored `intent_json` is that label, never a request: the
+topic page states its direction as "keeps everything the Source monitor
+collects, unfiltered and unjudged" and shows no "original request"
+(`topics/topicTitle.ts#isChannelTopic`), and Project Reading shows each Channel
+topic's own last check and claims "no check for this day" only when no
+Channel topic was checked on or after it (`ProjectComposition.tsx`). Its `source_goal_tick` scheduler task is the
+Channel's only collection clock; `goals/worker.ts#enqueueDueSourceGoals` selects
+it with running goals and `goals/channelTopics.ts#dispatchChannelTopic` queues
+one `connection_scan` through `PgSourcesRepository.scanChannel` (the shared
+admission for built-in, recipe and Custom Source scans, including handler-run
+pairing and the in-flight check) with `created_by:'source_goal_schedule'`.
+There is no other periodic scan pass: the built-in, recipe and Custom Source
+due-scan passes and `scanSchedule.ts` were removed.
 
-Mapping preserves connection/channel IDs, Project binding, SourceItems and links,
-subscriptions, request quota, legacy cursor/task metadata and next/last timestamps.
-Legacy progress is read from the original task until scheduling is transferred.
-Legacy goal pause/resume uses the original channel task and canonical Project
-monitoring pause gate. Existing handler/recipe versions stay readable and their
-legacy owner remains unchanged while mapped; no code is re-executed by mapping.
-New goal code always uses the isolated executor and never falls back to the old
-runner. Host capabilities confer no Source authorization.
+Before queuing, every due slot re-verifies the owner's authority exactly as a
+manual Check does (`requireLegacyGoalSource(..., write=true)`: active owner and
+Space membership, Project write, `source.connection.manage` policy, full content
+access, the Source still the owner's and in the topic's Project). A refusal
+queues nothing (its savepoint is rolled back), records `blocked_reason`
+(`source_authority_revoked`, `source_policy_refused`,
+`source_goal_source_inactive`) on the tick with the rule's next time, so the
+topic is re-checked at its next slot and collects again once access returns.
+Each channel topic is dispatched in its own savepoint in the worker: an
+unexpected failure of one is reported through the pass's aggregate failure and
+never rolls back the other topics of its Project cohort.
 
-Channel row locking and the database legacy-job admission guard serialize a
-late old scheduler against takeover. The parent Source lock is FOR NO KEY
-UPDATE during takeover, so a legacy insert already holding the channel can
-complete its parent foreign-key check. Competing goals cannot both own a
-channel.
-Mapping checks the current binding owner under the channel lock before creating
-another compatibility identity. A stale legacy alias may be paused or deleted
-without changing the channel or Project-monitoring trigger owned by another
-Following (even when that owner is paused); resuming the alias is refused.
-Stop takes the goal lock, with Project then channel locks before legacy writes.
-Repeated plan changes preserve the first transfer snapshot rather than replacing
-it with an already-manual state. Project manual monitoring is also refused while
-an active goal owns its source. Goal stop leaves successful SourceItems intact.
-For an individual collection Run, the progress panel uses the stop command
-receipt and reads updated progress separately.
+`sourceConnectionScheduler.ts#syncChannelCollectionSchedule` is the one writer.
+Channel create/update/activation, proposal appliers, recipe and Custom Source
+activation, strategy activation/archive, the research orchestrator and topic
+pause/resume call it after locking the Channel. The tick follows the Channel:
+active and on a non-manual rule → active with the next slot from the Channel's
+rule; paused/manual/archived → paused with nothing due. A Channel owned by a
+confirmed plan (active version binding) or a native draft is never touched; an
+inactive connection or a disabled repair state is handled at dispatch as a
+skipped slot with `blocked_reason` and the next slot from the rule. Missed slots
+collapse into one. A topic in setup keeps its setup status. A deleted topic, or
+a deleted Following that had taken the Channel over, stays deleted: only the
+owner making the Channel active on a rule again releases its
+`legacy_channel_id` (`released_channel_id` is recorded) and gives the Channel a
+fresh topic. Nothing binds an Agent; planning on a topic starts from the owner's
+explicit choice with the first message.
 
-POST `goal-setup/compatibility_rollback` with `goal_id` restores the original
-channel settings and task state before any goal collection has run, pauses goal
-bindings/task, and releases the active version. It is idempotent and rechecks
-Source management rights. After any goal Run exists it explicitly refuses an
-automatic rollback, because translating implementation-specific cursors could
-repeat or lose material. This conservative boundary is not a data migration or
-history deletion; operators retain all original records and APIs.
+A stopped schedule is never started implicitly. The stock migration holds a
+topic paused (`compatibility_json.schedule_hold {reason, at}`, tick paused,
+`hold_reason` on the tick) when the retired row was not active while its Channel
+stayed active (`legacy_schedule_paused`: the old scheduler collected only active
+rows), or when it finds the topic already paused on an active Channel
+(`topic_paused`). A held topic stays paused through every later sync (Channel
+edits, rule changes, dispatch); only an explicit activation releases it: the
+topic's resume (`setLegacyGoalPaused`), a Channel update that sets
+`status: active`, or a proposal/recipe/Custom Source/strategy activation that
+sets the Channel active (`syncChannelCollectionSchedule(..., {resume:true})`).
+Pausing the Channel clears the hold, since the two agree again. A topic paused
+only because its Channel went manual is not held.
+
+The scheduler holds project → goal locks and takes the Channel with `FOR UPDATE
+NOWAIT` (a busy Channel waits for the next pass without advancing); writers lock
+the Channel first and then the task and goal. Concurrent passes, retries and a
+late in-flight scan queue at most one scan per Channel.
+
+The old `source_channel_scan` task is connector scan state only (cursor,
+watermark, last run): `recordChannelScanState` writes it archived with no due
+time and never changes an existing row's status or due time.
+`retireLegacyChannelSchedules` (bounded, idempotent, at the start of every
+scheduler pass) migrates each such row that could still be due, one transaction
+each: connection share lock, Channel NOWAIT, then the row. The Channel topic gets
+the row's due time when it was active (paused stays paused; manual gets no
+topic), its last run and a `migrated_schedule` record; the row is archived with
+`metadata_json.retired_schedule`. Channels owned by a confirmed plan are skipped:
+their rows are part of the takeover snapshot. No migration file changes.
+
+Old links: GET `goal-setup/legacy/:channelId` (`findLegacyGoal`) resolves the
+Channel topic or its owning Following read-only with owner/Space/Project/content
+checks; absence creates nothing. The POST mapping (`goal-setup/legacy`) and
+`goal-setup/compatibility_rollback` were removed with their protocol entries;
+mapping picked an Agent on its own and rollback restarted the retired scheduler.
+
+Takeover (`takeGoalSchedulingOwnership`) by a confirmed plan pauses the Channel
+topic's tick and Project monitoring under the Channel lock and records the
+transfer snapshot; the Project's monitoring of that Channel is marked paused,
+and monitoring approval, resume and start refuse while the plan owns it
+(`assertMonitoringOwnsSource`, see PROJECTS.md); an archived scan-state row is left as it is. Channel row
+locking and the database legacy-job admission guard serialize a late scan
+against takeover. The parent Source lock is FOR NO KEY UPDATE during takeover, so
+a scan insert already holding the channel can complete its parent foreign-key
+check. Several confirmed topics may follow one Channel (ADR 0039 §3): the
+first takes it over as above; a later one **joins** it (`transfers[channel].joined`,
+nothing paused, no pending-collection wait, its snapshot is the Channel's current
+rows), and each keeps its own tick, cursor, filters, usage limit, budget scope
+(`execution-budget` per topic) and pause/resume/delete. They share the fetch unit:
+the Channel, its SourceItems (one row per item, each topic its own
+`source_goal_items` link) and the Source account's request quota. A topic
+confirmed again while the Channel is shared refreshes only its own snapshot, so
+another topic's restoration of the paused Channel never blocks it; a restoration
+by one topic re-opens the Channel for all of them. A stale alias may be paused or
+deleted without changing the channel or Project-monitoring trigger owned by
+another Following (even when that owner is paused); resuming the alias is
+refused. Stop takes the goal lock, with Project then channel locks before
+Channel writes. Repeated plan changes preserve the first transfer snapshot.
+Project manual monitoring is refused while an active goal owns its source. Goal
+stop leaves successful SourceItems intact. Stopping a Following does not restore
+the Channel's pre-takeover rule (it stays manual); the owner sets a rule again
+from Source management.
+
+Project information monitoring (`project_information_monitoring`) remains the
+Project's own confirmed collection (owner approval, Digest, budgets) and is not
+merged here. Channel topics produce no `source_goal_items`. Their results are
+read, never copied, through `goals/membership.ts#GOAL_MEMBERSHIP_SQL`, the one
+membership relation every topic reader uses (follow counts, Information Center
+items and supply, Reading `followed` and topic filter): `source_goal_items` plus,
+for a channel topic, its own Channel's active `source_channel_item_links` whose
+item is on that Channel's connection while the connection is still the topic
+owner's and in its Project. Another Channel of the same Source never
+contributes; deletion, ownership/Project drift and the readers' own gates
+(`goalVisibleSql`, `goalItemReadableSql`, consent, `shareableSourceSql`,
+egress) still apply per row. A channel member is `unjudged` and
+`unknown_freshness` with no reason, binding or audit: no judgment is made up, so
+it is never recommended on its own and supplies only under `selection: all`.
+Its `associated_at` is the link's creation (first collection), not `matched_at`,
+so a rescan matching the same item again is not a new collection.
+
+Its follow state (`goals/channelFollowState.ts`, `collector: 'channel'`) reads
+the Channel's scans (`extraction_jobs` `connection_scan` for that Channel), not
+goal audits, so it is never left `preparing`: paused/held → `stopped` (a hold's
+reason as `blocked_reason`); a refused slot → `waiting_for_permission` (authority)
+or `blocked`, until a later successful scan supersedes it; Source inactive →
+`blocked`; a pending/running scan → `checking`/`first_collection`; otherwise
+`scheduled` with the latest finished scan as `failed`, `new_items` (items linked
+to the Channel during that scan that the viewer reads) or `no_new`, last success
+and the tick's next time. Its one source entry is the Channel
+(`binding_id` = Channel id). The topic page explains these in the Channel's
+terms (`TopicStatus`), without the goal-binding notices. With no collection
+audits, its checks section (`TopicExecutions`) shows only this latest finished
+scan from `results` (time, outcome: nothing finished yet / failed with the last
+success / no new / N new, or a scan in progress) and says no earlier history is
+listed. Feedback needs a confirmed follow (`follow_json`; otherwise 409
+`source_goal_feedback_requires_follow`), so `TopicManage` offers a Channel topic
+no frequency or excluded-word controls and links to its Source settings;
+pause/resume and Check now are unchanged. A confirmed plan’s takeover makes it an
+ordinary topic again.
 
 Real Host/OS integration passed 39 cases. Real-backend browser acceptance passed
 three scenarios (EN desktop, ZH narrow, Project), using real PostgreSQL/HTTP and
 a deterministic external-Agent boundary, not live model execution. Compatibility
-tests verify rerun/no-op, rollback and single scheduling ownership without
+tests verify rerun/no-op, migration and shared scheduling of one Channel without
 rewriting successful history. Standard-container successful isolation remains
 a separate deployment gate; see [product acceptance](PRODUCT_ACCEPTANCE.md)
 and the [deferred register](../tasks/deferred-register.md).
@@ -403,12 +510,8 @@ Legacy takeover also snapshots and pauses eligible historical backfill plans.
 The dispatcher locks the channel without waiting on a conflicting takeover and
 refuses legacy work owned by a goal before job/quota admission. PATCH and both
 manual-scan entry points enforce the same domain owner under channel lock; the
-DB trigger remains the final defense. Rollback compares complete managed row
-snapshots and refuses intervening changes. Successful rollback clears effective
-transfers, retains transfer audit, and restart obtains fresh snapshots. Resume
-uses original owner rules: manual channels and Project monitoring without a
-schedule remain paused. GET `goal-setup/legacy/:channelId` resolves an existing
-mapping read-only with owner/Space/Project/content checks; absence creates nothing.
+DB trigger remains the final defense. Resume uses original owner rules: manual
+channels and Project monitoring without a schedule remain paused.
 
 The goal composer opts into recognized-secret draft filtering before browser
 storage and clears an older forbidden draft. This is bounded pattern detection,
@@ -824,6 +927,48 @@ only) keeps requiring a fresh exact-version preview because it stores that
 sample; a stale, partial or expired preview only blocks manual save, never
 following.
 
+### Sources offered to a Project
+
+[ADR 0039 §2](../decisions/0039-project-collaboration-scheduled-work.md#2-resource-scopes-are-independent-of-membership);
+grants themselves are described in [Projects](PROJECTS.md#project-resource-grants). A Project topic may use a
+Source of the same Project that another member owns, but only within that member's live `source_connection` offer.
+Only an offer for `project_topic` covers topics; Project monitoring and processing rules are purposes of their own
+(`project_monitoring`, `processing_rule`), so offering one never lets the Source serve the others.
+
+- **Gate.** `requireGoalSource` (`access.ts`) treats a Source as offered when another person owns it, it belongs to
+  the topic's Project and the topic is a Project topic. It then needs `source.goal.manage` on the topic, a readable
+  (not manageable) Source with full content, and `grantedGoalSourceAdmits` (`grantedSources.ts`): an active use of
+  this topic on it, or a live offer that covers the topic's owner, purpose `project_topic`, output `project_items`,
+  the channel (`read_scope.source_channel_ids`), `max_tasks` and expiry. Without one it returns 403
+  `source_grant_required` (with `exceeded`), or `source_grant_ended` for an ended use. The same gate runs at setup,
+  preview, activation and every collection. Any other owner mismatch keeps its earlier refusal. The
+  `source.goal.sources` catalog lists offered Sources besides the person's own.
+- **Binding.** Activation (`activation.ts`) records the topic's use (`ensureGrantedGoalUse`, locking the grant
+  and rechecking `max_tasks`). Several topics of one writer each get their own use under one offer, also on one
+  channel (they share its fetch unit, see [Channel topics](#channel-topics-one-collection-scheduler)).
+- **Beyond the offer.** `source.goal.follow` asks the Source owner for each offered Source the version uses
+  beyond its offer (`requestGrantedSourcesBeyondScope`, one request per topic, version, follow key and Source). It
+  binds nothing: the follow keeps `version_id`, `last_error='source_grant_requested'`, and the result carries
+  `source_requests` (`request_id`, `exceeded`). Approval (`continueApprovedGoalSourceRequest`) rechecks that the
+  topic, its owner, Project, current version and follow key are unchanged. It then records a request-based use
+  (kept when the offer later narrows) and continues the same follow once (`continueFollowAfterGrant`); a replay
+  binds nothing twice. Decline or expiry binds nothing.
+- **Collection.** `worker.ts` runs, for a binding on another person's Source, `reserveGrantedGoalCollection`
+  after watermark recovery: one transaction doing the run check, the daily-cap reservation and the `run_admitted`
+  record. A cap reached cools the binding down with `source_grant_daily_limit` until `retryAt`. An ended offer,
+  narrowing, expiry or the writer leaving pauses the binding (`endGrantedGoalSource`). Collected items stay the
+  Project's. The Source owner's credentials and settings are never exposed.
+- **Previews and inspection.** A preview (`runPreview`) or the planning Agent's `source.goal.inspect` that reads
+  an offered Source takes one of the offer's daily runs first (`reserveGrantedGoalRead`): the topic's use when it
+  has one, otherwise the live offer (`reserveGrantedRead`, a `run_admitted` event with `code` `preview`/`inspect`,
+  no use, the writer as actor). At the cap it reads nothing (`source_grant_daily_limit` on the contribution), so
+  trying a plan never reads past `max_runs_per_day`.
+- **Following again after narrowing.** When the active version binds an offered Source the topic no longer has a
+  use of (narrowed, revoked, expired), `source.goal.follow` of that same version is never answered as already
+  following, and a paused topic is not told to resume: it asks the owner as above (`grantedSourcesWithoutUse`;
+  a retry with the same key asks once). The owner's approval re-activates the version, so its paused
+  `source_grant_ended` bindings collect again (`continueFollowAfterGrant`).
+
 ### Goal ↔ SourceItem membership
 
 `source_goal_items` records which materials each goal collected. The goal
@@ -1058,15 +1203,56 @@ items, membership and cursor:
   plan's explicit include/exclude filters remain scope, applied before storage.
 
 `POST .../goals/:goalId/feedback` (`SourceGoalFeedbackRequestSchema`) applies
-only tightening: `exclude_origin` and `exclude_term` add to
-`follow_json.rules` and mark matching members `not_selected` by the owner;
-`not_relevant` marks one member of this topic; `slow_down` lengthens the
-interval and never schedules an earlier check. Each idempotency key applies
+only what stays within the owner's confirmation: `exclude_origin` and
+`exclude_term` add to `follow_json.rules` and mark matching members
+`not_selected` by the owner; `not_relevant` marks one member of this topic;
+`slow_down` lengthens the interval and never schedules an earlier check;
+`schedule` sets when it collects. The approved usage limit is the confirmed
+`follow_json.interval_seconds` (fallback `budget_json.interval_seconds`,
+`goals/cadence.ts`) and is independent of the cadence: neither kind lowers it,
+so a slowed topic can collect as often as confirmed again without a new
+confirmation, and any rate above it is `source_goal_feedback_requires_confirmation`.
+A plain elapsed interval (no start, end or explicitly given anchor, at most the
+budget field's 7 days) is stored as the cadence (`budget_json.interval_seconds`);
+any other recurring rule (calendar times, weekdays, month days, cron, an anchored,
+bounded or longer-than-7-day interval, any time zone) is stored as
+`compatibility_json.schedule`. A rule is refused when two of its slots fall closer
+than the limit on its zone's wall clock (`shortestGapSeconds`: a daily 09:00 stays
+24 h across DST). Collections are counted between due times: the worker records
+the admitted slot as `last_run_at` and computes the next from it, so a heartbeat a
+few seconds late never skips a day. A slot that would come sooner than the limit
+after the previous due time (the 23-hour spring-forward day) is delayed until the
+limit, never skipped or taken early, and `upcoming` shows the actual time (a daily
+09:00 Berlin topic with a 24 h limit collects at 10:00 summer time until the
+25-hour autumn day restores 09:00). A delay never passes the rule's `ends_at`
+(exactly at it is taken): once the limit reaches past the end nothing more is due,
+and a new rule whose every remaining slot the limit since the last collection
+would push past its end is refused (`source_goal_schedule_invalid`; through
+schedule control `schedule_invalid` with the earliest allowed time) and nothing
+changes. Resume collects at once with an elapsed
+interval only when the limit since the last collection allows (otherwise then),
+and at the rule's next slot within its start and end with a rule
+(`resumedGoalCollection`); activation and the worker read `nextGoalCollection`. A
+one-time rule (`once`, one collection at a later time, unlike a `check` now) is kept
+as a rule: it collects at its time, no sooner than the limit after the previous
+collection, and after it (as after an ended rule's last slot) nothing is due while
+the topic stays followed; a check now neither takes nor moves it. The owner's `follow` replaces the rule with the confirmed
+interval. The topic page offers every listed frequency up to the confirmed one
+and shows a stored rule (`TopicManage.tsx`). Each idempotency key applies
 once and is stored with a payload hash: an exact replay is a no-op, a reused key
 with a different payload is `source_goal_feedback_key_changed`. Faster collection, larger budgets or new Sources are refused here and go
 through `follow` and the existing Source/credential gates. `follow_state.results`
 reports totals by selection and delivery kind. Phase 2 does not cluster events,
 verify facts or claim complete web coverage; importance is not verification.
+
+An Agent reaches the same owner commands through schedule control
+(`source_goal`, [Automations](../modules/automations.md#schedule-control-coverage)) in the
+owner's own direct turn: any recurring rule within the approved limit applies as
+feedback `schedule`, a faster one is refused (`schedule_budget_confirmation_required`)
+because it would raise that limit, and pause, resume and a manual check are
+`source.goal.pause`/`.resume`/`.check`. In a shared conversation the person's own
+card (`schedule.request_own`) can also pause it; the accept runs the pause's
+live-Run stop after its commit (`scheduleRequestAfterCommit`).
 
 ## Topic reading journey (UI)
 
@@ -1098,9 +1284,8 @@ Project's read/write and Source ACL; nothing is shared across scopes.
   Lookup never writes or follows a draft. A lost response opens that topic; when nothing was
   committed the page keeps the confirmed choices and the same key (never the
   topic text) for the owner to resubmit. A legacy `?channel_id=` link opens its
-  existing mapping read-only, or maps it, sends the described topic as its first
-  message and follows; on return, follow is continued only if that message is
-  shown committed. Recognized secrets are refused before any write.
+  Channel topic (or the Following that owns it) read-only; otherwise it is an
+  ordinary new topic and maps nothing. Recognized secrets are refused before any write.
 - **Topic page** (`topics/TopicDetail.tsx`): single-column management, with
   status, effective direction, Sources, recent checks, collected-material entry
   and lifecycle controls. Current direction comes from the active version; a
@@ -1186,7 +1371,7 @@ and manual admission does not change the automatic cadence. Queue acknowledgemen
 is not collection success; pending ticks appear in the existing follow-state
 queue counts until per-source collection audits take over.
 
-Legacy-owned following uses the original channel's `scanChannel` path after
+A Channel topic's check uses the Channel's `scanChannel` path after
 owner/Source checks and channel locking. Existing pending/running channel scans
 are reused; it does not transfer scheduling ownership or create a goal tick.
 The entry is owner-only, disabled while stopped or collecting, and reports a
@@ -1552,3 +1737,142 @@ Native drafts stay under Goal control until activation. Source details link
 back to the owning Goal for a draft whose Goal still exists. Deleting a Goal
 archives its unactivated native drafts and their scan tasks. Archived drafts
 remain read-only.
+
+## Follow Source choices
+
+`goals/sourcePreferences.ts` owns one follow's own choice of its Sources,
+append-only in `source_goal_source_changes` (migration
+`0025`, former step `0062_source_goal_source_changes`): the latest row per goal and Source is the
+current choice (`pinned`, `excluded`, `none`), with actor (`person`, or `agent`
+with its `run_id`), reason, `undo_of_change_id` and `undone_at`. Rows written
+before this table existed do not exist, so every older follow reads `none` and
+behaves as before.
+
+- **Effect.** The worker's binding selection and repair admission
+  (`worker.ts`), and the manual check (`collectionQueue.ts`), skip bindings
+  whose choice is `excluded` (`bindingIncludedSql`); pinned bindings are
+  claimed first. The choice is read at claim time, so a collection already
+  leased finishes and the next check honours the change. Follow state reports
+  an excluded Source as `stopped` with `source_goal_source_excluded` and leaves
+  it out of the topic's overall health. Other follows of the same Source, its
+  items and their history are untouched. A theme round never targets an
+  excluded binding (`beginThemeRound`), and pending originals of an excluded
+  Source do not hold its material barrier, so exclusion never makes a round wait
+  for its deadline. A Channel topic honours the same choice for its one Source:
+  excluding its Channel's connection makes every due slot queue no scan
+  (`blocked_reason: source_goal_source_excluded` on the tick), a manual Check
+  refuses with that code, and its follow state is `stopped` with the Source
+  `stopped`/`source_goal_source_excluded`; other topics of the Source still
+  collect.
+- **Plans.** `writeVersion` refuses a plan that includes an excluded Source
+  (`source_goal_source_excluded`) or drops a person-pinned Source the active plan
+  uses (`source_goal_source_pinned`). The planning/repair Run reads the current
+  choices as `source_choices` in `source.goal.read`.
+- **Person commands** (Goals family, goal manager, keyed, goal lock):
+  `source.goal.source_preference.set`
+  (`POST /sources/goals/:goalId/source-preferences`, body
+  `{source_connection_id, preference, reason?, expected_change_id}`) and
+  `source.goal.source_preference.undo`
+  (`POST /sources/goals/:goalId/source-changes/:changeId/undo`). Set requires the
+  `expected_change_id` the caller saw (else `source_goal_source_change_superseded`)
+  and a Source the person still reads without oversight; pinning a Source not yet
+  in the follow, or excluding one, must stay in its scope (the topic owner's own
+  Source in the same Project, or personal: `source_goal_source_out_of_scope`), so
+  another Project's or person's Source never joins the follow's choices. Undo
+  writes a new row back to the previous choice, only while the target is the
+  latest for its Source and not undone (`source_goal_source_change_undone`), so it
+  never overwrites a later change. A deleted follow refuses both.
+- **A pinned Source that vanished.** When a Source the follow pinned is deleted
+  or the person loses access to it (typically while the follow is paused), only
+  narrowing changes stay open for it: clearing the pin, excluding it, or undoing
+  to `none`/`excluded`. They are admitted only for a Source this follow binds or
+  has a recorded choice for (an unknown id stays `404`), and the receipt names
+  nothing about the Source. Pinning it again, or undoing back to a pin, needs the
+  Source readable and, when the follow does not use it, in scope
+  (`source_goal_source_out_of_scope`). A plan may drop a person-pinned Source the
+  owner no longer reads (`source_goal_source_pinned` applies only to a readable
+  one), the bound planning Run's `source.goal.read` skips such a Source instead
+  of failing, and resume skips excluded bindings: an unavailable Source that is
+  not excluded refuses resume with `source_goal_source_unavailable` (exclude it
+  or confirm a plan without it). The same release applies to a pin on a Source
+  the follow can no longer collect although it is still readable
+  (`sourcePreferences.ts` `sourceStillChoosable`): archived or otherwise not
+  active/paused, moved to another Project or owner than the follow's, or read by
+  the topic owner only in summary. Such a pin neither blocks a plan that drops it
+  (the bound planning Run's read and plan change go on) nor refuses clearing,
+  excluding or undoing it; the choice row stays recorded until the person clears it.
+- **Agent action** `source.goal.source_adjust` (bound explore/repair Run, policy
+  `source.goal.manage`, durable): `exclude`/`restore` with a required reason, only
+  for a Source the follow already uses in its active plan (a binding an older
+  plan left paused does not count), credential-free and owned by the topic
+  owner (else `source_goal_source_not_in_topic` /
+  `source_goal_source_change_requires_confirmation`), never where the latest
+  choice is a person's (`source_goal_source_person_choice`), never the last
+  Source still collecting (`source_goal_source_last_included`), and at most
+  `AGENT_SOURCE_CHANGE_DAILY_BUDGET` (20) changes per follow per day; a repair
+  Run acts only on its own binding's Source (`source_goal_source_not_in_repair`)
+  (`source_goal_source_change_budget_exhausted`). Accounts, paid Sources, wider
+  authority and deletion keep their existing approvals.
+- **Agent addition** (`goals/agentSourceAddition.ts`): a plan the bound planning
+  Run writes for a running, owner-confirmed follow takes effect at once only when
+  it keeps every active Source spec unchanged, keeps filters, cadence and search
+  path, and only adds active, credential-free Sources the topic owner owns in the
+  follow's scope that run a connector or approved recipe (never generated code),
+  none excluded, within the same daily Agent budget. A recipe Source counts as
+  approved only when the plan's recipe is exactly (key-order independent) the
+  Source's current active `source_recipe_versions` version
+  (`goals/recipeApproval.ts`); an inline or altered recipe stays a draft, and
+  execution re-checks it before running and again inside its authorization
+  (`source_recipe_unapproved`), so a later change of the Source's recipe stops the
+  binding instead of running unconfirmed code. The budget counts only
+  `agent_additions` from the last 24 hours, read under the goal lock that
+  `writeVersion` holds, so concurrent writes count serially and a full day frees
+  itself the next day. It goes through the owner's
+  activation path; `follow_json.agent_additions` (last day) and each binding's
+  spec keep the Agent's reason, and the owner undoes it by excluding the Source
+  or confirming an earlier plan. Every other plan stays a draft for the owner; a
+  brand-new Source still needs `source.channel.propose_activation` and its
+  approval first. `source.goal.sources` marks `in_topic`, and activation drafts
+  reuse an equivalent existing monitor, so the Agent reuses instead of duplicating.
+
+### Collection-queued extraction and failure notices
+
+Goal materialization queues, in its own transaction, the follow-up the
+Channel scan queues (`goals/followUpExtraction.ts`, `capturePolicyScanState`):
+for each collected original of the binding's own Source with no body yet
+(`metadata_only`/`excerpt_saved`) and no pending job of that type, one
+`extract_text` or `snapshot` job (`created_by: source_goal_collection`) and the
+matching `content_state`, only while the Source's current
+`policy_json.retention_policy` still keeps what that job fetches (a policy
+lowered to metadata or summary queues nothing). Agent-search results are not
+fetched this way. Theme preparation (`themePreparation.ts`) leaves an original
+whose ordinary fetch of either type is already pending to that one job, and a
+repeated `queue_content` neither queues a second job nor rewrites the item's
+state; the job's settlement, success or failure, wakes the waiting theme round. The
+extraction worker then fills the body and Information Library intake retains it.
+Each `extract_text`/`snapshot` fetch first records the Source's state on the
+snapshots it writes (`metadata_json.source_capture`, `sources/captureEvidence.ts`:
+connection, owner, access revision and whether it was live, credential-free and
+owner-only), so later readers prove what a body was fetched through instead of
+assuming today's consent held then.
+A Source that really stops for a follow (`goals/sourceFailureNotice.ts`: the
+binding paused by a failure, by a native reconciliation that must pause it, by a
+repair that cannot be queued or by exhausted repair attempts; not a temporary
+back-off and not a `repair_required` binding whose automatic repair is still
+due) emits one private `following_source_failed` alert per follow and Source
+(stable code only, resurfaced only when it changes) linking to the topic. Every
+pausing branch sends it through one helper (`notifyStoppedBindings`, from the
+statement's `RETURNING` rows, so a binding already paused is not re-announced):
+worker reconciliation with no candidates left (`source_repair_exhausted`), an
+expired repair candidate (`source_repair_timeout`), a candidate that fails
+validation (its refusal code), publication refused
+(`source_repair_publication_refused`) and calibration revoking authority
+(`source_authority_revoked`). It goes only to the topic's owner while the follow
+is not deleted and the owner is still an active member of its Space. A
+successful collection of that Source for the follow, or resuming the follow,
+retires the notice, so the same failure coming back later is announced again.
+A paused or deleted follow is never claimed, so it neither collects nor
+notifies; the claim itself re-reads the follow's choice, so a Source excluded
+after a tick selected it is not collected. A Channel has one scheduling owner,
+so two confirmed plans never collect the same Channel; another follow (or
+Channel topic) of the same Source keeps its own state and choices.

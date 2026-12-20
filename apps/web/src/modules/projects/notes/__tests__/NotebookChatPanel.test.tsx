@@ -26,6 +26,19 @@ beforeEach(() => {
 })
 
 describe('NotebookChatPanel', () => {
+  it('restores the requested notebook session ahead of the saved one', async () => {
+    render(<NotebookChatPanel projectId="project-1" spaceId="space-1" initialSession="chosen"
+      providers={[]} noteTitleById={new Map()} onNotebookChanged={vi.fn()} />)
+    await waitFor(() => expect(mocked.messages).toHaveBeenCalledWith('chosen', {spaceId:'space-1'}))
+  })
+
+  it('shows a review notice without Undo for declined edits on reopening', async () => {
+    mocked.messages.mockResolvedValueOnce([{id:'declined',role:'assistant',content:'A change',metadata_json:{notebook_review:true}}])
+    render(<NotebookChatPanel projectId="project-1" providers={[]} noteTitleById={new Map()} onNotebookChanged={vi.fn()} />)
+    expect(await screen.findByText(/No edit was applied/)).toBeTruthy()
+    expect(screen.queryByRole('button',{name:'Undo'})).toBeNull()
+  })
+
   it('undoes an edit only while the note is still at the version that edit wrote', async () => {
     render(
       <NotebookChatPanel

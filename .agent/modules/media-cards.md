@@ -3,5 +3,5 @@
 ## Status
 There are no media-card types, no media storage, and no media review UI.
 
-Spaced-repetition tables exist but have no write path. See
-[spaced-repetition.md](spaced-repetition.md).
+See [Spaced Repetition](spaced-repetition.md) for the schema-only Card tables
+and the separate commands that write Learning data.

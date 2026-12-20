@@ -9,12 +9,14 @@ vi.mock('../../api/client',()=>({runsApi:{get:vi.fn()},callOperation:vi.fn(),Api
 const change=workspaceChange()
 const run=fixture({id:'workspace-run',status:'succeeded',contract_snapshot_json:{execution_workspace_version:1},workspace_changes:[change]})
 beforeEach(()=>{vi.clearAllMocks();vi.mocked(runsApi.get).mockResolvedValue(run);vi.mocked(callOperation).mockResolvedValue({status:'completed',data:{}} as never)})
-it('shows low host disk space in megabytes',async()=>{
- const lowDiskRun={...run,workspace_changes:[workspaceChange({inventory:{free_bytes:32*1024**2}})]}
- vi.mocked(runsApi.get).mockResolvedValue(lowDiskRun)
- render(<MemoryRouter><WorkspaceChangesCard run={lowDiskRun}/></MemoryRouter>)
- fireEvent.click(await screen.findByText('Technical details'))
- expect(screen.getByText('Host disk available: 32 MB')).toBeVisible()
+it('keeps commits, refs, disk readings and raw codes out of the card',async()=>{
+ const technical={...run,workspace_changes:[workspaceChange({inventory:{free_bytes:32*1024**2},cleanup_state:'blocked',cleanup_errors:['workspace_quarantined'],integration_detail:{error:'some_new_internal_code'},
+  retention:{state:'retained',reason:'another_internal_code',reclaim_after:null,hold_until:null,reclaimed_at:null,assessed_at:null,retained_refs:3,unclaimed_refs:2}} as never)]}
+ vi.mocked(runsApi.get).mockResolvedValue(technical)
+ render(<MemoryRouter><WorkspaceChangesCard run={technical}/></MemoryRouter>)
+ const card=await screen.findByTestId(`workspace-changes-${run.id}`)
+ expect(card.textContent).not.toMatch(/workspace_quarantined|internal_code|Technical details|snapshot|disk|refs|workspace-run/i)
+ expect(screen.getByText(/never removes it by age/)).toBeInTheDocument()
 })
 it('explains an unmatched adoption result instead of silently leaving attention unchanged',async()=>{
  const initial={...run,workspace_changes:[{...change,state:'blocked' as const,integration_id:'integration',integration_revision:9,integration_status:'conflict' as const}]};
@@ -30,7 +32,7 @@ it('explains an unmatched adoption result instead of silently leaving attention 
 it('requires an explicit completion and preserves its idempotency key after an ambiguous error',async()=>{
  vi.mocked(callOperation).mockRejectedValueOnce(new Error('connection lost'))
  render(<MemoryRouter><WorkspaceChangesCard run={run}/></MemoryRouter>)
- expect(await screen.findByText(/Private snapshot/)).toBeInTheDocument();expect(callOperation).not.toHaveBeenCalled()
+ expect(await screen.findByRole('button',{name:'Finish changes'})).toBeInTheDocument();expect(callOperation).not.toHaveBeenCalled()
  fireEvent.click(screen.getByRole('button',{name:'Finish changes'}));fireEvent.click(screen.getByRole('button',{name:'Confirm'}))
  expect(await screen.findByRole('alert')).toHaveTextContent('connection lost')
  fireEvent.click(screen.getByRole('button',{name:'Confirm'}))
@@ -40,7 +42,7 @@ it('requires an explicit completion and preserves its idempotency key after an a
 it('shows integration and cleanup separately and hides commands without current authority',async()=>{
  const readonly={...run,workspace_changes:[{...change,state:'integrated' as const,can_manage:false,cleanup_state:'blocked' as const,cleanup_errors:['workspace_quarantined']}]};vi.mocked(runsApi.get).mockResolvedValue(readonly)
  render(<MemoryRouter><WorkspaceChangesCard run={readonly}/></MemoryRouter>)
- expect(await screen.findByText('workspace_quarantined')).toBeInTheDocument();expect(screen.queryByRole('button',{name:'Finish changes'})).not.toBeInTheDocument();expect(screen.getByText(/Integrated/)).toBeInTheDocument()
+ expect(await screen.findByText(/Integrated/)).toBeInTheDocument();expect(screen.queryByText('workspace_quarantined')).not.toBeInTheDocument();expect(screen.queryByRole('button',{name:'Finish changes'})).not.toBeInTheDocument()
 })
 
 it('explains a blocked checkpoint and offers retention even without a source commit',async()=>{
@@ -113,7 +115,6 @@ it('shows retention state, reason and time once per workspace with a fenced recl
  render(<MemoryRouter><WorkspaceChangesCard run={graced}/></MemoryRouter>)
  expect(await screen.findByText(/Reclaims after .* unless used again/)).toHaveTextContent('· because its changes were integrated.')
  expect(screen.getAllByText(/unless used again/)).toHaveLength(1)
- expect(screen.getByText(/manual review: 2/)).toBeInTheDocument()
  fireEvent.click(screen.getByRole('button',{name:'Reclaim now'}))
  await waitFor(()=>expect(callOperation).toHaveBeenCalledWith('workspace.retention.update',{change_set_id:'change',action:'reclaim_now'},expect.any(String),expect.anything()))
  fireEvent.click(screen.getByRole('button',{name:'Keep 7 more days'}))
@@ -126,7 +127,7 @@ it('keeps unmerged retention visible without an expiry and offers no reclaim wit
  render(<MemoryRouter><WorkspaceChangesCard run={retained}/></MemoryRouter>)
  expect(await screen.findByText(/Branch kept/)).toHaveTextContent('it holds changes kept without merging')
  expect(screen.getByText(/never removes it by age/)).toBeInTheDocument()
- expect(screen.getByText('Recovery refs kept: 3')).toBeInTheDocument()
+ expect(screen.queryByText(/refs kept/)).not.toBeInTheDocument()
  expect(screen.queryByRole('button',{name:'Reclaim now'})).not.toBeInTheDocument()
  expect(screen.queryByRole('button',{name:'Keep 7 more days'})).not.toBeInTheDocument()
 })

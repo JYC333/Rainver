@@ -6,7 +6,7 @@ import { useSpace } from '../../contexts/SpaceContext'
 import { useAppTranslation } from '../../i18n'
 import { GmailConnectionsCard } from '../sources/gmail/GmailConnectionsCard'
 import { GmailMonitorsCard } from '../sources/gmail/GmailMonitorsCard'
-import { gmailConnectorLink } from '../sources/gmail/navigation'
+import { GMAIL_APPLICATION_RULES_ANCHOR, gmailApplicationRulesLink, gmailConnectorLink } from '../sources/gmail/navigation'
 
 export function GmailConnectorSection() {
   const { t } = useAppTranslation()
@@ -20,11 +20,12 @@ export function GmailConnectorSection() {
   const showRules = params.has('gmailSpace')
 
   useEffect(() => {
-    if (hash === '#gmail') document.getElementById('gmail')?.scrollIntoView()
+    // The rules section scrolls itself into view once it is loaded; if nothing needs attention any more, this is where the link ends.
+    if (hash === '#gmail' || hash === `#${GMAIL_APPLICATION_RULES_ANCHOR}`) document.getElementById('gmail')?.scrollIntoView()
   }, [hash])
 
   return <section id="gmail" className="space-y-4">
-    <GmailConnectionsCard key={userId} revision={accountRevision} onChange={() => setRulesRevision(previous => previous + 1)} />
+    <GmailConnectionsCard key={userId} revision={accountRevision} rulesHref={selected ? gmailApplicationRulesLink(selected.id) : undefined} onChange={() => setRulesRevision(previous => previous + 1)} />
     {selected && (showRules ? <>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm">{t('gmail_ui.connector.rules_space')}</span>

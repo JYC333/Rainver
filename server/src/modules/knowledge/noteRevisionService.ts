@@ -2,7 +2,7 @@ import {NoteMutationConflict} from './noteControlErrors.js';
 import { createHash, randomUUID } from "node:crypto";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { applyNoteOps, normalizePmText, parseNoteOps, pmBlocksText, type NoteOp } from "./noteDocument.js";
-import { stripNoteAtomPayloads } from "./noteBlockReferences.js";
+import { containsReference, stripNoteAtomPayloads } from "./noteBlockReferences.js";
 import { addedBlockIds, withBlockIds } from "./noteBlockIds.js";
 import { emitDomainChangeEvent } from "../knowledgePromotion/outbox.js";
 
@@ -63,7 +63,12 @@ export async function writeNote(db: Queryable, input: {
   );
   const current = locked.rows[0];
   if (!current) throw new HttpError(404, "Note not found");
-  if (input.expectVersion !== null && input.expectVersion !== undefined && input.expectVersion !== current.version) {
+  // Once a device has a baseline, an unconditional full replacement can
+  // erase a synchronized edit. Ops still use their existing fallback rules.
+  const blindReplacement = input.expectVersion == null && input.content.kind === "doc" &&
+    (input.source === "user_edit" || input.source === "rollback") &&
+    (await db.query("SELECT 1 FROM note_offline_bases WHERE note_id=$1 LIMIT 1", [input.noteId])).rows.length > 0;
+  if (blindReplacement || (input.expectVersion != null && input.expectVersion !== current.version)) {
     return { outcome: "version_conflict", currentVersion: current.version };
   }
   // Every note write funnels through here. Block ids are stamped at this
@@ -83,7 +88,7 @@ export async function writeNote(db: Queryable, input: {
   // Ordinary editor saves pass their own plain-text extraction (matches the
   // rich-text editor's rendering exactly); AI ops writes have no client-side
   // extraction, so they derive it from the resulting Tiptap blocks.
-  const normalized = input.content.kind === "doc" && input.content.plainText !== undefined
+  const normalized = !containsReference(doc) && input.content.kind === "doc" && input.content.plainText !== undefined
     ? (input.content.plainText ?? "")
     : normalizePmText(doc);
   // Refs accumulate across a note's whole life, so a write starts from the
@@ -126,6 +131,7 @@ export async function writeNote(db: Queryable, input: {
  * overwriting newer content.
  */
 export async function applyNoteOpsWithConflictFallback(db: Queryable, input: {
+  routineOnly?: boolean;
   spaceId: string;
   noteId: string;
   baseVersion: number;
@@ -141,7 +147,14 @@ export async function applyNoteOpsWithConflictFallback(db: Queryable, input: {
   );
   if (!note.rows[0]) return null;
   if (note.rows[0].version === input.baseVersion) {
-    const ops = parseNoteOps(input.rawOps, pmBlocksText(note.rows[0].content_json).length);
+    const blocks = pmBlocksText(note.rows[0].content_json);
+    const ops = parseNoteOps(input.rawOps, blocks.length);
+    if (input.routineOnly) {
+      const [op] = ops;
+      if (ops.length !== 1 || !op || op.op === 'delete' || op.markdown.length > 1200 ||
+          (op.op === 'replace' && (op.count !== 1 || blocks[op.index]!.length > 1200)) ||
+          blocks.some(block => block.trim() === op.markdown.trim())) return null;
+    }
     const result = await writeNote(db, {
       spaceId: input.spaceId, noteId: input.noteId,
       expectVersion: input.baseVersion,
@@ -151,6 +164,7 @@ export async function applyNoteOpsWithConflictFallback(db: Queryable, input: {
     });
     return result.outcome === "written" ? { note: result.note, conflict: false } : null;
   }
+  if (input.routineOnly) return null;
   const markdown = input.rawOps
     .map((value) => (typeof (value as { markdown?: unknown })?.markdown === "string" ? (value as { markdown: string }).markdown : ""))
     .filter((value): value is string => Boolean(value))
@@ -201,15 +215,16 @@ export async function listNoteRevisions(db: Queryable, input: {
   spaceId: string;
   noteId: string;
   limit?: number;
+  version?: number;
 }): Promise<Array<Record<string, unknown>>> {
   const limit = Math.min(50, Math.max(1, input.limit ?? 20));
   const rows = await db.query(
     `SELECT id, version, content_json, normalized_text, refs_json, source, diff_json, created_by_user_id, created_by_run_id, created_at
        FROM note_revisions
-      WHERE note_id=$1 AND space_id=$2
+      WHERE note_id=$1 AND space_id=$2 AND ($4::int IS NULL OR version=$4)
       ORDER BY version DESC
       LIMIT $3`,
-    [input.noteId, input.spaceId, limit],
+    [input.noteId, input.spaceId, limit, input.version ?? null],
   );
   return rows.rows;
 }
@@ -249,10 +264,11 @@ export async function insertInitialNoteRevision(db: Queryable, input: {
   doc: Record<string, unknown>;
   at: string;
   userId?: string | null;
+  runId?: string | null;
 }): Promise<void> {
   await insertRevision(db, {
     spaceId: input.spaceId, noteId: input.noteId, version: 1, doc: input.doc, normalized: normalizePmText(input.doc),
-    hash: sha256(normalizePmText(input.doc)), refs: [], source: "seed", userId: input.userId ?? null, runId: null, diff: null, at: input.at,
+    hash: sha256(normalizePmText(input.doc)), refs: [], source: input.runId ? "ai_adhoc" : "seed", userId: input.userId ?? null, runId: input.runId ?? null, diff: null, at: input.at,
   });
 }
 

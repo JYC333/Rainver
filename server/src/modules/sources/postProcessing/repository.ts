@@ -7,7 +7,9 @@ import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { HttpError, bestEffortStep, page, countFromRow, type Queryable, withQueryableTransaction } from "../../routeUtils/common.js";
 import { PgSchedulerTaskStore, type SchedulerTaskRow } from "../../scheduler/taskStore.js";
 import { localDateNow, localDayUtcBounds } from "../../scheduler/localDay.js";
-import { computeNextRunAt, InvalidScheduleError } from "../../automations/schedule.js";
+import { computeNextRunAt, InvalidScheduleError, normalizeScheduleConfig } from "../../automations/schedule.js";
+import type { ScheduleSpec } from "@rainver/protocol";
+import { parseScheduleSpec } from "../../scheduler/scheduleSpec.js";
 import type { SourceConnectionRow, SourceItemRow, EvidenceRow } from "../sourceRepositoryRows.js";
 import { ITEM_COLUMNS, evidenceColumnsForAlias } from "../sourceRepositoryRows.js";
 import { inheritContentAccessGrants } from "../../access/contentAccessInheritance.js";
@@ -153,6 +155,8 @@ export interface SourcePostProcessingTriggerConfig {
   min_new_items: number;
   cooldown_seconds: number;
   cron?: string;
+  /** Any time rule (`ScheduleSpec`); replaces `cron` when present (`automations/schedule.ts`). */
+  schedule?: ScheduleSpec;
   timezone: string;
   skip_when_no_new_items: boolean;
 }
@@ -172,6 +176,7 @@ export interface SourcePostProcessingRuleRow {
   cursor_json: Record<string, unknown> | null;
   last_fired_at: unknown;
   created_by_user_id: string;
+  responsible_user_id: string;
   created_at: unknown;
   updated_at: unknown;
   next_run_at?: unknown;
@@ -248,7 +253,10 @@ export interface SourcePostProcessingRuleOut {
   cursor_json: Record<string, unknown> | null;
   last_fired_at: string | null;
   next_run_at: string | null;
+  /** Provenance only: who first created it. */
   created_by_user_id: string;
+  /** Who its unattended runs are for (ADR 0039 §1): whoever last set it up, changed it or turned it back on. */
+  responsible_user_id: string;
   created_at: string;
   updated_at: string;
 }
@@ -373,7 +381,7 @@ export interface SourcePostProcessingInputBatch {
 const RULE_COLUMNS = `
   id, space_id, source_channel_id, agent_id, project_id, name, status,
   trigger_type, trigger_config_json, input_config_json, actions_json,
-  cursor_json, last_fired_at, created_by_user_id, created_at, updated_at
+  cursor_json, last_fired_at, created_by_user_id, responsible_user_id, created_at, updated_at
 `;
 
 const RUN_COLUMNS = `
@@ -434,7 +442,8 @@ function briefingSourceReadable(user: '$2' | '$4'): string {
     AND (pr.project_id IS NULL OR ${projectReadAccessSql("pr.space_id", "pr.project_id", user)})`;
 }
 
-function channelAdmitsReader(row: string, user: string): string {
+/** Row `row` (with `space_id`, `source_channel_id`) belongs to a live channel whose Source connection still admits `user`. */
+export function channelAdmitsReader(row: string, user: string): string {
   return `EXISTS (
     SELECT 1 FROM source_channels channel
     JOIN source_connections connection
@@ -444,7 +453,8 @@ function channelAdmitsReader(row: string, user: string): string {
   )`;
 }
 
-function processingProjectReadable(row: string, user: string): string {
+/** Row `row` is personal, or of a Project `user` still reads. */
+export function processingProjectReadable(row: string, user: string): string {
   return `(${row}.project_id IS NULL OR ${projectReadAccessSql(`${row}.space_id`, `${row}.project_id`, user)})`;
 }
 
@@ -1105,11 +1115,11 @@ export class PgSourcePostProcessingRepository {
         `INSERT INTO source_post_processing_rules (
            id, space_id, source_channel_id, agent_id, project_id, name, status,
            trigger_type, trigger_config_json, input_config_json, actions_json,
-           cursor_json, created_by_user_id, created_at, updated_at
+           cursor_json, created_by_user_id, responsible_user_id, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6, 'active',
            $7, $8::jsonb, $9::jsonb, $10::jsonb,
-           NULL, $11, $12, $12
+           NULL, $11, $11, $12, $12
          )
          RETURNING ${RULE_COLUMNS}`,
         [
@@ -1147,6 +1157,7 @@ export class PgSourcePostProcessingRepository {
       triggerConfig?: SourcePostProcessingTriggerConfig;
       inputConfig?: SourcePostProcessingInputConfig;
       actions?: SourcePostProcessingActions;
+      responsibleUserId?: string;
     },
   ): Promise<SourcePostProcessingRuleOut> {
     return withQueryableTransaction(this.db, (db) =>
@@ -1165,6 +1176,7 @@ export class PgSourcePostProcessingRepository {
       triggerConfig?: SourcePostProcessingTriggerConfig;
       inputConfig?: SourcePostProcessingInputConfig;
       actions?: SourcePostProcessingActions;
+      responsibleUserId?: string;
     },
   ): Promise<SourcePostProcessingRuleOut> {
     const existing = await this.getRule(spaceId, ruleId);
@@ -1183,6 +1195,7 @@ export class PgSourcePostProcessingRepository {
               trigger_config_json = COALESCE($9::jsonb, trigger_config_json),
               input_config_json = COALESCE($10::jsonb, input_config_json),
               actions_json = COALESCE($11::jsonb, actions_json),
+              responsible_user_id = COALESCE($13, responsible_user_id),
               updated_at = $12
         WHERE space_id = $1 AND id = $2
         RETURNING ${RULE_COLUMNS}`,
@@ -1199,6 +1212,7 @@ export class PgSourcePostProcessingRepository {
         patch.inputConfig ? JSON.stringify(patch.inputConfig) : null,
         patch.actions ? JSON.stringify(patch.actions) : null,
         now,
+        patch.responsibleUserId ?? null,
       ],
     );
     const row = result.rows[0];
@@ -1749,11 +1763,47 @@ export class PgSourcePostProcessingRepository {
     );
   }
 
-  async recordRuleFire(spaceId: string, ruleId: string): Promise<void> {
+  /**
+   * The scheduler's advance after it queued a slot's fire (`claimDueRule` holds the rule and task locks): the next slot
+   * of the rule from now, or nothing due after a single run's slot.
+   */
+  async recordRuleFire(spaceId: string, ruleId: string, firedSlot?: string | Date | null): Promise<void> {
     const rule = await this.getRule(spaceId, ruleId);
     if (!rule) return;
     const now = new Date().toISOString();
-    await this.upsertRuleSchedule(rule, now, true);
+    // The slot after the one fired (never that one again, nor one before now).
+    const slot = firedSlot ? new Date(firedSlot).toISOString() : null;
+    await this.upsertRuleSchedule(rule, now, true, slot && slot > now ? slot : now);
+  }
+
+  /**
+   * A run finished (manual, new items, or the scheduled fire's own execution): only when it last ran. The due slot is
+   * the scheduler's and a reschedule's alone, so a manual run never takes a scheduled or single-run slot and a late
+   * execution never overwrites a rule changed meanwhile.
+   */
+  async recordRuleRun(spaceId: string, ruleId: string): Promise<void> {
+    await this.db.query(
+      `UPDATE scheduler_tasks SET last_run_at=now(),updated_at=now() WHERE task_type=$1 AND task_key=$2 AND space_id=$3`,
+      [SOURCE_POST_PROCESSING_TASK_TYPE, ruleId, spaceId],
+    );
+  }
+
+  /**
+   * Claim one due slot for the scheduler, in its transaction: the rule row and its task row locked (the order a rule
+   * update takes them), the task still due at exactly the slot the sweep read, and the rule still active and
+   * scheduled. Null when another sweep, a reschedule, a pause or an archive got there first; nothing is fired then.
+   */
+  async claimDueRule(spaceId: string, ruleId: string, slot: string | Date, nowIso: string): Promise<SourcePostProcessingRuleRow | null> {
+    const locked = await this.db.query(`SELECT id FROM source_post_processing_rules WHERE space_id=$1 AND id=$2 FOR UPDATE`, [spaceId, ruleId]);
+    if (!locked.rows[0]) return null;
+    const task = (await this.db.query<{ status: string; next_run_at: Date | string | null }>(
+      `SELECT status,next_run_at FROM scheduler_tasks WHERE task_type=$1 AND task_key=$2 AND space_id=$3 FOR UPDATE`,
+      [SOURCE_POST_PROCESSING_TASK_TYPE, ruleId, spaceId])).rows[0];
+    if (!task || task.status !== "active" || !task.next_run_at) return null;
+    const due = new Date(task.next_run_at).getTime();
+    if (due !== new Date(slot).getTime() || due > Date.parse(nowIso)) return null;
+    const rule = await this.getRule(spaceId, ruleId);
+    return rule && rule.status === "active" && rule.trigger_type === "schedule" ? rule : null;
   }
 
   async collectInputBatch(input: {
@@ -2202,7 +2252,8 @@ export class PgSourcePostProcessingRepository {
       if (!task.space_id) continue;
       const row = await this.getRule(task.space_id, task.task_key);
       if (row && row.status === "active" && row.trigger_type === "schedule") {
-        rules.push(row);
+        // The slot read, so the fire can claim exactly it under lock (`claimDueRule`).
+        rules.push({ ...row, next_run_at: task.next_run_at });
         continue;
       }
       // A rule paused, archived, or moved off its schedule without going
@@ -2233,12 +2284,13 @@ export class PgSourcePostProcessingRepository {
     rule: SourcePostProcessingRuleRow,
     now: string,
     fired = false,
+    after: string = now,
   ): Promise<SchedulerTaskRow | null> {
     const status = schedulerStatus(rule);
     let nextRunAt: string | null = null;
     if (status === "active" && rule.trigger_type === "schedule") {
       try {
-        nextRunAt = computeNextRunAt(rule.trigger_config_json, new Date(now)).toISOString();
+        nextRunAt = computeNextRunAt(rule.trigger_config_json, new Date(after)).toISOString();
       } catch (error) {
         if (error instanceof InvalidScheduleError) nextRunAt = null;
         else throw error;
@@ -2250,7 +2302,7 @@ export class PgSourcePostProcessingRepository {
       scopeType: "space",
       scopeId: rule.space_id,
       spaceId: rule.space_id,
-      userId: rule.created_by_user_id,
+      userId: rule.responsible_user_id,
       status,
       nextRunAt,
       lastRunAt: fired ? now : null,
@@ -2438,6 +2490,7 @@ function ruleOut(row: SourcePostProcessingRuleRow): SourcePostProcessingRuleOut 
     last_fired_at: timestampString(row.last_fired_at),
     next_run_at: timestampString(row.next_run_at),
     created_by_user_id: row.created_by_user_id,
+    responsible_user_id: row.responsible_user_id,
     created_at: timestampString(row.created_at) ?? "",
     updated_at: timestampString(row.updated_at) ?? "",
   };
@@ -2814,18 +2867,29 @@ function normalizeRetrievalContext(value: unknown): SourcePostProcessingRetrieva
 export function normalizeTriggerConfig(
   value: unknown,
   triggerType: SourcePostProcessingTriggerType,
+  previousConfig?: Record<string, unknown> | null,
 ): SourcePostProcessingTriggerConfig {
   const record = recordValue(value) ?? {};
   const config = {
     min_new_items: boundedInt(record.min_new_items, "trigger_config_json.min_new_items", 1, 1, 1000),
     cooldown_seconds: boundedInt(record.cooldown_seconds, "trigger_config_json.cooldown_seconds", 900, 0, 86_400),
     cron: stringValue(record.cron) ?? undefined,
+    ...(record.schedule !== undefined && record.schedule !== null ? { schedule: record.schedule as ScheduleSpec } : {}),
     timezone: stringValue(record.timezone) ?? "UTC",
     skip_when_no_new_items: booleanValue(record.skip_when_no_new_items, true),
   };
   if (triggerType === "schedule") {
     try {
-      computeNextRunAt({ cron: config.cron, timezone: config.timezone });
+      if (config.schedule && previousConfig === undefined) {
+        // A stored rule is read as stored (a single run that already ran stays readable).
+        config.schedule = parseScheduleSpec(config.schedule);
+      } else if (config.schedule) {
+        // A written rule given as a ScheduleSpec is stored normalized; the legacy cron goes with it.
+        const normalized = normalizeScheduleConfig({ schedule: config.schedule }, { previous: previousConfig ?? null });
+        config.schedule = normalized.schedule as ScheduleSpec;
+        delete config.cron;
+        if ("timezone" in config.schedule && config.schedule.timezone) config.timezone = config.schedule.timezone;
+      } else computeNextRunAt({ cron: config.cron, timezone: config.timezone });
     } catch (error) {
       if (error instanceof InvalidScheduleError) throw new SourceProcessingInputError(422, error.message);
       throw error;

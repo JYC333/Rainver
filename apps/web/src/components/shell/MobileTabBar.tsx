@@ -33,7 +33,7 @@ export function MobileTabBar({ spaceId, navigationSpace, pendingReviewCount = 0,
       const Icon = item.icon
       return <NavLinkOrInert key={item.id} to={item.scope === 'space' ? spaceHref(spaceId, item.to) : item.to}
         aria-current={railItemActive(item, pathname) ? 'page' : undefined}
-        className={cn('flex-1 flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium transition-colors', railItemActive(item, pathname) ? 'text-accent-foreground' : 'text-muted-foreground hover:text-foreground')}>
+        className={cn('flex-1 flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium transition-colors', railItemActive(item, pathname) ? 'text-accent-foreground bg-accent/50' : 'text-muted-foreground hover:text-foreground')}>
         <span className="relative"><Icon className="size-[18px]" />{item.id === 'agent-work' && <AttentionBadge dot />}</span>
         {t(`nav.${item.id.replace(/-/g, '_')}`, { defaultValue: item.label })}
       </NavLinkOrInert>
@@ -41,7 +41,7 @@ export function MobileTabBar({ spaceId, navigationSpace, pendingReviewCount = 0,
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <button type="button" aria-current={moreActive ? 'true' : undefined}
-          className={cn('relative flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium', moreActive ? 'text-accent-foreground' : 'text-muted-foreground hover:text-foreground')}>
+          className={cn('relative flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium', moreActive ? 'text-accent-foreground bg-accent/50' : 'text-muted-foreground hover:text-foreground')}>
           <Ellipsis className="size-[18px]" />{t('nav.more')}
           <ReviewAttentionIndicator count={pendingReviewCount} compact />
         </button>

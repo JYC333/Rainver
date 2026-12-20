@@ -30,6 +30,8 @@ interface BackfillActor {
   runId?: string | null;
   idempotencyKey?: string | null;
   projectId?: string | null;
+  /** The caller already authorized this person's use of the Source (a Project monitoring under its owner's offer). */
+  sourceAuthorized?: boolean;
 }
 
 export class SourceBackfillPlanningService {
@@ -45,8 +47,8 @@ export class SourceBackfillPlanningService {
     return { strategy, segments: planSegments(strategy), quota_policy: normalizeQuota(body.quota_policy) };
   }
 
-  async create(identity: SpaceUserIdentity, connectionId: string, body: Record<string, unknown>) {
-    const connectorKey = await this.assertManage(identity, connectionId);
+  async create(identity: SpaceUserIdentity, connectionId: string, body: Record<string, unknown>, options: { sourceAuthorized?: boolean } = {}) {
+    const connectorKey = options.sourceAuthorized ? await this.assertReadable(identity, connectionId) : await this.assertManage(identity, connectionId);
     const strategy = resolveStrategyBounds(normalizeStrategy(body));
     const quotaPolicy = normalizeQuota(body.quota_policy);
     assertSupportedStrategy(connectorKey, strategy);
@@ -62,7 +64,8 @@ export class SourceBackfillPlanningService {
   }
 
   async proposeStart(identity: SpaceUserIdentity, connectionId: string, planId: string, actor: BackfillActor = {}) {
-    await this.assertManage(identity, connectionId);
+    if (actor.sourceAuthorized) await this.assertReadable(identity, connectionId);
+    else await this.assertManage(identity, connectionId);
     if (actor.projectId) await this.assertPlanInProject(identity.spaceId, connectionId, planId, actor.projectId);
 
     const reused = await this.reuseProposalByRunIdempotencyKey(identity.spaceId, actor);

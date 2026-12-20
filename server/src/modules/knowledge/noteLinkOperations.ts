@@ -7,6 +7,7 @@ import {assertProjectWriterForMutation} from '../projects/access.js';
 import {PgKnowledgeRepository} from './repository.js';
 import {NoteMutationConflict} from './noteControlErrors.js';
 import {NoteLinkRefusal} from './noteLinkErrors.js';
+import {ProjectNoteMaterialUnavailable,projectNoteMaterialText,resolveProjectNoteMaterials} from '../sources/projectNoteMaterials.js';
 
 type Id=keyof typeof NOTE_LINK_SCHEMAS;
 const person=(actor:OperationActor)=>({spaceId:actor.space_id,userId:actor.on_behalf_of_user_id!});
@@ -50,6 +51,8 @@ export function noteLinkRegistrations(definitions:ReadonlyMap<string,RegisteredS
         const input=raw as {direction?:string;target_id?:string};
         await noteControl(db,actor,bound.note,id==='knowledge.note.link.create'&&input.direction==='incoming'&&typeof input.target_id==='string'?input.target_id:null);
       }else if(bound.project)await assertProjectWriterForMutation(db,actor.space_id,bound.project,person(actor).userId);
+      // Saving Project Reading material to the shared note is a person's own choice, never an Agent's or a job's.
+      if((raw as {reading_materials?:unknown}).reading_materials&&(actor.principal.kind!=='user'||actor.surface!=='web'&&actor.surface!=='public_api'))throw new OperationError('operation_policy_denied',403);
       const current=await discover(db,raw as Record<string,unknown>,actor);
       if(current.notePrimaryProject!==bound.notePrimaryProject)throw new OperationError('operation_conflict',409);
     },
@@ -66,6 +69,13 @@ export function noteLinkRegistrations(definitions:ReadonlyMap<string,RegisteredS
         return {id:input.link_id,space_id:actor.space_id,note_id:input.note_id};
       }
       const input=raw as OperationInput<'knowledge.note.jot'>;
+      if(input.reading_materials){
+        const {items,labels}=input.reading_materials;
+        // Resolved in the write transaction from the chosen references alone; nothing the browser cached is used.
+        const note=await repo.jotProjectReadingMaterials(p,input.project_id!,async tx=>projectNoteMaterialText(input.text,
+          await resolveProjectNoteMaterials(tx,{spaceId:p.spaceId,projectId:input.project_id!,userId:p.userId,refs:items.map(item=>item.source_item_ids)}),labels));
+        return {id:String(note.id),space_id:actor.space_id};
+      }
       if(input.reader_excerpt){
         const id=await repo.captureReaderExcerpt(p,input.project_id!,input.reader_excerpt,input.text);
         return {id,space_id:actor.space_id};
@@ -80,6 +90,7 @@ export function noteLinkRegistrations(definitions:ReadonlyMap<string,RegisteredS
       await new PgKnowledgeRepository(db).requireNoteWriteReach(person(actor),out.note_id??out.id);
     },
     classifyError(error){
+      if(error instanceof ProjectNoteMaterialUnavailable)return new OperationRefusal(409,'knowledge',error.message,{reason:'project_material_unavailable',unavailable_items:error.unavailable});
       if(error instanceof NoteLinkRefusal)return new OperationRefusal(error.statusCode as 409|422,'knowledge',error.message,error.responseBody);
       const pg=error as {code?:string;constraint?:string};
       if(pg?.code==='23505'&&pg.constraint==='ix_note_links_unique_active')return new OperationRefusal(409,'knowledge','This link already exists');

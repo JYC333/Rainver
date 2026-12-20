@@ -93,7 +93,7 @@ describe('ResearchReportPage', () => {
   it('runs integrity and refreshes report detail', async () => {
     await renderPage()
     await userEvent.click(screen.getByText('Advanced'))
-    await userEvent.click(screen.getByRole('button', { name: /run integrity check/i }))
+    await userEvent.click(screen.getByRole('button', { name: /check integrity/i }))
     await waitFor(() => expect(projectResearchApi.runReportIntegrity).toHaveBeenCalledWith('project-1', 'report-1'))
     expect(projectResearchApi.report).toHaveBeenCalledTimes(2)
   })
@@ -159,7 +159,7 @@ describe('ResearchReportPage', () => {
     renderRoutes()
     await screen.findByTestId('report-reader')
     await userEvent.click(screen.getByText('Advanced'))
-    await userEvent.click(screen.getByRole('button', { name: /run integrity check/i }))
+    await userEvent.click(screen.getByRole('button', { name: /check integrity/i }))
     await userEvent.click(screen.getByRole('link', { name: 'Go B' }))
     expect(await screen.findByRole('heading', { level: 1, name: 'Second question' })).toBeInTheDocument()
     vi.mocked(projectResearchApi.report).mockResolvedValue({ ...report, integrity: { artifact_id: 'a', status: 'available' } })

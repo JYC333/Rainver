@@ -90,6 +90,28 @@ export function delegatedChildren(messages: readonly RoomMessage[], runs: Record
   return ids
 }
 
+const FAILED_STATUSES = new Set(['failed', 'cancelled', 'orphaned'])
+
+/**
+ * Failed Runs nobody has to act on: a delegated child whose parent still has
+ * the work or completed it. A child of a failed or unread parent is not one;
+ * its failure is the account of the work.
+ */
+export function handledFailures(
+  runs: Record<string, (RunLinks & Pick<Run, 'status'>) | undefined>,
+  delegated: ReadonlySet<string>,
+): Set<string> {
+  const handled = (id: string, seen: ReadonlySet<string>): boolean => {
+    const run = runs[id]
+    if (!run || !FAILED_STATUSES.has(run.status) || seen.has(id)) return false
+    const parentId = delegated.has(id) ? run.parent_run_id : null
+    const parent = parentId ? runs[parentId] : undefined
+    if (!parentId || !parent || parent.status === 'waiting_for_review') return false
+    return FAILED_STATUSES.has(parent.status) ? handled(parentId, new Set([...seen, id])) : true
+  }
+  return new Set(Object.keys(runs).filter(id => handled(id, new Set())))
+}
+
 function unionDelegations(children: ReadonlySet<string>, runs: Record<string, RunLinks | undefined>, union: (a: string, b: string) => void) {
   for (const child of children) {
     const parent = runs[child]?.parent_run_id
@@ -179,20 +201,32 @@ export function roomTurnGroups(messages: readonly RoomMessage[], runs: Record<st
     .sort((a, b) => order.get(a.anchorMessageId)! - order.get(b.anchorMessageId)!)
 }
 
+const LIVE_ACTIVITY_STATUSES = new Set<string>(['queued', 'running', 'cancelling', 'waiting_for_review', 'waiting_for_dependency'])
+
 /** Select the current request before checking status, so an older wait cannot
- * take its place when the current request finishes. */
+ * take its place when the current request finishes. Within the current group,
+ * every still-live Run stays visible and stoppable even if a newer Run for the
+ * same Agent has already ended, without reviving earlier turns, superseded
+ * waits, or terminal Runs. */
 export function currentRoomActivity(
   messages: readonly RoomMessage[],
   groups: readonly RoomTurnGroup[],
   runs: Record<string, Run>,
   delegated: ReadonlySet<string>,
 ): Run[] {
+  const supersededIds = new Set<string>()
   let latestRequestIds: string[] = []
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
-    if (message.role !== 'user') continue
-    latestRequestIds = messageRunIds(message)
-    if (latestRequestIds.length) break
+    const superseded = message.metadata_json?.retry_superseded_run_ids
+    if (Array.isArray(superseded)) {
+      for (const id of superseded) {
+        if (typeof id === 'string' && id) supersededIds.add(id)
+      }
+    }
+    if (latestRequestIds.length === 0 && message.role === 'user') {
+      latestRequestIds = messageRunIds(message)
+    }
   }
   const requestIds = new Set(latestRequestIds)
   const currentGroup = requestIds.size
@@ -200,16 +234,28 @@ export function currentRoomActivity(
     : groups.at(-1)
   const byRecency = Object.values(runs).sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))
   // A Run can be discovered before its dispatch message is in the loaded window.
-  const latestRoot = byRecency.find(run => !delegated.has(run.id))
   const { group, union } = runGroups()
   unionDelegations(delegated, runs, union)
-  const currentRoots = new Set((currentGroup?.runIds ?? (latestRoot ? [latestRoot.id] : [])).map(group))
-  const agents = new Set<string>()
-  return byRecency.filter(run => {
-    if (!currentRoots.has(group(run.id))) return false
+  const latestRoot = byRecency.find(run => !delegated.has(run.id) && !supersededIds.has(run.id))
+  const liveUnanchored = byRecency.filter(run => LIVE_ACTIVITY_STATUSES.has(run.status) && !supersededIds.has(run.id))
+  const fallbackIds = latestRoot && !LIVE_ACTIVITY_STATUSES.has(latestRoot.status)
+    ? [latestRoot.id]
+    : liveUnanchored.length > 0
+      ? liveUnanchored.map(run => run.id)
+      : (latestRoot ? [latestRoot.id] : [])
+  const currentRunIds = currentGroup?.runIds ?? (requestIds.size > 0 ? latestRequestIds : fallbackIds)
+  const currentRoots = new Set(currentRunIds.map(group))
+  const inCurrentGroup = byRecency.filter(run => currentRoots.has(group(run.id)) && !supersededIds.has(run.id))
+  const liveAgents = new Set<string>()
+  for (const run of inCurrentGroup) {
+    if (run.agent_id && LIVE_ACTIVITY_STATUSES.has(run.status)) liveAgents.add(run.agent_id)
+  }
+  const seenSettledAgents = new Set<string>()
+  return inCurrentGroup.filter(run => {
     if (!run.agent_id) return true
-    if (agents.has(run.agent_id)) return false
-    agents.add(run.agent_id)
+    if (liveAgents.has(run.agent_id)) return LIVE_ACTIVITY_STATUSES.has(run.status)
+    if (seenSettledAgents.has(run.agent_id)) return false
+    seenSettledAgents.add(run.agent_id)
     return true
   })
 }

@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {
   DAEMON_WORKSPACE_OPERATION_SCHEMAS,
   HOST_RUN_TOOL_IMAGE_FILES,
+  HOST_RUN_TOOL_CAPTURE_POINT,
   HostRunDiffReceiptSchema,
   HostRunOutputsReceiptSchema,
   type OperationOutcome,
@@ -18,6 +19,8 @@ import { join } from "node:path";
 import { detectCapabilities, type AskRuntimeOptions } from "./capabilities.js";
 import { ambientSessionCounts } from "./ambientCounts.js";
 import { probeAcpOptions } from "./acpProbe.js";
+import { readOpenCodeFreeModels } from "./opencodeFreeModels.js";
+import { copyLoginEmbedded, isolatedProbeState } from "./embeddedLogin.js";
 import { isRuntimeKeyBeingReplaced, withRuntimeKeyHeld, resolveAcpLaunch, substituteCwd } from "./execution.js";
 import { collectWorkspaceStatus } from "./workspaceStatus.js";
 import { listManagedWorkspaces } from "./managedWorkspaces.js";
@@ -85,7 +88,7 @@ export type { RuntimeProbe } from "@rainver/protocol";
 /** Last failure reason logged per copy, so a probe that keeps failing the same way is logged once, not every minute. */
 const reportedProbeFailures = new Map<string, string>();
 
-function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) => void): AskRuntimeOptions {
+export function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) => void): AskRuntimeOptions {
   return async (lookup, installation) => {
     const probe = probes.find((candidate) => candidate.runtime_key === lookup.runtime_key);
     if (!probe) return null;
@@ -113,19 +116,31 @@ function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) => void)
       failed(`could not create a probe directory: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     }
+    let isolated: Awaited<ReturnType<typeof isolatedProbeState>> | null = null;
     try {
       const [rawCommand, ...args] = probe.argv.map((arg) => substituteCwd(arg, cwd));
       const launch = resolveAcpLaunch(rawCommand!, args, installation, probe.runtime_key);
+      const loginEmbedded = await copyLoginEmbedded(probe.state, probe.runtime_key, installation, rawCommand!);
+      if (loginEmbedded && probe.state) {
+        // What an Agent's Run gets: its own state roots and the machine's HOME.
+        isolated = await isolatedProbeState(probe.state);
+        delete launch.env.HOME;
+        Object.assign(launch.env, isolated.env);
+      }
       // Only ask an Agent to authenticate when its declared login is present
       // or it has no declared file boundary. An interactive authenticate
       // could otherwise start a browser login from a heartbeat probe.
-      const authenticate = !claudeStorage && (!probe.state || (home !== null && await loggedIn(probe.runtime_key, home, probe.state) === true));
+      const authenticate = !claudeStorage && !loginEmbedded && (!probe.state || (home !== null && await loggedIn(probe.runtime_key, home, probe.state) === true));
       if (claudeStorage) launch.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = claudeStorage;
       // Held for the probe's duration, so a replacement waits for it rather
       // than deleting the tree it is executing from.
       const options = await withRuntimeKeyHeld(
         lookup.runtime_key,
-        () => probeAcpOptions(launch.command, launch.args, launch.env, cwd, undefined, failed, lookup.runtime_key, { authenticate }),
+        async () => {
+          const probed = await probeAcpOptions(launch.command, launch.args, launch.env, cwd, undefined, failed, lookup.runtime_key, { authenticate });
+          if (!probed || lookup.runtime_key !== "opencode" || !probe.state) return probed;
+          return { ...probed, native_free_models: await openCodeFreeModels(launch, probe.state, cwd, failed) };
+        },
       );
       if (options !== null && reportedProbeFailures.delete(key)) log?.(`${key}: login methods and options read successfully`);
       return options;
@@ -133,9 +148,36 @@ function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) => void)
       failed(`launch could not be resolved: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     } finally {
+      await isolated?.release();
       await rm(cwd, { recursive: true, force: true });
     }
   };
+}
+
+/**
+ * OpenCode's own prices for the models it offers without an account. Always in
+ * a fresh empty state root, whatever the option probe used, so an account or a
+ * session of the installation cannot add a model. The copy is launched as
+ * `<binary> acp`; any other launch shape is not asked.
+ */
+async function openCodeFreeModels(
+  launch: { command: string; args: string[]; env: Record<string, string> },
+  state: NonNullable<RuntimeProbe["state"]>,
+  cwd: string,
+  failed: (reason: string) => void,
+): Promise<string[] | null> {
+  if (launch.args.length !== 1 || launch.args[0] !== "acp") {
+    failed("OpenCode model prices: not asked, the copy is not launched as `opencode acp`");
+    return null;
+  }
+  const isolated = await isolatedProbeState(state);
+  try {
+    const env = { ...launch.env, ...isolated.env };
+    delete env.HOME;
+    return await readOpenCodeFreeModels(launch.command, env, cwd, failed);
+  } finally {
+    await isolated.release();
+  }
 }
 
 /**
@@ -168,6 +210,9 @@ async function helloInfo(
     arch: arch(),
     daemon_version: daemonVersion(),
     environment_kind,
+    // Without the control plane's probe catalog nothing was looked for, so the
+    // report's empty `installations` says nothing about what is installed.
+    runtime_probes_applied: probes !== undefined,
     capabilities_json: { ...capabilities, ...(currentPlatform !== "win32" ? { managed_cli_updates: true, antigravity_own_updates: true } : {}), sources_execution:await sourceExecutionOffer(),
       // Separate from `installations`: ordinary CLIs are not ACP Runtimes.
       ordinary_tools: await ordinaryToolsReport(log),
@@ -182,8 +227,10 @@ async function helloInfo(
       legacy_archive_drain: 1,
       // Journaled Host commands with durable receipts (hostCommandJournal.ts).
       host_command_receipts: 1,
+      guided_login: 1,
       // Captured browser images become private Run files on hosts with the file tool bridge (runToolImages.ts).
-      ...(currentPlatform === "linux" || currentPlatform === "darwin" ? { [HOST_RUN_TOOL_IMAGE_FILES]: 1 as const } : {}),
+      ...(currentPlatform === "linux" || currentPlatform === "darwin"
+        ? { [HOST_RUN_TOOL_IMAGE_FILES]: 1 as const, [HOST_RUN_TOOL_CAPTURE_POINT]: 1 as const } : {}),
       ...(verification ? { development_verification: { version: 1 as const, workspace_location_ids: verification.locations } } : {}),
       // Egress-none strict Runs with a model-only channel (modelChannel.ts); needs the namespace.
       ...(currentPlatform === "linux" && existsSync(BWRAP_PATH) ? { model_channel: 1 as const } : {}) },

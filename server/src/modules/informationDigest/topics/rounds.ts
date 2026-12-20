@@ -1,7 +1,7 @@
 import {projectReadingDay} from '../composition/day.js';
 import type {EditionDay} from '../composition/types.js';
 import {queueProjectComposition} from '../composition/service.js';
-import {nativeProfileFingerprint} from '../../sources/index.js';
+import {nativeProfileFingerprint,bindingIncludedSql} from '../../sources/index.js';
 import {topicScope} from './scope.js';
 import type {BriefingContextEntry} from '../briefing/contract.js';
 import {randomUUID} from 'node:crypto';
@@ -15,7 +15,8 @@ export async function beginThemeRound(db:Queryable,g:{id:string;space_id:string;
  const consent=g.compatibility_json?.theme_analysis as {enabled?:boolean;version_id?:string;agent_id:string;runtime_profile_id:string;session_config?:import('@rainver/protocol').RuntimeSessionConfigSelection[]}|undefined;
  if(!g.project_id||!g.active_version_id||!consent?.enabled||consent.version_id!==g.active_version_id)return null;
  const old=(await db.query<ThemeRound>('SELECT * FROM project_reading_rounds WHERE space_id=$1 AND goal_id=$2 AND slot_key=$3',[g.space_id,g.id,slot])).rows[0];if(old)return old;
- const bindings=(await db.query<{id:string;revision:number}>("SELECT id,revision FROM source_goal_bindings WHERE space_id=$1 AND goal_id=$2 AND status IN ('active','cooldown','collecting') AND (retry_at IS NULL OR retry_at<=now()) ORDER BY id",[g.space_id,g.id])).rows;
+ // A Source this follow excludes is never collected for it, so it is no target the round could wait for.
+ const bindings=(await db.query<{id:string;revision:number}>(`SELECT id,revision FROM source_goal_bindings WHERE space_id=$1 AND goal_id=$2 AND status IN ('active','cooldown','collecting') AND (retry_at IS NULL OR retry_at<=now()) AND ${bindingIncludedSql('source_goal_bindings')} ORDER BY id`,[g.space_id,g.id])).rows;
  edition??=await projectReadingDay(db,g.space_id,g.project_id);
  const context=await topicScope(g.space_id,g.project_id,g.id,g.active_version_id).context(db);
  const targets=bindings.map(b=>({binding_id:b.id,revision:b.revision,audit_id:randomUUID()}));const id=randomUUID();

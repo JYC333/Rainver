@@ -259,8 +259,26 @@ describe('UsagePage', () => {
     expect(within(diagnostics).getByText('Sum of occupancy samples (not token spend)').parentElement).toHaveTextContent('61,000')
     expect(within(diagnostics).getByText('This delivery estimate').parentElement).toHaveTextContent('500')
     expect(within(diagnostics).getByText('Native session').parentElement).toHaveTextContent('Started fresh')
-    expect(within(diagnostics).getByText('Run purpose').parentElement).toHaveTextContent('Session handoff')
-    expect(within(diagnostics).getByText('Run attempt number').parentElement).toHaveTextContent('2')
+    expect(within(diagnostics).getByText('Purpose').parentElement).toHaveTextContent('Session handoff')
+    expect(diagnostics).not.toHaveTextContent(/attempt|outcome/i)
+  })
+
+  it('names work, sessions and groups without identifiers or a row per execution', async () => {
+    const id = '4a1ca5d1-f6cc-4e67-9d3b-57f5f6a1e0aa'
+    const base = summary()
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({
+      summary: { ...base, items: [{ ...base.items[0]!, group_key: id, group_label: id }] },
+      events: [{ ...events.items[0]!, meter_subject_type: 'run', meter_subject_id: id, run_id: id }],
+      budget_preview: { ...budgetPreview, items: [{ ...budgetPreview.items[0]!, meter_subject_type: 'run', meter_subject_id: id }] },
+      sessions: { ...sessions, items: [{ ...sessions.items[0]!, session_id: id, session_path: null, session_name: null }] },
+    }))
+    const view = render(<UsagePage />)
+    expect(await screen.findByText(/^Unknown session · /)).toBeInTheDocument()
+    expect(screen.getByText('Unnamed')).toBeInTheDocument()
+    expect(screen.getByText('Projected total').parentElement).toHaveTextContent('$12.50')
+    expect(view.container).not.toHaveTextContent(id)
+    expect(view.container).not.toHaveTextContent(id.slice(0, 8))
+    expect(screen.queryByLabelText('Subject')).not.toBeInTheDocument()
   })
 
   it('shows a lower bound when only part of the model call count is known', async () => {
@@ -421,7 +439,7 @@ describe('UsagePage', () => {
     render(<UsagePage />)
 
     expect(await screen.findByText('2 events')).toBeInTheDocument()
-    expect(screen.getByText('1 run')).toBeInTheDocument()
+    expect(screen.getByText('1 Agent turn')).toBeInTheDocument()
     expect(screen.getByText('30 days')).toBeInTheDocument()
     expect(screen.getAllByText('50.0% observed').length).toBeGreaterThan(0)
   })
@@ -434,7 +452,7 @@ describe('UsagePage', () => {
       expect(await screen.findByRole('heading', { name: 'Token 用量' })).toBeInTheDocument()
       expect(screen.getByRole('button', { name: '空间内共享' })).toBeInTheDocument()
       expect(screen.getByText('2 个事件')).toBeInTheDocument()
-      expect(screen.getByText('1 次运行')).toBeInTheDocument()
+      expect(screen.getByText('1 个 Agent 回合')).toBeInTheDocument()
       expect(screen.getByText('30 天')).toBeInTheDocument()
       expect(screen.getAllByText('已观测 50.0%').length).toBeGreaterThan(0)
       // The timeseries day is the stored day, written the Chinese way.

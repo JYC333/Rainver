@@ -59,8 +59,8 @@ export function gmailSummaryShareRegistration(definitions: ReadonlyMap<string, R
       const audience = await shareAudience(db, input, actor);
       if (input.audience_version !== audience.audience_version) throw new OperationError("operation_conflict", 409);
       // The shared text came from the owner's mail, so the Room keeps that read's constraints: its later Runs
-      // inherit the source Run's sensitive reads (`sensitiveConversationReads`) — no Memory, nothing
-      // materialized, no outward writes — and the Project stays the boundary (ADR 0033 §6, C).
+      // inherit the source Run's sensitive reads (`sensitiveConversationReads`) — no Memory, private
+      // outputs — and the Project stays the boundary (ADR 0033 §6, C).
       const sensitiveReads = await sourceSensitiveReads(db, actor, input.source_message_id);
       // Its other source facts travel the same way, as every conversation copy carries them (`rooms/threadReferences.ts`).
       const sourceFacts = await sourceConversationFacts(db, actor, input.source_message_id);

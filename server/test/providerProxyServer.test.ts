@@ -200,8 +200,48 @@ describe("provider proxy server", () => {
     });
 
     expect(response.status).toBe(200);
+    expect(response.headers.get("x-accel-buffering")).toBe("no");
     expect(await response.json()).toEqual({ model: "test-model", usage: { input_tokens: 1 } });
     expect(recordUsageObservation).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes the first upstream chunk before the rest of the stream is produced", async () => {
+    let release = () => {};
+    const rest = new Promise<void>((resolve) => { release = resolve; });
+    const leases = new ProviderProxyLeaseRegistry();
+    const proxy = await startProviderProxyServer(config(), {
+      leaseRegistry: leases,
+      commandStore: admittingStore(),
+      resolveUsageAttribution: testUsageAttribution,
+      async recordUsageObservation() {},
+      fetch: async () => new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode("data: first\n\n"));
+          await rest;
+          controller.enqueue(new TextEncoder().encode("data: second\n\n"));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    });
+    handles.push(proxy);
+    const lease = leases.create(authorizedFor("space-1", "run-stream", "provider-1"), {
+      run_id: "run-stream", space_id: "space-1", provider_id: "provider-1",
+      route: "openai", upstream_base_url: "https://models.invalid/v1", model: "vendor-b", ttl_ms: 60_000,
+    });
+    const response = await fetch(`${proxy.baseUrl}/openai/${lease.id}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${lease.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "vendor-b", messages: [], stream: true }),
+    });
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain("first");
+    expect(new TextDecoder().decode(first.value)).not.toContain("second");
+    release();
+    const second = await reader.read();
+    expect(new TextDecoder().decode(second.value)).toContain("second");
+    await reader.cancel();
   });
 
   it("forwards a Claude-compatible request with provider credentials instead of the lease token", async () => {

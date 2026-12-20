@@ -175,9 +175,9 @@ export default function AcceptInvitationPage() {
 
 function Frame({ children }: { children: ReactNode }) {
   return (
-    <div className="relative min-h-screen flex items-center justify-center bg-background">
+    <div className="relative min-h-screen flex items-center justify-center bg-canvas px-4 py-16">
       <PublicLocaleSwitcher />
-      <div className="w-full max-w-md space-y-5 p-8 rounded-2xl border border-border bg-card">{children}</div>
+      <div className="w-full max-w-md space-y-5 p-8 rounded-2xl border border-border bg-card shadow-sm">{children}</div>
     </div>
   )
 }

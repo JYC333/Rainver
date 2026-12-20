@@ -108,7 +108,7 @@ export async function loadConversationContinuityThroughMessage(
   // drawing only on the Personal Space is left out here (the history tools
   // can still give it back under its gate). A checkpoint summarizing such
   // replies is not used either.
-  const found = roomId ? null : await personalHistoryWithheld(db, input);
+  const found = await personalHistoryWithheld(db, input);
   const withheld = found && { ...found, runs: new Set([...found.runs, ...found.personalRuns]) };
   const replayable = (row: MessageRow) => !withheld || row.role === "user"
     || !historyRecordWithheld(withheld, { runId: row.run_id ?? null, outputRef: messageOutputRef(row.metadata_json) });
@@ -148,9 +148,9 @@ export async function withholdPersonalRecent<T extends { messages: MessageOut[];
 export async function loadRoomContinuityForRunRequest(
   db: Queryable,
   input: { spaceId: string; sessionId: string; limit?: number },
-): Promise<{ messages: MessageOut[]; room_conversation: true }> {
+): Promise<{ messages: MessageOut[]; room_conversation: true; withheld: boolean }> {
   const result = await db.query<MessageRow>(
-    `SELECT m.id,m.session_id,m.space_id,m.user_id,m.sender_agent_id,m.role,m.content,m.metadata_json,m.path_depth,m.created_at
+    `SELECT m.id,m.session_id,m.space_id,m.user_id,m.sender_agent_id,m.role,m.content,m.metadata_json,m.run_id,m.path_depth,m.created_at
        FROM messages m
       WHERE m.space_id=$1 AND m.session_id=$2
         AND ${visibleMessagePathSql({ alias: "m", spaceParam: "$1", sessionParam: "$2" })}
@@ -158,7 +158,12 @@ export async function loadRoomContinuityForRunRequest(
       ORDER BY m.path_depth DESC,m.id DESC LIMIT $3`,
     [input.spaceId, input.sessionId, Math.max(1, Math.min(2048, Math.floor(input.limit ?? 2048)))],
   );
-  return { messages: result.rows.reverse().map(messageOut), room_conversation: true };
+  const filter = await personalHistoryWithheld(db,input);
+  const blocked = filter && { ...filter, runs:new Set([...filter.runs,...filter.personalRuns]) };
+  const messages = result.rows.reverse().map(row => messageOut(blocked && row.role !== "user"
+    && historyRecordWithheld(blocked,{runId:row.run_id ?? null,outputRef:messageOutputRef(row.metadata_json)})
+    ? {...row,content:PERSONAL_HISTORY_WITHHELD_TEXT,metadata_json:{personal_history_withheld:true}} : row));
+  return {messages,room_conversation:true,withheld:!!blocked && historyFilterActive(blocked)};
 }
 
 async function loadRoomMessagesThrough(

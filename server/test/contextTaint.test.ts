@@ -3,7 +3,6 @@ import { BROWSER_PAGE_READ } from "@rainver/protocol";
 import {
   buildRunContextTaintSummary,
   outputVisibilityForTaint,
-  hasEgressRestrictedPluginRead,
   hasProjectBoundRead,
   hasSensitivePluginRead,
   holdsRestrictedOrdinarySource,
@@ -124,7 +123,7 @@ describe("run context taint", () => {
     expect(sourceOwnersOf(parseRunContextTaint({ ...taint, ordinary_source_owner_user_ids: [42] })!, "user-a")).toEqual(["user-a", "user-b"]);
   });
 
-  it("restricts outward gates on another person's personal plugin read, an unknown owner, a grant or another owner's content", () => {
+  it("restricts the cross-person gates on another person's personal plugin read, an unknown owner, a grant or another owner's content", () => {
     const base = parseRunContextTaint({
       schema_version: 1, narrowest_visibility: "private", input_owner_user_ids: ["user-a"],
       non_instructing_owner_user_ids: [], ordinary_owner_user_ids: [], personal_memory_grant_ids: [],
@@ -212,15 +211,15 @@ describe("run context taint", () => {
     expect(parseRunContextTaint({ ...base, plugin_reads: [] })?.plugin_reads).toBeUndefined();
   });
 
-  it("keeps browser-page provenance without restricting outward operations by itself", () => {
+  it("keeps a browser inspection as the person's own sensitive read, and reads older entries that carried a page binding", () => {
     const base = { schema_version: 1, narrowest_visibility: "private" };
     const browser = { plugin_id: BROWSER_PAGE_READ, data_class: "sensitive", owner_user_id: "u1" };
-    const gmail = { plugin_id: "core:gmail", data_class: "sensitive", owner_user_id: "u1" };
     const browserOnly = parseRunContextTaint({ ...base, plugin_reads: [browser] });
     expect(hasSensitivePluginRead(browserOnly)).toBe(true);
-    expect(hasEgressRestrictedPluginRead(browserOnly)).toBe(false);
-    expect(hasEgressRestrictedPluginRead(parseRunContextTaint({ ...base, plugin_reads: [browser, gmail] }))).toBe(true);
-    expect(hasEgressRestrictedPluginRead(parseRunContextTaint({ ...base, plugin_reads: [browser, null] }))).toBe(true);
+    const older = { ...browser, browser_match: { run_id: "r", launch_id: "l", share_id: "s", binding: "a".repeat(64) } };
+    expect(parseRunContextTaint({ ...base, plugin_reads: [older] })?.plugin_reads).toEqual([browser]);
+    // The person's own read never counts as somebody else's content.
+    expect(holdsRestrictedOrdinarySource(browserOnly, "u1")).toBe(false);
   });
 
   it("attributes retrieval taint from the canonical source, not the instructing user", () => {

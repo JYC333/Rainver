@@ -179,7 +179,9 @@ export class PgRouteDecisionRepository {
           : "The Conversation runtime thread is unavailable; the Run cannot be dispatched.",
       );
     }
-    const conversationSnapshot = hostBoundRun && pinnedHostThread?.container_kind === "conversation"
+    // A direct thread is shared by the person's chats with one Agent, but each
+    // chat froze its own backend: a Profile edit moves none of them.
+    const conversationSnapshot = hostBoundRun && pinnedHostThread?.container_kind
       ? (await this.db.query<ConversationBindingSnapshot>(
           `SELECT binding.runtime_profile_id,
                   binding.backend_mode_snapshot AS backend_mode,
@@ -203,17 +205,15 @@ export class PgRouteDecisionRepository {
              LEFT JOIN credentials provider_credential
                ON provider_credential.id = provider.credential_id
              JOIN host_threads thread
-               ON thread.space_id = binding.space_id
-              AND thread.session_id = binding.session_id
+               ON thread.id = $5
               AND thread.agent_id = binding.agent_id
-              AND thread.container_kind = 'conversation'
               AND thread.status IN ('active', 'session_reset')
             WHERE binding.space_id = $1
               AND binding.session_id = $2
               AND binding.agent_id = $3
               AND binding.runtime_profile_id = $4
             LIMIT 1`,
-          [run.space_id, run.session_id, run.agent_id, run.requested_runtime_profile_id],
+          [run.space_id, run.session_id, run.agent_id, run.requested_runtime_profile_id, run.host_task_thread_id ?? hostThread.thread_id],
         )).rows[0] ?? null
       : null;
     if (hostBoundRun && pinnedHostThread?.container_kind === "conversation" && !conversationSnapshot) {

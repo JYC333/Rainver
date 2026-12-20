@@ -1,4 +1,4 @@
-import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, integer, boolean, doublePrecision, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
+import { customType, pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, integer, boolean, doublePrecision, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { retrievalObjectType } from "./_types.js";
 import { agents } from "./agents.js";
@@ -906,6 +906,7 @@ export const notes = pgTable("notes", {
 	plainText: text("plain_text"),
 	// See the note on `knowledge_items.status`.
 	status: varchar({ length: 32 }).default('active').notNull(),
+	statusBeforeTrash: varchar("status_before_trash", { length: 32 }),
 	createdFromActivityId: varchar("created_from_activity_id", { length: 36 }),
 	version: integer().default(1).notNull(),
 	contentHash: varchar("content_hash", { length: 64 }),
@@ -946,6 +947,11 @@ export const notes = pgTable("notes", {
 	marginaliaTargetObjectId: varchar("marginalia_target_object_id", { length: 36 }),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_notes_created_from_activity_id").using("btree", table.createdFromActivityId.asc().nullsLast()),
+	// Candidate tokens only. The reader verifies exact pointers and both endpoints.
+	index("ix_notes_citation_candidates").using("gin", sql`regexp_split_to_array(
+		jsonb_path_query_array(content_json, '$.**.attrs.noteId')::text || ' ' ||
+		regexp_replace(jsonb_path_query_array(content_json, '$.**.attrs.href')::text, '%+', ' encoded_url ', 'g'),
+		'[^a-zA-Z0-9_-]+|[a-zA-Z0-9_-]{37,}')`),
 	index("ix_notes_status").using("btree", table.status.asc().nullsLast()),
 	index("ix_notes_space_id").using("btree", table.spaceId.asc().nullsLast()),
 	uniqueIndex("ix_notes_one_note_per_project_role")
@@ -1092,3 +1098,34 @@ export const noteLinks = pgTable("note_links", {
 	check("ck_note_links_no_self", sql`(from_object_id)::text <> (to_object_id)::text`),
 	check("ck_note_links_status", sql`(status)::text = ANY (ARRAY[('active'::character varying)::text, ('archived'::character varying)::text])`),
 ]);
+
+// This per-person index holds only references and presentation preferences.
+export const noteOrganizers = pgTable("note_organizers", {
+  userId: varchar("user_id", { length: 36 }).primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  state: jsonb().notNull().default({}),
+});
+
+const binary = customType<{ data: Uint8Array }>({ dataType: () => "bytea" });
+export const noteOfflineBases = pgTable("note_offline_bases", {
+  noteId: varchar("note_id", { length: 36 }).notNull().references(() => notes.objectId, { onDelete: "cascade" }),
+  version: integer().notNull(),
+  generation: text().notNull(),
+  state: binary().notNull(),
+}, t => [unique().on(t.noteId, t.version)]);
+
+export const noteOfflineReceipts = pgTable("note_offline_receipts", {
+  userId: varchar("user_id", { length: 36 }).notNull(),
+  spaceId: varchar("space_id", { length: 36 }).notNull(),
+  operation: text().notNull(),
+  noteId: varchar("note_id", { length: 36 }).notNull().references(() => notes.objectId, { onDelete: "cascade" }),
+  digest: text().notNull(),
+  filename: text(),
+  attachment: binary(),
+}, t => [unique().on(t.userId, t.spaceId, t.operation), index("ix_note_offline_files").on(t.noteId)]);
+
+// The digest survives Note purge so a lost creation response can never
+// recreate a purged Note or rebind a previously issued offline pointer.
+export const noteOfflineIdentities = pgTable("note_offline_identities", {
+  digest: text().primaryKey(),
+  spaceId: varchar("space_id", { length: 36 }).notNull().references(() => spaces.id, { onDelete: "cascade" }),
+});

@@ -1,4 +1,5 @@
 import { useAppTranslation } from '../../i18n';
+import { Puzzle, type LucideIcon } from 'lucide-react';
 import { NavLink, useParams } from 'react-router-dom';
 import { pluginFrontendEntries } from '@rainver/protocol';
 import { bundledOperationPlugins } from './manifestCatalog';
@@ -39,8 +40,14 @@ export function projectPluginEntryPath(spaceId: string, projectId: string, plugi
   return entry ? spacePath(spaceId, `/projects/${projectId}${entry.path}`) : null;
 }
 
+/** One Project navigation row, for core Areas and package entries alike. */
+export function projectNavClass(isActive: boolean, className?: string) {
+  return cn('flex items-center gap-2.5 rounded-md px-2 py-1.5 text-sm', className,
+    isActive ? 'bg-accent text-accent-foreground font-semibold' : 'hover:bg-foreground/5');
+}
+
 export function ProjectPluginNavLink({
-  pluginId, entryId, onNavigate, to, className,
+  pluginId, entryId, onNavigate, to, className, icon: Icon,
 }: {
   pluginId: string;
   entryId: string;
@@ -48,14 +55,15 @@ export function ProjectPluginNavLink({
   /** Another route for the same entry (the standalone entry); the Project's own route by default. */
   to?: string;
   className?: string;
+  icon?: LucideIcon;
 }) {
   const { spaceId = '', projectId = '' } = useParams();
   const { t } = useAppTranslation();
   const entry = projectPluginEntry(pluginId, entryId);
   if (!entry) return null;
-  return <NavLink onClick={onNavigate} to={to ?? spacePath(spaceId, `/projects/${projectId}${entry.path}`)} className={({ isActive }) => cn(
-    'block rounded-md px-2 py-1.5 text-sm', className, isActive ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
-  )}>{t(`modules.${entry.module_id}`, { defaultValue: entry.label })}</NavLink>;
+  return <NavLink onClick={onNavigate} to={to ?? spacePath(spaceId, `/projects/${projectId}${entry.path}`)} className={({ isActive }) => projectNavClass(isActive, className)}>
+    {Icon && <Icon className="size-4 shrink-0" aria-hidden />}{t(`modules.${entry.module_id}`, { defaultValue: entry.label })}
+  </NavLink>;
 }
 
 function EnabledProjectPluginNavigation({
@@ -68,7 +76,7 @@ function EnabledProjectPluginNavigation({
   const reaches = useProjectPluginReach(projectId || null);
   return <>{bundledOperationPlugins.filter(p => p.manifest.id !== exclude && reaches(p.manifest)).flatMap(p =>
     p.manifest.web?.entries.filter(e => e.placements.includes('project.area')).map(e =>
-      <ProjectPluginNavLink key={`${p.manifest.id}:${e.id}`} pluginId={p.manifest.id} entryId={e.id} onNavigate={onNavigate} />,
+      <ProjectPluginNavLink key={`${p.manifest.id}:${e.id}`} pluginId={p.manifest.id} entryId={e.id} icon={Puzzle} onNavigate={onNavigate} />,
     ) ?? [],
   )}</>;
 }

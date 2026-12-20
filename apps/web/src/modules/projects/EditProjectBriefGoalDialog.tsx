@@ -129,7 +129,7 @@ export default function EditProjectBriefGoalDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="reading-touch">
         <DialogHeader>
           <DialogTitle>Edit Project goal</DialogTitle>
           <DialogDescription>

@@ -1088,7 +1088,7 @@ export async function agentOriginContinuation(
     // Temporary delegation a person's own Room turn started has no total
     // either: the completion keeps the person's cause and its group bound,
     // until three children in a row end without a result.
-    const stalled = await new PgAgentGroupRepository(client).containerConsecutiveFailures(spaceId, container.id) >= 3;
+    const stalled = await new PgAgentGroupRepository(client).containerStalled(spaceId, container.id);
     return {
       discussion: null,
       delegation_budget: { ...budget, ...(stalled ? { max_fanout: 0 } : {}), max_depth: 1, container_group_id: containerGroupId },
@@ -1530,7 +1530,7 @@ function firstRoundInstruction(topic: string, shape: "open" | "debate", roundCap
     topic,
     shape === "debate"
       ? `[Debate · round 1 of ${roundCap}] Answer the person's topic directly with your own position and reasoning. Other participants' answers are withheld this round. Do not @-address or ask another Agent to respond; every participant already has a turn. Later rounds will share everyone's answers for critique.`
-      : `[Discussion · round 1 of ${roundCap}] Answer, and address another Agent with @Name only when you need their answer. A round in which nobody addresses anyone ends the discussion, and the Room's Manager then writes the conclusion.`,
+      : `[Discussion · round 1 of ${roundCap}] Answer, and address another Agent with @Name only when you need their answer. A round in which nobody addresses anyone ends the discussion, and the conversation chair then writes the conclusion.`,
   ].join("\n\n");
 }
 
@@ -1544,7 +1544,7 @@ function waveInstruction(
   return [
     `[Discussion · round ${round} of ${roundCap}] ${from} addressed you:`,
     target.content,
-    "Reply to them. Address another Agent with @Name only when you need their answer; a round in which nobody addresses anyone ends the discussion, and the Room's Manager then writes the conclusion.",
+    "Reply to them. Address another Agent with @Name only when you need their answer; a round in which nobody addresses anyone ends the discussion, and the conversation chair then writes the conclusion.",
   ].filter(Boolean).join("\n\n");
 }
 

@@ -13,8 +13,13 @@ scan-worker materialization, `source_runs` read model, and declarative-pipeline
 bridge into `source_recipe_versions` are wired backend-side. Custom Source
 proposal payloads/appliers and the Space/Instance Settings surfaces are wired.
 Sources list/detail pages do not author Sources; they open the Following setup.
-Source settings shows an inline error and retry if the list cannot load.
-The creation prompt appears only when the list loads successfully and is empty.
+On **Source settings** (`/sources`), a failed main list load shows an inline
+error with **Retry**. Network errors, invalid JSON, and HTTP 5xx responses when
+loading recommendations show a separate error with **Retry** while the monitor
+list remains available. If **Sources you follow** fails to load, it shows an
+inline error and can be retried with the page's **Refresh** action.
+The Sources list header offers **Follow a topic**. The list repeats this action
+in its empty state when it loads successfully with no monitors.
 Custom Source repair/rollback are backend-only; credentialed sources have only
 the `/sources/access` credential-creation page. Rate limiting,
 artifact retention, and an observability read model exist. There is no
@@ -33,7 +38,8 @@ require manual review of leftover files.
 
 Goal orchestration is implemented in `sources/goals/`, with topic setup in
 `SourceGoalPage.tsx` (`topics/TopicCreate.tsx`), goal management, the
-adjustment conversation and explicit legacy-source compatibility mapping. See [Source Goals](../architecture/SOURCE_GOALS.md) for authority,
+adjustment conversation and Channel topics (every scheduled Channel collection runs through the one
+collection scheduler, `source_goal_tick`). See [Source Goals](../architecture/SOURCE_GOALS.md) for authority,
 API, runtime, repair, coverage and remaining deployment acceptance boundaries.
 
 See [Source material processing](../architecture/SOURCE_MATERIAL_PROCESSING.md) for
@@ -114,7 +120,9 @@ scope.
   `SourceChannel` query, endpoint, fingerprint, schedule, and subscription.
   Channel is an internal execution boundary, not a required user-facing term.
   Scheduler cursor/watermark/
-  conditional-fetch state is stored in the Channel's `scheduler_tasks.metadata_json`.
+  conditional-fetch state is stored in the Channel's archived `source_channel_scan`
+  scan-state row (`scheduler_tasks.metadata_json`; no due time). Collection timing
+  is the Channel topic's `source_goal_tick` ([Channel topics](../architecture/SOURCE_GOALS.md#channel-topics-one-collection-scheduler)).
   Only ordinary scans for connectors that support validators send them. A fresh
   response replaces both validators, including clearing ones no longer supplied.
 - `SourceChannelItemLink`, which preserves every channel hit for a globally
@@ -443,6 +451,18 @@ Project binding health is Project-owned at
 `/projects/{projectId}/sources/health`. Success, failure and error history for
 each binding comes from its own channel.
 
+In **Project settings**, **Information monitoring and sources** opens
+`/projects/:projectId/sources?tab=settings`. Expand **Manage linked sources**
+to see the **Needs attention** count and **Source bindings**. Each binding shows
+its health status, last success and next run when available. **Latest scan error**
+appears for an attention or failing binding with a recorded scan error. The
+panel loads health with the other settings and shows **Loading** beside
+**Source bindings** during a full panel load. If that read fails, a toast reports
+the error and an inline alert says the displayed settings may be out of date.
+**Try again** runs a full panel load if the Project data or the item page for
+the current filters and offset is not ready. When both are ready, it rereads
+only the source configuration.
+
 Project Research screening readiness is coordinated through the Sources-owned
 `SourcePostProcessingRecoveryService`. It checks classification coverage,
 replays only the scoped source items when ingestion advanced without a
@@ -459,11 +479,29 @@ Scheduled source connections use frequency-specific rules rather than a raw
 hour/minute, and weekly schedules choose weekday/hour/minute. The API
 stores the normalized UTC rule in `source_channels.schedule_rule_json` and
 returns it as `schedule_rule_json` alongside the computed `next_check_at`.
-After each scheduled scan, the next run is recomputed from the rule so schedules
-do not drift based on job completion time. The scheduler task owns only runtime
-cursor/state (`next_run_at`, `last_run_at`, status, and operational metadata),
-not the user-facing recurring rule. Source Detail displays `fetch_frequency`
-read-only. Standalone manual monitors run through explicit Scan actions.
+A rule may instead carry any `ScheduleSpec` with an upcoming slot
+(`{frequency, schedule}`; `sourceScheduleRuleFromSpec`): any gap between slots
+(every 17 minutes as well as weekly), a start or end, or one collection at a
+later time (`once`, unlike a scan now). After its last slot nothing is due
+(`computeNextRunAtFromScheduleRule` null; the channel stays active), also after a
+scan now or a resume; a stored rule is read as stored (`parseSourceScheduleRule`,
+never re-validated as a request), so a passed one-time or ended rule never falls
+back to its label's interval. What bounds a scan is checked when it runs (one pending scan
+per channel, the provider's request quota windows), `frequency` is the
+nearest scan label (`fetch_frequency` must equal it), and its slots come from
+the shared schedule engine in the rule's own time zone. Agents set it through
+schedule control (`source_channel`, [Automations](automations.md#schedule-control-coverage)).
+When a scheduled slot is admitted, the Channel topic's next run is computed from
+the rule (missed slots collapse into one); scan completion records only scan
+state, never a due time. A slot is admitted only after the owner's authority is
+re-verified as for a manual scan of the topic; a refused slot queues nothing and
+records why on the tick. Setting the Channel's status to active resumes a topic
+the migration held paused; other edits keep it paused
+([Channel topics](../architecture/SOURCE_GOALS.md#channel-topics-one-collection-scheduler)). The scheduler task owns only runtime state
+(`next_run_at`, `last_run_at`, status, and operational metadata), not the
+user-facing recurring rule. Source Detail and the Sources list display
+the channel's rule when it has one (`schedule_rule.schedule`, in the reader's
+language), else `fetch_frequency`, read-only. Standalone manual monitors run through explicit Scan actions.
 For a monitor managed by a Source Goal, the Goal owns collection and controls.
 
 Capture policy behavior:
@@ -1168,10 +1206,14 @@ user-state merge and no shared triage or interest-profile learning. Reading
 candidates remains in the Project all-candidates destination and canonical Library Reader;
 the Sources management page does not become another Reader.
 
-Candidate pagination appends to the current list. A feedback or monitoring
-action invalidates pages already in flight before refreshing the first page.
-If a page fails, the visible candidates remain available and Retry uses the
-same offset.
+**All monitoring candidates** (`/projects/:projectId/sources?tab=candidates`)
+reads the first page of monitoring state for the current Project. An initial
+read failure shows a panel alert with **Retry**, which rereads the first page.
+**More candidates** reads the next offset and appends the results. If that read
+fails, the visible candidates remain available, and the pagination control
+becomes **Retry** for the same offset. Both Retry controls only read monitoring
+state. A feedback or monitoring action invalidates pages already in flight
+before refreshing the first page.
 
 Monitoring quota refusals are a pause, not a permanent Source failure: the first
 HTTP attempt and its page/candidate reservation share one Project transaction;
@@ -1209,8 +1251,12 @@ due slot. The heartbeat locks Project before task, rechecks confirmation
 and the schedule owner, and calls the same bounded operation service as manual
 work. A blocked due slot retains its identity and a content-free reason. Its separate retry_after eligibility backs off for one minute, including unexpected per-Project failures after rollback; eligibility compares timestamps and selection orders by the effective next attempt, so blocked tasks cannot monopolize the first 25 due rows even with a slow heartbeat. Explicit pause/resume clears that backoff. If blocking spans multiple daily slots, recovery attempts the oldest retained slot (partial if its dispatch window ended), then advances the schedule from the current time; it does not replay each missed day.
 
-A daily operation is unique by Project/local date and also uses the existing
-progress idempotency key. The coordinator session lock, JobDeferredError and
+A daily-window operation is unique by Project/local date and also uses the existing
+progress idempotency key. A collection rule's slot (`schedule.collection`) is a
+`slot` operation keyed by its instant (`slot:<ISO>`), so several run on one local
+day; each may dispatch until the next slot (at most one day), and a slot reached
+while a collection is still live waits (one-minute retry_after, same slot) rather
+than reporting a block. Coordinator recovery covers both kinds. The coordinator session lock, JobDeferredError and
 stopped-Job reconciliation remain authoritative. A stopped daily coordinator may
 requeue its same operation only inside its original dispatch window, with no live
 child/competitor and no reset of charged counters. If the window ended, later daily
@@ -1406,7 +1452,8 @@ adjustment dialog, rather than a provider/query form. Backend taxonomy, compiler
 subscriptions, history and necessary operational settings remain available.
 See [SOURCE_GOALS](../architecture/SOURCE_GOALS.md) for canonical Session/Run
 association, one follow confirmation (with optional preview and manual save),
-compatibility mapping and the single scheduler owner. No real instance migration occurs from opening a page.
+Channel topics and the single scheduler owner. No real instance migration occurs from opening a page;
+retired per-Channel scan schedules are migrated by the scheduler pass itself.
 
 ### Isolated Sources execution foundation
 
@@ -1499,11 +1546,13 @@ registered.
 
 source.channel.set_subscription and source.recommendation.decide are user-only
 core commands behind the retained Channel subscription/recommendation URLs.
-The typed Sources browser API supplies explicit request keys. The audited
-source.subscription.manage action governs only the current person's existing
-subscription row; it grants no Source configuration, content, egress or Agent
-permission. Recommendation decisions require a currently active, shared Source;
-resolved decisions can replay their own receipt, while a new decision still
+Both POST routes use the shared REST operation adapter. The Channel ID comes
+from the URL, and a request body that includes `source_channel_id` is rejected
+even when it matches. The typed Sources browser API supplies explicit request
+keys. The audited source.subscription.manage action governs only the current
+person's existing subscription row and grants no Source configuration, content,
+egress or Agent permission. Recommendation decisions require an active, shared
+Source. Resolved decisions can replay their own receipt, while a new decision still
 requires pending status. Leaving/rejoining an existing subscription does not
 require Source ownership or bypass its current read/consent gates.
 
@@ -1628,6 +1677,54 @@ canonical normalizers, derived-import consent and managed Agent writers remain
 owners. The managed Agent prompt writer has an explicit transaction port so
 Agent/version, rule/schedule, policy audit and receipt commit together.
 
+Who writes and runs a channel's rules: its Source's manager, or (ADR 0039 §2) a
+writer of the Source's own Project whom its owner's offer for `processing_rule`
+covers, for a rule naming that Project with only the offered actions
+(`SourcePostProcessingService.requireRuleAuthority`,
+[Projects](../architecture/PROJECTS.md#project-resource-grants)). The commands
+look the parent up at read level (`discoverMonitorParent(…, 'read')`) and the
+rule service decides the rest. Beyond the offer `create` returns
+`{ state: 'requested' }` (the owner's request card; approval creates exactly
+that rule as the writer's). A change or resume of a Project rule beyond the offer
+(widening its actions included) returns the same `{ state: 'requested' }` and
+changes nothing: the card freezes the rule's configuration fingerprint, and the
+owner's approval applies exactly that change once, as the writer, unless the
+rule changed meanwhile (`source_rule_changed`). `dispatch` refuses a person the
+offer does not cover.
+
+A Project's rule on its own Source is the Project's work (ADR 0039 §1), not its
+creator's. `created_by_user_id` is provenance only. `responsible_user_id`
+(step `0058_source_processing_rule_responsible` of migration `0025`, backfilled from the active
+offer use, else the creator) is who its unattended runs are for: the scheduler
+task, a scheduled or new-item run, and a monitoring rule's collection run as
+that person. Any covered writer of the Project (a manager of the Source, or
+within its owner's offer for the actions the rule will take) lists it in full,
+changes it and resumes it. That change or resume makes them responsible: under
+the offer's lock `ensureSourceWorkUse` re-reads the offer for them and records
+the rule's new outputs on its use, and a one-off approval is never carried over
+to another person. A rule without a use (the Source manager's) gains one the
+first time a covered writer takes it over. A pause or archive alone hands
+nothing over, and any writer of the Project may do it. A run started by hand is
+for the person who starts it, under their own access, and moves neither its
+schedule nor its responsible person. Each run is admitted for the person it
+is for (`grantedRuleRefusal`). A manager of the Source needs only to still
+write in the Project; anyone else needs the rule's use still admitted by the
+offer, and an unattended run needs that use to name exactly this person. A
+refusal skips the run with its reason and pauses the rule. A change that keeps
+an Agent the person cannot use is refused (`source_rule_agent_unusable`); naming
+their own, or `agent_id: null` for the system Source processing Agent, replaces
+it. A run started by hand with such an Agent is refused the same way (take the
+rule over first). Beyond the offer a named Agent must already be the
+requester's to use before the owner is asked; the choice is frozen in the
+request and rechecked for the requester at approval. In a conversation,
+`schedule.update` and `schedule.set_status` take the same `agent_id`; omitted,
+the rule keeps its Agent when the person may use it, else the system Source
+processing Agent takes over and the reply says so. Another person's private
+Agent is never used, kept or named, and a refusal for it reads the same as for
+an id that does not exist. The Sources list shows a non-manager the Project's rules
+in full where they may manage them or the rule is theirs, and every other rule
+by status only (`listRules`).
+
 The `local_day` rule window uses the configured zone's current date and the
 shared scheduler calendar. Candidate timestamps include the first instant of
 that date and exclude the first instant of the next date, including clock
@@ -1640,6 +1737,16 @@ implementation. Extraction running conflicts, finished Jobs return `noop`; pendi
 intents for the same user/extraction are reused under the domain Job row lock.
 This preserves domain state/history independently of transport request keys.
 The Source list and detail toast say queued, not completed.
+
+A manual rule run records only the rule's `last_run_at`; it never takes or moves
+the scheduled (or one-time) slot. The scheduler sweep claims a due slot in one
+transaction (`claimDueRule`: rule row, then its scheduler task, `FOR UPDATE`),
+re-checks that the rule is still active and scheduled and that the task is still
+due at the slot it listed, enqueues, then advances from that slot
+(`recordRuleFire`), so overlapping sweeps fire it once and a reschedule made in
+between is kept. Likewise a manual scan of a Custom Source or Recipe channel
+(`created_by: manual_scan`) reschedules with `manualRun`, leaving a scheduled
+scan still ahead where it is, as the connector worker does.
 
 Request keys precede sorted Project admission and parent Source -> channel/item
 -> rule/extraction row locks. Discover actual Source/Project scope before keys,
@@ -1692,10 +1799,10 @@ commands receive only its two bound InTransaction writer methods, not the full
 repository/Pool. No checked-out client is cast to Pool. The writer implementations
 continue to use their explicit query port and the default-Agent rollback tests.
 
-Source list/detail now explain enqueue vs completion and link through the existing
-SpaceLink to Job Queue. The existing failed Job/result view warns when a Source
+Source list/detail explain enqueue vs completion in place and point to Last scan
+and the new items. The instance-admin Job Queue warns when a Source
 start fence has no receipt: external effects may already have occurred and the
-task will not automatically execute again. Check Source history and Job logs;
+task will not automatically execute again. Check the Source's results;
 a known pre-I/O rejection can be resubmitted explicitly with a new key after its
 cause is corrected. No new monitor/dashboard or approval copy is introduced.
 
@@ -1749,8 +1856,16 @@ Human-only, ungrantable core commands with explicit keys (definitions in
   requires a fresh confirmation. Clients upgrading from the item-only command
   must prepare again and use a fresh idempotency key for the new confirmation.
   `source.material.show_markdown`
-  keeps its version fence (409 `metadata.code=reading_version_changed`). The state GET
-  settles overdue/finished Runs, so it now requires `stateChangingReadAllowed`.
+  keeps its version fence (409 `metadata.code=reading_version_changed`). The
+  [status GET](../../server/src/modules/sources/materialProcessing/routes.ts)
+  retains the historical [`stateChangingReadAllowed` cross-site guard](../architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#guarded-get-routes).
+  The [status query](../../server/src/modules/sources/materialProcessing/items.ts) first requires full read access (excluding oversight),
+  validates the material and its HTTP(S) link, and checks that any connected Source is readable and available.
+  It then returns `read_only` for callers without Project write access or, outside a Project, for non-owners. Otherwise it looks up the caller's latest material processing
+  job for that item in the current Space, excluding jobs with `deep_project`,
+  and returns `idle` if none matches. Polling is read-only. It never cancels overdue Runs or
+  publishes results. [Run finalization](../../server/src/modules/sources/goals/worker.ts)
+  calls `reconcileTerminal` to settle the result.
 - Post-processing (`postProcessing/operations.ts`): decision actions split by their
   retained policy (`source.processing.decision.queue` for queue_content/extract_evidence,
   `.review` otherwise). rerun_item/deep_analysis and one-off runs
@@ -1760,22 +1875,29 @@ Human-only, ungrantable core commands with explicit keys (definitions in
   fingerprint, or repeats one-off admission. Run-once now resolves the Monitor the
   inputs were delivered through (the legacy handler looked a connection id up as a
   channel id and could never find it).
-- Retrieval (`retrievalOperations.ts`): search, Context Brief and provider query
-  preview are request commands (202 Job receipt, Job type `source_retrieval_request`);
-  embedding/rewrite/rerank/synthesis and provider fetches run in the Job outside any
-  transaction behind the start fence. Preview spends its per-connection quota at
-  admission (429 `source_preview_quota` rolls back) and freezes the credential id,
-  never its header. The general Jobs reader withholds this Job type's result;
-  `GET /sources/retrieval/requests/:jobId` releases it to the requester only, through
-  the canonical retrieval gate (`RetrievalSearchService.revalidateForRelease`: the
-  Source adapter's revalidation with subscription/history eligibility and Evidence
-  provenance, then the Source consent/archive policy, B11 read audit). An object is
-  released whole and fully readable or withheld; there is no stripped summary copy.
-  Once any source of a brief is withheld, its synthesized answer and model gap
-  findings (`uncited_claims`, `contradictions`, `missing_topics`) are dropped and the
-  deterministic `stale`/`thin` lists keep only releasable sources. `source.retrieval.reindex`
-  rebuilds the projection and queues its embedding backfill in one transaction (Space
-  owner/admin).
+- [Retrieval](../../server/src/modules/sources/retrievalOperations.ts) uses the
+  `source.retrieval.request` policy for search and Context Brief and
+  `source.connection.manage` for provider query preview (`source.query.preview`).
+  All three return a 202 receipt for a single-attempt `source_retrieval_request` Job.
+  The worker runs embedding, rewrite, rerank, synthesis and provider fetches outside
+  transactions behind the Source dispatch start fence.
+  [Preview](../../server/src/modules/sources/sourceQueryPreviewService.ts) spends
+  its per-connection quota at admission (429 `source_preview_quota` rolls back).
+  If supplied, the credential ID is frozen without its header. In production, admission and the worker
+  both check the ID, current Space and Custom Source fetch type. Neither check compares `owner_user_id`.
+  The general Jobs reader withholds this Job type's result. All three commands
+  share `GET /sources/retrieval/requests/:jobId`, restricted to the original
+  requester in the same Space. For completed previews, `currentResult` returns
+  the stored sample early. Only search and brief go through
+  `RetrievalSearchService.revalidateForRelease` for each referenced object.
+  The Source adapter rechecks subscription/history eligibility and Evidence
+  provenance, followed by Source consent/archive checks and B11 cross-person
+  read audit. Each object is released whole and fully readable or
+  withheld. If any source of a brief is withheld, the reader drops its synthesized
+  answer and model gap findings (`uncited_claims`, `contradictions`, `missing_topics`)
+  and keeps only releasable sources in the deterministic `stale`/`thin` lists.
+  `source.retrieval.reindex` rebuilds the projection and queues its embedding
+  backfill in one transaction (Space owner/admin).
 - Backfill: `source.backfill.start.propose` (retained propose-start URL) reuses the
   backfill authority (manage, Project refs, plan lock) and the canonical start
   proposal writer; a proposed plan returns its pending proposal. Agent auto-grant stays
@@ -1799,12 +1921,17 @@ content-free `metadata.code`); the web client promotes `metadata.code` to the er
 
 ### Source block Goals family
 
-The 21 retained goal-setup / goal control URLs are human-only, ungrantable core
+The 19 retained goal-setup / goal control URLs, plus a follow's Source choice
+(`source.goal.source_preference.set/undo`, see
+[Follow Source choices](../architecture/SOURCE_GOALS.md#follow-source-choices)), are human-only, ungrantable core
 commands (`packages/protocol/src/sourceGoalOperations.ts`, registrations in
 `goals/operations.ts`, policy `source.goal.manage`, explicit transport key, strict
 input = the existing request schema plus URL targets). The Agent goal actions
 (`source.goal.read/sources/inspect/write_version/repair_candidate`,
-`source.material.submit`) and the collection worker are unchanged. Every goal
+`source.material.submit`) are unchanged, except that a `write_version` which only
+adds owner-owned, credential-free, already-authorized Sources to a running follow
+takes effect at once (`goals/agentSourceAddition.ts`); `source.goal.source_adjust`
+is the Agent's bounded exclude/restore of a follow's public Source. Every goal
 command takes the Goal writer lock (`goals/transaction.ts#lockGoal`): the goal's
 Project row first (FOR UPDATE, as the legacy, compatibility and activation writers
 take it), then the goal row, then pins the Project writer's membership, and the owner
@@ -1980,7 +2107,7 @@ DTOs `packages/protocol/src/gmail.ts`.
   records its generation.
 - **Callback.** `GET /api/v1/sources/gmail/oauth/callback` consumes the attempt
   (`consumed_at IS NULL AND user_id = session user`, row locked after the
-  owner + Space mutex, then `expires_at >` the database's actual time read once
+  owner-wide mutex, then `expires_at >` the database's actual time read once
   after those locks — `gmailLockedNow`'s `clock_timestamp()`, not the
   transaction-start `now()` — which is also stored as `consumed_at`) in a
   transaction that, before the code is spent, requires the person to be active
@@ -2000,10 +2127,11 @@ DTOs `packages/protocol/src/gmail.ts`.
   quota, and installs the credential and connection in one transaction after
   `lockActivePerson`. The install requires its consumed attempt row to still
   exist (≤ 10 min old) and a reconnect target still at the recorded generation,
-  else `gmail_oauth_superseded`: a disconnect or successful install deletes the owner's outstanding OAuth
-  attempts, so a paused or older
-  callback (first connect included) cannot reinstall. Same subject → same row
-  (new credential row replaces the old; a missing refresh token keeps the stored
+  else `gmail_oauth_superseded`. Disconnect and successful install delete all
+  the owner's Gmail OAuth attempts across Spaces, so a paused or older callback
+  (first connect included) cannot reinstall. For the same owner and Google
+  subject, install replaces the credential on the selected row and all other
+  non-disconnected rows across Spaces (a missing refresh token keeps the stored
   one only for that proven account); a reconnect that signs in as another
   account is `gmail_account_mismatch`. It redirects (303, `no-store`,
   `no-referrer`) to `/connectors?gmail=<fixed code>#gmail`; request logs already drop the
@@ -2020,25 +2148,145 @@ DTOs `packages/protocol/src/gmail.ts`.
   membership removal during name resolution therefore sends nothing.
   `invalid_grant` → `reauth_required` (credential deleted; dependent rules
   end with `gmail_reauth_required` and settlement leaves their counts alone);
-  429/5xx/other refusal/not sent → `transient` with backoff; sent without an
-  answer → `uncertain`, retried after the lease. Mail reads resolve the token
-  through it on every hop.
-- **Disconnect / forget.** Core commands `source.gmail.connection.disconnect`
-  (`POST …/connections/:id/disconnect`) and `source.gmail.connection.forget`
-  (`DELETE …/connections/:id`), user principal, `public_api` only, policy
-  `source.gmail.connection.manage`, owner-only hidden 404. Disconnect sets
-  `disconnected`, deletes the credential (refresh and access token), bumps the
-  generation and deletes the owner's attempts in the Space in the operation
-  transaction — the same for the REST adapter and `/api/v1/actions`. It sends
-  nothing to Google and enqueues no Job; the receipt is
-  `{…, remote_revocation: "not_requested", manual_revocation_url}` and a
-  same-key replay returns it. Forget deletes a row that holds no credential
-  (an active row is `409`); it first ends that connection's active Agent-read
-  consents and pending consent requests, and the deletion cascades its
-  attempts, thread selections, monitors, matches and sync cursor. Ended
-  consents and approved requests stay as evidence: a consent names its
-  connection only as a snapshot (no foreign key), so history never blocks
-  Forget and never admits again.
+  Google refusing the instance's own OAuth client (`invalid_client`,
+  `unauthorized_client`) → `configuration` (`last_error_class`, 10 min backoff, the
+  credential kept: only the operator can fix it); 429/5xx/other refusal/not sent →
+  `transient` with backoff; sent without an answer → `uncertain`, retried after the
+  lease. A stored credential that no longer decrypts (the key file
+  `secrets/provider_keys.key` replaced or not restored with the database) is
+  `gmail_credential_unreadable`: nothing is sent to Google and nothing is deleted.
+  Mail reads resolve the token through it on every hop.
+- **Fault history.** `gmail_connection_faults` (`gmailConnectionFaults.ts`) is the
+  connection's own record, unlike `gmail_monitoring_incidents` (current alert
+  state, deleted on recovery). One row per episode and class —
+  `authorization_revoked` (`invalid_grant`), `scope_changed`,
+  `configuration_unavailable` (no OAuth client, client refused, credential
+  unreadable), `transient` — with a fixed code, source (`token_refresh` /
+  `mailbox_check`), first/last time, occurrence count (repeats update the open row,
+  never add one) and the impact counted when it happened (credential removed,
+  active monitors, application updates, digests and read consents ended). Recovery
+  closes it without deleting it: `automatic` (a later refresh or check succeeded;
+  transient and configuration only), `reconnected` (the owner signed in again),
+  `disconnected`. A read served from the token cache proves the stored credential
+  decrypts and the client is configured, so it closes `gmail_credential_unreadable`
+  and `gmail_not_configured`; it never closes `gmail_oauth_client_rejected`,
+  which stays open (and needs the operator, `next_step` `operator`) until Google
+  accepts a refresh. A reconnect also clears a refresh backoff left by an
+  unreadable credential, a refused client or a failed renewal, so the next read
+  or check tries the new credential at once. A restart, an update or a reconnect therefore keeps it. It is
+  kept to 50 resolved rows per connection and 365 days, cascades with the
+  connection (forget, Space or user deletion) and stays in its Space. Only the
+  owner reads it — `GmailConnection.faults` (20 newest, open first) on the
+  connector and rules lists, and the last five in `source.gmail.monitoring.status`
+  where only they read — each with a `next_step` judged when read (`wait`,
+  `operator`, `reconnect`, `new_card`, `none`; a resolved entry asks `none` once
+  its owner has disconnected the mailbox on purpose, never `reconnect`). The
+  account connector merges one episode recorded on the mailbox's rows in several
+  Spaces (same class and code, open, or closed the same way within a minute) into
+  one entry, but never two entries of the same row, however close in time
+  (`listGmailMailboxFaults`). History starts with this change:
+  earlier disconnects have no entry, and no cause is inferred for them.
+- **Reconnect does not resume ended rules.** Reconnecting restores the mailbox,
+  its monitors and on-demand reads, but never an application update or digest a
+  lost authorization ended, and never an ended consent (nothing revoked comes
+  back by itself). `application_updates_need_new_card` (connection and mailbox
+  status) counts what is still owed: a rule ended with `gmail_reauth_required` in
+  the last 30 days, not replaced by a rule of the same owner set up again *from it*
+  (`gmail_digests.rebuilt_from_digest_id`, written only by the owner's rebuild card
+  carrying `rebuilds_digest_id` or by an authorized `schedule.update` recovery under
+  [ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md) §2–3:
+  another rule of the same mailbox and Project is an independent task and replaces
+  nothing), whose mailbox is connected again with Agent reads on (or
+  still awaits reconnection), and whose owner is still an active member who reads
+  the Project (`gmailDigestOwedSql`). Where others read (the Project list, a
+  Project conversation others read) only a *shared* rebuild replaces a rule, so
+  a private card neither hides a shared rule's end nor is hinted at; the owner's
+  own views count any rebuild (`gmailDigestReplacedSql("owner" | "shared")`). Each
+  ended rule is listed by itself, also several of one owner. Declining to set it
+  up again (`.end` on the ended rule) clears its code, so it owes nothing.
+  One its owner stopped by hand (its code is cleared), or whose owner lost the
+  Project, is `stopped` and owes nothing. The owner's explicit stops — disconnect,
+  Agent reads off, revoking the Project's Gmail access — also give up, durably,
+  rules a refusal ended earlier: `endGmailAgentReadGrants({ ownerStopped })`
+  rewrites their code to `gmail_digest_consent_ended`, so a reconnect with reads
+  on within the 30 days does not make them owed again. A plain reconnect or
+  re-authorization ends consents through the same writer without `ownerStopped`
+  and keeps them owed. Nothing ended is revived either way; a replaced one is
+  `replaced`. Both tools and the Project list report the same `ended_cause`. On the account connector the
+  count and faults of one Google account are summed, deduplicated, over the Spaces
+  its owner is still an active member of; the row shown prefers such a Space. The connector shows "connected again, N
+  application updates need a new card" with the Space's rules link; the
+  status tool and the recovery notice say that monitoring did not resume
+  when no other rule checks the mailbox. Reconnecting itself never restarts an
+  ended rule: each is restarted either by the owner confirming a new card or, for
+  an unreplaced authorization-lost shared rule on a mailbox with a live
+  current-generation Project offer, via `schedule.update` (or an owner-approved
+  `project_resource_request`, ADR 0039 §2–3).
+  Both Gmail status and `monitoring.status.list` expose `can_recover: true` on a visible shared loss
+  covered by the current writer’s offer and original destination. The unified state is then `ended` with
+  instructions to call `schedule.update`. The command rechecks authority under lock.
+- **Disconnect / forget.** Only the [`/api/v1/sources/gmail/connections/...` adapters](../../server/src/modules/sources/gmail/gmailRoutes.ts)
+  and `POST /api/v1/actions/:opId` are [core entries](../../server/src/modules/systemActions/operations/routeInventory.json)
+  for these commands. They use the same
+  [`source.gmail.connection.manage` policy](../architecture/POLICY_ENFORCEMENT_INVENTORY.md#wired_direct-action-inventory)
+  and core transaction for each command. Both commands and [opt-in](#on-demand-agent-reads)
+  require a user principal on `public_api` and the caller's own connection in
+  the acting Space (hidden 404 for a foreign or missing row).
+  - **Account Connectors.** The [personal routes](../../server/src/modules/sources/gmail/gmailConnectorRoutes.ts)
+    (`legacy_business`) resolve the signed-in person and run a separate transaction
+    without the operation core's `source.gmail.connection.manage` check, policy
+    audit or idempotency receipt. They lock the active user row `FOR SHARE`,
+    take the Gmail owner mutex and [lock the connection](../../server/src/modules/sources/gmail/gmailConnector.ts)
+    `FOR UPDATE` by ID and owner (hidden 404 for a foreign or missing row).
+    They take the Space from that row and require the submitted `connected_at`
+    to match (409 `gmail_connection_changed` on mismatch). After that check,
+    disconnect on an already disconnected row returns 200 with its current
+    generation and skips the writer and all cleanup. Otherwise disconnect
+    calls the writer and returns 200 on success. Forget calls its writer and
+    returns 204 on success.
+  - **Shared effects.** On either path, the [disconnect and forget writers](../../server/src/modules/sources/gmail/gmailConnections.ts)
+    lock all rows with the same `owner_user_id` and `google_subject` across
+    Spaces before changing or deleting them.
+  - `source.gmail.connection.disconnect` (`POST …/connections/:connectionId/disconnect`)
+    rejects an already disconnected target on fresh execution (409
+    `gmail_connection_disconnected`). It deletes **all** the owner's Gmail OAuth
+    attempts across Spaces and mailboxes. Each `active` or `reauth_required`
+    row becomes `disconnected` with generation +1, Agent reads off, credential link and
+    last error cleared, and disconnect time recorded. Already disconnected
+    rows stay unchanged. It deletes the owner's distinct `gmail_oauth`
+    credentials referenced by the locked rows (refresh and access tokens).
+    On the core path, the audit and target receipt commit with the changes.
+    Disconnect neither contacts Google nor queues a revocation Job.
+    The response includes
+    `remote_revocation: "not_requested"`
+    and `manual_revocation_url` (`https://myaccount.google.com/connections`).
+  - `source.gmail.connection.forget` (`DELETE …/connections/:connectionId`) refuses if
+    **any** locked row still has a credential (409 `gmail_connection_active`).
+    Otherwise it deletes all those rows. [Cascades](../../server/src/db/schema/gmail.ts)
+    remove their reconnect attempts, thread selections, monitors and matches,
+    sync state, delegations, digests and dependent deliveries, items and shared
+    results. Gmail read audits survive with deleted connection and selection
+    references set to null. Ended consents and approved requests retain
+    connection snapshots as evidence and cannot authorize another read.
+  - **Ending access.** Disconnect ends access on each changed row and forget
+    does so on every row before deletion. [`endGmailAgentReadGrants`](../../server/src/modules/sources/gmail/gmailAgentReadGrants.ts)
+    revokes active on-demand and digest grants and read delegations, ends
+    unfinished digests and expires matching pending consent requests, queuing
+    `authorization_request_reconcile` for each expired request.
+  - **Replay.** The [operation core](../../server/src/modules/systemActions/operations/executor.ts)
+    rechecks current authority, target ownership in the acting Space and policy
+    before replaying a stored success or recorded business refusal for the same
+    key, operation version and input. Replay requires a retained receipt.
+    [Maintenance](../../server/src/modules/systemActions/operations/retention.ts)
+    can prune terminal receipts more than seven days after `terminal_at`.
+    Cleanup need not run at that threshold. After deletion, a request with the
+    same key may execute again. Disconnect and opt-in can replay without
+    repeating the change. [`OperationRefusal` extends `OperationBusinessError`](../../server/src/modules/systemActions/operations/errors.ts),
+    so a forget attempt that returns 409 `gmail_connection_active` during
+    execution records that refusal. After disconnect, retrying the same forget
+    request with the same key returns that 409 while the receipt remains.
+    Use a new key to evaluate forget again. Once forget removes the target,
+    even a retry of forget gets the hidden 404.
 - **Transport.** `gmailOAuthTransport.ts` sends the token exchange and refresh
   POSTs through `fetchGuarded`: HTTPS, exactly the fixed
   `oauth2.googleapis.com/token` URL (there is no revoke POST),
@@ -2164,11 +2412,13 @@ DTOs `packages/protocol/src/gmail.ts`.
 - **Nothing at rest.** No Job, operation result, event, SourceItem, cache table,
   file or shared push holds mail; selection/audit rows hold ids only; errors and
   logs carry fixed `gmail_*` codes only (`server/test/gmailMailReadDb.test.ts`).
-- **Web UI** (owner only; typed consumer `apps/web/src/api/gmail.ts`, which
-  parses every reply with the protocol schemas and names the Space and an
-  AbortSignal on each call; calls go through `apiTransport` in
-  `api/client.ts`). *Connections*: `modules/sources/gmail/GmailConnectionsCard.tsx`
-  on the account Connectors page. It lists the
+- **Web UI** (owner only). The [typed Gmail client](../../apps/web/src/api/gmail.ts)
+  uses `apiTransport`, protocol schemas for Gmail response bodies and an
+  AbortSignal. Space-scoped calls name the Space. *Connections*: the account
+  Connectors page's [GmailConnectionsCard](../../apps/web/src/modules/sources/gmail/GmailConnectionsCard.tsx)
+  uses `gmailConnectorApi` for `POST /api/v1/me/connectors/gmail/:connectionId/disconnect`
+  and `DELETE /api/v1/me/connectors/gmail/:connectionId` (forget). Both send
+  `connected_at` without Space context or a core idempotency key. The card lists the
   person's connections, starts OAuth (connect / reconnect for a non-active row)
   and shows Google's URL as a "Continue to Google" link the person clicks —
   never an automatic redirect, and only when `gmailConsentUrl` (`api/gmail.ts`)
@@ -2177,17 +2427,20 @@ DTOs `packages/protocol/src/gmail.ts`.
   authority before URL normalization); anything else shows `consent_invalid` and no link; `configured:false` explains that an instance
   administrator configures the server and offers no secret field. Disconnect
   confirms that it is local only and then links `GMAIL_MANUAL_REVOCATION_URL`;
-  forget is offered for non-active accounts. Disconnect and forget apply to
-  the owner's mailbox across Spaces. The callback shows a fixed result once
-  and removes it from the URL. The Project access dialog applies explicit
+  forget is offered for non-active accounts. Both use the account transaction
+  described above, with cross-Space effects when the shared writers run.
+  The callback shows a fixed result once and removes it from the URL.
+  The Project access dialog applies explicit
   additions and removals in one transaction through the core consent repository.
   Removing a Project revokes that mailbox's consents and delegations there.
   Scheduled rules remain individually configured for their purpose. *Monitoring*:
   `modules/sources/gmail/GmailMonitorsCard.tsx` in Connectors under the selected
   Space's Gmail rules:
-  pending drafts (Accept / Decline through the ordinary proposal decision,
-  `api/gmail.ts` `monitorDrafts` lists only well-formed `gmail_monitor_create`
-  payloads), the person's monitors per mailbox with criteria, status, match
+  pending drafts (Accept / Decline through the ordinary proposal decision; read
+  from `GET /sources/gmail/monitors` `drafts`, because the generic Proposal list
+  carries no payload — a card whose mailbox is chosen on it, `chooses_mailbox`,
+  offers Decline and a **Choose mailbox** link to its Proposal detail, never Accept,
+  here), the person's monitors per mailbox with criteria, status, match
   count, Pause/Resume and Delete (confirmed), a content-free check line (push
   or scheduled, last/next check, `baseline`/`recovering`, partial recovery,
   last error code) and recent matches as "Open in Gmail" links only. *Project*:
@@ -2211,13 +2464,20 @@ DTOs `packages/protocol/src/gmail.ts`.
   per selection, and the card tags its content with person + Space, so old mail
   disappears in the same render. 401/403/404 and the owner's own withdrawal
   (`reauth`, `inactive`, `changed`) clear shown content (`GMAIL_CLEARING_FAILURES`);
-  rate limit, deadline and busy keep the same-scope page with a retry. Writes
-  keep one idempotency key per intent until success, so a retry after a lost
-  reply replays the receipt; a second click on an in-flight intent does nothing.
+  rate limit, deadline and busy keep the same-scope page with a retry.
+  Monitor status changes, monitor deletion and selection removal use
+  [`keyFor(intent)`](../../apps/web/src/modules/sources/gmail/useGmailScope.ts)
+  to reuse a key within the same scope until `settle(intent)`. A second click
+  on the same in-flight intent does nothing. After a lost reply, replay still
+  requires current authorization. A deleted monitor or removed selection
+  yields a hidden 404 even with the original key.
   Nothing is put in localStorage, a query cache or Cache Storage (Workbox keeps
   `/api/v1/` `NetworkOnly`, pinned in `src/__tests__/api-entrypoint.test.ts`).
-  The Inbox opens a `gmail_monitor_matches` pointer in Connectors with its Space selected
-  (`modules/activity/ActivityQueue.tsx`).
+  The Inbox opens a `gmail_monitor_matches` or `gmail_monitoring_health` pointer in Connectors with its Space selected
+  (`modules/activity/activityPointers.ts`). `GmailMonitorsCard` lists every monitored mailbox, including
+  one that only application updates use, and `ProjectGmailUpdates` shows the same status on the
+  Project's applications (`GmailMonitoringStatus.tsx`). Both read it again every minute while visible and on return to the page;
+  when that fails they say so.
   Tests: `src/__tests__/gmail-api.test.ts`,
   `modules/sources/__tests__/GmailConnectionsCard.test.tsx`,
   `modules/sources/__tests__/GmailMonitorsCard.test.tsx`,
@@ -2232,8 +2492,12 @@ wake-up, retention), `gmailMonitorProposal.ts` (Agent tool),
 `gmailMailboxSync.ts` (sync), `gmailSyncRequests.ts` (wake-ups, retry floor,
 reconnect resume), `gmailSyncContract.ts` (sync allowlist),
 `gmailMonitorCriteria.ts` (matching), `gmailWatch.ts` (`users.watch`),
-`gmailPush.ts` (push intake), `gmailSyncJob.ts` (Job); schema in
-`db/schema/gmail.ts` and migration `0020_gmail_integration.sql`.
+`gmailPush.ts` (push intake), `gmailSyncJob.ts` (Job), `gmailSyncPace.ts`
+(check intervals, push evidence, quota pacing), `gmailMonitoringHealth.ts`
+(status), `gmailMonitoringStatusTool.ts` (Agent tool),
+`gmailMonitoringAlerts.ts` (owner notices); schema in `db/schema/gmail.ts`
+and migrations `0020_gmail_integration.sql` and `0025_information_notes_and_automation.sql`
+(including former steps `0035_gmail_monitoring_health` and `0036_gmail_sync_progress`).
 
 - **Rows.** `gmail_monitor_rules`: owner, Space, connection (FK cascade),
   optional `project_id` (SET NULL; a context label, never an audience), purpose
@@ -2246,20 +2510,93 @@ reconnect resume), `gmailSyncContract.ts` (sync allowlist),
   `next_poll_at`, failures, last error code, durable retry floor
   `retry_not_before`, in-record progress `record_history_id`/`record_offset`,
   watch expiry and the watch renewal's own `watch_error_code`/`watch_retry_at`/
-  `watch_failure_count`, last push).
+  `watch_failure_count`, last push received and when Google published it, `push_unconfirmed_since`,
+  `monitoring_since`, unfinished scan `scan_history_id`/`scan_message_ids`, why a floor
+  without a failure holds `quota_hold`). `gmail_monitoring_incidents`: one open problem per
+  mailbox or application automation, for its owner's notice.
   `gmail_monitor_matches`: (monitor, Gmail message id) dedup ledger, ids only,
   pruned after 30 days with the content-access retention task.
 - **Drafting.** `source.gmail.monitor.propose` (Agent tool, conversation
-  allowance) turns the person's words into criteria and inserts a private
+  allowance) is for a personal reminder. In a Project the Agent first checks
+  `project.resource_grant.list` with `{}` and `monitoring.status.list` for shared work.
+  A live delegated read, current Gmail offer, or live, paused or recoverable shared
+  application rule returns `status: project_context` and `personal_card_created: false`
+  before checking personal connections or reusing a previous card. No monitor was
+  created. Only an explicit request for private reminders on one's own mailbox
+  warrants `personal_reminder: true` to proceed in that case. For shared application
+  updates the new-mail trigger and daily `fallback_check` belong to one rule.
+  Delegated reading permits an authorized backfill and grants no unattended access.
+  On the personal path the tool turns the person's words into criteria and inserts a private
   `gmail_monitor_create` proposal (visibility `private`, owner = instructing
-  person, `project_id` NULL; the Run's Project is only `target_project_id` in
-  the payload, kept only if the owner can read it). Refused
-  (`gmail_monitor_private_turn_required`) unless the stored Run is the owner's
-  own `manual` turn (`effectiveRunTrigger` + `scenarioOrigin`; not delegated,
-  continuation or unattended) and `runAudience` is that person alone — the
-  ADR 0030 personal-write scenario. No Gmail request, no criteria in the tool
-  result, and no proposal id in the summary the dispatcher persists as Run
-  evidence; replay by Run + idempotency key returns the same draft. The tool
+  person, `project_id` NULL; the conversation's Project is only `target_project_id` in
+  the payload). Admitted in the owner's own `manual` turn (`effectiveRunTrigger` +
+  `scenarioOrigin`; not delegated, continuation or unattended) in (a) a conversation
+  of a Project whose every reader reads it — their private one, a Room or the
+  mainline (`ownerTurn`, the rule of digests and application updates; a Room
+  roster member or Run grantee outside the Project refuses) — or (b) their own
+  active private chat outside any Project (the ADR 0030 personal-write scenario,
+  `ownerAloneOutsideProject`). (b) is the only fallback when `ownerTurn` refuses: it
+  needs a conversation (a Run without one is none), active, with no Room, the Run and
+  its conversation on no Project, and `runAudience` that person alone
+  (`access/personAloneConversation.ts`). A Project conversation `ownerTurn` refused —
+  Project access withdrawn, the conversation ended, the Run and its conversation on
+  different Projects — is refused, never answered as private. Whether the owner
+  alone reads is decided from what the conversation is, never its headcount: a Room
+  or the mainline is shared even while they are its only reader, because whoever
+  joins later reads its history (ADR 0018 §6), so it gets the shared result and card.
+  `gmailMonitorScenarioAllowed` (the same check, also for a private conversation of
+  a Project) stays the rule of owner-only answers. Anything else is `gmail_monitor_owner_turn_required`,
+  whose message does not send the person to a private conversation. A monitor
+  reminds only its owner wherever it was asked for, so a shared conversation's
+  readers never receive a match. Reminders need an active connection only, no
+  Agent read permission. "Every new inbox message" is `label_any: ["INBOX"]`.
+  No Gmail request, no criteria in the tool result, and no proposal id in the
+  summary the dispatcher persists as Run evidence; replay by Run + idempotency
+  key returns the same draft. Where others read (`shared_conversation`), the
+  result is the same whatever the owner's mailboxes, rules or the
+  `mailbox_email` hint are — also when they have no Gmail connected at all: no
+  address, mailbox list, existing rule, "not connected" or other refusal that
+  would say anything about them. The personal card's mailbox is
+  chosen on it (`mailbox_choices`, the owner's active connections when drafted,
+  ≤ 20, possibly none): their only mailbox, or one a hint their own list confirms,
+  is preselected; with none the card says to connect one and offers that in place
+  (the Space's ordinary `POST /sources/gmail/oauth/start`, Google's consent page
+  opened in a new tab on the owner's click), and when they come back the same card
+  lists it. Only the owner reads the choice (`source.gmail.monitor.mailbox_options`:
+  their active mailboxes in the card's Space now, plus any the card offered that is
+  no longer active) and saves one active connection of theirs
+  (`.select_mailbox`, adds it to `mailbox_choices`, records the identical monitor
+  it would reuse, redraws the card; others: hidden 404). Every such card is chosen
+  on the card (`proposalChosenOnCard`), so acceptance names the revision shown and
+  no list entry can accept it. Where only the owner reads, no mailbox is "not
+  connected" (`gmail_not_connected`), an ambiguous mailbox lists their addresses to
+  ask which, and an identical active monitor is answered `already_active` without
+  a card.
+  Nothing is drafted or enabled twice: asking again in the same conversation for
+  the same criteria shows the owner's pending card there (unless it no longer
+  describes their identical monitor, which was paused, resumed or deleted since),
+  under the new reply too: `proposal_card_placements` (migration 0038; Proposal,
+  later Run, its tool call) lets that Run's turn project the same Proposal for its
+  owner alone (`loadChatActionPreviewsByRunIds`, owner-only types only), so it is
+  decided once and reads decided under both replies. The row is never written into
+  Run events or messages (the call's evidence stays content-free and its generic
+  action entry is suppressed for everyone), and a Run holding one is owner-only to
+  oversight like the drafting Run; a replay of that call returns the same card;
+  acceptance keeps an identical active monitor, and accepting the same card again
+  or a second card creates none (the lookup runs under the owner's locks). A
+  paused identical monitor resumes from now only when the accepted card said so
+  (`existing_monitor_id`/`existing_monitor_status`); a card drafted before the
+  owner paused it is refused (`gmail_monitor_card_outdated`) and the monitor stays
+  paused. Asked explicitly for another one (`create_new: true`, ADR 0039 §3), the
+  tool drafts a card of its own (no pending-card reuse; its retry is the call key)
+  that describes no identical monitor, and its acceptance adds a separate monitor
+  next to an identical one, never reusing or resuming it; each keeps its own match
+  ledger, reminder pointer and pause, within `rulesPerConnection`, while the
+  mailbox's sync stays the one shared fetch. The card text (stored `summary`, shown only to the owner) names the
+  mailbox, what matches, who is reminded, and that reminders come from Rainver's
+  own checks, real time only while Google push is proven, with no delay promised;
+  the tool result tells the Agent never to promise real-time or a number of
+  minutes and to check `source.gmail.monitoring.status`. The tool
   call itself is reduced at the ACP boundary (`runtimeAdapters/privateToolCalls.ts`,
   applied in both the host-thread and Run-event normalizers before anything is
   persisted, so also before the live turn stream polls it): its arguments,
@@ -2297,7 +2634,8 @@ reconnect resume), `gmailSyncContract.ts` (sync allowlist),
   lists, details, Home, decision candidates and every reader built on the
   content predicate hide them from Space owners and admins in any oversight
   mode. The Run that drafted such a proposal is owner-only too (the `run`
-  declaration's predicate: a proposal of an owner-only type created by it), so
+  declaration's predicate: a proposal of an owner-only type created by it, or
+  shown again under it through `proposal_card_placements`), so
   its list entry, detail, trace, turn and turn stream, I/O and tool results
   deny oversight. Readers that bypass the predicate exclude them explicitly
   (`contentOwnerOnlySql`): the Home activity counts, the demotion-impact
@@ -2320,7 +2658,7 @@ reconnect resume), `gmailSyncContract.ts` (sync allowlist),
   (40); then `messages.get format=metadata` (Subject/From/To) for ≤ 40 new
   messages, matched in memory and dropped. Every send rechecks person,
   connection, generation and lease. Quota: the account/owner groups plus a
-  sync-only group (50/min, 1500/day). Settle (same locks, lease and generation
+  sync-only group (50/min, 1500/day); the message bound shrinks to what is left of all three. Settle (same locks, lease and generation
   unchanged): ledger insert `ON CONFLICT DO NOTHING` only for monitors still
   active *in the version the sync checked* (id + exact `active_since`; a pause
   and resume during the sync is a new version, so the old batch cannot remind
@@ -2346,27 +2684,87 @@ reconnect resume), `gmailSyncContract.ts` (sync allowlist),
   time if later) and put back the request mark their claim consumed — unless
   a reconnect superseded the sync (connection generation changed): then only
   its lease is dropped.
+- **Low quota and short time.** Before a sync starts, what is left of the three quota groups and any
+  wait Google asked for are checked. Too little for one message (with a new scan's position
+  and listing) puts the sync off without a Google request or a failure: the floor is set to when
+  the quota or wait ends and the request mark stays. A dated scan (`baseline`, `recovering`) that
+  the message bound, the quota or the time stops part-way keeps its first position
+  and the ids of its one page still to read; the state and cursor stay, and follow-ups read exactly
+  those ids, without listing again. Only when none is left does the cursor take that position, and an
+  incremental check follows at once for what arrived since. The bounds stay: one page of 40
+  ids, ≤ 7 days, beyond which `recovery_partial` is set. An application rule's own recovery
+  (ADR 0034) keeps its rest in `gmail_digests.mail_recovery_message_ids` in the same way, starts no
+  round before it is complete, keeps nothing of it once the rule is paused, ended or loses its consent, and takes turns with the mailbox's ordinary checks, so
+  neither starves the other. A quota that another reader uses up during a sync ends it
+  with what it has.
 - **Retry floor.** Every wake-up honours `retry_not_before`: a push or monitor
   change before it only marks `sync_requested_at` and queues nothing; the
   heartbeat skips the row; a Job queued earlier finds the claim refusing
   (`waiting`, no Google call, mark kept). Once it passes, the heartbeat queues
-  the pending request. A successful settle clears it.
+  the pending request. A successful settle clears it, or sets it without a failure for a
+  quota or for Google's wait (`quota_hold`).
 - **Reconnect.** Reinstalling the same account on an existing row (inside the
   install transaction) clears authority error codes and their floor, keeps a
   Google rate-limit/quota floor, drops a lease still held by the old
   generation's sync, sets the next check to now and queues a sync when the
   connection has an active monitor; the cursor is kept. The superseded sync
   then can neither settle nor write its failure code or retry floor back.
-- **Schedule and push.** The Sources heartbeat (`gmail_mailbox_sync_scheduler`)
+- **Schedule.** The Sources heartbeat (every 30 s, `gmail_mailbox_sync_scheduler`)
   queues one Job per due cursor (`next_poll_at` passed or a request pending;
   never a second while one is pending, claimed or running). Already queued
   mailboxes do not consume the bounded sweep's candidate slots. Enqueue
-  rechecks under the cursor lock to coalesce concurrent wakes. Next check: 15 min, or 6 h
-  (never past the watch's expiry) while a `users.watch` is current and its
-  last renewal did not fail. With `GMAIL_PUBSUB_*` configured the sync renews
-  `users.watch` (fixed POST through the outbound guard, topic only) when under
-  24 h remain or after a failed renewal once `watch_retry_at` passes; Rainver
-  never calls `users.stop`. The renewal runs only after the increment is
+  rechecks under the cursor lock to coalesce concurrent wakes. A push that arrives
+  during a sync sets the request again, and the same Job follows up at once (≤ 3 times)
+  while one is pending and no retry floor holds.
+  | Situation | Next check |
+  |---|---|
+  | Push provably arrives | 5 min |
+  | Push not set up, not yet proven, silent, expired or not renewed | 3 min |
+  | Several monitored connections of one Google account | the interval × their number, ≤ 30 min (they share one quota) |
+  | Two thirds of the day's sync quota used | spread over the rest of the UTC day, ≤ 30 min; pushes wait for it too |
+  | Failed check | 1, 2, 4 … 30 min, or Google's later retry time |
+  | Google asked the account to wait (any of its requests, also the watch renewal) | when that wait ends; pushes and follow-ups wait too |
+  | Quota used up | when its minute or day window resets |
+
+  These intervals apply only while the mailbox has an active monitor or an application rule
+  without a daily catch-up (`gmailSyncPollWantedSql`); only such mailboxes count as peers. A
+  mailbox wanted only by daily catch-ups (ADR 0034 §1a) is checked at the watch refresh
+  (`gmailIdleIntervalMs`: 24 h with proven or no push, 1 h while push is set up but unproven), on
+  each push and at the catch-up; quota spacing never shortens that wait, and its status is
+  `daily_only` with no interval (`check_interval_seconds` null). That wait is only `next_poll_at`,
+  never the floor: under the day's pace the floor (`quota_hold` `day`) is the spacing alone, ≤ 30 min
+  and never past the quota's reset, so pushes, follow-ups and a rule that wants frequent checks
+  again are held no longer than the quota needs (`gmailNextCheck`); Google's own wait (`cooldown`)
+  is kept whole. Failure backoff, watch renewal and follow-ups are unchanged.
+- **Health of a held or daily-only mailbox** (`gmailMailboxStatus`). A hold (`day` or `cooldown`)
+  counts only until its floor; after it only a check still owed (running, requested or scheduled by
+  now) is held up, so a leftover record is never read as late. A daily-only mailbox is judged by the
+  work asked of it, not its day-long schedule: a wait is late once a held request waited past
+  30 + 5 min, and failing syncs once their run has lasted 10 min (at least the last attempt's age
+  plus the backoffs between the failures, `gmailFailingForMs`). Where others read
+  (`sharedGmailMonitoring`), a daily rule without an interval names no cause: another rule's limited
+  or retried checks look the same as a push fault. Push not set up on the instance is never retried;
+  only a push set up but unanswered is asked for again about hourly.
+
+  So mail whose push is lost is normally recorded within about 3.5 to 5.5 min. The
+  shortest interval costs at most 480 `history.list` sends a day (2 Gmail units each).
+  It depends on a running worker and on quota; it is not a guarantee. While a check fails or the
+  account is limited, no interval is given to anyone (`check_interval_seconds` is null).
+- **Push evidence.** A current watch proves nothing by itself. Google answers each
+  `users.watch` with a push, so a successful renewal sets `push_unconfirmed_since`, and
+  only a fresh push (published within 10 min and later than the last) sets
+  `last_push_at` and clears it. "Later" compares Google's publish times alone
+  (`last_push_published_at`); `last_push_at` is when this server received it. A slow
+  earlier push or a clock difference therefore hides no new one, and a replay stays
+  without effect after a reconnect, a restart of monitoring or of the server. Unanswered for 10 min, push counts as `unconfirmed`
+  and the 3 min interval applies. The same mark is set when a scheduled check finds mail more
+  than 2 min old that no push announced: Gmail's receipt time is compared with the last publish
+  time (both Google's), and its age is taken on this server's clock by the delay of that push. The watch is refreshed daily, and hourly
+  while unanswered.
+- **Watch and push intake.** With `GMAIL_PUBSUB_*` configured the sync calls
+  `users.watch` (fixed POST through the outbound guard, topic only) when none is current,
+  under 24 h remain, the daily or hourly refresh above is due, or after a failed renewal
+  once `watch_retry_at` passes; Rainver never calls `users.stop`. The renewal runs only after the increment is
   committed: that settle keeps (refreshes) the sync's lease, the renewal gets
   its own page deadline rather than what the increment left, and its outcome
   is settled in its own bounded transaction under that lease, which it then
@@ -2377,17 +2775,104 @@ reconnect resume), `gmailSyncContract.ts` (sync allowlist),
   `uncertain`) sets `watch_error_code` (`gmail_watch_refused|unavailable|uncertain|
   not_sent|quota_exhausted|timeout`), backs off `watch_retry_at` (at least
   Google's `Retry-After` on a 429, or a 503 that carries one, which also cools
-  the account/owner/sync quota groups as the broker does for GETs), shows push
-  as `inactive`. Loss of authority in the renewal's recheck (person,
+  the account/owner/sync quota groups as the broker does for GETs and
+  becomes the floor of the next sync), shows push
+  as `renewal_failed`. Any other failed renewal leaves the checks on their schedule. Loss of authority in the renewal's recheck (person,
   connection, generation, lease, token) is rethrown, never reported as a
   watch outcome: the already committed increment stays, the sync reports
   `failed` and the row records the authority code. `POST
   /api/v1/sources/gmail/push` (body ≤ 8 KiB) accepts only an RS256 OIDC token
   from Google's JWKS with the configured `aud`, verified service-account
-  `email`, valid `exp`/`iat`, and the configured subscription; it uses only the
+  `email`, valid `exp`/`iat`, and the configured subscription; it uses the
   notification's `emailAddress` to mark that mailbox's monitored connections
-  and queue a sync — `historyId` is never trusted or stored. 401 on any
+  and queue a sync. `historyId` is never stored or used as a cursor: it only lets a
+  repeated or late push at or below the stored cursor queue nothing. 401 on any
   authentication failure, 204 otherwise, 404 when push is not configured.
+- **Status.** `gmailMailboxStatus` judges each mailbox when it is read, never from a
+  stored flag. `mode`: `off` (nothing needs new mail), `starting` (first check not
+  finished), `realtime` (push `confirmed`, last check current and complete, neither limited
+  nor failing), `scheduled`, `catching_up` (backlog or recovery), `delayed` (5 min overdue; or more than
+  one failed attempt, or one nothing followed for 10 min, with the last success 10 min past the interval this
+  mailbox has; or limited for over 35 min), `stopped` (reconnect needed). `push`: `not_configured`, `starting`,
+  `confirmed`, `unconfirmed`, `renewal_failed`, `expired`. A quiet mailbox stays
+  `realtime`: checks succeed and the daily watch refresh renews the proof. `quota_paced` and
+  `cooling_down` say why checks wait. `cooling_down` ends when Google's time has passed, not at the next
+  check. A request or scheduled check the wait held up is then still owed: until it is done the mailbox is not
+  `realtime` and no interval is given, and 5 min without it is `delayed`. While checks wait or fail, the web and the
+  Agent tool call none under way, also in `starting` and `catching_up` and beside an interrupted application rule.
+  Health is judged from `monitoring_since`, set when monitoring
+  (re)starts or the mailbox reconnects; a further rule on a monitored mailbox, or a new card for an active
+  application rule (another Agent or model, also when it is the only rule), leaves it and the push evidence alone. The monitors and
+  digest reads carry it for the mailbox owner, with the last success, next check or retry and the last push.
+  Others see `GmailSharedMonitoringSchema` for a shared application automation only:
+  mode, interval and who has to act.
+- **Status in conversation.** `source.gmail.monitoring.status` (Agent tool, conversation
+  allowance) answers "is it working, is it real-time?". It sends Google nothing, reads no mail,
+  changes nothing and needs no Gmail read permission. In a
+  conversation only the person reads, in a Project or not, it gives their own mailboxes,
+  monitors and application updates in full. In a Project conversation others
+  read, it gives the mode, interval and last round of that Project's rules, without address, counts,
+  push or check times or other Projects. Either way other members' shared automations of the Project
+  appear content-free, and the answer says that a private one would not be shown.
+  Where others read, the person's own details never reach the model: the summary
+  carries `owner_view` and the conversation shows them (only them) an owner-only
+  panel under the reply, read live from `monitoring.status.mine` (further pages on
+  "Load more"), where they also pause, resume or delete their monitors (the
+  Connectors → Gmail owner card); after any such change the panel reads its list
+  again, as many pages as were shown.
+  Outside a person's own turn, or when a reader is outside the Project, it refuses
+  (`gmail_monitoring_own_turn_required`). Other members' shared rules that a lost
+  authorization or consent ended in the last 30 days appear as ended, with no
+  time, address or count, and say whether their owner still has to reconnect or —
+  once connected again — that a covered Project writer can recover it with
+  `schedule.update` under a live current-generation Project offer (or send a
+  private owner request / have the owner confirm a new card); a replaced one is
+  not listed. A mailbox connected
+  only for on-demand reads or daily summaries (no check cursor), or monitored once
+  and now with no active monitor or application update (mode `off`), is listed with
+  `monitored: false`, judged by its connection first (refused, disconnected), then
+  its open operator or temporary fault, then paused monitors, and only then as
+  plain off; a once-monitored one keeps its last check times as history. It is
+  never called monitored, and a refusal or operator fault is never hidden as
+  "not a fault"; an open operator fault
+  (refused client, unreadable credential) is named even while checks still pass on
+  an earlier token. Mailboxes and the person's application updates are capped at
+  20 and the Project's other automations at 50 (live first, then ended), and each
+  capped section is named in `truncated`; `monitoring.status.list` reads the same
+  state up to its own bound and pages through it. For every other kind of monitoring or schedule, the
+  same turn uses [`monitoring.status.list`](../architecture/SYSTEM_ACTIONS.md#monitoring-and-schedule-status).
+- **Notices.** `gmail_monitoring_health_scheduler` (Sources heartbeat) compares the same
+  status with `gmail_monitoring_incidents` and writes one owner-private
+  `operational_alert` per subject (kind `gmail_monitoring_health`, owner-only like match
+  reminders), updated in place. The web shows it in the reader's language.
+  Mailbox checks and application updates are separate subjects: a rule can be paused while its mailbox
+  is checked for others, and a mailbox whose only rule paused is `off`. So the digest list
+  marks the owner's rules that need them (`attention`: `paused` for a reason, `stuck`, `new_card`), and
+  the Gmail page lists those apart from the mailbox status, with reason, next step and conversation.
+  Their notice carries the fixed reason code and links to that list.
+  | Problem | Announced after |
+  |---|---|
+  | Google refused the mailbox; an application rule paused for a reason | at once |
+  | Checks late or failing (`delayed`) | 20 min |
+  | Application mail waiting 30 min with no round finished | 5 min more |
+  | Push set up but silent, expired or not renewed | 60 min |
+
+  A worse problem replaces a lesser one. "Working again" follows ten minutes without it. A
+  problem that heals by itself is not announced again within 6 h, but what the notice says stays
+  true: a relapse in that time corrects "working again" on the same row at the next pass, without making it
+  unread or bringing a dismissed notice back, and so does its next recovery. If it still lasts after the
+  6 h, it is announced. Push not set
+  up, a quiet mailbox, quota pacing, a manual pause, a disconnect, a withdrawn
+  permission and an ended rule never raise one, and they withdraw the subject's notice silently, also one that
+  says "working again".
+  Pacing keeps checks at most 30 min apart; a used-up day or a wait of Google's that stops them for
+  over 35 min is `delayed` and announced like any other delay.
+- **Upgrade.** In migration `0025`, former step 0035 makes every monitored cursor and application queue
+  due at once, shortens an old failure wait to at most 30 min (a Google rate limit or quota
+  wait stays), and clears `last_push_at` and the last watch check, so push is proven again
+  by the first watch after the upgrade. Former step 0036 adds the columns for the push publish time, unfinished scans and the
+  notice's state, and takes a notice already written as being about the problem last announced.
+  Cursors, ledgers and consents stay.
 - **Push configuration: what is checked where.** Static configuration
   (`loadGmailPushConfig`, at start-up) checks the topic, subscription, push service account and Gmail OAuth configuration.
   The audience defaults to `PUBLIC_BASE_URL` plus the push path and can be
@@ -2405,7 +2890,12 @@ reconnect resume), `gmailSyncContract.ts` (sync allowlist),
   authorized real Google project and mailbox; the repository's tests use a
   Google stub, and this batch did not perform it.
 - **Owner surface.** `GET /api/v1/sources/gmail/monitors` (monitors, sync
-  status, 50 recent match ids with Gmail links); `source.gmail.monitor.set_status`
+  status, 50 recent match ids with Gmail links, and up to 50 of the caller's
+  pending monitor cards as `drafts`; a draft whose mailbox is chosen on it is
+  declined there or here, but accepted only where the choice is shown: its
+  conversation card or its Proposal detail, which offers the owner the same
+  `GmailMonitorMailboxChoice` and accepts on the revision it shows; the Proposal
+  list links there as **Choose mailbox**); `source.gmail.monitor.set_status`
   (resume restarts `active_since` at now, so mail received while paused never
   reminds) and `source.gmail.monitor.delete` (ledger cascades). Forget of the
   connection cascades monitors, cursor and ledger.
@@ -2421,10 +2911,17 @@ See [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md)
 Private digests and owner-sent sharing are under "Private Gmail summaries".
 
 - **Opt-in.** `source.gmail.connection.set_agent_read` (owner, `public_api`,
-  person → mutex → connection `FOR UPDATE`) sets
-  `gmail_connections.agent_read_enabled`; off by default, cleared by
-  disconnect, shown and toggled on the Access page card. It reads nothing.
-  Turning it off ends every Project consent on that connection.
+  person → owner mutex → connection `FOR UPDATE`) sets
+  `gmail_connections.agent_read_enabled` only on the target in the acting Space.
+  Enabling requires `active` (otherwise 409 `gmail_connection_inactive`).
+  The switch reads no mail and grants no Project consent. Disabling works in
+  any state and [ends access](#personal-gmail-connections-connection-lifecycle-new-mail-monitors-legacy-project-selections)
+  for every Project on that connection, blocking later reads and releases
+  even in running turns. Re-enabling restores no grants.
+  New OAuth rows default to off and disconnect clears the flag. Separately,
+  [granting Project access in Connectors](../../server/src/modules/sources/gmail/gmailConnector.ts)
+  uses `enableGmailSpaceConnection` to create or update each selected Space's
+  row with the shared credential and the flag on.
 - **Project-bound core tool** (`plugins/coreDataTools.ts`, `projectBound`).
   Gmail's tools keep ADR 0030's pin, scenario table, consent row, release
   gate, taint and Agent-read log, but (1) need no isolation proof: the Run
@@ -2528,8 +3025,8 @@ Private digests and owner-sent sharing are under "Private Gmail summaries".
   actor, that the owner is a reader and every reader reads the consent's
   Project, connection generation and opt-in, the conversation and the consent
   bound to that connection, then writes the Run's taint (`plugin_reads:
-  core:gmail sensitive`: that Run's outward writes are refused — mail is
-  untrusted input — and it materializes no artifact, proposal or activity),
+  core:gmail sensitive`: what the Run produces stays private, and it proposes no
+  Memory from its output),
   an `agent_data_read_logs` row (`gmail_message` ids) and a
   `gmail_read_audit_events` row (`agent_read`, Run, Agent and the consent's
   Project, count only). A failure withholds the result.
@@ -2542,15 +3039,11 @@ Private digests and owner-sent sharing are under "Private Gmail summaries".
   that, every later Run of the conversation inherits the read's taint at
   creation (`runs/repository.ts`, `conversationInheritance` /
   `persistConversationInheritance` in `runs/contextTaint.ts`), so the
-  mail-derived history keeps its Project constraint on any Host: outward writes
-  are refused, nothing is materialized, and `memory.remember` /
-  `memory.revise` refuse outright (`hasProjectBoundRead`; Memory is recalled
+  mail-derived history keeps its Project constraint on any Host: outputs are
+  private and `memory.remember` / `memory.revise` refuse outright (`hasProjectBoundRead`; Memory is recalled
   in other Projects). Session reflection still creates no Memory proposal for
-  a conversation an Agent read mail in. A manual PhD Application write may
-  resume in the same conversation after the mailbox owner confirms a new
-  on-demand consent for the same mailbox connection and Project. Every read
-  still names its original grant. The write locks and checks the current grant
-  and requires every reader of the Run to still read the Project.
+  a conversation an Agent read mail in. Other writes are not restricted by the
+  read (ADR 0030 decision 7): each needs its own target authority.
   Mail-derived content copied out of
   the conversation keeps the constraint: a Room reference from it is fenced as
   `external_untrusted` and carries `source_project_id` and `sensitive_reads`
@@ -2574,14 +3067,6 @@ Private digests and owner-sent sharing are under "Private Gmail summaries".
   this Project (its private conversations, Rooms and mainline)". The
   call's arguments and result never enter the Run's event logs
   (`PRIVATE_TOOL_CALL_ACTIONS`).
-- **Cancelling a shared, unstarted Task.** A Project writer in the same
-  conversation may explicitly ask the Agent to cancel a duplicate. The egress
-  exception checks that the locked Task is shared, belongs to the same
-  Project, is still unstarted and has no execution or publication dependency.
-  It also checks the original mailbox owners' live Project consents. The
-  `Duplicate task` reason bounds the event text. The person's request supplies
-  the intent and the server performs no duplicate check.
-  See [Core Task lifecycle boundary](../architecture/PROJECT_WORK.md#core-task-lifecycle-boundary).
 - **Management.** The connection list carries `agent_read_grants` (Project,
   name while the owner reads it, created, last use); the Access page card
   lists them with a confirmed revoke (`plugin_data_grant.revoke`). A
@@ -2708,7 +3193,34 @@ and retry state, with pause and resume (`source.gmail.digest.set_status`) and
 revoke (`source.gmail.digest.end`, which ends the digest and revokes its
 consent). Daily summary time can be edited
 in the existing time zone without renewed consent using the owner-only
-`source.gmail.digest.set_time` action. Ending or pausing a digest invalidates
+`source.gmail.digest.set_time` action.
+A scheduled summary can also be delivered on any recurring `ScheduleSpec`
+(`gmail_digests.delivery_schedule`, step `0045_gmail_summary_schedule` of migration `0025`;
+`local_time` is then null and `time_zone` is the rule's zone): asked for on the
+card (`source.gmail.digest.propose` / the combined card's `daily_digest` take
+`schedule` instead of `local_time`/`time_zone`; the card names the rule) or set in
+place by `schedule.update` (`setGmailSummaryScheduleIn`, the `.set_time` semantics:
+no new consent; one plain daily time is stored as the daily time again). A rule
+may have any gap, a start or end, or be one later delivery (`gmailSummaryRule`; only
+a rule that never runs is `gmail_digest_schedule_invalid`); after its last slot the
+summary stays on with nothing due. A slot reached while a delivery still runs waits
+for it. Each window still starts at `covered_until` (the
+end of the last delivered one) and reads through its due slot, at least
+`windowHours` and at least the gap since the rule's previous slot, so several slots
+a day neither repeat nor skip mail and a weekly rule covers its week. `schedule.run_now`
+sets `run_requested_at`: the next heartbeat delivers the mail since the previous
+delivery up to its start, `next_run_at` stays, settlement keeps a slot still after
+that window, and the scheduled delivery then starts where this one ended. The
+request stands until a delivery whose window covers it is delivered, so a failed
+one is retried (its frozen window, after its backoff) even when no slot is left
+(a one-time or ended rule). Pause, a pause after repeated failures and resume
+clear it; a rule summary (monitor matches) stays event-triggered. An interval
+given without a zone keeps the summary's zone. A new time (`.set_time`,
+`schedule.update`) or a request now keeps only the hard cooldown of an earlier
+failure's backoff (`retryFloorAfterOwnerTiming`: 15 minutes after that failure);
+a wait that is no failure (a busy conversation) and the mailbox's own sync pacing
+and quota are unchanged.
+Combined cards compare and freeze the rule (`replaces_delivery_schedule`). Ending or pausing a digest invalidates
 its in-flight delivery, including a fully read delivery awaiting settlement. Migration
 `0037_gmail_match_triggered_digests` ends any previously scheduled rule digests and expires their pending drafts. Immediate delivery needs fresh consent.
 
@@ -2721,11 +3233,12 @@ while keeping their schedule, conversation and history. Such a digest cannot be
 resumed or retimed (409) and is listed as paused, not ended; a new card accepted
 in its conversation reactivates the same digest in place with the new consent
 (coverage from the confirmation). Another conversation cannot take it over:
-drafting there is refused with `gmail_digest_reconfirm_elsewhere`, and a card
-from there conflicts (409) without ending the paused digest or its history.
-Only a digest carrying that code is protected: an ordinarily paused digest
-(`last_error_code` NULL) whose consent has ended is closed when a new card of
-the same mailbox, Project and kind is accepted. Tests: `gmailMonitorSyncDb.test.ts` (upgrade
+drafting there without its id lists it only as delivering elsewhere
+(`gmail_digest_target_ambiguous`, `not_listed_elsewhere`), and a card from there
+naming no digest is a new, independent one (ADR 0039 §3) that leaves the paused
+digest and its history as they are. An ordinarily paused digest whose consent
+has ended is likewise left as it is beside a new one; it is no candidate to
+change (its permission ended) and the owner ends it. Tests: `gmailMonitorSyncDb.test.ts` (upgrade
 and re-confirmation), `gmailRoomReadAcceptanceDb.test.ts` (mainline digest from
 draft to scheduled Room reply, and the later turn's refused Memory and Task;
 daily and monitor-hit digests in a mainline and a limited Room; a member removed
@@ -2737,17 +3250,128 @@ consent card and an in-flight Room delivery, and re-confirmation in the original
 versus another conversation),
 `GmailConnectionsCard.test.tsx`.
 
-From a private Gmail reply the
-owner can edit an excerpt, select a conversation in the same Project (including
-its mainline when available) and post it under their own name. The user-only
-`source.gmail.summary.preview` query returns the effective readers of the
-selected destination and an audience version. The Project mainline includes
-all Project readers. The share action requires that version, rechecks the
-current audience within the posting transaction, and records provenance.
-If the audience changed, the owner reviews the refreshed list and clicks Post
-again. Sharing starts no Agent work.
+#### Several tasks of one kind (ADR 0039 §3)
+
+A Project, mailbox and kind (daily, rule, application) hold any number of
+independent digests and automations, identical ones too
+([ADR 0039 §3](../decisions/0039-project-collaboration-scheduled-work.md#3-independent-tasks));
+step `0052_gmail_independent_digests` of migration `0025` dropped `uq_gmail_digests_live`.
+
+- **Targeting** (`gmailTaskTarget.ts`, `resolveGmailTaskTarget`). The propose tools
+  (`source.gmail.digest.propose`, `.application_updates.propose`, each part of
+  `source.gmail.setup.propose`) take `digest_id` (change that one) or
+  `create_new: true` (another one); both → `gmail_digest_target_conflict`. A
+  request naming none creates the first one; while one or more exist it drafts
+  nothing and answers `gmail_digest_target_ambiguous` with `candidates`
+  (`digest_id`, status, schedule, whether it delivers here, set-up time). A digest
+  ended by a refused authorization that still owes a card is offered as such
+  (`needs_new_card`) and, when it is the only one, set up again from it
+  (`rebuilds_digest_id` → `rebuilt_from_digest_id`). In a conversation others read
+  only the owner's tasks delivering there are listed; the rest are counted
+  (`not_listed_elsewhere`). An id of an ended task, of another mailbox, Project,
+  kind or person is `gmail_digest_target_not_found`. `schedule.update` drafts
+  with the row it addresses.
+- **Acceptance** writes a new row for a card naming none (never a change of
+  another) and changes only `replaces_digest_id`, at its frozen version; a
+  rebuild is refused once its ended task is already set up again. Concurrent
+  changes of one task: one applies, the other is `gmail_digest_changed`;
+  concurrent new cards: one task each; a decided card is no longer pending, so a
+  retried decision adds nothing (`uq_gmail_digests_proposal_kind`).
+- **Consent per task.** Each task's `core:gmail_digest` consent carries
+  `plugin_data_grants.subject_id` = its digest id (`ck_plugin_data_grants_subject`;
+  null for the reusable on-demand read scope), so ending, pausing or revoking one
+  never touches another's; the active-consent index includes the subject.
+- **Each by its own id**: `.set_time`, `.set_status`, `.end`, the Project
+  `project_set_status` / `project_set_schedule`, run-now and the `schedule.*`
+  tools address one row; the status lists show every row and, where several
+  of one kind share a mailbox and Project, when each was set up
+  (`gmailDigestHasSiblings`).
+- **Shared sync, effects once.** The mailbox sync stays one per connection and
+  records new mail for every automation (`gmail_digest_mail_items` per digest);
+  each automation runs its own rounds in its own execution conversation.
+  Application facts are keyed by their business effect
+  (`application_mail_facts_source_key`: Project, application, message, effect),
+  so the same effect from a second automation is `replayed` and writes and posts
+  nothing again, while a different effect of the same message is recorded.
+- **Kept limit.** One mailbox updates one Project's applications and one
+  Project's updates come from one mailbox (`APPLICATION_MAILBOX_UNAMBIGUOUS`,
+  `gmail_application_mailbox_conflict`); several automations of that same pair
+  are allowed.
+
+Tests: `gmailApplicationUpdatesDb.test.ts` ("ADR 0039 §3": identical summaries
+and automations, targeting, management by id, concurrent decisions, members
+kept apart, facts once across two automations), `gmailMonitoringStatusDb.test.ts`
+(owed vs. rebuilt), `gmailRoomReadAcceptanceDb.test.ts`, `GmailConnectionsCard.test.tsx`.
+
+#### Sharing a private Gmail summary
+
+The human-only `source.gmail.summary.preview` query and `source.gmail.summary.share`
+command both use the [`source.gmail.summary.share` policy](../architecture/POLICY_ENFORCEMENT_INVENTORY.md#wired_direct-action-inventory)
+([ADR 0033 §6](../decisions/0033-gmail-project-consent-and-private-delivery.md#6-in-place-reads-and-inherited-scope)).
+Both require an assistant message from the caller's private Run in their own
+active, non-Room Project conversation. For that Run, `agent_data_read_logs` must
+record `source.gmail.mail.read` or `source.gmail.digest.read` with the caller as
+owner. The caller must still have Project read access and active membership in
+the destination Room. Both the Room and its selected conversation must be
+active and belong to the source Project. These checks also apply to the mainline.
+
+Preview sends only `source_message_id`, `room_id` and `session_id`. The edited
+excerpt stays in the dialog. The server returns Room readers' display names
+and an `audience_version`. Preview and new posts both call `roomAudience` without
+`sessionId`. A limited Room includes active Room members who can read the Project.
+The mainline includes all Project readers. The list may include people excluded
+by a [frozen conversation audience](rooms.md#conversation-audience). Sharing
+does not expand their access.
+
+The version is the SHA-256 hex digest of the JSON serialization of
+`[source_message_id, room_id, session_id, sortedReaderIds]`, where the last
+element is the sorted array of Room reader IDs. Display names do not affect it.
+
+Post adds the edited `content` and reviewed `audience_version`. For a new write,
+the server rechecks the source and destination under lock, recomputes the
+version and rejects a mismatch with HTTP 409 `operation_conflict`. Even with
+a matching version, the server refuses to post if it cannot verify that all
+sensitive reads belong to the caller or determine all [source conversation
+facts](#on-demand-agent-reads). This refusal carries the same 409 with
+`error.metadata.code` set to `gmail_summary_share_foreign_data`.
+
+Before inserting a new post, `addRoomUserMessage` calls `getRoomConversation`
+to check that the poster can read the selected conversation. If the poster
+lacks access, the share command returns a hidden 404. Preview and receipt
+replay skip this check. On a successful new post, the
+transaction records the excerpt as the owner's own Room message with
+`shared_from: private_gmail_summary` and the provenance described above. It
+starts no Agent Run. When a retry matches a successful receipt, the executor
+rechecks access to the stored result and returns it without recomputing the
+audience or posting again.
+
+[GmailSummaryShare](../../apps/web/src/modules/sources/gmail/GmailSummaryShare.tsx)
+checks only the HTTP status and top-level error code. For either 409 above it
+keeps the edit, discards the share key and reader list, shows the audience
+change warning and requests a fresh preview. If preview fails, the owner can
+reload the list. Once it loads, the owner must review it and click Post again
+with a fresh key. Refreshing cannot resolve a source refusal. Other posting
+errors show a generic failure and an unchanged retry reuses the key.
 
 ### Automatic application updates (ADR 0034)
+
+The optional `item_progress` effect requires a new visible approval or a
+previously approved item-enabled rule for a one-time backfill. Direct and
+combined replacement cards inherit omitted effects only under a live grant
+for the current mailbox generation and Project. A new grant defaults to
+standard facts without item projection. Replacement still requires approval.
+The acceptance transaction rechecks the inherited grant ID and live consent,
+including for a combined card. Omitted effects preserve inbox-only and
+contact scope on earlier live grants.
+Automated requests for references and supplements survive acceptance.
+A renewed completed request replaces the due date, clearing it if absent.
+An outstanding date conflict or human edit goes to private review. Use the
+existing owner read and backfill selection for older threads. The private
+message decision key includes the request subject so success for one
+document cannot hide a conflict for another. Direction is checked against
+the released message. Only `sent` accepts outbound mail. See
+[the item approval](../decisions/0034-gmail-application-updates.md#5a-explicit-project-item-approval).
+
 
 Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
 `sources/gmail/gmailApplicationUpdates.ts` (Agent tools, the fact gate),
@@ -2763,7 +3387,9 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   launch. The card freezes up to 500 distinct incoming or authorized sent messages from those releases, including archived mail.
   Its owner can authorize those historical messages once. The server checks the original
   read grants again at acceptance and inserts missing ledger items with Gmail's receipt times.
-  Existing items retain their outcomes. The private automation independently reads and verifies
+  New cards disclose a recheck of selected done and failed messages at the same receipt time.
+  They reset the selected attempts and retain existing review decisions and pending work.
+  Previously drafted cards keep their original insert-only semantics. The private automation independently reads and verifies
   each new item. Identical active settings preserve the running delivery and its notices.
   After acceptance, the private owner conversation can pass the card ID as `backfill_proposal_id`
   to `source.gmail.application_updates.list`. Each selected message reports its ledger status,
@@ -2783,7 +3409,14 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   their private conversation, or a Room or the mainline (ADR 0034 §2: the card then names its
   `audience` and the automation runs in the owner's private execution conversation) — when PhD Application is enabled for them, bound to the Project and they can edit it.
   Use this tool to update an existing automation for the same Project and mailbox on its
-  existing connection. The owner confirms `contact` along with the allowed effects on the
+  existing connection. A new rule covers inbox and sent mail. On either setup
+  path (`application_updates` on the combined card), a matching active grant
+  can be reused. Pass `change_execution: true` without effects to open the
+  Agent and model picker under the live grant. Changes to effects preserve
+  mail coverage. Only `add_sent: true` requests extending an inbox-only rule
+  to sent mail, effective after owner confirmation. Use a separate application
+  card to preserve a different delivery audience.
+  The owner confirms `contact` along with the allowed effects on the
   same card. Both incoming and outgoing correspondence can then create an email event for
   the matching application. `source.gmail.monitor.propose` drafts standalone keyword or
   label monitors. `source.gmail.setup.propose` can combine application updates with other
@@ -2798,44 +3431,151 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   paused (`gmail_digest_launch_reconfirm_required`) until a new card is accepted, and every Run of it — queued, running
   or settling, with or without `model_channel` in its contract — is of an earlier rule (`applicationRunUnderCurrentRule`,
   `APPLICATION_RUN_CURRENT_SQL`): never claimed, read for, recorded from or settled (ADR 0034 §3). The card shows the mailbox, the facts it may
-  record and the Agent and model. Acceptance (owner deciding directly) writes or changes the one
-  automation of that mailbox and Project with a `core:gmail_digest` consent of purpose
+  record and the Agent and model. Acceptance (owner deciding directly) writes a new automation or changes the one
+  the card names, with a `core:gmail_digest` consent of purpose
   `application_update` on the already opted-in connection, ensures the sync cursor (baseline when no
-  other monitor or automation runs on the connection) and requests a sync. `.list` returns the requesting
-  person's automations of this Project with the current authorization or failure code
-  and earliest automatic retry time, and other members' shared automations content-free
-  (`project_automations`, below). Agent guidance leads with shared rules when present and reports
-  an empty view only when both lists are empty. Per-message outcomes and Gmail links are
-  available only in the owner's private Project conversation. `.set_status`
-  pauses or ends the person's own (ending revokes its consent), and pauses or resumes a shared one as
-  *Project-level management* below allows (`gmail_digest_owner_only` for ending another's,
-  `gmail_digest_owner_card_required` for resuming a private one). Any other resume is a new card: the generic
-  `source.gmail.digest.set_status` refuses `active` for this kind (409) and the Gmail card offers no
-  Resume for it. These and the Run's flag are allowed after the
-  conversation read mail (`egress.ts` `TAINTED_RUN_WRITES`); the Applications writes are not. `.list`
-  records a `core:gmail_digest` sensitive read of the owner in the Run's taint (`recordGmailDerivedRead`,
-  Run taken `FOR UPDATE` before the Gmail mutex, never upgraded).
-- **Project-level management (ADR 0034 §8).** Code: `gmailProjectApplicationUpdates.ts`;
-  `resumeApplicationDigestIn` and `applicationDigestConsentLive` in `gmailDigests.ts`. A *shared* automation
-  is one enabled from a Room or the mainline (`notice_session_id`). `source.gmail.application_updates.project_list`
-  (query, `public_api`, any Project reader; others 404) lists the Project's shared automations whose
-  consent is live for exactly that Project, mailbox and purpose: owner and name, status, effects,
-  Agent and model, coverage start, last round (status, finish time, code), failure code and count,
-  retry time and the caller's `can_pause`/`can_resume`. No mailbox address, counts, per-message
-  outcomes, Gmail links or ledger. `.project_set_status` (command, `public_api`) lets a Project editor
-  (`canWriteProject` under `lockAuthority`, before the owner's person, mutex, connection, digest
-  `FOR UPDATE` and consent `FOR SHARE`) pause an active one (already paused stays as it is, keeping any
-  pause reason) or resume one paused by hand (no `last_error_code`). Resume keeps the same card
-  (rule version), Agent, model and consent: no grant is created or widened. Coverage restarts at the
-  resume, so mail received while paused is skipped. The sync is ensured as at acceptance. It first
-  rechecks that the owner still edits the Project and has PhD Application enabled and bound, that
-  the Agent is still the Project's and that the private execution conversation still admits it.
-  Refusals (409, `error.metadata.code`): `gmail_digest_project_edit_required` (a viewer),
-  `gmail_digest_consent_ended`/`gmail_reauth_required`, `gmail_digest_owner_card_required` (paused for
-  a reason), `gmail_digest_applications_unavailable`, `gmail_digest_agent_not_in_project`,
-  `gmail_digest_audience_not_owner`. A private automation, another Project's (a cross-Project id)
-  and another Space's are the hidden 404. Ending, changing, reconnecting and revocation stay the
-  owner's. Tests: `gmailApplicationUpdatesDb.test.ts` ("ADR 0034 §8").
+  other monitor or automation runs on the connection) and requests a sync.
+  The [Agent gateway](../architecture/POLICY_ENFORCEMENT_INVENTORY.md#system-actions-and-agent-tools)
+  uses `source.gmail.digest.propose` for the proposal and `source.gmail.application_updates.manage`
+  for both `.list` and `.set_status`. All three require the same manual Project turn (`ownerTurn`).
+
+- **Daily catch-up** ([ADR 0034 §1a](../decisions/0034-gmail-application-updates.md#1a-daily-catch-up-instead-of-frequent-checks)).
+  `fallback_check` on `.propose` (or on the combined card's `application_updates`) sets when the
+  rule looks for mail the new-mail trigger missed: `frequent` (default, every existing rule),
+  `daily` at `local_time` in `time_zone` (validated IANA zone, else `gmail_digest_time_zone_invalid`),
+  or `schedule` with any `ScheduleSpec` (an interval anchored when first set, several times a
+  day, weekdays, month days, nth weekdays, cron lists, a start or end, or `once`: one check at a
+  later time; stored in `gmail_digests.catch_up_schedule` with `local_time`/`time_zone` null; a
+  rule without a further slot is `gmail_catch_up_schedule_invalid`; any gap is accepted). After a
+  one-time or ended rule's last due check nothing is due and the automation stays off the
+  mailbox's frequent checks (`gmailSyncPollWantedSql`: any catch-up rule replaces them; only a
+  card with `frequent` brings them back): a push still wakes a sync, the watch is renewed on its
+  own idle schedule (`gmailIdleIntervalMs`, each sync also looking for new mail), failed syncs
+  retry, and other rules of the mailbox keep their checks; the card and the owner's status say
+  so. A last slot reached while a check runs waits for it instead of being absorbed. Asking again for the rule in force (an interval without its
+  own `anchor_at` keeps the stored anchor) is `already_allowed`.
+  Alone on an existing rule under live consent it drafts a schedule-only `gmail_digest_create`
+  card (`schedule_only`, `replaces_fallback_check`, private to the owner even from a Room or the
+  mainline, no execution picker); an unchanged setting is `already_allowed`. Every card on an
+  existing rule freezes `replaces_fallback_check` and `replaces_schedule_revision`
+  (`gmail_digests.schedule_revision`, step `0043_gmail_application_schedule_revision` of migration `0025`), which
+  every accepted schedule-only or full card moves; acceptance refuses (`gmail_digest_changed`) when
+  the rule's card, its setting or that revision differ, so a card drafted at A is refused after
+  A → B → A. Acceptance (`applyApplicationScheduleCard` → `applyApplicationSchedule`) then writes
+  only `local_time`, `time_zone` and the catch-up columns; status, consent, effects, runtime
+  binding and coverage stay, and a paused rule stays paused. A card that only adds selected mail
+  (`backfill`) to the running rule and also changes `fallback_check` applies that schedule the same
+  way in the same transaction, keeping its consent and the delivery in flight. In the combined
+  card, `fallback_check` alone that equals the rule's current one (also when the rule is paused,
+  delivers elsewhere or its runtime changed) adds no part and is reported in `not_changed` (paused
+  rules: "stay paused") while every other part stays on the card; it never resumes, moves or
+  re-binds the rule. Pausing to change it is wrong; the `set_status` description and the status tool's
+  next step say so. Code: `gmailApplicationCatchUp.ts` (setting, card texts, status,
+  `startDueApplicationCatchUps`), step `0042_gmail_application_catch_up` of migration `0025` (`catch_up_*`
+  columns, `ck_gmail_digests_catch_up*`, partial index `ix_gmail_digests_catch_up_due`), heartbeat task
+  `gmail_application_catch_up_scheduler` (before the mailbox sync scheduler). At the slot
+  (`nextGmailDigestSlot`, so DST and day boundaries follow the zone; a missed slot runs once) it
+  starts the rule's recovery scan flagged by `catch_up_started_at`, from the last checked time
+  minus 10 min (first: 24 h, never before `covered_until`) and requests a sync. The sync lets the
+  mailbox's ordinary check go first, lists up to 5 pages of 100 ids within 7 days, skips ids already
+  in `gmail_digest_mail_items`, records the rest once for the ordinary delivery, and sets
+  `catch_up_last_at`, `catch_up_last_found` and `catch_up_partial`. A running failure recovery
+  postpones it 5 min. Pause (by hand or by itself: its launch or runtime needs a new card, or a
+  delivery settlement pauses it after three failures or model fallbacks in a row or a
+  `gmail_digest_read_limit`), end, consent loss or a switch back to `frequent` drops it and its next
+  slot (`GMAIL_CATCH_UP_STOP_SET`, or `gmailCatchUpStopSetWhen` guarded by the settlement's own pause
+  decision so a settlement that does not pause changes none of it: the recovery window is cleared
+  only when it is the daily check's, never the owner's own failed-delivery recovery); resume
+  restarts coverage at the resume (paused-period mail: the owner's one-time backfill). Rows carry
+  `catch_up` for the owner (`.list`, Project applications, `monitoring.status.list`'s `next_run_at`).
+
+  `.list` returns the requester's own `automations` in this Space and Project (up to ten newest,
+  including rules ended within the last 30 days), with authorization or failure code and earliest
+  automatic retry time. In a shared conversation these rows omit the mailbox address, message
+  counts (`mail_items`) and `recent` outcomes, including Gmail links and candidate application IDs.
+  A backfill report request there fails with `gmail_backfill_private_results`. The Run records
+  a sensitive `core:gmail_digest` read via `recordGmailDerivedRead` only if `ownerOnlyConversation`
+  holds (no Room, owner the sole reader) and the result includes at least one of the owner's rules
+  or a backfill report. The Run is locked `FOR UPDATE` before the Gmail mutex, without an upgrade.
+  Separately, `project_automations` lists only other members' shared rules as below, in either
+  conversation type. Those rows alone add no sensitive read. Guidance leads with shared rules
+  when present and reports an empty view only when both lists are empty.
+
+  `.set_status` uses the owner's digest commands to pause or end their own rule, including a
+  shared one. Ending revokes consent. Ending another member's shared rule returns
+  `gmail_digest_owner_only`. Pausing another member's shared rule or resuming any shared rule
+  uses the editor checks below. Private rules always need a new owner card to resume
+  (`gmail_digest_owner_card_required`). The generic `source.gmail.digest.set_status` refuses
+  to resume any paused application rule (409) and the Gmail card offers no Resume for it.
+
+  In the current code, an owner's repeat pause via the Agent's `.set_status` or the owner's
+  `source.gmail.digest.set_status` calls `setGmailDigestStatusIn`. It leaves the application
+  rule paused and clears `last_error_code` only for `gmail_digest_run_failed`,
+  `gmail_digest_model_handoff_required` or `gmail_digest_window_incomplete`. A shared rule
+  can then pass the editor's pause-reason check, subject to all other live checks below.
+  [ADR 0034 §7](../decisions/0034-gmail-application-updates.md#7-review-and-settlement)
+  requires a new owner card after repeated delivery failures and excludes manual resume under §8.
+
+  These tools are decided by the live rule, consent and audience checks here; holding the mail does
+  not restrict them. The scheduled delivery Run is offered only
+  [`mail_fact.apply`](../architecture/OFFICIAL_OPTIONAL_MODULES.md#phd-application-package) and `.flag` as writes.
+- **Project-level management ([ADR 0034 §8](../decisions/0034-gmail-application-updates.md#8-management-and-results)).**
+  [Project operations](../../server/src/modules/sources/gmail/gmailProjectApplicationUpdates.ts)
+  use `source.gmail.application_updates.project_manage` for the two human-only `public_api` actions.
+  `source.gmail.application_updates.project_list` shows any Project reader shared rules,
+  including their own. The Agent's `project_automations` excludes the requester's rules before
+  applying the limit. Both queries select the 50 newest active or paused application rules
+  enabled from a Room or the mainline (`notice_session_id`) in this Space and Project.
+  [`applicationDigestConsentLive`](../../server/src/modules/sources/gmail/gmailDigests.ts) then
+  retains only rules with the owner's live `application_update` consent for that exact Project
+  and mailbox connection (active, opted in, matching generation, owner still an active member
+  with Project read access). Each row includes owner, name, `mine`, status, effects, Agent and
+  model, coverage start (`covered_until`), last successful delivery (`last_delivered_at`), latest
+  round (status, finish time, code), `last_error_code`, `failure_count`, retry time for active
+  rules and the caller's `can_pause`/`can_resume`. It omits mailbox address, message counts,
+  per-message outcomes, Gmail links and ledger.
+
+  The human command `.project_set_schedule` ([ADR 0039 §2–3](../decisions/0039-project-collaboration-scheduled-work.md))
+  calls `setProjectApplicationAutomationSchedule`: an editor (the owner too) changes only a live shared rule's
+  missed-mail check (`fallback_check`: daily, any `ScheduleSpec`, or frequent) at once, without a card, under the
+  same locks and live consent as `.project_set_status`, through `applyApplicationSchedule`. Push, consent, card,
+  facts, Agent and model, destination, pause and every other rule stay; `schedule_revision` moves, so a pending
+  owner schedule card drafted earlier is refused. The output is `changed` plus the rule's description, never the
+  mailbox. The `schedule.update`/`.set_status`/`.run_now` tools on a live `gmail_application_update` shared with the
+  turn's Project take the same path for its editors (a viewer gets `schedule_not_manager`); a private rule's
+  timing still changes only on its owner's schedule-only card. When `schedule.update` targets an ended, unreplaced
+  shared rule whose earlier Gmail authorization was lost (`gmail_reauth_required`, within 30 days) on a reconnected
+  mailbox (`recoverEndedSharedApplicationUpdate` in `projectResources/gmailApplicationUse.ts`), a Project writer
+  covered by a live current-generation Project offer (`project_resource_grants`, matching `resource_generation`,
+  unexpired, purpose, member/owner, Task, outputs excluding `item_progress` unless explicitly offered, read scope and
+  `max_tasks`, preserving the original shared `notice_session_id`) creates the replacement automation at once with
+  `rebuilt_from_digest_id` linked and the requested `ScheduleSpec` applied (old history kept, no owner re-confirmation,
+  audited as the real operator). Without a covering current-generation offer, a non-owner writer's safe request goes
+  privately to the mailbox owner (`project_resource_request` carrying `rebuilds_digest_id` and the frozen schedule;
+  approval rechecks and creates the replacement once without switching accounts) and the owner's own turn drafts
+  their rebuild card (`confirmation`). Manually stopped, upgrade-retired and already-replaced rules are never revived,
+  stale-generation offers are never treated as live authorization, and disconnected/reauth/reads-off mailboxes fail
+  accurately without requesting. Reconnecting never restarts ended rules on its own.
+
+  The human command `.project_set_status` calls `setProjectApplicationAutomationStatus` with
+  `lockAuthority: true`. After the actor pin, `canWriteProject` locks the Project and caller's
+  memberships `FOR SHARE`. The Agent's shared editor path already holds the Run `FOR SHARE`
+  and passes `lockAuthority: false` for the same edit check. Both then lock the owner, Gmail
+  mutex, connection `FOR SHARE`, digest `FOR UPDATE` and consent `FOR SHARE`. Under live consent an editor
+  may pause an active rule. Repeating a pause through this Project editor path preserves any
+  existing reason. To resume a paused shared rule, the editor path checks that the current
+  `last_error_code` is null and rechecks the owner's edit access, PhD Application enablement
+  and binding, Project Agent membership and the owner's private execution conversation.
+  `resumeApplicationDigestIn` keeps the same card (rule version), Agent, model and consent,
+  creates or widens no grant and ensures sync as at acceptance. Coverage restarts at resume,
+  skipping mail received while paused.
+
+  Human API refusals (409, `error.metadata.code`) include `gmail_digest_project_edit_required`
+  (viewer), `gmail_digest_consent_ended`/`gmail_reauth_required`, `gmail_digest_owner_card_required`
+  (pause with a reason), `gmail_digest_applications_unavailable`, `gmail_digest_agent_not_in_project`
+  and `gmail_digest_audience_not_owner`. Non-readers and commands targeting private rules or
+  another Project or Space get a hidden 404. Ending, changing, reconnecting and revocation stay
+  with the owner. See `gmailApplicationUpdatesDb.test.ts` ("ADR 0034 §8").
 - **Project status.** The Applications board shows the signed-in mailbox owner's
   application automation for that Project using the existing owner-scoped Gmail
   digest API. It shows processing status, counts, the last delivery or error,
@@ -2843,7 +3583,7 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   For the owner's own shared automation paused by hand it also offers Resume
   (`.project_set_status`). Below it, "Shared with this Project" lists other members'
   shared automations from `.project_list`, with Pause/Resume for editors and a
-  read-only note for viewers. The Project overview notice also counts a paused or
+  read-only note for viewers. Both standalone and Project overview notices count a paused or
   failing shared automation as interrupted.
   The board requests `application_review_project_id` on the digest list. While
   the owner can still read that Project and the consent is live, the card
@@ -2882,10 +3622,17 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   contact event or kept for review. An unambiguous out-of-office reply can also
   be classified by the Agent when that header is absent. Unrelated automated
   mail is still skipped. The change uses the existing contact effect, applies
-  to later Runs where it is enabled, and does not replay settled mail.
+  to later Runs where it is enabled, and does not replay settled mail automatically.
+  New contact cards disclose structured progress (`correspondence_progress`). Record
+  supported topics, proposal page cap and next step on the initial contact call or explicitly
+  select `correspondence_only`. Automatic replies and older cards cannot include progress.
+  Unrepresentable details and possibly incomplete historical replays go to private review.
 - **Delivery.** `startGmailDigestDelivery` for this kind needs pending items and a passed
   `next_run_at`. After a successful delivery, the next scheduler tick can take an
-  existing backlog. Once the queue is empty, a ten-minute interval batches new arrivals.
+  existing backlog. Once the queue is empty, the next round waits at most 60 s from that settlement
+  (`GMAIL_APPLICATION_BATCH_INTERVAL_MS`), so mail arriving together shares a Run. Later arrivals never extend
+  that wait. A sync that records new mail starts a due round itself instead of waiting for the heartbeat.
+  At most one round of a rule runs at a time, none starts without pending mail, and failure backoff, quota and authorization checks still apply.
   Start refuses a conversation other than the owner's
   private one (`gmail_digest_audience_not_owner`), a changed binding or a model that no longer resolves to
   the confirmed `pinned_model`, or a binding frozen without one (`gmail_digest_runtime_changed`), pauses a
@@ -2941,8 +3688,17 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   requires the Run's `rule_version` to be the automation's current card; accepting a new card fails a
   running delivery of the earlier version (`gmail_digest_rule_changed`) and leaves its messages pending.
   Settlement of a successful, fully read delivery
-  stores the reply and marks `done` the pending items released to the Run's final launch
-  (`applicationMailReleasedToRun`); one only an earlier launch read stays pending for the next delivery.  A
+  uses `applicationMailReleasedToRun` to consider only mail released to the finishing launch.
+  Earlier-launch-only mail remains pending. Migration 0025 adds per-delivery `processing_results`.
+  The plugin host stamps each fact decision in the fact transaction, keyed by application,
+  effect and deadline kind. The owner's private recent and backfill lists distinguish a new
+  record, a replay, an unchanged value, an explicit no-update decision and unresolved work.
+  A legacy done row without evidence proves no write. The automation uses the flag action
+  with `no_update` for unrelated mail. This decision is launch-bound and cannot mask a fact.
+  A stored conflict goes to review even if another effect succeeded. Missing decisions and
+  unresolved revision conflicts use the message attempt counter: retry once on a fresh item,
+  otherwise keep for review. Settlement warns the owner in the same transaction. The shared
+  status remains content-free.  A
   frozen message carrying SPAM, TRASH, DRAFT, CHAT or SENT outside the card's coverage when the read
   fetches it is withheld from the Agent and settled by that
   release as examined and not eligible (`done`, reason `not_eligible`, shown without a reason), outside the
@@ -2961,39 +3717,60 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   only `APPLICATION_RUN_CURRENT_SQL`) and the scheduler does not wait for it (`startDueGmailDigests` judges a
   running delivery by that same SQL). Stopping or refusing a delivery on this basis leaves recorded mail review
   flags, facts and audit records intact.
-- **Writes.** Only `plugin.phd_application.mail_fact.apply`, through `gmailApplicationFactAdmitted` in both
-  the operation host's `authorize` and the egress check: the running delivery's Run, the targeted
-  Project, live consent and owner-only audience, the pinned runtime and current rule version, a frozen
-  message released to the request's own launch (`agent_data_read_logs.launch_id`) with exactly its `received_at`, an allowed effect,
-  verified direction for correspondence and received mail as the source for institutional facts,
-  and no sensitive read besides the owner's own mail of this Project (`onlyOwnProjectMail`: an on-demand
-  read inherited from the same private conversation counts only with its verified `gmail_scope` and a
-  live `core:gmail` consent; anything unknown, foreign or unscoped refuses). Lock order — the one of the
-  digest read's release, so a fact of one page and the next page's release of the same Run never deadlock:
-  the Project `FOR UPDATE` and its audience, taken in the registration's `resolve` before the operation
-  core's actor pin (`lockAgentProjectBeforeActor`; a refusal is left to `authorize`, a database error is
-  rethrown) → the pin (person, Run `FOR SHARE`) → the request's
-  launch attempt `FOR SHARE` → owner + Space mutex → connection `FOR SHARE` → digest `FOR SHARE`
-  (`lockedAutomationDelivery`, also for the flag), taint read `FOR SHARE`. The release takes Project
-  `FOR SHARE` → person → Run `FOR UPDATE` → attempt → mutex → connection → consent. So does every Agent
-  release of a Project-bound plugin result — `application.list`/`.get` of the same Run among them — whose
-  gate takes the Project with the person's member row before people and the Run
-  (`plugins/operationRegistry.ts`). Every other Project-bound command of an Agent (`application.update` and
-  the rest of the package) takes its Project in `resolve` the same way, so an ordinary write never holds the
-  Run `FOR SHARE` while it waits for the Project such a release (or the owner's on-demand mail read's) holds
-  `FOR SHARE` while it waits for the Run; the core Task and Board commands of an Agent (`task.create`,
-  `task.update`, `task.report` and the other Task-addressed actions, `board.configure`,
-  `task.move_to_column`) take their Run's Project before the pin the same way, after the idempotency
-  reservation (`lockBeforeActor`, `PROJECT_WORK.md`). A person's
-  command holds no Run and a query no lock before its release. The ledger
-  `plugin.phd_application.mail_fact.list` answers the owner directly, or an Agent only in a Run of the
-  owner's private conversation of that Project (`gmailApplicationFactsAudienceAdmitted` in the operation
-  host's `authorize` and again in the release gate); its release records a `core:gmail_digest` sensitive
-  read of the owner in the Run's taint, so a Run that read only the ledger still makes no outward write,
-  and its call is reduced in event logs like `.list` (`PRIVATE_TOOL_CALL_ACTIONS`).
-  `source.gmail.application_updates.flag` keeps a released message for review (`review`, a fixed reason,
-  at most five candidate application ids) under the fact's checks of runtime, model, launch, consent and
-  audience, so a Run that fell back to another model cannot stop a message from being retried.
+- **Writes.** `source.gmail.application_updates.flag` and `plugin.phd_application.mail_fact.apply`
+  both require the Run of a running delivery under the owner's active application-update rule.
+  [`lockedAutomationDelivery`](../../server/src/modules/sources/gmail/gmailApplicationUpdates.ts)
+  checks the current rule, frozen runtime and model, and the request's still-current launch.
+  A reported fallback blocks both through commit. `gmailDigestRunAdmits` must return the
+  automation's own live grant and still admit the Agent and the owner-only private Project audience.
+  The message must be frozen for that delivery, still `pending` or `review`, and
+  [released](../../server/src/modules/sources/gmail/gmailDigestReadOperation.ts) to that Run and launch.
+  `releasedMessage` requires a digest read log for incoming or sent mail with that message ID and
+  `agent_data_read_logs.launch_id`. An automatic-reply marker alone cannot establish release.
+
+  - **Review.** `flag` sets the item to `review` with a
+    [fixed reason](../../packages/protocol/src/gmail.ts). The optional list accepts up to five
+    candidate application IDs. The writer stores distinct IDs. For `conflict`, it first requires
+    an existing `application_mail_facts` row with `outcome='conflict'` for the same Space, user,
+    Project and source message. A revision conflict alone leaves no such row.
+  - **Facts.** Only `mail_fact.apply` writes application facts. The plugin host checks enablement,
+    Project binding and write access. [`authorize`](../../server/src/modules/plugins/operationRegistry.ts)
+    uses `gmailApplicationFactAdmitted`.
+    The target must match the automation's Project, `source.received_at` must equal the item's receipt
+    time to the millisecond, and the card must allow the effect. A `contact` must match the logged
+    direction. All other effects require inbound mail. Only an inbound contact may set
+    `automatic_reply: true`. A logged automatic reply requires that setting. An inbound
+    contact may also carry it without a logged marker. The
+    [Applications package](../architecture/OFFICIAL_OPTIONAL_MODULES.md#phd-application-package)
+    decides replay, revision and ordering under the application row lock.
+
+    For facts alone, `onlyOwnProjectMail` requires Run taint with no personal Memory grants or
+    non-instructing owners. Every plugin read must name the owner, including inherited reads.
+    At least one sensitive `core:gmail_digest` entry is required. The helper skips further scope
+    and grant checks on digest entries. Every other entry must be a sensitive on-demand `core:gmail`
+    read with this Project's `gmail_scope.project_id` and a still-live grant for that owner and
+    Project (`gmailAgentReadConsentLive` checks each distinct `grant_id`). The delivery, audience
+    and launch checks above apply independently.
+
+  - **Lock order.** For facts and other Project-bound Agent plugin commands, `resolve` takes the Project
+    `FOR UPDATE` and its audience before the actor pin (person, Run `FOR SHARE`).
+    `lockAgentProjectBeforeActor` leaves refusals to `authorize` and rethrows database errors.
+    Both facts and flags take the launch attempt `FOR SHARE` → owner + Space mutex → connection
+    `FOR SHARE` → digest `FOR SHARE`. Facts read taint `FOR SHARE` without upgrading the Run lock.
+    Digest read release takes Project `FOR SHARE` → person → Run `FOR UPDATE` → attempt → mutex →
+    connection → consent. Project-bound Agent plugin releases also lock the Project and membership
+    before people and the Run, avoiding lock inversion with a concurrent command.
+    [Agent Task and Board commands](../architecture/PROJECT_WORK.md#9-what-this-surface-does-not-write) take the Project
+    after idempotency reservation and before the pin. A person's command holds no Run and a query
+    takes no such lock before release.
+  - **Ledger.** `plugin.phd_application.mail_fact.list` returns the owner's own rows for applications
+    they can still read. `gmailApplicationFactsAudienceAdmitted` admits the owner directly or an
+    Agent only in the owner's private conversation of that Project with the owner as sole reader.
+    Release rechecks plugin enablement, Project access and binding. For Agents,
+    [`releasePluginResult`](../../server/src/modules/plugins/releaseGate.ts) repeats the audience
+    check under the Run lock and records a sensitive `core:gmail_digest` read for the owner.
+    Even a ledger-only read keeps the Run's outputs private. The marker alone cannot authorize a
+    fact. Event logs reduce the call like the automation's `.list` (`PRIVATE_TOOL_CALL_ACTIONS`).
 - **Mail processing records** contain ids, times and codes. Settled items are pruned after 30 days.
   Recorded email events use the Applications contact history. Mail bodies and subjects stay out of
   that history and shared notices. Tests: `server/test/gmailApplicationUpdatesDb.test.ts`.
@@ -3048,15 +3825,25 @@ See [ADR 0034](../decisions/0034-gmail-application-updates.md#3-owner-chosen-exe
   `execution` (preselected Agent name and model, `available_choices` models, `unavailable_choices` configurations,
   `more_on_card` when the list continues) and the card text says what runs, what is read, what may
   change and where results go. The card freezes the rule it changes: `replaces_digest_id` / `replaces_proposal_id`
-  (the live automation and its accepted card, or null for a new one — "none" is a version too, see acceptance).
-- **Choosing** (owner, pending and unexpired card only, while they read the Project — also for a replayed choice;
-  anyone else 404): `source.gmail.application_updates.execution_options` (query: scope, `configurations`, `selected`,
-  `next_cursor`, the card's text, `card_revision`) and `.select_execution` (command: configuration and model rechecked, card
-  redrawn in place through `lockProposalTransitions` + `revisePendingPayload`; 409
-  `gmail_digest_execution_unavailable` with `reason`, `gmail_card_not_pending`, `gmail_card_outdated` for a combined
-  card drafted before parts kept `card_summary`). Both recheck that the owner can still edit the Project
-  (`gmail_digest_applications_unavailable`) and that the asking conversation still has only the readers the card
-  names (`gmail_digest_audience_changed`). Two choices racing on one card are taken one at a time (the second may be
+  (the automation the request names by `digest_id` and its accepted card, or null for a new one; see
+  [Several tasks of one kind](#several-tasks-of-one-kind-adr-0039-3)).
+- **Choosing** is restricted to the owner's private `gmail_digest_create` of kind `application` or `gmail_setup`
+  (`ownerCard`, otherwise hidden 404). The `source.gmail.application_updates.execution_options` query and a new
+  `.select_execution` command both require a pending, unexpired card (409 `gmail_card_not_pending`). Selection also
+  returns that error if the card is linked to an operation request. For a setup card without an application part,
+  the query returns `applies: false` and the command refuses with 409 `gmail_card_not_application`.
+  With an application part, both recheck Project read access (hidden 404), edit access
+  (409 `gmail_digest_applications_unavailable`) and the asking conversation
+  (owner alone or all current readers covered by the card, 409 `gmail_digest_audience_changed`).
+  The query returns `scope`, `configurations`, `selected`, `next_cursor`, the card's `summary` when available and
+  `card_revision`. Under `lockProposalTransitions`, selection rechecks the configuration and model, then revises
+  the card in place (`revisePendingPayload`) without approving it or starting the automation. A 409
+  `gmail_digest_execution_unavailable` includes `reason` only when known and different from `not_offered`.
+  A combined card missing another part's `card_summary` cannot be redrawn (409 `gmail_card_outdated`).
+  On a matching command replay the executor reauthorizes the request and audits the policy decision. For a stored
+  success, `authorizeResult` repeats `ownerReads` (private card ownership and Project read access for an application
+  part). The executor returns the recorded choice without rerunning selection or its status, expiry, edit,
+  audience or model checks. Two choices racing on one card are taken one at a time (the second may be
   refused retryable, `idempotency_in_progress`); only the revision now on the card is accepted. Web:
   `GmailApplicationExecutionChoice.tsx`, one control for every decision entry: first "Agent and runtime" (available
   configurations; unavailable ones listed once below with their reason), then "Model" for the configuration shown (its
@@ -3074,13 +3861,13 @@ See [ADR 0034](../decisions/0034-gmail-application-updates.md#3-owner-chosen-exe
   (`ProposalDetailPage.tsx`), which shows the same choice to the owner and sends its revision. The Proposal list and
   Today offer no Accept for such a card (`chosen_on_card` on the Proposal DTO and the home summary,
   `proposals/cardChoice.ts`) and link to its detail instead; an ordinary summary card keeps its own confirmation.
+  `chosen_on_card` also marks a Gmail monitor card whose mailbox is chosen on it: the detail and list pick the choice
+  by type (`modules/memory/cardChoice.ts`) — its mailbox, never an Agent and model, and no execution options read.
 - **Acceptance** requires the shown revision (`gmail_card_revision_required` without one; the proposal service
   refuses another with `proposal_revision_changed`), refuses `gmail_digest_applications_unavailable` (owner no longer
-  edits the Project), `gmail_digest_changed` (the frozen rule is no longer the live one: another card changed it, the
-  owner ended it, or one was created since a card for a new one; a card that changes none — a first card, or one
-  drafted before the freeze — is accepted only if no automation of the mailbox and Project was live when it was
-  drafted or since, so of two first cards the second never starts the rule again after the first was accepted and
-  ended, while a card drafted after the end does), `gmail_digest_execution_unselected` (nothing chosen) and
+  edits the Project), `gmail_digest_changed` (the rule the card names is no longer at the frozen version: another
+  card changed it or the owner ended it; a card naming none is always a new automation beside any others, ADR 0039 §3),
+  `gmail_digest_execution_unselected` (nothing chosen) and
   `gmail_digest_execution_unavailable` (`applicationExecutionCheck`, with its `reason`; also applies to cards
   that lack the approved conversation launch mode under ADR 0034 §3), then binds the owner's private execution conversation to the choice for
   every card (private, Room or mainline) and requires the exact frozen binding. The asking conversation's later
@@ -3094,7 +3881,9 @@ See [ADR 0034](../decisions/0034-gmail-application-updates.md#3-owner-chosen-exe
   its conversation's own Agent with `projectAdmission: "conversation"` — that conversation's admission, exactly as it
   is drafted and accepted there (an earlier turn keeps a removed Agent admitted; no Assistant).
 - **Combined card**: each part keeps its line (`card_summary`); the application part's choice redraws the whole
-  card (`gmailSetupSummary`). An automation is reused while its execution conversation still binds its confirmed
+  card (`gmailSetupSummary`). From a Room or the mainline, new on-demand reading adds the card's audience text
+  (`gmailCardAudienceText`) unless a part's line already states that same audience (a shared digest or full application
+  part); a schedule-only part or a `not_changed` line names none, so the card still does. An automation is reused while its execution conversation still binds its confirmed
   configuration, wherever it was asked, and only when its binding carries `conversation_launch`: an earlier one
   awaiting a new card is drafted again and changed in place (ADR 0034 §3).
 - **A non-Claude configuration** (ADR 0034 §3): any configuration the owner's conversation can run is offered and runs —
@@ -3178,6 +3967,19 @@ See [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md) 
   historical rows and their posting markers. A legacy deadline with no stored kind keeps the generic label. `.list` in a conversation someone else reads omits the
   mailbox, per-message outcomes and links and records no derived read; `.set_status` works there too. Rows
   are pruned after 30 days.
+- **Application updates on a mailbox offered to the Project** ([ADR 0039 §2](../decisions/0039-project-collaboration-scheduled-work.md#2-resource-scopes-are-independent-of-membership);
+  grants in [Projects](../architecture/PROJECTS.md#project-resource-grants)). A writer the owner's
+  `gmail_mailbox` offer covers sets up any number of application automations on that mailbox without a card
+  (`source.gmail.application_updates.project_create`, `projectResources/gmailApplicationUse.ts`,
+  `gmailGrantedApplicationUpdates.ts`). Each runs privately with the owner's Agent and model. Results post in the
+  Project mainline, and the writer never reads mail. Beyond the offer, the create returns `state: "requested"`
+  and the owner's `project_resource_request` card continues it once on approval. In `startGmailDigestDelivery`,
+  `admitGrantedApplicationRun` only checks the offer at the old place, ending a task it no longer covers.
+  `reserveGrantedApplicationRun` takes one of `max_runs_per_day` only after every other start condition
+  (recovery window, pending mail, notice continuation, busy conversation), just before the delivery is created,
+  and `recordGrantedRunStarted` counts it with the start. A capped start waits with
+  `gmail_resource_grant_daily_limit` and `retry_not_before`. Ending the offer or the use ends the digest and its
+  consent (`endGrantedApplicationDigest`).
 - **One card** (`gmailSetupProposal.ts`, `source.gmail.setup.propose`, proposal `gmail_setup`). Each part is
   drafted by `proposeGmailDigest` / `proposeGmailApplicationUpdates` in draft-only mode and accepted by
   `applyGmailDigestCard` (and, for reading, the `core:gmail` `on_demand_read` consent after the approval's
@@ -3189,11 +3991,14 @@ See [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md) 
   binding, new consent; coverage and deliveries kept; a running delivery ended), or refuses 409
   `gmail_digest_changed` once it ended or its card or time differs from the frozen version — so of two such cards
   accepted in either order the stale one never overwrites the newer setting, also not through re-confirmation. `gmail_digests` is unique per (`proposal_id`, `kind`).
+  Which digest a part changes is resolved per part like a direct card (`rule_digest: true | { digest_id | create_new }`,
+  `application_updates.digest_id | create_new`); a part naming none while several exist is reused when one of them
+  already matches exactly, else the whole card is refused with that part's choice.
 - **Digest configuration** (`digestRuntimeMatches`). Daily and rule cards freeze `runtime_binding` and say
   what they run on; acceptance refuses a changed binding; start pauses a changed or legacy digest with
   `gmail_digest_runtime_changed` before any Run or Gmail request; the generic resume refuses it
   (`setGmailDigestStatusIn`); a new card in its conversation reactivates it in place
-  (`GMAIL_DIGEST_RECONFIRM_CODES`, replacing its consent). Every digest turn passes `pinnedSessionConfig`
+  (the card naming it by `digest_id`, replacing its consent). Every digest turn passes `pinnedSessionConfig`
   (private turns in `queueUnattendedPrivateTurn`, Room and mainline turns in `prepareRoomConversationBackends`),
   so a live session that does not apply the confirmed options fails the turn. `digestRunOnConfirmedRuntime`
   checks the Run itself: at start right after it is created (conversation backend, profile; a mismatch rolls
@@ -3205,8 +4010,8 @@ See [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md) 
   before a lease), so the proxy refuses every later request of the Run — after mail was read — naming another model.
 - **Project mailbox read access.** The mailbox owner can select Projects in Connectors → Gmail and save shared read access in one submission, or accept a Project-wide card in a conversation. The Connector's `PUT /api/v1/me/connectors/gmail/:connectionId/projects` requires explicit `share_with_project_members: true` and stores both the owner's on-demand consent and the shared grant under the Project and mailbox locks. Both paths use the same delegation writer. The delegation has no grantee or query scope, and its `proposal_id` is null for a Connector save. Mailboxes list shared Projects in `project_ids` and old personal-only consents in `owner_only_project_ids`. The owner can select an earlier personal-only Project to share it.
   When someone else requests a new member, the Project roster writer creates a private approval card for each applicable shared mailbox owner. The request adds no access until every required owner approves. The final approval rechecks the original requester, the proposed member and the current sharing owners under the Project audience lock. Members use the same read-only Gmail tool with their own search terms. Every call checks current Project access, the conversation audience and the live mailbox grant; the same checks run before Google requests and result release. Owners can revoke the grant under Connectors → Gmail. Individual cards limit access to the named member and approved search scope.
-  Editors may ask an Agent in that Project to record application, deadline or contact facts from mail read in the same Project. One decision (`gmailDerivedProjectWriteDecision`, `plugins/egress.ts`) covers every Gmail-derivable Project write: the Applications writes including `application.create`, `update_status`, `record_submission` and the approval of `propose_status`, contact writes, and the bounded Task create, edit and batch paths, including Tasks created from application deadlines. It checks Project write authority first, then the current conversation audience, then every Gmail read the Run holds, directly or inherited from its conversation, by the provenance recorded at that read's release (`gmail_scope`: Project and grant). The mailbox owner's own turn uses their live on-demand consent; for Applications and contact writes only, also one renewed for the same mailbox and Project after the original ended. Task writes need the original consent live, so after a renewal the owner records a Task from mail in a new conversation. Anyone else's turn needs every read to have been made under a Project-wide share (no named member, no search scope) of that Project that is still live (`gmailSharedProjectWriteDecision`). A later share does not cover earlier reads made under an individual or owner-only grant or an ended share. The recovery is a new conversation in the Project that reads the mail again under the share. Revoking the share blocks the writes again. The share and its connection are held `FOR SHARE` through the write. An approval-gated write is decided again when its proposal applies, through the same policy request (`registeredPolicyRequest`) for the frozen requester and in the applying transaction. If a share was revoked meanwhile, nothing applies: the request fails with the refusal below and the proposal is decided as superseded. A share covers only the reads it released. The Run's taint keeps a read's owner (`pluginReadOwner` items, the read's `plugin_reads` entry) apart from ordinary private or selected content of a non-instructing owner (`ordinary_owner_user_ids`). The mailbox owner's own artifacts or retrieved items in the same context are therefore never covered. A summary written before that field existed counts all of its non-instructing owners as ordinary. A Run that joins the conversation later (the resumed session still holds what earlier Runs held) inherits the conversation's source facts as one unit (`conversationInheritance`), whoever instructed the turn that brought them in: the reads with their provenance, the owners of ordinary private content every earlier Run held, its own instructing person included (`ordinary_source_owner_user_ids`; the turn's own framing is not such content), the personal Memory grants, and plugin reads of every data class with their owners. They are weighed against the joining Run's own instructing person: their own content does not restrict them, everyone else's does. So when the mailbox owner's own turn held their private content, a personal plugin read or a personal Memory grant, an editor's later turn stays refused (`restricted_source`), and a grant refuses the owner's own later write too; a turn of the owner that held only its framing leaves a shared-read conversation writable. A summary written before `ordinary_owner_user_ids` counts all its non-instructing owners as ordinary, and one written before `ordinary_source_owner_user_ids` counts its instructing person whenever they owned any input, unless it proves a Room turn baseline. So mixed and pre-field conversations stay refused in every later turn, whichever turn read the mail, while a conversation that only holds shared reads keeps writing. Every entry that places a Run in a conversation uses it: Run creation, and a queued source-goal Run joining its goal chat before execution (`sources/goals/agent.ts`). That bind is refused with 409 `source_goal_isolated_conversation_required` when the conversation needs an isolated launch the Run was not admitted with; the whole bind rolls back (the Run stays unbound and untainted, the message unattached), and the topic page shows fixed copy that only a new topic recovers, with no retry. While that state lasts (the goal's unfinished planning Run can still be placed in a conversation — unbound, queued, not started and without captured execution authority, the one `lateBindable` condition the bind itself uses — and the conversation needs an isolated launch), the topic read reports the refusal on each still-pending submitted message (`source_goal_dispatch_failed` with that code, computed by `goalChatDispatchBlocker`, never stored). The page shows that recovery from each fresh read: on the topic page before the adjustment dialog is opened, and inside the dialog in place of the resume entry (the page's alert sits behind the modal). The read decides: once it no longer reports the refusal (the Run started, ended, or the conversation no longer needs isolation) an earlier returned refusal is withdrawn and the resume is offered again, and a read that shows the refused message (by its message key) already bound to a Run — another tab resumed it — withdraws the refusal too (`refusalSuperseded`); a refusal of a new message the server rolled back stands. A started Run's bind is refused for that cause, never as isolation. A read of unknown owner or without verified provenance, another Project's read, a digest's mail (`core:gmail_digest`), a non-Gmail restricted read, a personal Memory grant, or another person's private content is never covered. Only a new conversation in the Project, which reads again under the share, recovers from those. The source an Agent names in a call (such as `application.create`'s `source`) is never consulted.
-  A refusal after Project write authority passed is one fixed, non-retryable 409 for the operation-registered writes (`GMAIL_DERIVED_PROJECT_WRITES`; `task.create_batch` keeps its dispatcher's own refusal), at submission or when the approval of the request applies: `phd_application_restricted_context` for Applications and contacts, `task_restricted_context` for Tasks, with `metadata.reason` one of `gmail_share_required`, `gmail_other_project`, `restricted_source`, `conversation_not_eligible` or `linked_write`. The message tells the person how to recover (a new conversation that reads under a Project-wide share, or manual entry in Applications and Contacts, or on the Project Board for a Task) and names no record, mailbox, message or person. When an approval applies nothing for this reason, every web decision entry (the conversation's Room card, Proposal list and detail, Today, the Evolution inbox; `acceptRefusalKey`) shows fixed local copy chosen only by `metadata.code` and `metadata.reason`, never the stored text, and any other code or reason falls back to the generic not-applied message. The Room `proposal.decide` tool never reaches this refusal: the deciding turn inherits the conversation's Gmail read, so the sensitive-read policy refuses that outward write before anything is decided. Missing Project write authority, including a read-only member, keeps the hidden 404. A context that holds no Gmail read (on-demand or digest) keeps the generic refusal. The path retains restricted read provenance and keeps Note, cross-Project and external publication permissions separate.
+  Editors may ask an Agent in that Project to record application, deadline, contact or Task facts from mail read in the same Project. The write needs the editor's and the Agent's Project write authority and the tool's grant, exactly as it does in a conversation that read nothing; which share, consent or grant the mail was read under is not asked, and neither is a share that ended since. An approval-gated write (`application.propose_status`) is decided again by the same policy request (`registeredPolicyRequest`) when its proposal applies. Missing Project write authority, including a read-only member, keeps the hidden 404. Note, cross-Project and external publication permissions are their own.
+  The read's provenance stays recorded. The Run's taint keeps a read's owner (`plugin_reads`) apart from ordinary private or selected content of a non-instructing owner (`ordinary_owner_user_ids`), and a Run that joins the conversation later inherits its source facts as one unit (`conversationInheritance`), whoever instructed the turn that brought them in. They decide the audience of outputs, Memory, and the gates that refuse another person's private content ([Security](../architecture/SECURITY_AND_ACCESS_BOUNDARIES.md)). Every entry that places a Run in a conversation uses it: Run creation, and a queued source-goal Run joining its goal chat before execution (`sources/goals/agent.ts`). That bind is refused with 409 `source_goal_isolated_conversation_required` when the conversation needs an isolated launch the Run was not admitted with; the whole bind rolls back (the Run stays unbound and untainted, the message unattached), and the topic page shows fixed copy that only a new topic recovers, with no retry. While that state lasts (the goal's unfinished planning Run can still be placed in a conversation: unbound, queued, not started and without captured execution authority, the one `lateBindable` condition the bind itself uses, and the conversation needs an isolated launch), the topic read reports the refusal on each still-pending submitted message (`source_goal_dispatch_failed` with that code, computed by `goalChatDispatchBlocker`, never stored). The page shows that recovery from each fresh read: on the topic page before the adjustment dialog is opened, and inside the dialog in place of the resume entry. The read decides: once it no longer reports the refusal an earlier returned refusal is withdrawn and the resume is offered again, and a read that shows the refused message (by its message key) already bound to a Run withdraws the refusal too (`refusalSuperseded`); a refusal of a new message the server rolled back stands. A started Run's bind is refused for that cause, never as isolation.
 - **Shared Gmail turn eligibility.** The delegated Gmail read tool is offered only in a manual turn
   attributed to its instructing member. The call checks this again, returning a distinct refusal for an
   ineligible turn (`gmail_delegation_direct_turn_required`: an Agent handoff or a background turn, ADR 0030)
@@ -3244,24 +4049,64 @@ See [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md) 
   selection committed after the last send and before the release keeps its own code: the release gate throws
   `OperationReleaseRefusal`, the executor rolls the release transaction back (no audit, Agent read log, use count
   or read provenance) and answers with that refusal instead of `operation_audit_unavailable`.
-- **Authorization lookup in conversation.** `source.gmail.delegation.list` lists grants issued by the
-  instructing mailbox owner and returns its structured tool result through the gateway. For someone who owns no
-  Gmail connection it refuses with `gmail_delegation_no_owned_mailbox` instead of an empty list, so an owner's
-  private grant list is never read as the Project's sharing state. An empty or failed owner lookup does not
-  establish whether another mailbox is shared with the Project. Members use the offered delegated read
-  directly; the read and subsequent same-Project write check live authorization at their own boundaries.
-- **Member delegation** (`gmailDelegations.ts`, `gmailDelegatedReadOperation.ts`; table
-  `gmail_read_delegations`). Card `gmail_read_delegation` from the owner's turn names member (display name or
-  email among the Project's readers), mailbox, Project and `query_scope` (balanced, no braces, ≤ 100 chars).
-  `source.gmail.delegated.read` is offered (`runToolGrants.ts`) only where a live delegation exists for the
-  conversation's Project, admitted in the member's own `manual` turn whose readers — the Run's audience plus a
-  Room's active roster (`delegatedReadAudienceAdmits`) — all read the Project, and rechecked in full before every
-  send (`authorizeSend` → `delegatedReadAdmits`, so a reader outside the Project joining the Room between two
-  sends stops the read) and at release (Project → people → Run → mutex → connection → delegation; only the read mailbox's shares are locked). Queries are `(<scope>) (<words>)` with no parentheses or braces in the words; the taint is the
-  owner's `core:gmail` read with `gmail_scope.grant_id` = delegation id; audit `delegated_read` (actor = member)
-  and the delegation's `read_count`/`last_used_at`. Ends: `source.gmail.delegation.end` / `.revoke` and the
-  Access page (`read_delegations` on the connection DTO), `endGmailAgentReadGrants` (opt-out, disconnect,
-  reconnect, re-authorization), `endProjectDataConsents` (leaving the Project, account disable).
+- **Managing delegations.** [Agent tools](../../server/src/modules/sources/gmail/gmailDelegations.ts) require
+  the mailbox owner's own `manual` turn with every conversation reader inside the Project (`ownerTurn`).
+  [Agent and human management actions](../architecture/POLICY_ENFORCEMENT_INVENTORY.md#wired_direct-action-inventory)
+  access grant details without reading mail.
+  - `source.gmail.delegation.propose` drafts a private `gmail_read_delegation` card for one mailbox and Project.
+    Only the owner can [approve it directly](../../server/src/modules/proposals/operations.ts). The applier
+    rechecks active people and Project access, the active connection, Agent read opt-in and generation.
+    For a Project-wide card it also checks that the Project reader set still matches the draft.
+  - [The two inputs](../../packages/protocol/src/gmail.ts) are mutually exclusive. A named `member` (one other
+    active Project reader by display name or email) requires a `query_scope` of 1–100 characters.
+    `gmailDelegationScopeValid` requires paired double quotes, checks parentheses for balance only outside
+    double quotes and forbids braces everywhere. Approval replaces that member's previous grant for this mailbox and
+    Project. An individual read uses `(<scope>)` alone or `(<scope>) (<words>)`. The member's words must have
+    paired double quotes and cannot contain parentheses or braces even inside quotes.
+    `project_wide: true` has no named member or fixed search scope. By default it covers only the Project
+    readers (other than the owner) at approval, stored in `gmail_read_delegations.member_user_ids`; with
+    `include_future_members: true` (`member_user_ids` NULL) it also covers people who later gain Project
+    access under the admission rules above. Adding a member never asks a mailbox owner to approve anything
+    and never widens an existing share ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md) §2).
+    Step `0051_gmail_delegation_member_scope` of migration `0025` gives existing Project-wide shares their current reader set
+    and supersedes pending `project_member_mailbox_approval` cards, whose applier now refuses with 409.
+  - When the owner explicitly requests both Project-wide reading and automatic application updates, pass
+    `project_wide: true, include_application_updates: true` to `source.gmail.delegation.propose`. One private
+    owner decision creates the read delegation and an independent Gmail Project resource grant atomically.
+    The card binds the connection generation and the current reader and writer sets. The offer covers current
+    writers (also later writers only with explicit `include_future_members`), incoming and sent mail, standard
+    outputs, and the default execution, with no Task, run or expiry limits. A pre-existing offer is never
+    overwritten. For automation alone, narrower limits or renewal use `project.resource_grant.propose` or
+    Project → Shared resources. An ordinary read delegation, including a prior delegation, authorizes no automation.
+    Revoking a delegation alone leaves the offer independent. Disabling Gmail for the Project, switching off
+    Agent reads or disconnecting revokes affected offers along with the consents.
+  - `source.gmail.delegation.list` returns the owner's grants in this Project through the gateway, including
+    mailbox addresses only in the owner's private conversation. An owner lookup without a connection in this Space returns
+    `gmail_delegation_no_owned_mailbox`. Neither an empty list nor a refusal establishes whether others share
+    mailboxes here. Members use `source.gmail.delegated.read` directly when offered.
+  - The Agent's `source.gmail.delegation.end` takes a `delegation_id` from the list. The [human API](../../apps/web/src/api/gmail.ts)
+    uses `source.gmail.delegation.revoke` (Connectors → Gmail, `read_delegations` on the connection DTO). Both
+    immediately end only the owner's selected delegation in the acting Space.
+  - The [Connector's Project access transaction](../../server/src/modules/sources/gmail/gmailConnector.ts)
+    creates or reuses the owner's on-demand read consent and Project-wide delegation (current readers only)
+    for each Project in `allow` without a delegation card. For each Project in `revoke`, if the owner's mailbox has a matching
+    connection in that Space, [`endGmailAgentReadGrants`](../../server/src/modules/sources/gmail/gmailAgentReadGrants.ts)
+    revokes the owner's on-demand and digest consents, stops digests and ends both Project-wide and named
+    delegations for that mailbox and Project only. Revocation leaves the Agent read switch unchanged.
+  - `endGmailAgentReadGrants` also ends grants on opt-out, disconnect, reconnect or re-authorization.
+    When a person leaves a Project or their account is disabled,
+    `endProjectDataConsents` ends grants they issued or received by name in the affected Projects.
+    Other members keep access under a Project-wide share when a recipient leaves.
+- **Delegated read and release.** After [the tool offer](../../server/src/modules/systemActions/runToolGrants.ts),
+  [`delegatedReadAdmits`](../../server/src/modules/sources/gmail/gmailDelegatedReadOperation.ts) checks the member's
+  own running manual turn, both people's Project access and the active share on the opted-in connection's
+  current generation at the call, before each Gmail request (`authorizeSend`) and at release.
+  The Run audience must include the member. Everyone in it and on the active Room roster must read the
+  Project (`delegatedReadAudienceAdmits`). A change of selected grant stops the read.
+  Release locks Project → people → Run → owner mutex → connection → the read mailbox's delegations.
+  The transaction records the owner's sensitive `core:gmail` taint with `gmail_scope.project_id` and
+  `gmail_scope.grant_id` (the exact delegation), the Agent data read log, the owner-visible `delegated_read`
+  audit (member as actor) and `gmail_read_delegations.read_count` / `last_used_at` before any result leaves.
 - Tests: `gmailApplicationUpdatesDb.test.ts` (`ADR 0035 §1/§2/§4`; `single shared mailbox`: a member turn created
   with the conversation's real allowance is offered the share, reads, records and reads back application facts
   through the Agent tool gateway on PostgreSQL, and each refusal writes nothing; mid-read opt-out, selection

@@ -4,7 +4,7 @@ import type { ServerConfig } from "../../config.js";
 import { PgAgentRepository } from "./repository.js";
 import { queuePersonalAssistantTurn } from "./chatOperations.js";
 import { SpaceAssistantService } from "./spaceAssistantService.js";
-import { freeOpenCodeModelIds } from "../providers/invocation/piAiChat.js";
+import { installationFreeModels } from "../sessions/providerConversationModels.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
 import { PgSessionRepository } from "../sessions/repository.js";
@@ -66,10 +66,16 @@ export async function personalAssistantChoices(db: Queryable, config: ServerConf
     const model = option.session_config_options?.find(item => item.category === "model" && item.type === "select");
     if (model?.type !== "select") continue;
     const models = model.options.filter(item => item.value !== "default");
-    const server = option.runtime_key === "opencode" && (await db.query(
-      "SELECT 1 FROM hosts WHERE id=$1 AND kind='server'", [option.host_id],
-    )).rowCount;
-    const free = server ? await freeOpenCodeModelIds(models.map(item => item.value)) : [];
+    // Free candidates come only from the built-in Server Host's OpenCode copy,
+    // priced by that copy itself and offered by this profile's model select.
+    const server = option.runtime_key === "opencode" && option.runtime_installation ? (await db.query<{ capabilities_json: unknown }>(
+      "SELECT capabilities_json FROM hosts WHERE id=$1 AND kind='server'", [option.host_id],
+    )).rows[0] : undefined;
+    const offered = new Set(models.map(item => item.value));
+    const free = server && option.runtime_installation
+      ? installationFreeModels(server.capabilities_json, option.runtime_installation).models
+        .map(item => item.value).filter(value => offered.has(value))
+      : [];
     choices.push({
       mode: "cli" as const, id: option.runtime_profile_id, name: option.name,
       models: models.map(item => ({ id: item.value, name: item.name ?? item.value })),
@@ -117,10 +123,12 @@ export function personalCandidates(
 
 export { lockPersonalAssistant };
 
-export async function personalAssistantSession(db: Queryable, userId: string) {
+export async function personalAssistantSession(db: Queryable, userId: string, sessionId?: string, invalidTargetStatus = 404) {
   const spaceId = await personalAssistantSpace(db, userId);
   if (!spaceId) throw new HttpError(404, "Personal Space unavailable");
-  return new PgSessionRepository(db).getWechatPersonalSession(spaceId, userId);
+  const session = await new PgSessionRepository(db).getWechatPersonalSession(spaceId, userId, sessionId);
+  if (sessionId && !session) throw new HttpError(invalidTargetStatus, "Conversation unavailable");
+  return session;
 }
 
 async function personalAssistantRequest(db: Queryable, session: NonNullable<PersonalSession>, userId: string, requestId: string) {
@@ -136,10 +144,11 @@ export class PersonalAssistantWebOnlyError extends Error {}
 
 export async function queuePersonalAssistantText(
   db: Queryable, config: ServerConfig, userId: string, text: string,
-  options: { requestId?: string; wechat?: boolean; inputParts?: ConversationInputPart[] } = {},
+  options: { sessionId?: string; requestId?: string; hostId?: string; wechat?: boolean; inputParts?: ConversationInputPart[] } = {},
 ) {
   await lockPersonalAssistant(db, userId);
-  const existing = await personalAssistantSession(db, userId);
+  if (options.wechat && options.sessionId) throw new PersonalAssistantWebOnlyError();
+  const existing = await personalAssistantSession(db, userId, options.sessionId, 422);
   if (options.wechat && existing && (await db.query(
     `SELECT 1 FROM sessions WHERE id=$1 AND ${PERSONAL_CONTEXT_MARKED_SQL}`,
     [existing.id],
@@ -154,12 +163,15 @@ export async function queuePersonalAssistantText(
       return { run_id: prior.run_id, session_id: existing.id };
     }
   }
-  const selection = await personalAssistantModel(db, userId, existing);
+  const selection = await personalAssistantModel(db, userId, options.sessionId ? await personalAssistantSession(db, userId) : existing);
   const personalSpaceId = await personalAssistantSpace(db, userId);
 
   const target = await personalAssistantChoices(db, config, userId, true);
   const candidate = target && personalCandidates(target, normalizeWechatReplyModel(selection, target.choices));
   if (!target || !candidate) return null;
+  if (options.hostId && !(await db.query(
+    "SELECT 1 FROM agent_runtime_profiles WHERE id=$1 AND execution_host_id=$2 FOR SHARE",
+    [candidate.choice.id, options.hostId])).rowCount) throw new HttpError(409, "The Assistant model must stay on the conversation Host");
   // Before this turn is queued and its dispatch takes the thread: a model
   // context holding rows that may no longer reach the model is not resumed.
   // A turn still running holds the thread, and this turn is refused as busy.

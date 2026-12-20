@@ -6,9 +6,9 @@
  *
  * 0.4.3 adds owner-authorized global CLI Skill scan/read frames.
  * 0.4.4 confirms exact-attempt absence when recovering a lost server worker.
- * 0.4.5 reports ordinary CLI tools (`capabilities_json.ordinary_tools`). That is
- * negotiated by the report itself, not by this floor: an older daemon keeps its
- * Runtimes and is shown as needing an update for ordinary tools only.
+ * 0.4.5 adds the ordinary CLI tool report (`capabilities_json.ordinary_tools`).
+ * For daemons admitted at hello, ordinary-tool management checks this report
+ * and shows that an update is required when it is missing on an online Host.
  * 0.4.6 adds personal ordinary-tool accounts (`ordinary_tool_accounts`), negotiated
  * the same way.
  * 0.4.7 adds ordinary tools in Runs (`ordinary_tools_runs`), negotiated the same way.

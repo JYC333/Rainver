@@ -418,6 +418,6 @@ describe("native server auth routes", () => {
     const res = await app.inject({ method: "GET", url: "/api/v1/me" });
 
     expect(res.statusCode).toBe(401);
-    expect(res.json()).toEqual({ detail: failure.detail });
+    expect(res.json()).toEqual({ detail: failure.detail, code: "authentication_required" });
   });
 });

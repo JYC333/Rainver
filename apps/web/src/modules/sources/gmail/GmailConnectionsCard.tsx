@@ -8,6 +8,7 @@ import { spacePath } from '../../../core/navigation'
 import { useSpace } from '../../../contexts/SpaceContext'
 import { useAppTranslation } from '../../../i18n'
 import { formatDateTime } from '../../../i18n/format'
+import { scheduleRuleText } from '../../../i18n/scheduleRuleText'
 import { SafeExternalLink } from '../../../components/SafeExternalLink'
 import { Button } from '../../../components/ui/button'
 import { Card } from '../../../components/ui/card'
@@ -15,8 +16,9 @@ import { StatusBadge } from '../../../components/ui/badge'
 import { Input } from '../../../components/ui/input'
 import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../../components/ui/dialog'
 import { useGmailScope } from './useGmailScope'
-import { gmailDigestFailureLabel } from './gmailDigestStatus'
+import { gmailDigestFailureLabel, gmailDigestHasSiblings } from './gmailDigestStatus'
 import { GmailProjectAccessDialog } from './GmailProjectAccessDialog'
+import { GmailConnectionFaultHistory, GmailNewCardNotice } from './GmailConnectionHealth'
 
 const seg = encodeURIComponent
 
@@ -26,7 +28,11 @@ type Pending = { kind: 'disconnect' | 'forget'; connection: GmailConnection } | 
 type Loaded = GmailConnectionList & { connector?: GmailConnectorState }
 
 /** Personal mailbox management, or the advanced rules in one selected Space. */
-export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revision }: { spaceId?: string; onChange?: () => void; revision?: number }) {
+export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revision, rulesHref }: {
+  spaceId?: string; onChange?: () => void; revision?: number
+  /** Where the owner sees which application updates need a new card (the selected Space's Gmail rules). */
+  rulesHref?: string
+}) {
   const { userId } = useSpace()
   const { t } = useAppTranslation()
   const scoped = selectedSpace !== undefined
@@ -263,6 +269,9 @@ export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revisio
           ? t('gmail_ui.connections.disconnected_at', { date: formatDateTime(connection.disconnected_at) })
           : t('gmail_ui.connections.connected_at', { date: formatDateTime(connection.connected_at) })}</p>
         {connection.status === 'reauth_required' && <p className="text-xs">{t('gmail_ui.connections.reauth_hint')}</p>}
+        {/* The mailbox's own health, once, where its owner reconnects; the rules view below lists the rules themselves. */}
+        {!scoped && <GmailNewCardNotice connection={connection} rulesHref={rulesHref} />}
+        {!scoped && <GmailConnectionFaultHistory connection={connection} />}
         {scoped && connection.status === 'active' && <div className="space-y-2 rounded-md border border-border bg-muted/40 p-3" aria-label={t('gmail_ui.connections.agent_read.title')}>
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium">{t('gmail_ui.connections.agent_read.title')}</span>
@@ -313,21 +322,32 @@ export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revisio
                 if (digest.kind === 'application') return <li key={digest.id} className="flex flex-wrap items-center gap-2 border-t border-border pt-2 text-xs">
                   <span className="font-medium">{t('gmail_ui.digests.application')}</span>
                   <StatusBadge status={digest.status === 'active' ? 'active' : 'inactive'} label={t(`gmail_ui.digests.status.${digest.status}`)} />
+                  {gmailDigestHasSiblings(digest, digests.items) && <span className="text-muted-foreground">{t('gmail_ui.digests.set_up_at', { date: formatDateTime(digest.created_at) })}</span>}
                   {digest.project_name && <Button asChild size="sm" variant="outline">
                     <Link to={spacePath(spaceId, `/projects/${seg(digest.project_id)}/plugins/phd_application/board`)}>
                       {t('gmail_ui.digests.open_project_applications', { project: digest.project_name })}
                     </Link>
                   </Button>}
                   {digest.status !== 'ended' && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>}
+                  <p className="w-full text-muted-foreground">{[
+                    digest.last_delivered_at ? t('gmail_ui.digests.application_last_round', { date: formatDateTime(digest.last_delivered_at) }) : t('gmail_ui.digests.application_no_delivery'),
+                    digest.mail_items && digest.status !== 'ended' ? t('gmail_ui.digests.mail_items', digest.mail_items) : null,
+                    digest.retry_at ? t('gmail_ui.digests.retry_at', { date: formatDateTime(digest.retry_at) }) : null,
+                  ].filter(Boolean).join(' · ')}</p>
+                  {gmailDigestFailureLabel(digest) && <p role="status" className="w-full">{t(`gmail_ui.digests.${gmailDigestFailureLabel(digest)}`)}</p>}
+                  {digest.status === 'paused' && <p className="w-full">{t(digest.last_error_code === 'gmail_digest_reconfirm_required'
+                    ? 'gmail_ui.digests.reconfirm_required' : 'gmail_ui.digests.resume_scope_application')}</p>}
                 </li>
                 const failureLabel = gmailDigestFailureLabel(digest)
                 return <li key={digest.id} className="space-y-1 border-t border-border pt-2 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium">{t(`gmail_ui.digests.${digest.kind}`)}</span>
                     <StatusBadge status={digest.status === 'active' ? 'active' : 'inactive'} label={t(`gmail_ui.digests.status.${digest.status}`)} />
+                    {gmailDigestHasSiblings(digest, digests.items) && <span className="text-muted-foreground">{t('gmail_ui.digests.set_up_at', { date: formatDateTime(digest.created_at) })}</span>}
                   </div>
                   <p className="text-muted-foreground">{digest.project_name ?? t('gmail_ui.connections.agent_read.grant_unknown_project')}
                     {digest.local_time && ` · ${digest.local_time} (${digest.time_zone})`}
+                    {digest.delivery_schedule && <> · <span data-testid="gmail-digest-rule">{scheduleRuleText(digest.delivery_schedule, t)}</span></>}
                   </p>
                   {digest.next_run_at && <p className="text-muted-foreground">{t('gmail_ui.digests.next_run', { date: formatDateTime(digest.next_run_at) })}</p>}
                   {digest.retry_at && <p className="text-muted-foreground">{t('gmail_ui.digests.retry_at', { date: formatDateTime(digest.retry_at) })}</p>}

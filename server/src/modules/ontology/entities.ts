@@ -26,8 +26,8 @@ import { BROWSER_PAGE_READ } from "@rainver/protocol";
  * and the Run that drafted it name what one person waits for in their own
  * mailbox, so no Space-shared visibility, grant or oversight role may read them.
  */
-export const OWNER_ONLY_PROPOSAL_TYPES: readonly string[] = Object.freeze(["gmail_monitor_create", "gmail_digest_create", "gmail_setup", "gmail_read_delegation", "project_member_mailbox_approval", "gmail_private_read", "gmail_private_check"]);
-export const OWNER_ONLY_ALERT_KINDS: readonly string[] = Object.freeze(["gmail_monitor_matches", "phd_opportunity_update", "phd_application_reminder", "project_daily_digest"]);
+export const OWNER_ONLY_PROPOSAL_TYPES: readonly string[] = Object.freeze(["gmail_monitor_create", "gmail_digest_create", "gmail_setup", "gmail_read_delegation", "project_member_mailbox_approval", "project_resource_grant_revoke", "gmail_private_read", "gmail_private_check", "schedule_request", "information_follow", "project_resource_grant", "project_resource_request"]);
+export const OWNER_ONLY_ALERT_KINDS: readonly string[] = Object.freeze(["gmail_monitor_matches", "gmail_monitoring_health", "phd_opportunity_update", "phd_application_reminder", "project_daily_digest"]);
 /** Agent tools whose pin makes a Run owner-only: they hand the owner's mail to the model (ADR 0032). */
 /**
  * Pinned tools that make a **private** Run owner-only (no oversight reads it): a Run of the mailbox owner's
@@ -449,7 +449,8 @@ function registerCoreEntities(): void {
         projectColumn: "project_id",
         projectFolderColumn: "project_folder_id",
         // A Run that drafted an owner-only proposal is owner-only too: its trace, turn, I/O and tool
-        // results name the draft (and what the person waits for), so oversight reads none of them.
+        // results name the draft (and what the person waits for), so oversight reads none of them. So is a
+        // later Run that showed such a card again (`proposal_card_placements`): its tool result names it too.
         // So is a private Run that may read the owner's mail (its snapshot pins a Gmail tool) and every
         // later Run of a conversation that already holds sensitive plugin data (`sensitive_conversation`):
         // their prompts, traces and replies carry that content. A Room or mainline Run that may read Gmail
@@ -457,6 +458,10 @@ function registerCoreEntities(): void {
         ownerOnlyPredicate: (alias) => `(EXISTS (SELECT 1 FROM proposals owner_only_draft
           WHERE owner_only_draft.space_id = ${alias}.space_id AND owner_only_draft.created_by_run_id = ${alias}.id
             AND owner_only_draft.proposal_type IN (${OWNER_ONLY_PROPOSAL_TYPES.map((type) => `'${type}'`).join(",")}))
+          OR EXISTS (SELECT 1 FROM proposal_card_placements owner_only_placement JOIN proposals placed_draft
+              ON placed_draft.id = owner_only_placement.proposal_id AND placed_draft.space_id = owner_only_placement.space_id
+            WHERE owner_only_placement.space_id = ${alias}.space_id AND owner_only_placement.run_id = ${alias}.id
+              AND placed_draft.proposal_type IN (${OWNER_ONLY_PROPOSAL_TYPES.map((type) => `'${type}'`).join(",")}))
           OR (${alias}.visibility = 'private' AND COALESCE(${alias}.permission_snapshot_json->'plugin_tool_pins' ?| ARRAY[${OWNER_ONLY_RUN_TOOLS.map((tool) => `'${tool}'`).join(",")}]::text[], false))
           OR (COALESCE(${alias}.context_taint_json->'plugin_reads' @> '[{"plugin_id":"${BROWSER_PAGE_READ}"}]'::jsonb, false)
             AND NOT EXISTS (SELECT 1 FROM sessions browser_session WHERE browser_session.id=${alias}.session_id

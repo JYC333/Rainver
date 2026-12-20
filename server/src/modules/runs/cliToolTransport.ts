@@ -2,6 +2,7 @@ import {operationRuntime} from '../systemActions/operations/runtime.js';
 import {dispatchRunOperation} from './operationToolDispatch.js';
 import {OperationToolResponse} from '../systemActions/operations/agentResult.js';
 import {loadSystemActionRegistry} from '../systemActions/registry.js';
+import {BOUNDED_HISTORY_TOOLS} from '../sessions/conversationHistoryTools.js';
 import type { CanonicalToolDefinition } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import {
@@ -65,6 +66,9 @@ export class CliAgentToolTransport {
     });
     const body=result.modelResult as Record<string,unknown>|null;
     if(body?.error_code==='idempotency_in_progress'&&body.http_status===409)return new OperationToolResponse(409,body);
+    // A history call past its bounds answers the existing retryable 503 (`HistoryBusy`), not a 200 failure.
+    if(BOUNDED_HISTORY_TOOLS.has(call.name)&&body?.error_code==='operation_temporarily_unavailable'
+      &&body.http_status===503&&body.retryable===true)return new OperationToolResponse(503,body,result.summary);
     return result.modelResult;
   }
 

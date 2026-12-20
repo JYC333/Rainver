@@ -108,7 +108,7 @@ beforeEach(() => {
 // shows reaches the listener from before the load and is dropped. Wait for the
 // subscription request as well, which proves those effects have run.
 async function waitForLoadedPulseBadge() {
-  await waitFor(() => expect(screen.getByRole('link', { name: /^Pulse/ })).toHaveTextContent('2'))
+  await waitFor(() => expect(screen.getByRole('link', { name: /^Overview/ })).toHaveTextContent('2'))
   await waitFor(() => expect(projectsApi.streamUpdates).toHaveBeenCalledWith('project-1', expect.any(Function), expect.anything()))
 }
 
@@ -135,14 +135,14 @@ describe('Project execution Areas', () => {
     expect(await screen.findByText('Execution Project')).toBeInTheDocument()
     // Four promoted destinations, then everything else under Areas. Do not
     // drop a route when promoting one. Every route stays one click away.
-    expect(screen.getByRole('link', { name: /^Pulse/ })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /^Overview/ })).toBeInTheDocument()
     for (const gone of ['Explore', 'Decide & learn', 'Digest', 'Raw material', 'Experiments', 'Knowledge review', 'Learning', 'Operations']) {
       expect(screen.queryByText(gone)).not.toBeInTheDocument()
     }
     // Five Areas, flat. Reading keeps the existing Sources route. Every previous
     // route stays reachable.
     const destinations = [
-      ['Pulse', ''],
+      ['Overview', ''],
       ['Board', '/board'],
       ['Updates', '/updates'],
       // Agents and Rooms are parallel entries; the cross-Room list is reached from Rooms.
@@ -156,7 +156,7 @@ describe('Project execution Areas', () => {
     ] as const
     for (const [destination, suffix] of destinations) {
       expect(screen.getByRole('link', {
-        name: destination === 'Pulse' ? /^Pulse/ : destination,
+        name: destination === 'Overview' ? /^Overview/ : destination,
       })).toHaveAttribute('href', `/spaces/space-1/projects/project-1${suffix}`)
     }
     expect(screen.getByText('Board content')).toBeInTheDocument()
@@ -174,7 +174,9 @@ describe('Project execution Areas', () => {
     // The "Needs attention" list is the one surface visible from every Area
     // (not just the landing tab) that points back at exactly what's pending
     // and where.
-    expect(screen.getByText('Needs attention')).toBeInTheDocument()
+    // It stays one line until asked for.
+    expect(screen.queryByRole('link', { name: /Ship release/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Needs attention/ }))
     // A Project's Task opens inside the Project, from here too — this list is
     // the one nav element on screen from every Area, so a raw /tasks href here
     // would drop the person out of the shell from anywhere.
@@ -202,7 +204,7 @@ describe('Project execution Areas', () => {
     )
 
     expect(await screen.findByRole('link', { name: 'Problems' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Areas/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Project tools' }))
     // The three promoted destinations stay; the Areas do not.
     expect(screen.queryByRole('link', { name: 'Problems' })).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Board' })).toBeInTheDocument()
@@ -227,11 +229,11 @@ describe('Project execution Areas', () => {
       </MemoryRouter>,
     )
 
-    await waitFor(()=>expect(screen.getByRole('link', { name: /^Pulse/ })).toHaveTextContent('2'))
+    await waitFor(()=>expect(screen.getByRole('link', { name: /^Overview/ })).toHaveTextContent('2'))
 
     fireEvent.click(screen.getByRole('link', { name: 'Problems' }))
     expect(await screen.findByText('Inquiry content')).toBeInTheDocument()
-    await waitFor(() => expect(screen.getByRole('link', { name: /^Pulse/ })).not.toHaveTextContent('2'))
+    await waitFor(() => expect(screen.getByRole('link', { name: /^Overview/ })).not.toHaveTextContent('2'))
   })
 
   it.each(['success', 'failure'])('discards a stale navigation %s after a newer overview read', async outcome => {
@@ -290,7 +292,7 @@ describe('Project execution Areas', () => {
 
     await waitForLoadedPulseBadge()
     notifyReviewAttentionChanged()
-    await waitFor(() => expect(screen.getByRole('link', { name: /^Pulse/ })).not.toHaveTextContent('2'))
+    await waitFor(() => expect(screen.getByRole('link', { name: /^Overview/ })).not.toHaveTextContent('2'))
   })
   it('updates the Pulse badge for closed and newly waiting Tasks from events without changing route',async()=>{
     const base=await projectsApi.getOverview('project-1')
@@ -300,10 +302,10 @@ describe('Project execution Areas', () => {
     await waitForLoadedPulseBadge()
     vi.mocked(projectsApi.getOverview).mockResolvedValue({...base,attention:[]})
     changed({type:'changed'})
-    await waitFor(()=>expect(screen.getByRole('link',{name:/^Pulse/})).not.toHaveTextContent('2'))
+    await waitFor(()=>expect(screen.getByRole('link',{name:/^Overview/})).not.toHaveTextContent('2'))
     vi.mocked(projectsApi.getOverview).mockResolvedValue(base)
     changed({type:'changed'})
-    await waitFor(()=>expect(screen.getByRole('link',{name:/^Pulse/})).toHaveTextContent('2'))
+    await waitFor(()=>expect(screen.getByRole('link',{name:/^Overview/})).toHaveTextContent('2'))
     expect(screen.getByText('Stay here')).toBeInTheDocument()
   })
 

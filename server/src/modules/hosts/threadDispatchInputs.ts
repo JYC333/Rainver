@@ -64,3 +64,9 @@ export function hostThreadDispatchInputs(
     standing,
   };
 }
+
+/** A queued resume is provisional until its execution owner prepares the prompt. */
+export function hasPendingRoomPrompt(run: Pick<RunRecord, "model_override_json">): boolean {
+  const override = run.model_override_json as { host_thread?: { pending_room_prompt?: unknown } } | null;
+  return override?.host_thread?.pending_room_prompt !== undefined;
+}

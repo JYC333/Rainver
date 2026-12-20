@@ -489,6 +489,35 @@ describe("jobs routes (real Postgres)", () => {
     }
   });
 
+  it("shows the digest backfill receipt but hides its stored diagnostics from the requesting person", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const jobs = new PgJobQueueRepository(db.pool);
+    const job = await jobs.enqueue({
+      job_type: "information_digest_backfill",
+      space_id: SPACE,
+      user_id: OWNER,
+      payload: { input_hash: "stored input hash" },
+    });
+    const result = { digest_id: "digest-fixture", created: true };
+    await db.pool.query("UPDATE jobs SET status = 'completed', result_json = $2, error = $3 WHERE id = $1", [job.id, result, "stored error"]);
+    await jobs.appendJobEvent({ job_id: job.id, event_type: "status_change", message: "stored event message", data: { diagnostic: true } });
+
+    const server = app();
+    try {
+      const detail = await server.inject({ method: "GET", url: `/api/v1/jobs/${job.id}` });
+      expect(detail.statusCode, detail.body).toBe(200);
+      expect(detail.json()).toMatchObject({ status: "completed", payload: null, result, error: null });
+
+      const events = await server.inject({ method: "GET", url: `/api/v1/jobs/${job.id}/events` });
+      expect(events.statusCode, events.body).toBe(200);
+      expect(events.json()).toContainEqual(expect.objectContaining({
+        event_type: "status_change", message: "status_change", data: null,
+      }));
+    } finally {
+      await server.close();
+    }
+  });
+
   it("cancels only the person's own pending Job through the core and leaves a started Job to its worker", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
     const jobs = new PgJobQueueRepository(db.pool);

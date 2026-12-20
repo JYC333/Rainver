@@ -220,6 +220,7 @@ export function serverOpenCodeProvisioningStatus(
       installation_id: active?.id ?? null,
       logged_in: active?.logged_in ?? null,
       accounts: active?.accounts ?? null,
+      ...(active?.login_unshareable ? { login_unshareable: true as const } : {}),
     },
   };
 }

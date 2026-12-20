@@ -71,6 +71,8 @@ export function projectWorks(input: {
   activity?: OwnActivity[];
   integrations?: ReadonlyMap<string, ConversationIntegrationSummary>;
   currentList?: boolean;
+  /** Supplied only for proven Run progress with otherwise identical inputs. */
+  progress?: { previous: ReadonlyMap<string, AgentWorkItem>; changed: ReadonlySet<string> };
 }): AgentWorkItem[] {
   const runsById = new Map(input.runs.map(run => [run.id, run]));
   const uniqueRuns = [...runsById.values()];
@@ -136,6 +138,9 @@ export function projectWorks(input: {
     identity,
     runs: members
   }]) => {
+    // Check every member, including quiet children that can become actionable.
+    const previous = input.progress?.previous.get(key);
+    if (previous && !members.some(run => input.progress!.changed.has(run.id))) return [previous];
     const runs = input.currentList && identity.kind !== "task"
       ? members.filter(run => !routine(run) || hasHumanReason(run))
       : members;

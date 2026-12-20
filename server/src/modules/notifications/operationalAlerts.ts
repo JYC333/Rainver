@@ -7,7 +7,7 @@ import type { Queryable } from "../routeUtils/common.js";
 import { redactEvidenceText, sanitizeEvidenceJson } from "../runs/evidenceRedaction.js";
 
 export interface OperationalAlertInput {
-  kind: "workspace_integration_completed" | "job_exhausted" | "automation_fire_failed" | "scheduler_task_failed" | "autonomous_review_timeout" | "source_annotation_recovery" | "project_daily_digest" | "briefing_changes" | "following_updates" | "gmail_monitor_matches" | "phd_opportunity_update" | "phd_application_reminder";
+  kind: "browser_schedule" | "following_source_failed" | "information_supply_stopped" | "workspace_integration_completed" | "job_exhausted" | "automation_fire_failed" | "scheduler_task_failed" | "autonomous_review_timeout" | "source_annotation_recovery" | "project_daily_digest" | "briefing_changes" | "following_updates" | "gmail_monitor_matches" | "gmail_monitoring_health" | "phd_opportunity_update" | "phd_application_reminder" | "information_alert";
   title: string;
   message: string;
   dedupeKey: string;
@@ -118,6 +118,18 @@ export class OperationalAlertService implements OperationalAlertPort {
         (input.resurface ?? "always") === "always",
         input.sourceTaskId ?? null,
       ],
+    );
+  }
+
+  /**
+   * Corrects what an existing alert says, without announcing it: one the person read or dismissed stays so, nothing
+   * becomes unread and nothing is created. For a state that changed sooner than its kind may be announced again.
+   */
+  async amend(input: Pick<OperationalAlertInput, "kind" | "spaceId" | "dedupeKey" | "title" | "message" | "payload">): Promise<void> {
+    const payload = sanitizeEvidenceJson({ pointer_type: "operational_alert", alert_kind: input.kind, ...input.payload });
+    await this.db.query(
+      `UPDATE activity_records SET title=$3,content=$4,payload_json=$5::jsonb,occurred_at=$6,updated_at=$6 WHERE space_id=$1 AND aggregate_key=$2`,
+      [input.spaceId, aggregateKey(input.dedupeKey), input.title.slice(0, 512), redactEvidenceText(input.message), JSON.stringify(payload), new Date().toISOString()],
     );
   }
 

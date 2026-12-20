@@ -29,10 +29,14 @@ import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION } from "@rainver/protoc
  */
 export const PRIVATE_TOOL_CALL_ACTIONS: readonly string[] = Object.freeze([BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION, "source.gmail.monitor.propose", "source.gmail.mail.read", "source.gmail.digest.propose", "source.gmail.digest.read", "source.gmail.private_check.request",
   // ADR 0034: the owner's application-update automation and the facts its Run records from their mail.
-  "source.gmail.application_updates.propose", "source.gmail.application_updates.list", "source.gmail.application_updates.flag", "plugin.phd_application.mail_fact.apply",
+  "source.gmail.application_updates.propose", "source.gmail.application_updates.list", "source.gmail.application_updates.flag", "source.gmail.monitoring.status", "plugin.phd_application.mail_fact.apply",
   "plugin.phd_application.mail_fact.list",
   // ADR 0035: the combined card, the owner's delegations and a member's delegated read of the owner's mail.
   "source.gmail.setup.propose", "source.gmail.delegation.propose", "source.gmail.delegation.list", "source.gmail.delegated.read",
+  // The person's own monitoring and schedules: titles, mailbox addresses and times stay out of the logs.
+  "monitoring.status.list",
+  // Changing them: targets, rules, titles and next times of the person's own items stay out of the logs.
+  "schedule.update", "schedule.set_status", "schedule.run_now", "schedule.create_automation", "schedule.request_own", "schedule.request_status",
   // Withdrawn (ADR 0033 §6); a model that still names it stays reduced.
   "source.gmail.private_read.request"]);
 

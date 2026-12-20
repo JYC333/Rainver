@@ -79,7 +79,7 @@ describe('Evolution page language', () => {
 
     expect(screen.getByText('Runtime failure')).toBeInTheDocument()
     act(() => setLocale('zh-CN'))
-    expect(screen.getByText('运行失败')).toBeInTheDocument()
+    expect(screen.getByText('执行失败')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: '保存信号' }))
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({

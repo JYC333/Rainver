@@ -111,7 +111,7 @@ async function sharedRoom(users: string[]) {
 describe('Application materials in Notes', () => {
   it('declares the Notes port and a person-only review operation that no Agent toolset contains', async () => {
     const m = plugin.operationManifest!;
-    expect(m.core_ports).toEqual(['tasks.create', 'references.resolve', 'notes.read', 'notes.draft']);
+    expect(m.core_ports).toEqual(['tasks.create', 'tasks.edit', 'references.resolve', 'notes.read', 'notes.draft']);
     const review = m.operations.find(o => o.id === opId('material.mark_reviewed'))!;
     expect(review).toMatchObject({kind: 'command', side_effects: 'durable', data_class: 'non_sensitive', actors: ['user']});
     const {pluginToolsetExpansion} = await import('@rainver/protocol');

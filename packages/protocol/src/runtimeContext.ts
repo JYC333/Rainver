@@ -1058,3 +1058,271 @@ function windowDecisionKey(decision: z.infer<typeof ContextWindowDecisionSchema>
     decision.planned_tokens,
   ]);
 }
+
+export const RUN_CONTEXT_TRACE_LIMITS = {
+  maxPlannedItems: 64,
+  maxRetrievalOmitted: 20,
+  maxNoteRecallCandidates: 10,
+  maxNoteRecallExcerpts: 3,
+  maxAcpSections: 24,
+  maxAttempts: 20,
+} as const;
+
+export const ContextTraceStageSchema = z.enum([
+  "not_planned",
+  "planned",
+  "failed_before_dispatch",
+  "adapter_prepared",
+  "launch_bound",
+  "dispatched_to_host",
+  "acp_session_ready",
+  "acp_prompt_sent",
+  "acp_turn_completed",
+  "adapter_acknowledged",
+  "adapter_failed",
+  "legacy_unrecorded",
+]);
+export type ContextTraceStage = z.infer<typeof ContextTraceStageSchema>;
+
+export const ContextTraceProjectItemSchema = z.object({
+  status: z.enum(["included", "omitted"]),
+  reason: z.string().trim().min(1).max(96),
+  ref: RefSchema.nullable(),
+}).strict();
+export type ContextTraceProjectItem = z.infer<typeof ContextTraceProjectItemSchema>;
+
+export const ContextTraceRetrievalOmittedSchema = z.object({
+  source_ref: RefSchema,
+  rank: z.number().int().positive(),
+  reason: z.enum([
+    "excluded_or_outside_ref_scope",
+    "egress_or_version_ineligible",
+    "truncated_by_max_results",
+  ]),
+}).strict();
+export type ContextTraceRetrievalOmitted = z.infer<typeof ContextTraceRetrievalOmittedSchema>;
+
+export const ContextTracePlannedItemSchema = z.object({
+  item_id: z.string().trim().min(1).max(128),
+  source_ref: RefSchema,
+  acquisition: RuntimeContextAcquisitionSchema,
+  selection: RuntimeContextSelectionSchema,
+  semantic_role: RuntimeContextSemanticRoleSchema,
+  decision: z.enum(["included", "trimmed", "blocked"]),
+  reason: z.string().trim().min(1).max(96),
+  original_tokens: z.number().int().nonnegative(),
+  planned_tokens: z.number().int().nonnegative(),
+  original_chars: z.number().int().nonnegative(),
+  delivered_chars: z.number().int().nonnegative(),
+  trimmed: z.boolean(),
+  trim_side: z.enum(["head", "tail"]).nullable(),
+}).strict();
+export type ContextTracePlannedItem = z.infer<typeof ContextTracePlannedItemSchema>;
+
+export const ContextTracePlannedSchema = z.object({
+  recorded_at: ISODateTimeSchema,
+  project_context: z.object({
+    project_id: IdSchema.nullable(),
+    standing_mode: z.enum(["sent", "held_in_resumed_session", "not_applicable"]),
+    project_instruction: ContextTraceProjectItemSchema,
+    project_brief: ContextTraceProjectItemSchema,
+    agent_instruction: ContextTraceProjectItemSchema,
+    room_identity: z.object({
+      status: z.enum(["included", "omitted"]),
+      reason: z.string().trim().min(1).max(96),
+    }).strict(),
+  }).strict(),
+  continuity: z.object({
+    status: z.enum(["included", "skipped", "empty"]),
+    reason: z.string().trim().min(1).max(96),
+  }).strict(),
+  retrieval: z.object({
+    status: z.enum(["executed", "skipped"]),
+    reason: z.string().trim().min(1).max(96),
+    mode: z.enum(["exact", "hybrid", "broad"]).nullable(),
+    object_types: z.array(z.string().trim().min(1).max(64)).max(16),
+    max_results: z.number().int().nonnegative().nullable(),
+    isolated_project_id: IdSchema.nullable(),
+    authorized_candidates_found: z.number().int().nonnegative(),
+    selected_count: z.number().int().nonnegative(),
+    omitted_candidates: z.array(ContextTraceRetrievalOmittedSchema).max(RUN_CONTEXT_TRACE_LIMITS.maxRetrievalOmitted),
+  }).strict(),
+  explicit_references: z.object({
+    pinned_requested_count: z.number().int().nonnegative(),
+    one_off_requested_count: z.number().int().nonnegative(),
+    included_count: z.number().int().nonnegative(),
+    omitted_excluded_or_duplicate_count: z.number().int().nonnegative(),
+    omitted_unavailable_count: z.number().int().nonnegative(),
+  }).strict(),
+  window_budget: z.object({
+    model: z.string().min(1).max(256).nullable(),
+    model_catalog_version: z.string().min(1).max(64),
+    total_window_tokens: z.number().int().positive().nullable(),
+    reserved_output_tokens: z.number().int().nonnegative(),
+    provider_overhead_tokens: z.number().int().nonnegative(),
+    planned_prompt_tokens: z.number().int().nonnegative(),
+    allocations: ContextWindowAllocationsSchema,
+  }).strict(),
+  items: z.array(ContextTracePlannedItemSchema).max(RUN_CONTEXT_TRACE_LIMITS.maxPlannedItems),
+  items_truncated: z.boolean(),
+}).strict();
+export type ContextTracePlanned = z.infer<typeof ContextTracePlannedSchema>;
+
+export const ContextTraceNoteRecallCandidateSchema = z.object({
+  note_id: IdSchema,
+  version: z.string().trim().min(1).max(64).nullable(),
+  rank: z.number().int().positive(),
+  decision: z.enum(["selected", "omitted"]),
+  reason: z.enum([
+    "selected",
+    "delivery_withheld",
+    "audience_or_release_withheld",
+    "term_not_in_extracted_passage",
+    "serialized_passage_exceeds_limit",
+    "prompt_char_limit_exceeded",
+    "note_inputs_missing",
+    "scoped_proof_unavailable",
+    "not_selected_single_note_limit",
+  ]),
+  original_text_chars: z.number().int().nonnegative().nullable(),
+  extracted_text_chars: z.number().int().nonnegative().nullable(),
+  text_offset: z.number().int().nonnegative().nullable(),
+  text_end: z.number().int().nonnegative().nullable(),
+  truncated: z.boolean().nullable(),
+  serialized_chars: z.number().int().nonnegative().nullable(),
+}).strict();
+export type ContextTraceNoteRecallCandidate = z.infer<typeof ContextTraceNoteRecallCandidateSchema>;
+
+export const ContextTraceSelectedNoteSchema = z.object({
+  note_id: IdSchema,
+  version: z.string().trim().min(1).max(64).nullable(),
+  original_text_chars: z.number().int().nonnegative(),
+  extracted_text_chars: z.number().int().nonnegative(),
+  text_offset: z.number().int().nonnegative(),
+  text_end: z.number().int().nonnegative(),
+  text_limit: z.number().int().positive(),
+  truncated: z.boolean(),
+  serialized_chars: z.number().int().nonnegative(),
+  serialized_char_limit: z.number().int().positive(),
+  blocks_included: z.number().int().nonnegative(),
+  blocks_total: z.number().int().nonnegative(),
+  blocks_truncated: z.boolean(),
+  /**
+   * The exact delivered ranges, in reading order, when recall chose excerpts
+   * (absent on records written before excerpts). `text_offset`/`text_end` then
+   * bound them and `extracted_text_chars` is their total length.
+   */
+  excerpts: z.array(z.object({
+    text_offset: z.number().int().nonnegative(),
+    text_end: z.number().int().nonnegative(),
+  }).strict()).min(1).max(RUN_CONTEXT_TRACE_LIMITS.maxNoteRecallExcerpts).optional(),
+}).strict();
+export type ContextTraceSelectedNote = z.infer<typeof ContextTraceSelectedNoteSchema>;
+
+export const ContextTraceNoteRecallSchema = z.object({
+  status: z.enum(["selected", "no_match", "all_candidates_omitted", "skipped", "not_run"]),
+  reason: z.string().trim().min(1).max(96),
+  scope_kind: z.enum(["project", "personal_grant"]).nullable(),
+  project_id: IdSchema.nullable(),
+  term_count: z.number().int().nonnegative(),
+  authorized_candidates_found: z.number().int().nonnegative(),
+  injected_into_acp_prompt: z.boolean(),
+  selected_note: ContextTraceSelectedNoteSchema.nullable(),
+  candidates: z.array(ContextTraceNoteRecallCandidateSchema).max(RUN_CONTEXT_TRACE_LIMITS.maxNoteRecallCandidates),
+}).strict();
+export type ContextTraceNoteRecall = z.infer<typeof ContextTraceNoteRecallSchema>;
+
+export const ContextTraceAcpSectionSchema = z.object({
+  kind: z.enum([
+    "channel_notice",
+    "authoritative_instructions",
+    "reference_data",
+    "related_note_reference",
+    "prior_user_context",
+    "current_user_input",
+    "run_control",
+    "attachments_notice",
+    "verbatim_user_input",
+    "raw_prompt",
+  ]),
+  chars: z.number().int().nonnegative(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+export type ContextTraceAcpSection = z.infer<typeof ContextTraceAcpSectionSchema>;
+
+export const ContextTraceAcpDispatchSchema = z.object({
+  frame_sent_to_host: z.boolean(),
+  acp_prompt_sent: z.boolean(),
+  acp_prompt_count: z.number().int().nonnegative(),
+  acp_turn_completed: z.boolean(),
+  acp_last_phase: z.string().trim().min(1).max(64).nullable(),
+  only_current_input_verbatim: z.boolean(),
+  prompt_turn_count: z.number().int().nonnegative(),
+  total_blocks: z.number().int().nonnegative(),
+  text_block_count: z.number().int().nonnegative(),
+  attachment_block_count: z.number().int().nonnegative(),
+  skill_link_count: z.number().int().nonnegative(),
+  total_text_chars: z.number().int().nonnegative(),
+  max_prompt_chars: z.number().int().positive().nullable(),
+  exceeded_prompt_char_limit: z.boolean(),
+  run_control_sources: z.array(z.enum(["execution_workspace", "work_surface", "ordinary_tools"])).max(8),
+  sections: z.array(ContextTraceAcpSectionSchema).max(RUN_CONTEXT_TRACE_LIMITS.maxAcpSections),
+}).strict();
+export type ContextTraceAcpDispatch = z.infer<typeof ContextTraceAcpDispatchSchema>;
+
+export const ContextTraceActualSchema = z.object({
+  recorded_at: ISODateTimeSchema,
+  adapter_kind: z.string().trim().min(1).max(64),
+  runtime_key: z.string().trim().min(1).max(64).nullable(),
+  delivery_status: z.enum(["pending", "accepted", "rejected", "failed"]),
+  last_confirmed_stage: ContextTraceStageSchema,
+  failure_code: z.string().trim().min(1).max(128).nullable(),
+  session_mode: z.enum(["fresh", "resumed", "resume_failed", "not_applicable"]),
+  standing_items_sent: z.boolean().nullable(),
+  note_recall: ContextTraceNoteRecallSchema,
+  staged_scoped_prompt: z.object({
+    present: z.boolean(),
+    expanded: z.boolean(),
+    withheld_present: z.boolean(),
+  }).strict(),
+  acp_dispatch: ContextTraceAcpDispatchSchema.nullable(),
+}).strict();
+export type ContextTraceActual = z.infer<typeof ContextTraceActualSchema>;
+
+export const ContextTraceUnobservableSchema = z.object({
+  code: z.enum([
+    "vendor_internal_prompt_handling",
+    "model_attention_and_usage",
+    "resumed_session_retention",
+    "legacy_run_unrecorded",
+    "summary_access_withheld",
+  ]),
+  note: z.string().trim().min(1).max(320),
+}).strict();
+export type ContextTraceUnobservable = z.infer<typeof ContextTraceUnobservableSchema>;
+
+export const RunContextTraceAttemptSchema = z.object({
+  attempt: z.number().int().positive(),
+  delivery_id: IdSchema,
+  invocation_snapshot_id: IdSchema.nullable(),
+  snapshot_status: z.string().trim().min(1).max(32).nullable(),
+  recorded: z.boolean(),
+  last_confirmed_stage: ContextTraceStageSchema,
+  planned: ContextTracePlannedSchema.nullable(),
+  actual: ContextTraceActualSchema.nullable(),
+  unobservable: z.array(ContextTraceUnobservableSchema).max(8),
+}).strict();
+export type RunContextTraceAttempt = z.infer<typeof RunContextTraceAttemptSchema>;
+
+export const RunContextTraceSchema = z.object({
+  schema_version: z.literal("run_context_trace.v1"),
+  run_id: IdSchema,
+  withheld: z.boolean(),
+  withheld_reason: z.enum(["summary_access_only"]).nullable(),
+  last_confirmed_stage: ContextTraceStageSchema.nullable(),
+  attempts: z.array(RunContextTraceAttemptSchema).max(RUN_CONTEXT_TRACE_LIMITS.maxAttempts),
+  attempts_truncated: z.boolean(),
+  unobservable: z.array(ContextTraceUnobservableSchema).max(8),
+  ...SecretResponseGuards,
+}).strict();
+export type RunContextTrace = z.infer<typeof RunContextTraceSchema>;

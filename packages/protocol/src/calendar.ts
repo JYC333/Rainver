@@ -90,3 +90,13 @@ export const CALENDAR_OPERATION_SCHEMAS = {
 export type CalendarEvent = z.infer<typeof calendarEventSchema>;
 export type CalendarRange = z.infer<typeof calendarRangeSchema>;
 export type CalendarList = z.infer<typeof calendarListSchema>;
+
+/** A linked Project Task or application date shown on the signed-in calendar. */
+export interface PhdCalendarTask {
+  id: string;
+  project_id: string;
+  title: string;
+  due_at: string;
+  due_date_only: boolean;
+  application_id?: string;
+}

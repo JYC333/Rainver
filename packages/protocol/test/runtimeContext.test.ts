@@ -18,7 +18,10 @@ import {
   SemanticCheckpointCorrectionRequestSchema,
   WorkContextSetupSchema,
   WorkContextSetupWriteRequestSchema,
+  RUN_CONTEXT_TRACE_LIMITS,
+  RunContextTraceSchema,
 } from "../src/runtimeContext";
+import { TraceSafeJsonSchema } from "../src/jsonSafety";
 
 describe("runtime context contracts", () => {
   it("validates checkpoint correction commands as typed canonical evidence", () => {
@@ -769,5 +772,197 @@ describe("runtime context contracts", () => {
       reason: "required",
       planned_tokens: 10,
     }).success).toBe(false);
+  });
+
+  it("validates bounded trace-safe RunContextTrace payloads and rejects secret fields or oversize arrays", () => {
+    const valid = {
+      schema_version: "run_context_trace.v1" as const,
+      run_id: "run-1",
+      withheld: false,
+      withheld_reason: null,
+      last_confirmed_stage: "acp_turn_completed" as const,
+      attempts: [{
+        attempt: 1,
+        delivery_id: "delivery-1",
+        invocation_snapshot_id: "snapshot-1",
+        snapshot_status: "finalized",
+        recorded: true,
+        last_confirmed_stage: "acp_turn_completed" as const,
+        planned: {
+          recorded_at: "2026-08-08T00:00:00.000Z",
+          project_context: {
+            project_id: "project-1",
+            standing_mode: "sent" as const,
+            project_instruction: { status: "included" as const, reason: "included", ref: { type: "project_instruction_version", id: "pi-1", version: "1" } },
+            project_brief: { status: "included" as const, reason: "included", ref: { type: "project_brief_version", id: "pb-1", version: "1" } },
+            agent_instruction: { status: "included" as const, reason: "included", ref: { type: "agent_version", id: "av-1" } },
+            room_identity: { status: "included" as const, reason: "included" },
+          },
+          continuity: { status: "skipped" as const, reason: "vendor_cli_session_managed" },
+          retrieval: {
+            status: "skipped" as const,
+            reason: "retrieval_switch_off",
+            mode: null,
+            object_types: [],
+            max_results: null,
+            isolated_project_id: null,
+            authorized_candidates_found: 0,
+            selected_count: 0,
+            omitted_candidates: [],
+          },
+          explicit_references: {
+            pinned_requested_count: 0,
+            one_off_requested_count: 0,
+            included_count: 0,
+            omitted_excluded_or_duplicate_count: 0,
+            omitted_unavailable_count: 0,
+          },
+          window_budget: {
+            model: "minimax-m2",
+            model_catalog_version: ACP_RUNTIME_MANAGED_CATALOG_VERSION,
+            total_window_tokens: null,
+            reserved_output_tokens: 1024,
+            provider_overhead_tokens: 256,
+            planned_prompt_tokens: 120,
+            allocations: { current_input: 40, instructions: 80 },
+          },
+          items: [{
+            item_id: "item-1",
+            source_ref: { type: "message", id: "msg-1" },
+            acquisition: "direct" as const,
+            selection: "required" as const,
+            semantic_role: "user_input" as const,
+            decision: "included" as const,
+            reason: "required_item_reserved",
+            original_tokens: 40,
+            planned_tokens: 40,
+            original_chars: 120,
+            delivered_chars: 120,
+            trimmed: false,
+            trim_side: null,
+          }],
+          items_truncated: false,
+        },
+        actual: {
+          recorded_at: "2026-08-08T00:00:01.000Z",
+          adapter_kind: "local_cli",
+          runtime_key: "opencode",
+          delivery_status: "accepted" as const,
+          last_confirmed_stage: "acp_turn_completed" as const,
+          failure_code: null,
+          session_mode: "fresh" as const,
+          standing_items_sent: true,
+          note_recall: {
+            status: "selected" as const,
+            reason: "selected",
+            scope_kind: "project" as const,
+            project_id: "project-1",
+            term_count: 2,
+            authorized_candidates_found: 1,
+            injected_into_acp_prompt: true,
+            selected_note: {
+              note_id: "note-1",
+              version: "1",
+              original_text_chars: 2000,
+              extracted_text_chars: 800,
+              text_offset: 0,
+              text_end: 800,
+              text_limit: 800,
+              truncated: true,
+              serialized_chars: 1020,
+              serialized_char_limit: 2400,
+              blocks_included: 2,
+              blocks_total: 2,
+              blocks_truncated: false,
+            },
+            candidates: [{
+              note_id: "note-1",
+              version: "1",
+              rank: 1,
+              decision: "selected" as const,
+              reason: "selected" as const,
+              original_text_chars: 2000,
+              extracted_text_chars: 800,
+              text_offset: 0,
+              text_end: 800,
+              truncated: true,
+              serialized_chars: 1020,
+            }],
+          },
+          staged_scoped_prompt: { present: false, expanded: false, withheld_present: false },
+          acp_dispatch: {
+            frame_sent_to_host: true,
+            acp_prompt_sent: true,
+            acp_prompt_count: 1,
+            acp_turn_completed: true,
+            acp_last_phase: "done",
+            only_current_input_verbatim: false,
+            prompt_turn_count: 1,
+            total_blocks: 3,
+            text_block_count: 3,
+            attachment_block_count: 0,
+            skill_link_count: 0,
+            total_text_chars: 1600,
+            max_prompt_chars: null,
+            exceeded_prompt_char_limit: false,
+            run_control_sources: ["work_surface" as const],
+            sections: [{
+              kind: "related_note_reference" as const,
+              chars: 1080,
+              sha256: "a".repeat(64),
+            }],
+          },
+        },
+        unobservable: [{
+          code: "model_attention_and_usage" as const,
+          note: "Delivery does not prove model consumption.",
+        }],
+      }],
+      attempts_truncated: false,
+      unobservable: [{
+        code: "model_attention_and_usage" as const,
+        note: "Delivery does not prove model consumption.",
+      }],
+    };
+    expect(RunContextTraceSchema.safeParse(valid).success).toBe(true);
+    expect(TraceSafeJsonSchema.safeParse(valid).success).toBe(true);
+    expect(RunContextTraceSchema.safeParse({ ...valid, api_key: "secret" }).success).toBe(false);
+    const tooManyCandidates = Array.from({ length: RUN_CONTEXT_TRACE_LIMITS.maxNoteRecallCandidates + 1 }, (_, i) => ({
+      ...valid.attempts[0]!.actual.note_recall.candidates[0]!,
+      note_id: `note-${i}`,
+      rank: i + 1,
+    }));
+    expect(RunContextTraceSchema.safeParse({
+      ...valid,
+      attempts: [{
+        ...valid.attempts[0]!,
+        actual: {
+          ...valid.attempts[0]!.actual,
+          note_recall: { ...valid.attempts[0]!.actual.note_recall, candidates: tooManyCandidates },
+        },
+      }],
+    }).success).toBe(false);
+
+    // Delivered excerpt ranges are optional (older records have none) and bounded.
+    const withExcerpts = (excerpts: unknown) => ({
+      ...valid,
+      attempts: [{
+        ...valid.attempts[0]!,
+        actual: {
+          ...valid.attempts[0]!.actual,
+          note_recall: {
+            ...valid.attempts[0]!.actual.note_recall,
+            selected_note: { ...valid.attempts[0]!.actual.note_recall.selected_note, excerpts },
+          },
+        },
+      }],
+    });
+    const range = (start: number) => ({ text_offset: start, text_end: start + 100 });
+    expect(RunContextTraceSchema.safeParse(withExcerpts([range(0), range(1500)])).success).toBe(true);
+    expect(RunContextTraceSchema.safeParse(withExcerpts([])).success).toBe(false);
+    expect(RunContextTraceSchema.safeParse(withExcerpts(
+      Array.from({ length: RUN_CONTEXT_TRACE_LIMITS.maxNoteRecallExcerpts + 1 }, (_, i) => range(i * 200)),
+    )).success).toBe(false);
+    expect(RunContextTraceSchema.safeParse(withExcerpts([{ ...range(0), text: "body" }])).success).toBe(false);
   });
 });

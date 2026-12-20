@@ -30,7 +30,7 @@ import {completedWorkspaceRun,type ExecutionWorkspaceRow} from '../projectFolder
 import {dispatchWorkspaceRepair,requestedWorkspaceRepairOrigin} from '../projectFolders/workspaceRepair.js';
 import {workspacePublicationNeedsReview} from '../projectFolders/workspacePublication.js';
 import {hostLocationGit} from '../projectFolders/workspaceCommitSubmission.js';
-import {advanceBackgroundWorkspaceMerge,backgroundMergeOwnsAttempt} from '../projectFolders/workspaceBackgroundMerge.js';
+import {advanceBackgroundWorkspaceMerge,backgroundMergeOwnsAttempt,restartBackgroundMerge} from '../projectFolders/workspaceBackgroundMerge.js';
 
 export interface WorkspaceIntegrationRow {
  id:string;space_id:string;workspace_id:string;change_set_id:string;workspace_location_id:string;
@@ -137,9 +137,14 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
     await save(status,{...detail,...progress,...(evidence?{evidence_commit:evidence.candidate_commit,evidence_error:evidence.error}:{})});
     await client.query("UPDATE workspace_change_sets SET state='blocked',revision=revision+1,verification_json=verification_json||$2::jsonb,updated_at=now() WHERE id=$1 AND state<>'abandoned'",[m.change_set_id,JSON.stringify(progress)]);
     if(evidence)await enqueueCandidateCleanup(evidence.ok?evidence.candidate_commit:null,true);
+    const background=handoff&&m.detail_json.background_merge_run_id===handoff.run_id;
     const continuation=retryNative&&origin
-      ?await (deps.repair??dispatchWorkspaceRepair)(client,pool,config,m,w,origin,[],true)
+      ?await (deps.repair??dispatchWorkspaceRepair)(client,pool,config,m,w,origin,[],background?'start':true)
       :null;
+    if(continuation&&background){
+     await restartBackgroundMerge(client,m,continuation,'target');
+     return continuation;
+    }
     if(continuation){
      await client.query("UPDATE task_merges SET detail_json=detail_json||jsonb_build_object('native_target_retry_used',true,'native_target_retry_run_id',$2::text) WHERE id=$1",[m.id,continuation]);
     }

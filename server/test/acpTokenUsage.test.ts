@@ -27,11 +27,13 @@ function finish(usage: unknown, runtime_key = "acp_antigravity_acp") {
 
 describe("ACP token measurement", () => {
   it.each(["end_turn", "max_turn_requests", "rpc_error"])("keeps the Claude receipt exactly once on %s", (outcome) => {
+    const checkpoints: unknown[] = [];
     const events: unknown[] = [];
     const sent: unknown[] = [];
     const send = (frame: unknown) => { sent.push(frame); };
     const controller = createCliConversationController({
       runtime_key: "claude_code", cwd: "/workspace", prompt: "review",
+      on_usage_checkpoint: usage => checkpoints.push(usage),
       on_protocol_event: frame => events.push(frame),
     })!;
     const receive = (frame: Record<string, unknown>) => controller.receive({ jsonrpc: "2.0", ...frame }, send, () => {});
@@ -44,12 +46,14 @@ describe("ACP token measurement", () => {
     const receipt = { uuid: "receipt-1", session_id: "s1", type: "result", origin: { kind: "human" },
       result: "private SDK payload", usage: { input_tokens: 2, output_tokens: 3,
         cache_read_input_tokens: 70, cache_creation_input_tokens: 25,
-        cache_creation: { ephemeral_1h_input_tokens: 20 } } };
+        cache_creation: { ephemeral_1h_input_tokens: 20, ephemeral_5m_input_tokens: 5 } } };
     const sdk = (message: unknown) => receive({ method: "_claude/sdkMessage", params: { sessionId: "s1", message } });
     sdk({ ...receipt, uuid: "wrong-session", session_id: "s2" });
     sdk({ ...receipt, uuid: "native-background", origin: { kind: "task-notification" } });
     sdk(receipt);
     sdk(receipt);
+    expect(checkpoints).toEqual([expect.objectContaining({ total_tokens: 100, output_tokens: 3 })]);
+    expect(JSON.stringify(checkpoints)).not.toContain("private SDK payload");
     if (outcome === "rpc_error") receive({ id: 4, error: { code: -32603, message: "interrupted" } });
     else receive({ id: 4, result: { stopReason: outcome, usage: { inputTokens: 2, outputTokens: 3,
       cachedReadTokens: 70, cachedWriteTokens: 25, totalTokens: 100 },
@@ -58,6 +62,7 @@ describe("ACP token measurement", () => {
         { model: "claude-haiku", token_count: { inputTokens: 1, outputTokens: 2, totalTokens: 3 } },
       ] } },
     } });
+    expect(controller.result().cache_ttl_seconds).toBe(300);
     expect(controller.result().usage).toMatchObject({ total_tokens: 100, cache_creation_input_tokens: 25, cache_creation_1h_input_tokens: 20 });
     if (outcome !== "rpc_error") {
       expect(controller.result().model_usage?.[0]?.usage).toMatchObject({ cache_creation_1h_input_tokens: 20 });

@@ -1,3 +1,4 @@
+import { useAppTranslation } from '../../i18n'
 import { useEffect } from 'react'
 import { useLocation } from 'react-router-dom'
 import {
@@ -76,11 +77,13 @@ export default function KnowledgeSectionHeader({
   section,
   description,
   actions,
+  offline = false,
 }: {
   section: KnowledgeSection
   /** Override the catalog description for this render. */
   description?: string
   actions?: React.ReactNode
+  offline?: boolean
 }) {
   const { activeSpaceId, activeSpaceName } = useSpace()
   const navigate = useSpaceNavigate()
@@ -88,12 +91,13 @@ export default function KnowledgeSectionHeader({
 
   useEffect(() => { rememberKnowledgeSection(section) }, [section])
 
+  const { t } = useAppTranslation()
   const def = KNOWLEDGE_SECTIONS.find(s => s.id === section) ?? KNOWLEDGE_SECTIONS[0]
   const Icon = def.icon
 
   return (
     <div className={cn(
-      'flex items-start gap-4 border-b border-border pb-4',
+      'flex items-start gap-3 border-b border-border/60 pb-3',
       section === 'notes' && 'flex-wrap sm:flex-nowrap',
     )}>
       <div
@@ -106,21 +110,21 @@ export default function KnowledgeSectionHeader({
         <Icon className="size-5 text-accent-foreground" />
       </div>
       <div className="min-w-0 flex-1">
-        <DropdownMenu>
+        {offline ? <h1 className="text-xl font-semibold tracking-tight text-foreground">{t('knowledge_ui.desk.notes')}</h1> : <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
               type="button"
-              aria-label="Switch Knowledge section"
+              aria-label={t('knowledge_ui.overview.switch')}
               className="group inline-flex items-center gap-1.5 -ml-1 px-1 rounded-md hover:bg-accent/60 transition-colors"
             >
-              <span className="text-sm text-muted-foreground">Knowledge</span>
+              <span className="text-sm text-muted-foreground">{t('knowledge_ui.desk.knowledge')}</span>
               <span className="text-sm text-muted-foreground">/</span>
-              <span className="text-xl font-semibold tracking-tight text-foreground">{def.crumb}</span>
+              <span className="text-xl font-semibold tracking-tight text-foreground">{section === 'notes' ? t('knowledge_ui.desk.notes') : def.crumb}</span>
               <ChevronDown className="size-4 text-muted-foreground group-data-[state=open]:rotate-180 transition-transform" />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="min-w-[13rem]">
-            <DropdownMenuLabel>Knowledge</DropdownMenuLabel>
+            <DropdownMenuLabel>{t('knowledge_ui.desk.knowledge')}</DropdownMenuLabel>
             {KNOWLEDGE_SECTIONS.map(s => {
               const active = s.id === section
               const ItemIcon = s.icon
@@ -136,17 +140,17 @@ export default function KnowledgeSectionHeader({
                   className={cn(active && 'bg-accent/60')}
                 >
                   <ItemIcon className="size-4 text-muted-foreground" />
-                  <span className="flex-1">{s.label}</span>
+                  <span className="flex-1">{t(`knowledge_ui.overview.${s.id}`)}</span>
                   {active && <Check className="size-3.5 text-accent-foreground" />}
                 </DropdownMenuItem>
               )
             })}
           </DropdownMenuContent>
-        </DropdownMenu>
-        <p className="text-sm text-muted-foreground">{description ?? def.description}</p>
-        <p className="text-xs text-muted-foreground">
+        </DropdownMenu>}
+        {(description ?? def.description) && <p className="text-sm text-muted-foreground">{description ?? def.description}</p>}
+        {section !== 'notes' && <p className="text-xs text-muted-foreground">
           Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}
-        </p>
+        </p>}
       </div>
       {actions && <div className={cn('shrink-0', section === 'notes' && 'basis-full sm:basis-auto')}>{actions}</div>}
     </div>

@@ -193,6 +193,7 @@ describe('DiscussionGroup', () => {
             subscription: [
               { account_label: 'Claude Code · Server', tokens: 12400, window: { kind: 'session', utilization: 88, resets_at: resetsAt } },
               { account_label: 'Codex CLI · Laptop', tokens: 900, window: null },
+              { account_label: 'Codex CLI · Desktop', tokens: 500, window: { kind: 'session', utilization: 69, resets_at: null } },
             ],
           },
           quota_hold: { account_label: 'Claude Code · Server', window: 'session', resets_at: resetsAt, run_ids: ['run-1'], can_continue: true },
@@ -212,10 +213,13 @@ describe('DiscussionGroup', () => {
       'Priced models · $0.42 of $2.00',
       `Claude Code · Server · ${(12400).toLocaleString()} tokens here · account at 88% of its 5-hour window (resets ${resetLabel(resetsAt)})`,
       'Codex CLI · Laptop · 900 tokens here',
+      'Codex CLI · Desktop · 500 tokens here · account at 69% of its 5-hour window',
     ])
     // Past the Space's warning line the account's line is marked.
-    expect(lines[1]!.className).toContain('amber')
-    expect(lines[2]!.className).not.toContain('amber')
+    expect(lines[1]).toHaveClass('text-warning')
+    for (const line of [lines[0], lines[2], lines[3]]) {
+      expect(line).not.toHaveClass('text-warning')
+    }
 
     const hold = screen.getByTestId('discussion-quota-hold-disc-1')
     expect(hold).toHaveTextContent(`Waiting for the window (resets ${resetLabel(resetsAt)})`)

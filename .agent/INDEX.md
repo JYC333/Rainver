@@ -17,8 +17,8 @@ in a single-machine deployment) or a personal machine the user owns and has pair
 native execution by default; explicit read-only reviews can use a verified Linux
 namespace). See
 [decisions/0016-control-plane-execution-hosts.md](decisions/0016-control-plane-execution-hosts.md) for
-the two-tier trust model. The system is not local-first. There is no sync
-protocol and no offline queue. Active memory, proposals, credentials, and
+the two-tier trust model. The system is not local-first. Only personal Notes have a sync
+protocol and offline queue. The workspace UI remains online. Active memory, proposals, credentials, and
 deployment remain server-authoritative, and Project Folder operations remain
 authoritative to whichever host owns that folder. See
 [architecture/LOCAL_FIRST_COMPATIBILITY.md](architecture/LOCAL_FIRST_COMPATIBILITY.md) for the
@@ -179,9 +179,9 @@ are source of truth for active nav and routes. For UI decisions, see the module 
 | [architecture/FRONTEND_INFORMATION_ARCHITECTURE.md](architecture/FRONTEND_INFORMATION_ARCHITECTURE.md) | Frontend role, dogfooding loop, home direction, module visibility, empty-state policy |
 | [architecture/MANUAL_ACCEPTANCE_TASK_PLAN_WORKFLOW.md](architecture/MANUAL_ACCEPTANCE_TASK_PLAN_WORKFLOW.md) | Clickable manual acceptance paths for Task planning, Agent Plans, and fixed Workflow Automation |
 | [modules/product-shell.md](modules/product-shell.md) | Shell, global rail, scene sidebar, floating capture |
-| [architecture/UI_STYLE_GUIDE.md](architecture/UI_STYLE_GUIDE.md) | Visual style: existing themes/tokens, shared controls, action hierarchy, responsive sizing and entry-level visual acceptance |
+| [architecture/UI_STYLE_GUIDE.md](architecture/UI_STYLE_GUIDE.md) | Rainver UI 2.0 design rules for Web, PWA and bundled plugins. Covers semantic tokens, density, shared controls, interaction states and visual acceptance across pages and devices. |
 | [modules/frontend-layout.md](modules/frontend-layout.md) | Rail, scene sidebar, main outlet, mobile tab bar |
-| [modules/client-server-protocol.md](modules/client-server-protocol.md) | REST, host WebSocket, turn SSE. There is no offline queue |
+| [modules/client-server-protocol.md](modules/client-server-protocol.md) | REST, host WebSocket, turn SSE, personal Notes sync |
 | [modules/activity-inbox.md](modules/activity-inbox.md) | Activity inbox UI and quick capture |
 | [modules/notifications.md](modules/notifications.md) | Personal connectors, Project notification preferences, and queued iLink delivery |
 | [modules/graph-view.md](modules/graph-view.md) | Shared GraphProjection contract, graph renderer boundary, core Graph page, Project graph lens consumption |
@@ -207,6 +207,7 @@ Load only the module docs relevant to your task.
 | Agent Work personal route (`apps/web/src/modules/agent_work/`), aggregation/SSE, Shell provider, browser delivery, reading state, history and pagination | [modules/agent-attention.md](modules/agent-attention.md) |
 | Rooms (project-bound multi-party conversation, agent dispatch) | [modules/rooms.md](modules/rooms.md) |
 | Automations (manual and scheduled triggers, project binding) | [modules/automations.md](modules/automations.md) |
+| Agent-readable status of every monitoring, schedule and automatic follow-up (`monitoring.status.list`, `server/src/modules/monitoringStatus/`) | [architecture/SYSTEM_ACTIONS.md](architecture/SYSTEM_ACTIONS.md#monitoring-and-schedule-status) |
 | Always-on candidate discovery and autonomous execution | [modules/autonomy.md](modules/autonomy.md) |
 | Long-term memory | [modules/memory.md](modules/memory.md) |
 | Raw input and event capture | [modules/activity.md](modules/activity.md) |
@@ -214,6 +215,7 @@ Load only the module docs relevant to your task.
 | Source connections, ingestion, extraction, and Project bindings | [modules/sources.md](modules/sources.md) |
 | Sources-derived reading library | [modules/library.md](modules/library.md) |
 | Personal and Project information digests | [modules/information-digest.md](modules/information-digest.md) |
+| Personal Information Center: cross-Space follows and results, topic relations, same-Space Project supply (`/information`, `/me/information-center/*`) | [modules/information-center.md](modules/information-center.md) |
 | Personal assistant and capture | [modules/assistant-capture.md](modules/assistant-capture.md) |
 | Memory review UI | [modules/memory-review.md](modules/memory-review.md) |
 | Policy and permission engine | [modules/policy.md](modules/policy.md) |
@@ -284,6 +286,7 @@ constraints and rationale when combining records.
 | [0031](decisions/0031-runtime-database-roles.md) | Least-privilege runtime and read-only backup database roles beside the offline owner channel; explicit activation/rollback, restore re-grant |
 | [0033](decisions/0033-gmail-project-consent-and-private-delivery.md) | Gmail standing Project consent, bounded reads, private diagnostics, summaries, combined setup cards, and delegation within the Project |
 | [0034](decisions/0034-gmail-application-updates.md) | Gmail application updates, including authorization and recovery, private execution with shared structured results, model choice and fallback, and review and settlement |
+| [0039](decisions/0039-project-collaboration-scheduled-work.md) | Project collaboration on scheduled work: one live authority rule for a Project's shared tasks (writers manage, creator is provenance, responsible-person handover), resource scopes independent of membership, independent tasks, and the one-time retirement of pre-upgrade task configuration |
 
 ### Consolidated records
 

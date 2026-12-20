@@ -8,8 +8,6 @@ import {sourcesApi,proposalsApi} from '../../api/client'
 import {useAppTranslation} from '../../i18n'
 import {useMountedSession} from '../../hooks/useMountedSession'
 import {cn,errMsg} from '../../lib/utils'
-import {SpaceLink} from '../../core/spaceNav'
-import {spacePath} from '../../core/navigation'
 import {Button} from '../../components/ui/button'
 import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription,DialogFooter} from '../../components/ui/dialog'
 const reasonKey:Record<string,string>={source_material_not_read:'agentContentReason_not_read',source_material_unavailable:'agentContentReason_unavailable',source_material_unsupported:'agentContentReason_unsupported',source_material_access_denied:'agentContentReason_access_denied',source_material_permission_denied:'agentContentReason_access_denied',source_material_failed:'materialRunFailed',source_material_access_changed:'materialAccessChanged',source_material_context_refused:'materialAccessChanged',source_material_deadline_exceeded:'materialDeadline',source_material_submission_missing:'materialMissingSubmission',source_material_run_failed:'materialRunFailed'}
@@ -139,7 +137,6 @@ export function MaterialProcessingPanel({itemId,spaceId,hasContent,onReady,onPre
    <Button size="sm" variant="ghost" disabled={state.can_prepare===false||busy||active.has(state.status)} onClick={()=>setExecutionOpen(true)}>{t('reading.executionSettings')}</Button>
    {execution.agent_id&&<span className="text-xs text-muted-foreground">{t('reading.executionSelected')}</span>}
    {active.has(state.status)&&<><span role="status" aria-live="polite"><StatusBadge status={state.status} label={t('reading.materialState_'+state.status,{defaultValue:state.status})}/></span><Button size="sm" variant="ghost" disabled={busy} onClick={()=>void cancel()}>{t('reading.cancelMaterial')}</Button></>}
-   {state.run_id&&<Button size="sm" variant="outline" asChild><SpaceLink to={spacePath(spaceId, '/runs/'+state.run_id)}>{t('reading.materialRun')}</SpaceLink></Button>}
   </div>
   {state.execution&&<p className="text-xs text-muted-foreground">{state.execution.agent_name} · {state.execution.profile_name} · {state.execution.runtime_key}</p>}
   {state.status==='failed'&&<p role="alert" className="text-destructive">{t('reading.materialFailed')} {state.error&&reasonKey[state.error]?t('reading.'+reasonKey[state.error]):state.reason}</p>}

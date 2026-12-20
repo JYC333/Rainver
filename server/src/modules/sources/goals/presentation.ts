@@ -2,11 +2,12 @@ import {SourceGoalPlanSchema} from '@rainver/protocol';
 
 /** Presentation follows the executable version; a candidate never renames a live topic. */
 export function goalPresentation(
- goal:{active_version_id:string|null;current_version_id:string|null},
+ goal:{active_version_id:string|null;current_version_id:string|null;compatibility_json?:Record<string,unknown>|null},
  versions:readonly {id:string;plan_json:unknown}[],
 ){
  const id=goal.active_version_id??goal.current_version_id;
- if(!id)return {version_id:null,title:null,summary:null};
+ // A Channel topic without a plan is titled by its "Source — Monitor" names, never by a person's message text.
+ if(!id)return {version_id:null,title:channelTopicLabel(goal),summary:null};
  const version=versions.find(v=>v.id===id);
  if(!version)throw new Error('Source goal presentation version missing');
  const plan=SourceGoalPlanSchema.parse(version.plan_json);
@@ -21,4 +22,9 @@ export function goalPresentationTitleSql(goal: string, version = `COALESCE(${goa
    FROM source_goal_versions presentation_version
    WHERE presentation_version.space_id=${goal}.space_id AND presentation_version.goal_id=${goal}.id
      AND presentation_version.id=${version}), 'Following')`;
+}
+
+function channelTopicLabel(goal:{compatibility_json?:Record<string,unknown>|null}):string|null{
+ const label=goal.compatibility_json?.collector==='channel'?goal.compatibility_json.channel_label:null;
+ return typeof label==='string'&&label.trim()?label.trim():null;
 }

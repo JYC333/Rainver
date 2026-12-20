@@ -5,27 +5,35 @@
 generic three-panel `PanelLayout`.
 
 ## Purpose
-Describe the layout the web app actually uses. Visual styling and review follow
-[UI Style Guide](../architecture/UI_STYLE_GUIDE.md), including shared controls,
-card action hierarchy, theme tokens and entry-level browser acceptance.
+This guide owns responsive geometry and scrolling. Follow the
+[UI 2.0 design guide](../architecture/UI_STYLE_GUIDE.md) for surfaces,
+density, controls and visual acceptance.
 
 ## Current pattern
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  Shell: SpaceSwitcher · theme · user menu                   │
-├────────┬────────────────────────────────────────────────────┤
-│ Global │  Scene sidebar (some routes) · main <Outlet>       │
-│ Rail   │  Project sidecar chat on Project routes (≥ lg)     │
-│        │  Floating capture                                   │
-├────────┴────────────────────────────────────────────────────┤
-│  Mobile: bottom tab bar + scene tab strip                   │
-└─────────────────────────────────────────────────────────────┘
-```
+[Shell](../../apps/web/src/core/Shell.tsx) places the global rail and
+optional scene sidebar beside a single `.shell-workspace`. Inside it, the
+header, scene tabs when applicable and release notice precede the scrollable
+main outlet. Mobile bottom navigation follows the outlet. Floating capture
+and the assistant launcher are Shell siblings of the workspace. A Project
+side chat belongs to the Project layout inside the outlet.
 
-Below the `md` rail breakpoint, Home and Space Today stack their
-300px aside under the main column (`.page-dashboard`). The bottom tab
-bar is Home · Agent Work · Projects · More. Command Center remains on the desktop rail and is available in mobile More.
+| View | Frame and navigation |
+| --- | --- |
+| Desktop and tablet from `md` (768px) | The rail and optional scene sidebar share the canvas and retain independent collapse and scrolling. The workspace includes the header, a 20px radius, a subtle shadow and 10px gutters on the top, right and bottom. |
+| Below `md` | The workspace fills the Shell. Use the mobile tab bar and scene tabs. Preserve keyboard and safe-area handling. |
+| Full-screen conversation through 1023px | With `data-mobile-conversation`, hide navigation and remove the workspace gutters, radius and shadow. The Shell paints the conversation background through the safe area. |
+| Reader focus | `data-reader-focus` hides Shell chrome and removes the frame. Keep the Reader's exit control reachable. |
+
+Home places its greeting across the dashboard above both columns.
+Space Today stacks its introduction and summary until the `lg` breakpoint.
+Home and Space Today share `.page-dashboard`. From `md`, the aside takes
+27% of the grid width clamped to 240–320px. Below `md` it stacks under
+the main column. See [Product Shell](product-shell.md#current-navigation)
+for navigation entries and visibility.
+
+The bottom tab
+bar is Home · Conversations · Projects · More. Command Center remains on the desktop rail and is available in mobile More.
 
 Home is user-scoped (`/home`). Space routes are
 `/spaces/:spaceId/<module>`. Admin-only modules are wrapped at the route.
@@ -36,21 +44,35 @@ publishes that content's right edge as `--project-content-right-inset`
 (`useProjectContentEdge`), so the control follows the chat opening, closing and
 resizing. When the middle column is too narrow for the open capture form,
 the form can extend over the chat to keep the left navigation clear. The chat keeps no empty band under its "Open in Room" footer, and its
-reopen button sits on the same row, left of the control. Phone placement is
-unchanged, and the full-screen mobile conversation still hides it.
+reopen button sits on the same row, left of that control and the Personal Assistant launcher.
+
+On a phone the chat button floats at the lower left and the two launchers at the
+lower right, each 44px. A Project Area that scrolls with the page ends with
+`--launcher-clearance` of room (`index.css`), so the action on its last row
+scrolls clear of them. A Board lane scrolls by itself and takes the same room
+(`data-launcher-clearance`); an Area that owns its scroll otherwise
+(`data-owns-scroll`, such as Notes) keeps its own clearance. Outside a Project Area the
+launchers sit over the lower right at every width, so a Shell page whose last
+row holds controls (the Usage quotas tab) marks its content
+`data-launcher-clearance` and ends 5rem above its lower edge from `md`, the
+phone's 8.75rem below it; the launchers do not move. The full-screen
+mobile conversation hides all three. Project navigation, the goal editor and the
+Project chat use `reading-touch` for 44px targets.
 
 The user menu (avatar) is the shared Radix `DropdownMenu`: a named menu
 button with keyboard, Escape and focus return. It lists this browser's other
 signed-in accounts to switch to, with distinct loading and failure states;
 opens "Add another account" (password or Google, shared Dialog, mounted only
-while open); and signs out — "Sign out" for a single account, "Sign out of all
-accounts" otherwise. It reads the account list each time it opens. Switching
+while open). The sign-out item reads "Sign out" only when the account list has
+loaded successfully and contains at most one account. It reads "Sign out of all
+accounts" while the list is loading, if loading fails, or if the list contains
+two or more accounts. The menu reads the account list each time it opens. Switching
 reloads every tab as the new account
 ([auth guide](auth.md#several-accounts-in-one-browser)).
 
 There is no app-level right inspector, bottom log panel, or shared
-`EntityCard` / `ReviewCard` primitive set. Per-page inspectors (Run
-detail, Room sidecar) are owned by those pages.
+`EntityCard` / `ReviewCard` primitive set. Per-page inspectors (the
+Outputs drawer, Room sidecar) are owned by those pages.
 
 ## Related Files
 - `apps/web/src/core/Shell.tsx`
@@ -61,13 +83,27 @@ detail, Room sidecar) are owned by those pages.
 - [product-shell.md](product-shell.md)
 
 
-Agent Work owns a list/detail workspace at user-level `/agent-work`: from `md`
+Conversations owns a list/detail workspace at user-level `/agent-work`: from `md`
 one shared frame with a draggable divider and a list that can be hidden and
 restored, each pane scrolling on its own (see
 [Agent Attention](agent-attention.md#web-workbench)). Below `md`, or when the
 measured frame is too narrow for both panes (an expanded Global Rail in a
 narrow window), opening a detail hides the mounted list, and Back preserves
-local filters and list scroll.
+local filters and list scroll. The pinned assistant and Recent controls sit
+under the list toolbar. Returning from the assistant restores focus to its
+pinned button and the scroll position of the list that opened it. Sidecar
+expansion errors and Retry sit above the scroll areas in every view. From `md` up, the
+input keeps the detail's full width and bottom edge. `useConversationSeam`
+publishes where the messages end, and the Shell launchers centre on that line
+at the right: 38px circles, 9px apart, 18px from the detail's edge. They follow
+a growing draft, the divider and the window, and fade slightly while the input
+has focus. The last message scrolls above them. Only the first row after the
+transcript needs clearance. An activity strip there reserves space on the right
+for the launchers. A reminder or composer there starts its content below them,
+so banners keep their full width and dismiss buttons stay at the right edge.
+Later rows keep their own spacing. Only details without an input keep the launchers in the corner with a
+bottom clearance. Existing Project sidecar conversations can expand into this detail
+through the desktop header or mobile conversation menu.
 It adds no app-level inspector. Command Center's Hosts use the same page-owned
 list/detail, with the selected Host in `?host=` (see `modules/hosts.md`,
 "Command Center layout").
@@ -83,12 +119,12 @@ Files & Code, with global theme tokens and live light/dark reconfiguration.
 
 On mobile, More exposes the remaining rail destinations and enabled plugin links,
 with the same Space/instance admin visibility gates. Review attention remains
-visible on More; Agent Work reuses the personal attention badge. The menu uses
+visible on More; Conversations reuses the personal attention badge. The menu uses
 the shared accessible dialog, closes on selection, and scrolls within the viewport.
 
 The authenticated Shell is fixed to the dynamic viewport with a shrinkable main
 scroll area; the document does not scroll behind its bottom navigation. Mobile
-Agent Work uses an accessible red dot only when unread/needs-you is nonzero,
+Conversations uses an accessible red dot only when unread/needs-you is nonzero,
 on both the desktop rail (collapsed or expanded) and mobile bottom navigation.
 Project conversation history contains scroll chaining; mobile conversation cards
 use dynamic viewport height instead of the desktop 640px minimum.
@@ -97,6 +133,27 @@ At `lg` and above, ProjectAreaLayout fills the Shell content height: its Project
 navigation and Area content each own a bounded, contained vertical scroller.
 Scrolling Area content does not move the Project navigation, and long navigation
 remains independently reachable. Below `lg`, Project navigation starts as a compact expandable row so Area content appears first; the full navigation remains reachable and collapses after selecting a destination.
+
+The Project column starts with the return link, the Project's mark and name, and
+a **⋯** menu (`ProjectMenu`) for the occasional actions: Members, Runtime
+settings, Notifications, Project settings and Archive, each offered only to a
+person who may take it. Destinations follow in two labeled groups, Common and
+the collapsible Project tools, as icon rows with the light-purple selected state
+(`ProjectNavigation`). The Area pages repeat no Project header:
+`ProjectPageHeading` names the page, and an access, archive or setup problem
+appears only while it applies. From `lg` the Project chat is open while the
+window is at least 1280px wide and closed below that, and follows the window as it
+is resized until the person opens or closes it. Only that choice is remembered, per
+browser and Project, so a default or a resize never becomes one. Below `lg` it
+always starts closed. A panel the width put away is hidden, not unmounted: a
+half-typed message is still in it when the window widens or the person opens it,
+and focus that was inside moves to the button that reopens it.
+
+The panel's remembered width (288 to 640px, per browser) is what the person dragged
+it to. It is drawn no wider than leaves the Area beside it 420px, measured on the
+row they share, and returns to the remembered width when there is room. Its own
+288px minimum wins where both do not fit. Dragging against that limit changes
+nothing that is remembered.
 Project navigation and Files & Code separators explicitly use `border-border`
 rather than inheriting the text color.
 
@@ -110,8 +167,20 @@ expansion stay visible. Horizontal lane scrolling stays at the bottom of the
 visible Board. A portalled drag overlay keeps card and column previews outside
 the scroll clips. Project Notes also fills the available Area height at every
 width so the note body owns scroll and its sticky controls stay within reach.
+Global Notes under Knowledge uses a stable left pane with collection navigation
+and a source filter in place of the shell Space switcher. Mobile Browse opens
+that pane above the document surface. The old `/my-notes` route redirects there.
+On that workbench the offline note body owns its scroll. The hidden file input
+on the attachment label is positioned inside the label, so a long note does not
+give the shared workspace a scroll range and the navigation pane stays put.
 Global and Project Notes use one shared editor column. Its pane-relative gutters
 and reading layout are described in [Knowledge Base](knowledge-base.md).
+The Notes workspace uses container width for the folder strip, search results
+and overlay thresholds. NoteDock coordinates source reading, the Notes assistant
+and Project chat. In Project Notes a side panel compacts Project navigation
+above the document. On phones the writing tools stick at the lower edge of
+the scroll pane and the floating launchers, 44px there too, have a strip of their
+own above the application navigation. See `modules/knowledge/notes.css`.
 For these two Areas, mobile Project navigation has its own bounded expansion.
 
 
@@ -121,8 +190,12 @@ Personal topics live at `/library/reading/goals[/new|/:goalId]` and Project
 topics at `/projects/:projectId/sources/goals[/new|/:goalId]` inside the Project
 layout. `/sources/access` is the administrator credential route. The person’s
 Gmail account, Project access, and rules are managed in `/connectors`
-(see [Sources](sources.md)). Source
-list/detail and Project Sources/settings links carry scope into the same page.
+(see [Sources](sources.md)). Project Sources settings links to the topic list in
+Project Reading's Following tab (`/projects/:projectId/sources?tab=following`).
+On the Source list and detail pages, topic actions tied to a source or monitor
+open the shared Project topic pages when that record belongs to a Project and
+the shared personal topic pages otherwise, with the general Source list's
+new-topic actions explicitly passing `null` to open the personal create page.
 The create page is a single centered form (topic, frequency, effort, folded
 Advanced). Each topic detail is a single-column management page at every width:
 status and current checks, the effective direction, Sources and their execution
@@ -164,9 +237,10 @@ Legacy Research routes canonicalize via `researchPageDestination` before the
 old navigation is removed; records and report object context stay reachable.
 See [domain guide](../architecture/INQUIRY_PROBLEM_ENGINE.md#project-local-workspace-p5).
 
-The Problems header also opens the existing Project Standing panel at
-`section=standing`; old `research?tab=standing` links resolve there. Budget,
-source inflow, advice and retry remain reachable without creating a Thread.
+The Problems header link **Monitoring overview / 监测汇总** opens the Project's
+Standing research panel at `section=standing`. Old `research?tab=standing` links
+resolve there. Budget, source inflow, advice and retry remain reachable without
+creating a Thread.
 
 Only settings child pages have a compact, wrapping navigation row within the
 main scroller, before the page. It contains only the shared Button link back to
@@ -196,7 +270,7 @@ scroller so it cannot consume the whole panel.
 
 Loading: the Project layout's static imports stop at the sidecar shell; its
 conversation body (`sidecar/ProjectSidecarConversation.tsx`: composer editor,
-message rendering, highlighting) is a separate chunk. From `lg` up it starts
+message rendering, highlighting) is a separate chunk. From 1280px up it starts
 loading when the sidecar module evaluates, otherwise when the panel opens, and
 is held in state behind the panel's existing skeleton until both it and the
 Room reads are ready — not behind `<Suspense>`, because React holds every
@@ -225,7 +299,9 @@ names its audience; members and the Room list remain reachable. Project attentio
 and approval controls remain visible outside the transcript. Ordinary Project
 pages retain their navigation. Mobile side chat uses the same full-viewport
 presentation over its originating page, preserving the mounted file context and
-returning directly to it; it does not transfer references through URL parameters.
+returning directly to it. While the navigation is hidden, its scoped attention
+links appear below the side chat header in a scroll area capped at 20dvh.
+The side chat does not transfer references through URL parameters.
 Desktop columns and desktop PWA remain unchanged.
 
 `conversation/mobile/useMobileConversation` owns the mobile VisualViewport
@@ -315,7 +391,7 @@ comparison surface. Formal Shell/C/input behavior is unchanged by this work.
 
 [Connectors](notifications.md) is a personal destination in the global rail and
 mobile More menu. Project readers manage their own channel preferences from
-the Project's **Notifications** dialog.
+**Notifications** in the Project's ⋯ menu.
 
 
 ## PhD Opportunities

@@ -7,7 +7,7 @@ import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom'
 
 // vi.mock factories are hoisted above the module body, so anything they reference
 // must be created via vi.hoisted (which runs first) to avoid a TDZ error.
-const { agent, getMock, messagesMock, backendsMock, hostsMock, turnMock, followMock, runGetMock, proposalGetMock } = vi.hoisted(() => ({
+const { agent, getMock, messagesMock, backendsMock, hostsMock, turnMock, followMock, runGetMock, authorizationsMock, proposalGetMock } = vi.hoisted(() => ({
   agent: {
     id: 'a1', space_id: 'personal-1', created_by_user_id: 'u1', name: 'Assistant',
     description: null, visibility: 'private', role_instruction: null, status: 'active',
@@ -22,6 +22,7 @@ const { agent, getMock, messagesMock, backendsMock, hostsMock, turnMock, followM
   turnMock: vi.fn(),
   followMock: vi.fn(),
   runGetMock: vi.fn(),
+  authorizationsMock: vi.fn(),
   proposalGetMock: vi.fn(),
 }))
 
@@ -29,7 +30,7 @@ vi.mock('../api/client', () => ({
   agentsApi: { get: getMock, chat: vi.fn(), retryConversation: vi.fn(), saveConversationSessionConfig: vi.fn(), conversationBackends: backendsMock, resetContext: vi.fn() },
   sessionsApi: { messages: messagesMock },
   hostsApi: { list: hostsMock },
-  runsApi: { get: runGetMock, turn: turnMock, followTurn: followMock },
+  runsApi: { get: runGetMock, turn: turnMock, followTurn: followMock, authorizationRequests: authorizationsMock },
   proposalsApi: { get: proposalGetMock },
   conversationInputApi: { uploadImage: vi.fn(), imageBlob: vi.fn(), deletePendingImage: vi.fn() },
   // Only for the Agent Work provider: a quiet stream and accepted view reports.
@@ -364,6 +365,9 @@ describe('AssistantChatPage conversation backends', () => {
   })
 
   it('still says a reloaded turn is blocked, with somewhere to go', async () => {
+    // The decision is made beside the turn, at the existing controls.
+    runGetMock.mockResolvedValue({ id: 'run-paused', space_id: 'personal-1', status: 'waiting_for_review', owner_user_id: 'u1', instructed_by_user_id: 'u1', error_json: { authorization_request_id: 'authorization-1' } })
+    authorizationsMock.mockResolvedValue([{ id: 'authorization-1', run_id: 'run-paused', reason: 'Read the calendar', status: 'pending', instructed_by_user_id: 'u1' }])
     // A paused turn keeps its state across a reload. Do not read a saved
     // reply as proof the turn finished. That drops the approval link.
     messagesMock.mockResolvedValue([{
@@ -379,7 +383,7 @@ describe('AssistantChatPage conversation backends', () => {
     renderPage('/agents/a1/chat?session=session-paused')
 
     expect(await screen.findByText('approval needed')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Review request' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Approve authorization' })).toBeEnabled()
   })
 
   it('does not send while a reloaded turn is still waiting for a decision', async () => {
@@ -707,7 +711,9 @@ describe('AssistantChatPage conversation backends', () => {
       // Refused once, not read again; the server's failed verdict stands, with its reason.
       expect(messagesMock).toHaveBeenCalledTimes(2)
       expect(await screen.findByText('Could not complete')).toBeInTheDocument()
-      expect(screen.getAllByText(/Checks failed\./).length).toBeGreaterThan(0)
+      expect(screen.getAllByText(/its checks did not pass/)).toHaveLength(1)
+      expect(screen.queryByText(/Checks failed\./)).not.toBeInTheDocument()
+      expect(screen.getByText('Report written')).toBeInTheDocument()
     })
 
     it('keeps a sent verification failure failed when its saved reply can no longer be read', async () => {
@@ -722,8 +728,10 @@ describe('AssistantChatPage conversation backends', () => {
       fireEvent.keyDown(input, { key: 'Enter' })
       // The accepted session re-renders the list; wait for the settled message rather than the first frame.
       await waitFor(() => expect(screen.getByText('Could not complete')).toBeInTheDocument())
-      // The reason is kept on the message as well as in its steps.
-      expect(screen.getAllByText(/Checks failed\./).length).toBeGreaterThan(0)
+      // The reason is said once, in words; the reply keeps what was streamed.
+      expect(screen.getAllByText(/its checks did not pass/)).toHaveLength(1)
+      expect(screen.queryByText(/Checks failed\./)).not.toBeInTheDocument()
+      expect(screen.getByText('Report written')).toBeInTheDocument()
       await waitFor(() => expect(input).not.toBeDisabled())
     })
 
@@ -1171,7 +1179,8 @@ describe('AssistantChatPage conversation backends', () => {
 
     // Error bubble must appear.
     expect(await screen.findByText(/could not complete/i)).toBeInTheDocument()
-    expect(await screen.findByText('The run failed.')).toBeInTheDocument()
+    expect(await screen.findByText(/This request did not finish/)).toBeInTheDocument()
+    expect(screen.queryByText(/The run failed\.|run_failed/)).not.toBeInTheDocument()
     // History must NOT be reloaded for a session created during this chat.
     expect(messagesMock).not.toHaveBeenCalledWith('session-new', expect.any(Object))
   })
@@ -1317,13 +1326,17 @@ describe('AssistantChatPage conversation backends', () => {
 
     // The same bubble carries the failure, and the steps stay — a turn
     // that failed is the one where they matter most.
-    expect(await screen.findByText('Upstream refused.')).toBeInTheDocument()
+    expect(await screen.findByText(/This request did not finish/)).toBeInTheDocument()
+    expect(screen.queryByText(/Upstream refused|provider_unavailable/)).not.toBeInTheDocument()
     expect(screen.getByText('write_file')).toBeInTheDocument()
     // Still marked as a failure. The badge stays when the turn is kept.
     expect(screen.getByText(/could not complete/i)).toBeInTheDocument()
   })
 
   it('hands the composer back when a turn blocks, and says where to act', async () => {
+    // The decision is made beside the turn, at the existing controls.
+    runGetMock.mockResolvedValue({ id: 'run-blocked', space_id: 'personal-1', status: 'waiting_for_review', owner_user_id: 'u1', instructed_by_user_id: 'u1', error_json: { authorization_request_id: 'authorization-1' } })
+    authorizationsMock.mockResolvedValue([{ id: 'authorization-1', run_id: 'run-blocked', reason: 'Read the calendar', status: 'pending', instructed_by_user_id: 'u1' }])
     // A blocked turn is waiting on the person. Its request is still open — so
     // the panel cannot resolve it — but the person has to be able to go and
     // approve the thing it is waiting for, which means the composer comes
@@ -1369,7 +1382,7 @@ describe('AssistantChatPage conversation backends', () => {
     fireEvent.keyDown(input, { key: 'Enter', shiftKey: false })
 
     expect(await screen.findByText('approval needed')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Review request' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Approve authorization' })).toBeEnabled()
 
     // The turn's request is still open, so a second message would be a second
     // turn against the same conversation. Refused, and said — not silently
@@ -1723,7 +1736,8 @@ describe('AssistantChatPage conversation backends', () => {
     expect(proposalGetMock).toHaveBeenCalledWith('proposal-accepted', expect.any(Object))
   })
 
-  it('shows managed workspace state and sends an explicit restore choice', async () => {
+  it.each(['off','read','write'])('offers direct workspace restore only when Notes are off (%s)', async mode => {
+    getMock.mockResolvedValue({...agent,agent_kind:'standard',note_grant:{mode,folder_id:null,revision:1}})
     backendsMock.mockResolvedValue({ options: [{
       runtime_profile_id: 'runtime-host',
       name: 'Host runtime',
@@ -1743,6 +1757,11 @@ describe('AssistantChatPage conversation backends', () => {
     vi.mocked(agentsApi.chat).mockResolvedValue({ ok: true, session_id: 's2', run_id: 'r2', reply: 'restored', assistant_message: null, action_previews: [] } as never)
 
     renderPage()
+    if (mode !== 'off') {
+      await enabledComposer()
+      expect(screen.queryByLabelText(/restore previous managed workspace/i)).toBeNull()
+      return
+    }
     const restore = await screen.findByLabelText(/restore previous managed workspace/i)
     fireEvent.click(restore)
     const input = await enabledComposer()

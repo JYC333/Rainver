@@ -26,12 +26,14 @@ beforeEach(async()=>{
   config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});app=buildModuleServer(config,[sourcesModule,systemActionsModule]);__setAuthIdentityForTests({spaceId:team,userId:owner});
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
-it('creates private content in the owner Personal Space from a team page, with receipt/audit/scheduler in the same Space',async()=>{
+it('creates private content in the owner Personal Space from a team page, with receipt/audit in the same Space and no schedule before activation',async()=>{
   const key=randomUUID(),result=await create({...body,visibility:'space_shared'},key);expect(result.statusCode,result.body).toBe(201);
   const data=result.json().data;expect(data.connection).toMatchObject({space_id:personal,status:'paused',handler_kind:'recipe'});expect(data.recipe_version.status).toBe('draft');
   const saved=await counts();expect(saved.connections).toEqual([expect.objectContaining({id:data.connection.id,space_id:personal,visibility:'private',project_id:null,status:'paused'})]);
-  for(const rows of Object.values(saved))expect(rows).toHaveLength(1);
-  for(const rows of Object.values(saved))expect(rows[0]?.space_id).toBe(personal);
+  // A draft Channel gets its collection tick only when it is activated.
+  const {tasks,...placed}=saved;expect(tasks).toEqual([]);
+  for(const rows of Object.values(placed))expect(rows).toHaveLength(1);
+  for(const rows of Object.values(placed))expect(rows[0]?.space_id).toBe(personal);
   const audits=(await db.pool.query("SELECT space_id,actor_id,metadata_json FROM policy_decision_records WHERE action='source.recipe.create'")).rows;
   expect(audits).toHaveLength(1);expect(audits[0]).toMatchObject({space_id:personal,actor_id:owner,metadata_json:{request_space_id:team}});
   __setAuthIdentityForTests({spaceId:personal,userId:owner});expect((await create({...body,visibility:'space_shared'},key,true)).json()).toEqual(result.json());expect(await counts()).toEqual(saved);
@@ -81,7 +83,7 @@ it('refuses placement drift between discovery and admission without late rebindi
   try{await hold.query('BEGIN');await hold.query('SELECT id FROM space_memberships WHERE space_id=$1 FOR UPDATE',[team]);pending=create();await waitForLockWaiter(db.pool);await addPersonal();await hold.query('COMMIT');expect((await pending).statusCode).toBe(409);expect((await counts()).connections).toEqual([]);expect((await counts()).requests).toEqual([]);}
   finally{await hold.query('ROLLBACK');hold.release();await pending;}
 });
-it.each(['source_recipe_versions','scheduler_tasks','operation_idempotency','policy_decision_records'])('rolls back the whole draft when %s persistence fails',async table=>{
+it.each(['source_recipe_versions','operation_idempotency','policy_decision_records'])('rolls back the whole draft when %s persistence fails',async table=>{
   const before=await counts();await db.pool.query("CREATE FUNCTION refuse_recipe_store() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'recipe storage refused'; END $$");await db.pool.query(`CREATE TRIGGER refuse_recipe_store BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION refuse_recipe_store()`);
   try{const response=await create();expect(response.statusCode,response.body).toBe(table==='policy_decision_records'?503:500);expect(await counts()).toEqual(before);}
   finally{await db.pool.query(`DROP TRIGGER refuse_recipe_store ON ${table}`);await db.pool.query('DROP FUNCTION refuse_recipe_store()');}

@@ -92,7 +92,7 @@ export class InformationDigestService {
     // A Project's digest is backfilled by someone who may write to the
     // Project; a reader is told the day is missing, not offered a 403.
     const mayBackfill = scope.type === "personal" || (await canWriteProject(this.db, spaceId, scope.projectId, scope.readerUserId));
-    const newer = scope.type === 'project' ? await this.db.query(`SELECT 1 FROM information_digests d JOIN projects p ON p.id=d.project_id AND p.space_id=d.space_id WHERE d.space_id=$1 AND d.project_id=$2 AND p.active_information_monitoring_version_id IS NOT NULL AND d.digest_date>$3 LIMIT 1`, [spaceId, scope.projectId, date]) : null;
+    const newer = scope.type === 'project' ? await this.db.query(`SELECT 1 FROM information_digests d WHERE d.space_id=$1 AND d.project_id=$2 AND d.digest_date>$3 AND EXISTS(SELECT 1 FROM project_information_monitorings m WHERE m.space_id=d.space_id AND m.project_id=d.project_id AND m.active_version_id IS NOT NULL) LIMIT 1`, [spaceId, scope.projectId, date]) : null;
     return {
       status: "missing",
       digest_date: date,
@@ -253,10 +253,12 @@ export class InformationDigestService {
         }
         return { digest: (await repo.get(spaceId, digestId, readerUserId))!, created: true };
       };
+      // The Project's one daily digest covers all of its confirmed monitorings (ADR 0039 §3), oldest first.
       const active = await tx.query<{
         config_json: unknown;
         id: string;
-      }>(`SELECT v.config_json,v.id FROM projects p JOIN project_information_monitoring_versions v ON v.id=p.active_information_monitoring_version_id AND v.space_id=p.space_id WHERE p.id=$1 AND p.space_id=$2`, [projectId, spaceId]);
+        monitoring_id: string;
+      }>(`SELECT v.config_json,v.id,m.id AS monitoring_id FROM project_information_monitorings m JOIN project_information_monitoring_versions v ON v.id=m.active_version_id AND v.space_id=m.space_id WHERE m.project_id=$1 AND m.space_id=$2 ORDER BY m.created_at,m.id`, [projectId, spaceId]);
       if (active.rows[0]) {
         const latest = await tx.query<{
           date: string;
@@ -277,14 +279,21 @@ export class InformationDigestService {
             AND (COALESCE(o.progress_json->>'run_kind','initial')<>'daily'
               OR (o.progress_json->>'local_date'=$5 AND (o.progress_json->>'slot')::timestamptz >= $3::timestamptz
                 AND (o.progress_json->>'slot')::timestamptz < $4::timestamptz))
-          ORDER BY COALESCE(o.progress_json->>'run_kind'='daily',false) DESC,o.created_at DESC,o.id DESC LIMIT 1`,
+          ORDER BY COALESCE(o.progress_json->>'run_kind' IN ('daily','slot'),false) DESC,o.created_at DESC,o.id DESC LIMIT 1`,
           [spaceId, projectId, period.startUtc, period.endUtc, period.date]);
         const op = operation.rows[0];
         const cfg = ProjectMonitoringConfigSchema.parse(op?.config_json ?? active.rows[0].config_json);
-        const selected = await monitoringDeliveryCandidates(tx, spaceId, projectId, period.startUtc, period.endUtc, cfg.recommendation_count);
+        // One digest for all monitorings: as many recommendations as the largest count (the day's collection's frozen
+        // one, and each other monitoring's confirmed one), never one list per monitoring.
+        const others = active.rows.filter(row => row.monitoring_id !== (op?.progress_json.monitoring_id ?? active.rows[0]!.monitoring_id));
+        const recommendationCount = Math.max(cfg.recommendation_count, ...others.map(row => ProjectMonitoringConfigSchema.parse(row.config_json).recommendation_count));
+        const selected = await monitoringDeliveryCandidates(tx, spaceId, projectId, period.startUtc, period.endUtc, recommendationCount);
+        // Another monitoring still collecting that day keeps the day's coverage pending as well.
+        const otherPending = (await tx.query(`SELECT 1 FROM project_operations o WHERE o.space_id=$1 AND o.project_id=$2 AND o.status='active' AND o.progress_json->>'purpose'='information_monitoring'
+            AND o.created_at < $3::timestamptz AND o.created_at >= $4::timestamptz LIMIT 1`, [spaceId, projectId, period.endUtc, period.startUtc])).rows.length > 0;
         // A settlement after the cutoff cannot retrospectively complete that day's coverage.
         const settledAfterCutoff = op?.progress_json.as_of && Date.parse(String(op.progress_json.as_of)) >= Date.parse(period.endUtc);
-        const coverage = op ? op.status === 'active' || settledAfterCutoff ? 'analysis_pending' : op.progress_json.reason ?? op.progress_json.coverage ?? 'not_run' : 'not_run';
+        const coverage = op ? op.status === 'active' || settledAfterCutoff || otherPending ? 'analysis_pending' : op.progress_json.reason ?? op.progress_json.coverage ?? 'not_run' : 'not_run';
         const digestId = await repo.create({
           spaceId,
           type: 'project',
@@ -294,7 +303,7 @@ export class InformationDigestService {
           maturity: null,
           automationRunId,
           settings: {
-            interest_slots: cfg.recommendation_count,
+            interest_slots: recommendationCount,
             ranking: 'project_monitoring',
             serendipity: false,
             monitoring_version_id: op?.version_id ?? active.rows[0].id,

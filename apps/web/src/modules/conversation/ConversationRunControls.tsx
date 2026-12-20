@@ -165,7 +165,7 @@ function ConversationRunControlsContent({
     {active && standing && !reviewOnly && run?.status !== 'waiting_for_review' && (
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" role="status" aria-live="polite">
         {showStatus && !runQuotaRecovery(run!) && <span>{stopping || run?.status === 'cancelling' ? t('conversation_ui.run.stopping') : run?.status === 'queued' ? t('conversation_ui.run.queued') : run?.status === 'waiting_for_dependency' ? t('conversation_ui.run.waiting_previous') : t('conversation_ui.run.working')}</span>}
-        <Button type="button" size="sm" variant="outline" className="h-7" disabled={Boolean(actions.busy) || run?.status === 'cancelling'} onClick={() => void stop()}>
+        <Button type="button" size="sm" variant="outline" className="h-7 pointer-coarse:min-h-[44px]" disabled={Boolean(actions.busy) || run?.status === 'cancelling'} onClick={() => void stop()}>
           <Square className="mr-1 size-3" />{t('conversation_ui.run.stop')}
         </Button>
         {stopError && <span className="text-destructive" role="alert">{stopError}</span>}

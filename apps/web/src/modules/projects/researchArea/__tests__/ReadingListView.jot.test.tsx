@@ -102,7 +102,7 @@ describe('ReadingListView jot a note', () => {
 })
 
 describe('ReadingListView ask AI to compare', () => {
-  it('reports that the comparison was queued, not that the note already has it', async () => {
+  it('reports that the comparison was started, not that the note already has it', async () => {
     // `ask-ai` answers 201 `queued`: a `provider_task_run` job applies the
     // block ops to the understanding note afterwards. The panel does not
     // render that note and has nothing to refetch here, so the only honest
@@ -126,7 +126,7 @@ describe('ReadingListView ask AI to compare', () => {
       source_item_ids: ['item-1'],
       execution: { model_provider_id: 'prov-1' },
     })))
-    expect(toast.success).toHaveBeenCalledWith('Comparison queued · run run-abcd')
+    expect(toast.success).toHaveBeenCalledWith('Comparison started. The understanding note updates when it finishes.')
     expect(vi.mocked(toast.success).mock.calls.flat().join(' ')).not.toMatch(/added to the current understanding/)
   })
 })

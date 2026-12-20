@@ -33,7 +33,7 @@ describe('PluginDataConsentPanel', () => {
   it('shows the frozen tools, scope and expiry, consents only after confirmation, then revokes that consent', async () => {
     render(<PluginDataConsentPanel spaceId="team-1" spaceName="Family" />)
     expect(await screen.findByText('plugin.journal.entry.list')).toBeVisible()
-    expect(screen.getByText(/Your own scheduled Runs, read only/)).toBeVisible()
+    expect(screen.getByText(/Your own scheduled work, read only/)).toBeVisible()
     expect(screen.getByText(/Expires 24 h after you allow it/)).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Allow Journal · read' }))
     expect(callOperation).not.toHaveBeenCalled()
@@ -87,15 +87,15 @@ describe('PluginDataConsentPanel', () => {
     expect(screen.getByText(/A Project you can no longer open · digest of monitor matches/)).toBeVisible()
     expect(projectsApi.get).toHaveBeenCalledWith('p-1', { spaceId: 'team-1' })
     expect(projectsApi.get).toHaveBeenCalledTimes(2)
-    // Never the scheduled-Run scope (only the ordinary offer carries it), the raw consent id or the plugin "not offered" note.
-    expect(screen.getAllByText(/Your own scheduled Runs/)).toHaveLength(1)
+    // Never the scheduled-work scope (only the ordinary offer carries it), the raw consent id or the plugin "not offered" note.
+    expect(screen.getAllByText(/Your own scheduled work/)).toHaveLength(1)
     expect(screen.queryByText(/core:gmail/)).toBeNull()
     expect(screen.queryByText(/not offered for new consent/)).toBeNull()
     expect(screen.getByRole('button', { name: 'Revoke Gmail · read' })).toBeVisible()
     fireEvent.click(screen.getAllByRole('button', { name: 'Revoke Gmail digest · read' })[0]!)
     await waitFor(() => expect(callOperation).toHaveBeenCalledWith('plugin_data_grant.revoke', { grant_id: 'g-daily' }, expect.any(String), { spaceId: 'team-1' }))
     // An ordinary plugin offer beside them is unchanged.
-    expect(screen.getByText(/Your own scheduled Runs, read only · Expires 24 h/)).toBeVisible()
+    expect(screen.getByText(/Your own scheduled work, read only · Expires 24 h/)).toBeVisible()
   })
 
   it('keeps the fallback when the Project answers but this person may not read it', async () => {
@@ -110,7 +110,7 @@ describe('PluginDataConsentPanel', () => {
     expect(screen.queryByText(/Admissions/)).toBeNull()
     expect(projectsApi.get).toHaveBeenCalledTimes(2)
     // The ordinary plugin offer beside them is unchanged.
-    expect(screen.getByText(/Your own scheduled Runs, read only · Expires 24 h/)).toBeVisible()
+    expect(screen.getByText(/Your own scheduled work, read only · Expires 24 h/)).toBeVisible()
   })
 
   it('names what an update changed since the last consent', async () => {

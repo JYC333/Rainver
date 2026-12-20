@@ -62,6 +62,12 @@ The CLI prints the same stop guidance on 404 and describe guidance on 422;
 it makes one request and never retries a write. There is no global counter,
 mutable per-Agent failure budget or new permission framework.
 
+A Project Run can call `project.resource_grant.list` with `{}`. Both Agent transports and
+the advertised schema default a missing `project_id` to that Run's Project. An explicit
+target still undergoes the usual checks. On invalid input, the Agent gets guidance
+to retry this read once with `{}`. Direct HTTP callers and
+`source.gmail.application_updates.project_create` still supply the Project id.
+
 ## Dispatch boundary
 
 Three layers, each owning exactly one concern:
@@ -694,7 +700,7 @@ actions, ProjectOperation read/create/cancel, history-import preview/plan/
 proposal/pause/resume, and internal approved backfill start. Agent-callable
 collection-goal actions (`source.goal.read`, `source.goal.sources`,
 `source.goal.inspect`, `source.goal.write_version`,
-`source.goal.repair_candidate`) are described in
+`source.goal.repair_candidate`, `source.goal.source_adjust`) are described in
 [Source goals](SOURCE_GOALS.md); the bound material actions
 (`source.material.submit`, `source.material.investigate`) under "Bound
 material submission" below. Sources owns
@@ -706,6 +712,48 @@ collaboration task and queued Runs. Tool calls remain registry- and
 policy-gated. Each Room Run declares a `conversation_capture` Run Exchange
 output as a closing backstop; its structured changes become pending proposals
 through the same proposal creation policy path and never apply directly.
+
+### Information Center commands
+
+`information.topic_relation.create`, `information.topic_relation.revoke`,
+`information.supply.create` and `information.supply.revoke` are core-owned,
+human-only `httpAction` commands (policy `information.center.manage`, person
+admission, `idempotency-key` required) on `POST /me/information-center/relations`,
+`/relations/:relationId/revoke`, `/supplies` and `/supplies/:grantId/revoke`.
+They stay human-only. The Web personal Assistant has three Agent actions of
+its own: `information.center.read` (policy `information.center.read`, read,
+each row released through `personalSourceRelease` with launch
+re-authorization, session source records and agent-read audit),
+`information.follow.propose` (policy `information.follow.propose`, owner-only
+`information_follow` proposal bound to the person's own executor when drafted,
+whose applier, serialized per person and Space, re-checks that executor and
+begins, reuses or adjusts a Source Goal) and `information.topic_relation.manage` (policy
+`information.relation.manage`, durable, `created_by='agent'`, daily budget).
+Pause, resume and run stay `schedule.*`. See
+[Information Center](../modules/information-center.md#assistant-tools).
+`information.library.keep`, `.remove` (requires `confirm: true`; a merged
+same-text result must be named whole), `.block` (with `scope_entry_ids`, the
+whole merged result confirmed), `.unblock` and `.backfill` (reports `complete`)
+are human-only person commands under the same policy
+on `POST /me/information-library/keep`, `/remove`, `/entries/:entryId/block`,
+`/entries/:entryId/unblock` and `/backfill`; they write only the person's own
+library rows. See
+[Information Center](../modules/information-center.md#information-library).
+`information.recommendation.feedback`, `.shown`, `.preference.set` and
+`.reset` (requires `confirm: true`) are human-only person commands on `POST
+/me/information-center/recommendations/feedback`, `/shown`, `/preferences` and
+`/reset`; they write only the person's own `information_recommendation_*` rows
+in their Personal Space and reorder only their Recommended view. See
+[Information Center](../modules/information-center.md#personal-recommendation-preferences-recommendation).
+`information.alert.rule.create`, `.rule.update`, `.rule.cancel` and
+`.settings.set` are human person commands on `POST
+/me/information-center/alerts/rules`, `/alerts/rules/:ruleId`,
+`/alerts/rules/:ruleId/cancel` and `/alerts/settings`; they write only the
+person's own `information_alert_*` rows. The Web personal Assistant's
+`information.alert.manage` (policy `information.alert.manage`, durable,
+recorded as the agent with the run, daily budget 30) does the same through
+the same store. See
+[Information Center](../modules/information-center.md#alerts-alerts).
 
 ## Object-bound actions
 
@@ -767,7 +815,7 @@ read that returned it in the same turn. Every such action is paired with one:
 | Read | Returns | Feeds |
 | --- | --- | --- |
 | `inquiry.list_threads` | Paginated compact Thread summaries (default 25, max 100, `after_thread_id` / `next_cursor`); includes actual primary/round and current version tokens | `research.start_acquisition`, `inquiry.read_problem`, `inquiry.record_work`, `inquiry.close_round`, `inquiry.record_conclusion`, `inquiry.link_task`, `inquiry.list_tasks`, `inquiry.reference_task_result`, `inquiry.promote_knowledge` |
-| `task.list` | `{task_id, title, status, priority, due_at, start_after, blocked_reason}` (optional `status` filter) — the state a "what next?" recommendation is grounded in, not only ids | `task.report`, `task.handoff`, `task.set_status`, `task.complete`, `task.delete`, `task.request_review`, `task.plan.propose`, `inquiry.link_task` (existing Task) |
+| `task.list` | `{task_id, title, status, priority, due_at, start_after, blocked_reason, reported_done}` (optional `status` filter; `reported_done` marks an open Task last reported finished) — the state a "what next?" recommendation is grounded in, not only ids | `task.report`, `task.handoff`, `task.set_status`, `task.complete`, `task.delete`, `task.request_review`, `task.plan.propose`, `inquiry.link_task` (existing Task) |
 | `proposal.list_pending` | `{proposal_id, proposal_type, title}` for *this conversation* | `proposal.decide` |
 | `research.list_operations` | `{operation_id, title, status}` (`include_terminal` opt-in) | `research.cancel_acquisition`, `research.read_result`, `research.adopt_result` |
 
@@ -1682,8 +1730,26 @@ person's row holds the id. `source.gmail.monitor.propose` is an Agent-only
 proposal tool (`agent_tool` only, `grantable: false`, gate class
 `credential_or_deployment`, proposal type `gmail_monitor_create`), in
 `CONVERSATION_TOOL_ALLOWANCE` because it is person-scoped like a memory, not a
-Project write; the executor refuses it outside the owner's own turn with an
-owner-only audience. The Pub/Sub push intake `POST /api/v1/sources/gmail/push`
+Project write. The executor admits only the owner's own turn: a conversation of a
+Project whose readers all read it (their private one, a Room or the mainline, as
+`ownerTurn`), or their own active private chat outside any Project — the only
+fallback (`ownerAloneOutsideProject`: a conversation, no Room, no Project on the Run
+or the conversation, that person alone). A Room or mainline is shared however few
+read it, and a Project conversation `ownerTurn` refused (access withdrawn, ended)
+never falls back. Other turns get `gmail_monitor_owner_turn_required`. When the Project
+has shared Gmail access or a shared application rule, the tool returns `project_context`
+without drafting unless the person explicitly requested private reminders on their own
+mailbox (`personal_reminder: true`). Where others read, its result names no
+mailbox, rule or address and does not depend on `mailbox_email` or on whether the
+owner has none, one or several mailboxes. The personal card offers the
+mailbox as a choice (preselected when there is one; with none, the card connects
+one in place). `source.gmail.monitor.mailbox_options` (query) and `.select_mailbox`
+(command), also under `source.gmail.monitor.manage`, let only the card's owner
+(anyone else: the hidden 404) read that choice — their active mailboxes in the
+card's Space now — and save one active connection of theirs; such a card is chosen
+on the card (`proposalChosenOnCard`), so acceptance names its `expected_revision`.
+A card older than a pause of the identical monitor is refused
+(`gmail_monitor_card_outdated`) rather than resuming it. The Pub/Sub push intake `POST /api/v1/sources/gmail/push`
 is an exact transport exemption with no person actor (Google-signed OIDC token).
 
 `source.gmail.digest.set_status` (POST `/api/v1/sources/gmail/digests/:digestId/status`),
@@ -1708,12 +1774,278 @@ Agent-only conversation tools in `CONVERSATION_TOOL_ALLOWANCE` whose executors a
 requesting person's own turn in a conversation of the Project whose readers all read it
 (per-message outcomes only where the owner alone reads; other members' shared automations
 content-free, which a Project editor can pause or resume after a manual pause, ADR 0034 §8).
-`.project_list` (query) and `.project_set_status` (command), under
-`source.gmail.application_updates.project_manage`, are the same Project-level view and
-pause/resume for people (`public_api` only, `gmailProjectApplicationUpdates.ts`); `.flag` exists only in the
+Direct proposals and the combined card's `application_updates` accept
+`change_execution: true` for the picker and `add_sent: true` to request sent
+mail. Omit effects to retain a live grant's fact scope. An effects edit
+alone keeps the current mail coverage.
+Both also accept `fallback_check` (`{mode:'daily', local_time, time_zone}`, `{mode:'schedule', schedule}` with any
+`ScheduleSpec`, also one check at a later time, or `{mode:'frequent'}`). `schedule.update` on a live shared
+`gmail_application_update` changes timing in place for Project editors without a card ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md) §2–3);
+on a private rule it still drafts a schedule-only owner card that changes when missed mail is
+looked for, atomically on acceptance and nothing else; a paused rule stays paused
+([ADR 0034 §1a](../decisions/0034-gmail-application-updates.md#1a-daily-catch-up-instead-of-frequent-checks)).
+On an ended, unreplaced authorization-lost shared rule (`gmail_reauth_required`, within 30 days) whose
+mailbox is connected again, `schedule.update` recovers it with the requested `ScheduleSpec` directly under a
+live current-generation Project offer (linking `rebuilt_from_digest_id` without owner re-confirmation), sends
+a private `project_resource_request` for a non-owner writer outside or without a covering offer, or drafts the
+owner's rebuild card for the owner without a covering offer; reconnecting itself never restarts anything.
+`.set_status` is never used to change a schedule: Agents use `schedule.update` (or draft the owner's card) instead of pausing first.
+`source.gmail.monitoring.status` (own policy action, side effect `none`) is an Agent-only
+conversation tool too. It answers whether monitoring works and is real-time, reads no mail and needs no Gmail
+read permission; it also runs in the person's private conversation outside any Project
+([Sources, Status in conversation](../modules/sources.md#new-mail-monitors-gmail-v2-first-version)).
+Its mailboxes carry the owner's last five [fault history](../modules/sources.md#new-mail-monitors-gmail-v2-first-version)
+entries where only they read; [`monitoring.status.list`](#monitoring-and-schedule-status) covers every other kind.
+`.project_list` also returns `ended`: shared rules a lost authorization or consent ended (30 days,
+not replaced by a newer *shared* rule of their owner on the same mailbox), with owner, reason and `owner_reconnect` /
+`owner_new_card` (reconnected but not auto-restarted: recoverable via `schedule.update` under a live current-generation
+Project offer, owner-approved request, or owner new card), or `stopped` when their owner stopped them, disconnected or turned Agent reads off,
+or no longer reads the Project (nothing is owed). The status tool's rules carry the same
+`ended_cause` (`authorization_lost`, `stopped`, `replaced`); its capped sections are named in `truncated`.
+`.project_list` (query), `.project_set_status` and `.project_set_schedule` (commands), under
+`source.gmail.application_updates.project_manage`, are the same Project-level view,
+pause/resume and missed-mail schedule change ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md)) for people (`public_api` only, `gmailProjectApplicationUpdates.ts`); `.flag` exists only in the
 automation's own Run (`APPLICATION_UPDATE_RUN_TOOLS`), as does
 `plugin.phd_application.mail_fact.apply`, which no allowance names
 ([ADR 0034](../decisions/0034-gmail-application-updates.md)).
+
+## Monitoring and schedule status
+
+`monitoring.status.list` (policy `monitoring.status.read`, side effect `none`, owning
+module [`monitoringStatus`](../../server/src/modules/monitoringStatus/monitoringStatusTool.ts))
+is the one discoverable Agent read for "is my monitoring / schedule / automatic
+follow-up working, real-time, stopped, and why?". It is in
+`CONVERSATION_TOOL_ALLOWANCE`, so private chats (in a Project or not), Project
+conversations and Rooms offer it, and the Room execution rules
+(`MONITORING_STATUS_POLICY`) tell Agents to call it before answering such a
+question. Its arguments and result are private tool-call payloads
+(`PRIVATE_TOOL_CALL_ACTIONS`).
+
+- **Who it answers.** Only the requesting person's own `manual` turn (also at its
+  lineage root), from the stored Run (`monitoringAudience.ts`). `private`: the
+  person's own active conversation with no Room, the Run private and theirs, on the
+  same Project as its conversation (or none) that they still read, and its whole
+  audience (`runAudience`) that person (`access/personAloneConversation.ts`).
+  Decided from what the conversation is: a Room or the mainline is `project_shared`
+  even while the person is its only reader, since whoever joins later reads its
+  history (ADR 0018 §6), so their own kinds are withheld and offered in the
+  owner-only panel. `project_shared`: an active conversation of a Project the person
+  reads whose every reader reads it. Delegated, scheduled, Automation and system
+  Runs, Space-shared Runs, a reader outside the Project, an ended or missing
+  conversation, a Project the person no longer reads, or an unknown audience get
+  `monitoring_own_turn_required`. `source.gmail.monitoring.status` answers the
+  owner alone only through `ownerTurn` (their private conversation of the Project) or
+  their own active private chat outside any Project; it never falls back from a
+  Project conversation `ownerTurn` refused.
+- **Kinds.** `gmail_mailbox`, `gmail_application_update` (both from
+  `source.gmail.monitoring.status`'s own answer), `gmail_monitor`,
+  `gmail_digest`, `project_monitoring` (confirmed Project information
+  monitoring and its daily recommendations), `automation` (Agent, Workflow,
+  built-in and plugin targets; `automationReadableSql` through the repository),
+  `source_goal` (Following topics, `goalVisibleSql`), `source_channel`
+  (scheduled collection the person created, only while its Source still admits
+  them — `connectionAdmitsReaderClause`), `source_processing_rule` (the Sources
+  processing list's read rule, `channelAdmitsReader` and
+  `processingProjectReadable`: the person's own rules and the rules of Projects
+  they read on those Projects' own Sources; `owner` is whether it runs for them,
+  else the name of its responsible person), `daily_capture_report`, `phd_opportunity_search`
+  (only for a Project the person still reads; `off` with
+  `phd_application_not_enabled` while the package is not installed or enabled for
+  them, as the scan checks) and `phd_reminders` (read through
+  the Applications package's role, as the reminder scan does; `off` with
+  `phd_application_not_enabled` when the package is not enabled for them). Each
+  filter applies in SQL before the bound, so an item the person may no longer
+  read is neither listed nor counted. Internal
+  jobs, operational alerts and other people's private items are not kinds.
+- **Audience filter.** A `project_shared` turn lists only what every Project
+  reader may already see — that Project's Automations, Project monitoring,
+  Following topics, processing rules on its own Sources (name, state, trigger and
+  times only, never actions or settings; never a personal or another Project's
+  rule) and Gmail application updates whose results are shared with
+  it (another member's: content-free; ended ones as tombstones) — and reports
+  every other requested kind in `withheld`, never as empty. Withheld kinds never
+  reach the model. Instead the turn's Run evidence carries `owner_view` (no
+  content), and the conversation shows its person — only them
+  (`decidable_by_user_id`, never snapshotted into the shared message) — an
+  owner-only panel under the reply. The panel reads `monitoring.status.mine`
+  live when opened (further pages with its `next_cursor` on "Load more", and again
+  after a change made in it): an HTTP query (user principal only, same policy action,
+  never an Agent tool) that answers the signed-in person's own items exactly as
+  a conversation only they read of that Project would, to their browser only.
+  From it they manage their Gmail monitors in place (the Connectors → Gmail
+  owner surface) or open each kind's own page. `source.gmail.monitoring.status`
+  marks its shared answers the same way, so neither tool asks the person to
+  move to a private conversation. A Project is named
+  only in a private turn and only if the person reads it.
+- **Each item.** Category, id, title (only where the audience may see it),
+  owner (`you`/`other` and the other's name), Project name, `state` (`active`,
+  `paused`, `failing`, `needs_owner`, `needs_operator`, `ended`, `off`),
+  `delivery` (`realtime` only where proven), cadence, last run, last success,
+  next run, retry, last outcome, a fixed `last_error_code`, `next_step` and the
+  narrower `detail_tool`. A null time is unknown or does not apply. No mail,
+  Source item, prompt, configuration, output or log text is read or returned.
+  A Gmail application update that a lost authorization ended stays `needs_owner`
+  while it is owed (reconnecting alone restarts nothing; a shared rule on a
+  reconnected mailbox can be recovered via `schedule.update` under a live
+  current-generation Project offer, requested privately from the owner when
+  outside or without one, or confirmed on a new owner card); one its owner stopped, disconnected or turned reads off for
+  (also after a refusal, and staying so after a later reconnect),
+  one whose owner lost the Project and one replaced by a new card or replacement task are `ended`. A
+  Gmail mailbox's id is its connection's (its address is the title); a mailbox
+  nothing checks for new mail now — only read on demand or summarised daily, or
+  monitored once with no active rule left — is listed (`needs_owner` when Google
+  refused it or a rule is owed, `off` when disconnected, `needs_operator` for an
+  operator fault, `failing` for a temporary one, `paused` when its monitors are
+  paused, else `off`), never `active`; an open operator fault makes
+  a working mailbox `needs_operator`. A rule digest's cadence is "when a new-mail
+  monitor of the mailbox matches", never a daily time.
+  A Gmail application update's cadence names how new mail reaches it and, with a daily
+  catch-up, the daily time and zone at which missed mail is looked for; its owner's active
+  rule's next run is that next catch-up (ADR 0034 §1a).
+- **Completeness.** Ordered by kind then id; `limit` (≤ 50, default 25) and an
+  opaque `next_cursor` bound to the same kind selection (a foreign or forged
+  cursor is `monitoring_cursor_invalid`). Each kind reads at most 200 items and
+  lists itself in `truncated` past that; a kind whose read failed is
+  `unavailable`; per-kind `counts` are returned.
+
+## Schedule control
+
+The writes that go with `monitoring.status.list` are five operation-core Agent
+tools under policy action `schedule.manage` (owning module
+[`monitoringStatus`](../../server/src/modules/monitoringStatus/scheduleControl.ts)),
+in `CONVERSATION_TOOL_ALLOWANCE` (private chats, Project conversations, Rooms and
+the mainline) and `PRIVATE_TOOL_CALL_ACTIONS`; the Room execution rules carry
+`SCHEDULE_CONTROL_POLICY`, which tells the Agent to act in the turn instead of
+declaring a schedule unchangeable.
+
+- `schedule.preview` (query): normalizes a `ScheduleSpec` and lists its next runs;
+  writes and reads nothing stored.
+- `schedule.update` (`category`, `id` copied from the status read, `schedule`):
+  replaces the item's rule in place through its owning domain. Nothing is paused
+  first; scope, permissions, history and work in progress stay; the answer is the
+  stored rule's description and its actual next runs.
+- `schedule.set_status` (`active`/`paused`), `schedule.run_now` (one run now; the
+  next scheduled run does not move; an Automation may take a one-off
+  `instruction`) and `schedule.create_automation` (an Agent task with a
+  `prompt`, or a Workflow Automation with `workflow.asset_key` — its key or exact
+  display name, with its `input` — and a rule, or `schedule: null` for one started
+  by hand; `AutomationService.create` pins the Workflow's approved version and
+  runs the same target preflight, Project writer and policy checks as the
+  Automations page; bound to the conversation's Project and run in its primary
+  active folder by default, and always bound where others read). The key, the
+  name and the alternatives listed on a miss come from one candidate set
+  (`workflowBindable` plus `canReadAssetOwnerScope`): the Space's and system's
+  Workflows, the bound Project's own, and only where the person alone reads their
+  own personal Workflow (for a personal Automation, resolved through their user
+  pin: `userPinWhereAllowed`) or the running Agent's. Another Project's or
+  person's Workflow is never bound or named. The Space's Automation policy
+  (`ruleAutomation`): below admin, a member creates or changes an Agent task or
+  Workflow bound to a Project they manage; a personal Automation is refused
+  first with `schedule_automation_admin_only` and what they can do instead. A
+  Project reader who does not manage a Project Automation (a viewer, or outside
+  its explicit restriction) is refused with `schedule_not_manager`. A manager who
+  changes its rule becomes its responsible person and the result says so
+  ([Automations](../modules/automations.md#status)).
+- `schedule.request_own` and `schedule.request_status` (owning module
+  [`scheduleRequests.ts`](../../server/src/modules/monitoringStatus/scheduleRequests.ts)):
+  where others read, the person's own items through an owner-only card (below).
+
+`ScheduleSpec` (`packages/protocol/src/schedules.ts`) is one time rule for every
+kind: `once` (an instant, or a local time in a zone), `interval` (any whole
+number of minutes from an anchored first run, so every 17 minutes keeps its
+phase across the hour and DST), `calendar` (several wall-clock times, every day,
+weekdays, month days including the last, nth weekdays, months), and `cron` (a
+list of expressions), each with a timezone and optional start/end. The server
+engine is `scheduler/scheduleSpec.ts`; a legacy `{cron,timezone}` configuration
+reads as a one-expression cron rule. Quotas, budgets and throttles are never
+folded into the rule; a rule that never runs (a time already past, 30 February)
+is refused with its reason.
+
+- **Who.** Agent principal only, in the requesting person's own direct turn
+  (`assertDirectInstructionActor` and `monitoringTurn`): a scheduled, delegated,
+  continuation or Automation Run is refused, so nothing a schedule starts can
+  change a schedule or widen its own authority. `private` addresses the person's
+  own items of every kind; `project_shared` only that Project's items of the
+  Project-visible kinds; the person's personal kinds are refused there
+  (`schedule_private_here`) without being named, and a personal Automation reads
+  as not found.
+- **Replays.** The same tool call again (its idempotency key) is answered from
+  its stored result (`domainAuthorizationFirst` with `authorizeResult`) after
+  live checks only: still this person's own direct turn, and the item still one
+  the turn may address (each adapter's `address`, the lookup its `prepare`
+  starts with). The request's own preconditions are not asked again, so a
+  one-time slot that has since passed or a pause since then does not refuse what
+  already ran, and nothing runs twice. A stored refusal and every new request go
+  through `prepare`. Only these schedule commands take this path.
+- **The person's own items where others read.** `schedule.request_own` (the
+  person's own direct turn, `project_shared` only; `update` with a rule,
+  `set_status` or `run_now`, an optional kind and their request text) drafts a
+  private, owner-only `schedule_request` Proposal (`OWNER_ONLY_PROPOSAL_TYPES`,
+  chosen on its card). Its payload holds only what was said in the conversation:
+  no item. The conversation shows the card under the reply to that person only
+  (`decidable_by_user_id`; never in a shared snapshot), and the Agent's answer
+  names no item. On the card they choose one of their own items: the user query
+  `schedule.request.options` lists, live and only for their browser, their own
+  non-ended items of the kinds that take that action (as `monitoring.status.mine`
+  reads them for that Project), and the user command `schedule.request.choose`
+  checks the item with its adapter's `prepare` (its locks and rules, no write) and
+  redraws the card. Accepting names the revision shown; the applier rechecks the
+  active person and Project read access and runs the item's adapter as that person
+  (`sessionActor`), so the change is exactly what a private turn could make; a
+  refusal leaves the card pending with its reason. `schedule.request_status`
+  answers that person's direct turn in a conversation of the same Project with the
+  state only (`pending`, `applied`, `declined`, `expired`) and the requested
+  rule's description, never which item. Anyone else, the Space owner and admins
+  included, gets the hidden 404 for the card's reads, choice and decision.
+- **Domain authority.** Each category's adapter (`scheduleTargets.ts`) takes the
+  owning domain's locks and calls its own write path, so owner-only changes,
+  administrator stop-loss, Project writer authority, preflight, credential grants
+  and the scheduler slot lock are the domain's own. Automations use
+  `lockAutomationConfiguration`/`AutomationService.update` (a reschedule writes
+  `config_json.schedule`, removes a legacy `cron`, and makes a manual Automation
+  scheduled) and `lockAutomationFire`/`prepareFire`/`enqueueAutomationFire`.
+  Source processing rules, Source collection (`source.channel.update`/`.scan`),
+  Following topics (`source.goal.feedback`/`.pause`/`.resume`/`.check`) and Project
+  monitoring (`project.monitoring.state.update`/`.run.start`) run those commands'
+  own `resolve`/`authorize`/`execute`/`authorizeResult` steps inside the schedule
+  operation's transaction (`scheduleTargetCommand.ts`), with the person as the
+  acting identity and the command's own error classification. A processing rule
+  changed or resumed this way runs for the person from then on, so it runs with
+  an Agent they may use: `schedule.update` / `schedule.set_status` take
+  `agent_id` for that category only (null: the system Source processing Agent;
+  omitted: its own Agent when usable, else the system one, said in the reply).
+  A pause takes none, and run now with an Agent the person cannot use is refused
+  (`schedule_agent_unusable`). The commands
+  themselves stay user-only and ungrantable; only this audited `schedule.manage`
+  path reaches them, and only in the person's own direct turn. A Following
+  topic's goal-pause post-commit step (stopping cancelled Runs) runs after the
+  schedule operation commits. PhD application reminders' pause/resume runs the
+  package's person-only `plugin.phd_application.reminder.update` steps as the
+  person (`scheduleTargetPhdReminders.ts`); an Agent still cannot call that command
+  itself. The PhD opportunity search goes through the PhD
+  Application host scheduler (`authorizePhdSearchControl`: package enabled for
+  the person now, writer of the bound active Project) and its own
+  `reschedulePhdSearch`/`controlPhdSearchSchedule`.
+- **Approval stays the domain's.** Where a domain changes a schedule only
+  through an approval, the update drafts it and answers with `confirmation`
+  (nothing changes until it is accepted): Gmail application updates (the owner's
+  card) and Project monitoring (the Project owner's activation proposal through
+  `ProjectMonitoringService.propose`). A Following topic takes any rule within
+  its approved usage limit (kept apart from its cadence), faster is refused with
+  `schedule_budget_confirmation_required` (only the owner's follow confirmation
+  raises it).
+- **Refusals.** A category or request its domain cannot take is refused with the
+  concrete reason and nothing changes: a Gmail mailbox has no clock of its own
+  (its checks follow the monitors, summaries and application updates that use
+  it, and are never slowed or sped per item); a Gmail new-mail monitor is
+  event-triggered; PhD application reminders follow each item's due date (only
+  pause/resume, as the person's own reminder preference); a Following topic
+  refuses a rule faster than its owner's approved limit;
+  Project monitoring takes any rule (also one collection at a later time) only
+  through its owner's activation proposal. No kind imposes a gap floor of its own (a Following topic's limit is its owner's approval): per-run limits apply when it is due
+  ([Automations guide](../modules/automations.md#shortest-intervals-and-their-basis)). The
+  current per-category support is listed in the
+  [Automations guide](../modules/automations.md#schedule-control-coverage).
 
 ## Monitor management and manual scan enqueue
 
@@ -1847,11 +2179,32 @@ finished extraction returns a noop receipt, running extraction conflicts.
 The existing workers own external execution/results. No new Agent grant or
 production approval mapping is enabled.
 
+## Scoped Note tools
+
+`scenarioToolAllowance` offers the dedicated Note reader to Project
+conversations and eligible private turns. Only the Web personal Assistant
+gets account reads. The dedicated selector fixes the source Space and
+Project on the server. Each returned Note must be a private Note in the
+owner's grant or a shared Note of the current Project. Room release checks
+the conversation audience and compares the model projection for every
+reader. It refuses a mismatch. Note writes use the existing operation
+runtime, admission locks, revision writer and receipts. A private guest
+has its own grant and cannot inherit its chair's authority.
+
+Automatic related Notes reuse the granted reader at the launch bind. A
+receipt marked `automatic_note_recall` counts for lineage and retained
+context isolation. Its `account_read` is the one passage read spanning the
+delivered excerpts; `note_recall_ranges` lists the exact ranges sent. It creates no account display card or write authority.
+An explicit read is still required to edit or cite the Note.
+
 ## Ordinary human Note object family (basis4cf62800)
 
-All ten entries below are user-only, ungrantable, strict, explicit-key core
-commands under existing note.edit (default allow/mandatory failclosed audit).
-No default for note.link.create, Agent grant or approval mapping is changed.
+The human adapters below use strict, explicit-key core commands under
+note.edit. A manual Project conversation can also create Notes, edit a
+paragraph or title, create or rename folders, and reorder Notes inside its
+Project. A private writer can create Notes and folders and edit individual
+paragraphs. Sharing, deletion and placement changes remain human actions.
+The note.link.create default and approval mapping are unchanged.
 
 | Command | Retained REST adapter |
 |---|---|
@@ -2034,6 +2387,38 @@ errors) reflect their person-written message and structured body as
 `OperationRefusal` (for example disclosure or private-sharing confirmations);
 any other `HttpError` stays internal or hidden.
 
+Normal HTTP entries (`routeAdapter.ts` and `/api/v1/actions/:opId`) for
+`room.message.send` and `run.stop` emit one structured `operation timing` log
+summary via Fastify's logger (`systemActions/operations/timing.ts`, reusing
+`performance.now()` and existing log redaction). The summary breaks down
+`auth_ms`, `admit_ms`, `tx_connect_ms`, `tx_begin_ms`, `resolve_ms`,
+`reserve_ms`, `actor_ms`, `authorize_ms`, `policy_ms`, `execute_ms`,
+`record_ms`, `tx_commit_ms`, `tx_total_ms`, `after_commit_ms` (including
+`run.stop` `cancelRun` sub-phases), `other_ms`, and top parameter-free SQL
+statement classes (`lock.*`, `op.*`, `select.*`, `insert.*`, `update.*`,
+`delete.*`, `tx.control`) plus `slowest_sql`. WITH queries skip CTE names when
+choosing the primary table, including later names after `), name AS (`.
+Production idempotency statements
+are classified from `operation_idempotency`: a `FOR UPDATE` read is
+`lock.op_idempotency`, and other reads/writes are `op.idempotency`.
+`pg_advisory_xact_lock` is `lock.advisory`; the non-waiting
+`pg_try_advisory_xact_lock` used by request reservation is `lock.advisory_try`.
+`sql_lock_ms` sums wait-capable lock-class statement durations; that duration
+includes execution plus any wait and is not PostgreSQL's measured lock-wait
+time. Try-lock duration stays in its own class and is excluded from
+`sql_lock_ms`. `reserve` / `record` / `reconcile` are observed statement by
+statement on the operation port, so their SQL is counted once; the raw
+transaction client remains the identity for commit guards and rollback.
+Authentication rejection happens before the timed executor and does not emit
+this summary. `room.message.send` `afterCommit` starts live-input delivery
+without waiting for injection, so `after_commit_ms` is not the delivery
+duration. Calls at or above 1000 ms or HTTP 5xx always log at `warn`; fast
+calls sample at most once per 5 seconds per operation at `info` (overflow at
+`debug`), never log message text, stop reasons, SQL text, SQL parameters, or
+credentials, and leave untimed operations and command semantics unchanged.
+A diagnostic observer or logger failure cannot fail the request or replace a
+SQL error (`server/test/operationTimingDb.test.ts`).
+
 No Host, process or provider IO runs in a core transaction:
 
 - A direct turn's `restore_workspace` is frozen on the Run
@@ -2187,6 +2572,7 @@ without it (several legacy 403s).
 | `provider.create`, `.create_from_preset`, `.update`, `.delete`, `.credential.add`, `.credential.remove`, `.pool_config.update`, `.grant.set`, `.grant.revoke` | Provider owner (Space owner/admin for `trusted_local` and retrieval presets). A grant revoke is the Provider owner's or a target Space owner/admin's, rechecked from the Provider row and the target Space (never the grant row) at admission, every same-key replay and result release | transactional: `ProviderCommandStore` bound to the operation port |
 | `provider.task_policy.set`, `.task_policy.delete`, `provider.subscription_quota_policy.set` | Space owner/admin | transactional; an embedding chain change resets the Space's vectors and queues its backfill Job in the same transaction |
 | `provider.subscription.disconnect` | instance admin owning the managed-subscription Provider (its row and channel marker outlive the credential, so a same-key replay is still admitted; a fresh disconnect of a disconnected one is 404) | transactional (credential deleted with the audit and receipt) |
+| `provider.plan_usage.link.set`, `.link.delete` | the person managing the Host (remote owner / instance admin for the built-in Host); a link also needs the copy currently reported and their own usable MiniMax plan connection in this Space, rechecked at admission, replay and result release | transactional: the person's `space_user` scoped setting under an advisory lock; no vendor or Host IO |
 | `provider.test`, `provider.plan_usage.refresh`, `provider.subscription.quota.refresh` | a Provider the person can see / their own API-key Provider / instance admin's managed subscription | system command: vendor IO after commit |
 | `network_profile.create`, `.update`, `.delete` | Space owner/admin | transactional (credential-free proxy URLs only) |
 | `acp_agent.enable`, `acp_agent.disable` | instance admin | transactional; the registry is read before the transaction (adapter `prepare`), the process catalog republished after commit and by every process's 60 s refresh |
@@ -2243,7 +2629,12 @@ the same Space, while that authority holds. Outcomes:
 One active command per scope (a person's test or plan read of one Provider in
 one Space, one subscription quota read per Provider, one install per plugin,
 one instance backup); a second is 409 `system_command_busy`, with the active
-command's id when it is the same person's. Terminal writes drop a webhook's
+command's id when it is the same person's in the same Space (`error.metadata`
+`{code, command_id}` on the 409 `operation_conflict`). Only the plan read's
+browser client joins that command through its status read
+(`systemCommandJoiningOwnActive`, Provider Policy); a joined plan read that
+ended for an earlier connection revision (`plan_source_changed`) is followed
+by at most one new submission after it is terminal. Terminal writes drop a webhook's
 event payload.
 
 **Secrets.** Provider API keys only reach `credentials.secret_ref` through the
@@ -2408,6 +2799,24 @@ that Run. The locked session, Room, Agent, calendar authority and applicable
 Run context taint gate execution and replay. See the
 [Calendar module](../modules/calendar.md#agent-creation) for the Household
 audience and creator provenance.
+
+### Library link saving
+
+`library.link.save` (durable core command, policy `library.link.save`) and
+`library.link.status` (read, policy `library.link.read`) are granted only to
+the person's own Web personal Assistant (no Room, Project or delegation) and
+both executors recheck that entry. Save requires the person's current direct
+`user` message containing the exact link (no shortened path, query or
+fragment), keeps the person's own hand-saved personal item, and optionally adds
+a private Project link in the Assistant's Space; it never shares. Both tools
+name only links the person saved by hand: save refuses an address whose
+personal slot is a Source subscription's item (`library_link_other_source`);
+status answers any item not saved by hand as no match. With the Space's
+model egress off, save, receipt replay and status are refused. Status releases
+what it names through the personal model channel (`personalSourceRelease`,
+recorded as Session model context and Agent reads). Receipts and replay are
+released only to the same person's personal Assistant without oversight. See the
+[Library module](../modules/library.md#saving-links-from-a-conversation).
 
 ### Personal cross-Space retrieval commands
 

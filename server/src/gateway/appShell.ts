@@ -29,6 +29,7 @@ import { csrfOriginAllowed } from "./csrfOrigin.js";
 import { TrustedProxyAddresses } from "./trustedProxy.js";
 import { staleAccountTab } from "../modules/auth/browserAccounts.js";
 import { repairLateSelector } from "../modules/auth/browserAccountSessions.js";
+import { registerSameOriginProviderProxy } from "../modules/providers/proxy/sameOriginRoute.js";
 
 const SERVER_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 
@@ -147,6 +148,9 @@ export function registerGatewayConventions(app: FastifyInstance, config: ServerC
     // directive.
     if (request.url.startsWith("/api/")) reply.header("cache-control", NO_STORE_CACHE_CONTROL);
   });
+  // Before the unknown-route catch-all. A paired host posts its lease here
+  // on the origin it already uses to reach this API.
+  registerSameOriginProviderProxy(app, config);
 }
 
 /** Unknown API catch-all. Must be registered last so explicitly owned routes win. */

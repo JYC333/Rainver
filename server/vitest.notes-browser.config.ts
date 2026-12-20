@@ -8,7 +8,7 @@ export default defineConfig({
     projects: undefined,
     globalSetup: ["./test/setupIntegration.ts"],
     setupFiles: ["./test/support/sqlCapture.ts"],
-    include: ["test/notesBrowser.browser.ts"],
+    include: ["test/notesBrowser.browser.ts", "test/notesNginx.browser.ts", "test/notesSignInProxy.browser.ts"],
     maxWorkers: 1,
   },
 });

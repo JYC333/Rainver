@@ -30,6 +30,8 @@ export const pureFiles = [
   "test/projectReadingQualityFixture.test.ts",
   // Briefing excerpt rendering uses only protocol constants and pure formatting.
   "test/informationBriefingPrompt.test.ts",
+  // Information Center alert urgency and quiet hours: pure rules over the protocol schema.
+  "test/informationAlertRules.test.ts",
   // The Reader passage for the personal Assistant's model: string arithmetic only.
   "test/readerPassage.test.ts",
   // Imports only the type of the Sources broker route; no runtime dependency.
@@ -38,10 +40,14 @@ export const pureFiles = [
   "test/gmailReadContract.test.ts",
   // Gmail sync allowlist and monitor matching: pure rules plus the protocol's zod schema.
   "test/gmailSyncContract.test.ts",
+  // Gmail check pace and push evidence: clock and quota arithmetic; its query helper is not called.
+  "test/gmailSyncPace.test.ts",
   // Shell-only archive fixtures provide their own fake docker executable.
   "test/backupHardeningOps.test.ts",
   // The frontend image hook operates on a temporary asset store.
   "test/frontendAssetRetention.test.ts",
+  // The shared schedule slot engine: protocol zod schema, cron-parser and Intl only.
+  "test/scheduleSpec.test.ts", "test/schedule.test.ts",
 ];
 const mockingFiles = testFiles.filter((file) => readFileSync(file, "utf8").includes("vi.mock("));
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { HostUsageQuotaSchema, type HostUsageQuota, type SubscriptionAccountIdentity, type SubscriptionQuotaPool } from "@rainver/protocol";
+import { HostUsageQuotaSchema, subscriptionBillingName, type HostUsageQuota, type SubscriptionAccountIdentity, type SubscriptionQuotaPool, type SubscriptionUsageList } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { normalizeHostCapabilities, hasSubscriptionQuota } from "./capabilities.js";
 import { isStale } from "./liveness.js";
@@ -48,8 +48,16 @@ interface SourceRow {
   quota_json: unknown; checked_at: string | null;
 }
 
-/** Apply the existing Host quota read gate BEFORE any account grouping. */
 export async function readSubscriptionQuotaPools(db: Queryable, userId: string, instanceAdmin: boolean, now = new Date()): Promise<SubscriptionQuotaPool[]> {
+  return (await readSubscriptionUsage(db, userId, instanceAdmin, now)).items;
+}
+
+/**
+ * Apply the existing Host quota read gate BEFORE any account grouping. Copies
+ * of runtimes without a declared reader are listed as unsupported under the
+ * same gate; they are never probed and never join a pool.
+ */
+export async function readSubscriptionUsage(db: Queryable, userId: string, instanceAdmin: boolean, now = new Date()): Promise<Required<SubscriptionUsageList>> {
   const result = await db.query<SourceRow>(
     `SELECT host.id AS host_id, host.name AS host_name, host.kind, host.status, host.last_heartbeat_at,
             host.capabilities_json, usage.runtime_key, usage.installation, usage.quota_json, usage.checked_at
@@ -59,6 +67,7 @@ export async function readSubscriptionQuotaPools(db: Queryable, userId: string, 
       ORDER BY host.id, usage.runtime_key, usage.installation`, [userId, instanceAdmin],
   );
   const pools = new Map<string, SubscriptionQuotaPool>();
+  const unsupported: Required<SubscriptionUsageList>["unsupported"] = [];
   const latestCheckedAtByPool = new Map<string, number>();
   const windowIndexesByPool = new Map<string, Map<string, number>>();
   const hosts = new Map<string, SourceRow[]>();
@@ -81,7 +90,11 @@ export async function readSubscriptionQuotaPools(db: Queryable, userId: string, 
     }
     const capabilities = normalizeHostCapabilities(host.capabilities_json);
     for (const [runtimeKey, copies] of Object.entries(capabilities.installations)) {
-      if (!hasSubscriptionQuota(runtimeKey)) continue;
+      const runtimeName = getRuntimeAdapterSpec(runtimeKey)?.display_name ?? runtimeKey;
+      if (!hasSubscriptionQuota(runtimeKey)) {
+        for (const copy of copies) unsupported.push({ host_id: host.host_id, host_name: host.host_name, runtime_key: runtimeKey, runtime_name: runtimeName, installation: copy.id });
+        continue;
+      }
       const usageByInstallation = usageByRuntime.get(runtimeKey);
       for (const copy of copies) {
         const row = usageByInstallation?.get(copy.id);
@@ -89,8 +102,7 @@ export async function readSubscriptionQuotaPools(db: Queryable, userId: string, 
         const quota = copy.logged_in === false ? null : parsed.success ? parsed.data : null;
         const account = quota?.account ?? null;
         const id = subscriptionPoolId(host.host_id, runtimeKey, copy.id, account);
-        const runtimeName = getRuntimeAdapterSpec(runtimeKey)?.display_name ?? runtimeKey;
-        const productName = account?.product === "claude" ? "Claude" : account?.product === "codex" ? "Codex" : account?.product === "antigravity" ? "Antigravity" : runtimeName;
+        const productName = subscriptionBillingName(account?.product) ?? runtimeName;
         const pool: SubscriptionQuotaPool = pools.get(id) ?? { id, account, label: account ? `${productName} · ${account.account_id.slice(0, 8)}${account.organization_id ? ` / ${account.organization_id.slice(0, 6)}` : ''}` : `${runtimeName} · ${host.host_name} · ${copy.id}`, windows: [], connections: [] };
         const measurement = row?.checked_at ? new Date(row.checked_at) : null;
         const measuredAtMs = measurement?.getTime() ?? NaN;
@@ -128,5 +140,8 @@ export async function readSubscriptionQuotaPools(db: Queryable, userId: string, 
       }
     }
   }
-  return [...pools.values()].sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+  return {
+    items: [...pools.values()].sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id)),
+    unsupported: unsupported.sort((a, b) => a.host_name.localeCompare(b.host_name) || a.runtime_name.localeCompare(b.runtime_name) || a.installation.localeCompare(b.installation)),
+  };
 }

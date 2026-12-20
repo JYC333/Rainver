@@ -33,7 +33,6 @@ const mocked = vi.hoisted(() => ({
   delete: vi.fn(),
   get: vi.fn(),
   updateCommand: vi.fn(),
-  runs: vi.fn(),
   artifacts: vi.fn(),
   proposals: vi.fn(),
   plan: vi.fn(),
@@ -46,7 +45,6 @@ vi.mock('../../../api/client', () => ({
   tasksApi: {
     get: mocked.get,
     delete: mocked.delete,
-    runs: mocked.runs,
     artifacts: mocked.artifacts,
     proposals: mocked.proposals,
     plan: mocked.plan,
@@ -94,7 +92,6 @@ beforeEach(() => {
   mocked.taskId = 'task-1'
   mocked.userId = 'user-1'
   mocked.get.mockResolvedValue(TASK)
-  mocked.runs.mockResolvedValue({ items: [] })
   mocked.artifacts.mockResolvedValue({ items: [] })
   mocked.proposals.mockResolvedValue({ items: [] })
   mocked.plan.mockResolvedValue(null)
@@ -125,15 +122,15 @@ describe('TaskDetailPage — runtime profile on the default path', () => {
     expect(screen.getByText('Task two')).toBeVisible()
   })
 
-  it('queues a run with no runtime form and no runtime_profile_id when the Agent has one Profile', async () => {
+  it('starts work with no runtime form and no runtime_profile_id when the Agent has one Profile', async () => {
     // The default path needs no runtime form, and the Run must
     // be recorded as a `default` selection rather than an explicit one.
     mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
     renderPage()
 
-    const create = await screen.findByRole('button', { name: 'Create queued run' })
+    const create = await screen.findByRole('button', { name: 'Start work' })
     await waitFor(() => expect(mocked.listRuntimeProfiles).toHaveBeenCalledWith('agent-1'))
-    expect(screen.queryByRole('button', { name: 'Runtime Profile' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Runtime profile' })).toBeNull()
     expect(create).toBeEnabled()
 
     fireEvent.click(create)
@@ -147,10 +144,10 @@ describe('TaskDetailPage — runtime profile on the default path', () => {
     ])
     renderPage()
 
-    const picker = await screen.findByRole('button', { name: 'Runtime Profile' })
+    const picker = await screen.findByRole('button', { name: 'Runtime profile' })
     fireEvent.click(picker)
     fireEvent.click(screen.getByRole('option', { name: /Alternate/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Create queued run' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Start work' }))
 
     await waitFor(() => expect(mocked.createRun).toHaveBeenCalledWith('task-1', {
       mode: 'live', runtime_profile_id: 'profile-alt', agent_id: 'agent-1',
@@ -161,15 +158,15 @@ describe('TaskDetailPage — runtime profile on the default path', () => {
     mocked.listRuntimeProfiles.mockRejectedValue(new Error('offline'))
     renderPage()
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('Runtime Profiles could not be loaded.')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Runtime profiles could not be loaded.')
     // The server still resolves the Agent's default, so the button stays live.
-    expect(screen.getByRole('button', { name: 'Create queued run' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Start work' })).toBeEnabled()
   })
 
   it.each(['navigation', 'account switch'])('does not report a late side-load error after %s', async (reason) => {
     const { toast } = await import('sonner')
     let rejectOlder!: (error: Error) => void
-    mocked.runs.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject }))
+    mocked.artifacts.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject }))
     mocked.get.mockResolvedValueOnce(TASK)
       .mockResolvedValueOnce({ ...TASK, id: 'task-2', title: 'Task two' })
     mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
@@ -185,19 +182,19 @@ describe('TaskDetailPage — runtime profile on the default path', () => {
 
   it('keeps the Task on screen when one of its side lists fails to load', async () => {
     mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
-    mocked.runs.mockRejectedValue(new Error('runs unavailable'))
+    mocked.proposals.mockRejectedValue(new Error('proposals unavailable'))
     renderPage()
 
     expect(await screen.findByText('Ship it')).toBeInTheDocument()
     expect(screen.queryByText('Task not found or not accessible')).not.toBeInTheDocument()
-    expect((await import('sonner')).toast.error).toHaveBeenCalledWith('runs unavailable')
+    expect((await import('sonner')).toast.error).toHaveBeenCalledWith('proposals unavailable')
   })
 
-  it('asks the Work view to reload after a Run is queued from the page', async () => {
+  it('asks the Work view to reload after work is started from the page', async () => {
     mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
     renderPage()
 
-    const create = await screen.findByRole('button', { name: 'Create queued run' })
+    const create = await screen.findByRole('button', { name: 'Start work' })
     const before = screen.getByTestId('task-work-tab').textContent
     fireEvent.click(create)
     await waitFor(() => expect(mocked.createRun).toHaveBeenCalled())
@@ -231,6 +228,15 @@ it('keeps the Task and confirmation open when deletion is refused',async()=>{
 });
 
 
+it('shows the Task without an execution list, execution links or raw identifiers', async () => {
+  mocked.get.mockResolvedValue({ ...TASK, source_run_id: 'run-origin-1', project_folder_id: 'folder-raw-1' })
+  renderPage()
+  await screen.findByText('Ship it')
+  expect(screen.queryByRole('tab', { name: /Runs|Executions/ })).not.toBeInTheDocument()
+  expect(document.body.textContent).not.toMatch(/\bRuns?\b|run-origin-1|folder-raw-1|task-1|space-1/)
+  for (const link of document.querySelectorAll('a[href*="/runs"]')) expect(link).toHaveTextContent('View source work')
+})
+
 it('refreshes the Task artifact list after an export returns 404', async () => {
   mocked.artifacts.mockResolvedValue({ items: [{
     id: 'link', artifact: { id: 'artifact', title: 'Linked artifact', artifact_type: 'context_brief' },
@@ -254,7 +260,7 @@ it('keeps the refreshed artifacts when an older Task reload finishes later', asy
   mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
   vi.mocked(artifactsApi.export).mockRejectedValueOnce(Object.assign(new Error('Artifact not found'), { status: 404 }))
   renderPage()
-  const createRun = await screen.findByRole('button', { name: 'Create queued run' })
+  const createRun = await screen.findByRole('button', { name: 'Start work' })
   let finishReload!: () => void
   mocked.plan.mockImplementationOnce(() => new Promise(resolve => { finishReload = () => resolve(null) }))
   fireEvent.click(createRun)

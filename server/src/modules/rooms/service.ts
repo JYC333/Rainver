@@ -1,3 +1,4 @@
+import { readTransferMessage } from './transferMessage.js';
 import { conversationIntegrationSummaries, integrationSessionKey } from "../projectFolders/workspaceIntegrationSummary.js";
 import { roomReplyBriefProjection } from "../projects/briefConversationProjection.js";
 import {publicRoom} from './repository.js';
@@ -54,7 +55,7 @@ import { ConversationBackendError, PgConversationBackendRepository } from "../se
 import { retryConversationSessionConfig } from "../sessions/sessionConfig.js";
 import { ConversationInputError, ConversationInputService, type PreparedConversationInputPart } from "../sessions/conversationInputService.js";
 import { ConversationInputCapabilityError, assertConversationInputCapabilities, assertConversationInputResourceTools } from "../sessions/conversationInputCapabilities.js";
-import type { MessageOut } from "@rainver/protocol";
+import { RUN_NOTICE_KEY, runNotice, type MessageOut } from "@rainver/protocol";
 
 export interface RoomIdentity {
   spaceId: string;
@@ -378,6 +379,7 @@ export class RoomService {
       room_other_member_names: string[]; room_agent_count: number;
       title: string | null; created_at: string; last_message_at: string | null;
       last_message_role: string | null; last_message_preview: string | null; message_count: number;
+      last_message_notice: { kind: "failed" | "review"; error_code: string | null } | null;
       workspace_integration_status?: WorkspaceIntegrationStatus;
       is_running: boolean;
       /** The readable Runs that make it running and their status versions, from the same read; null when any is unreadable. */
@@ -414,6 +416,7 @@ export class RoomService {
       room_other_member_names: string[] | null; room_agent_count: string;
       title: string | null; created_at: string; last_message_at: string | null;
       last_message_role: string | null; last_message_preview: string | null; message_count: string;
+      last_message_metadata: Record<string, unknown> | null;
       audience_restricted: boolean; audience_other_member_names: string[] | null;
     }>>(
       listPageSql({
@@ -421,10 +424,13 @@ export class RoomService {
                       s.title, s.created_at,
                       last.created_at AS last_message_at, last.role AS last_message_role,
                       left(last.content, 160) AS last_message_preview,
+                      last.metadata AS last_message_metadata,
                       COALESCE(last.created_at, s.created_at) AS sort_at
                  ${fromRooms}
                  LEFT JOIN LATERAL (
-                   SELECT m.created_at, m.role, m.content
+                   SELECT m.created_at, m.role, m.content,
+                          jsonb_build_object('status', m.metadata_json->>'status', 'error_code', m.metadata_json->>'error_code',
+                            'attention_kind', m.metadata_json->>'attention_kind', '${RUN_NOTICE_KEY}', m.metadata_json->>'${RUN_NOTICE_KEY}') AS metadata
                      FROM messages m
                     WHERE m.space_id = s.space_id AND m.session_id = s.id
                       AND m.role IN ('user', 'assistant')
@@ -491,7 +497,9 @@ export class RoomService {
     );
     return {
       // Field by field, so no list-level column (version, total, sort key) reaches an item.
-      items: listed.rows.map(row => ({
+      items: listed.rows.map(row => {
+        const notice = runNotice({ role: row.last_message_role ?? undefined, content: row.last_message_preview ?? "", metadata_json: row.last_message_metadata });
+        return {
         id: row.id,
         room_id: row.room_id,
         room_title: row.room_title,
@@ -502,13 +510,15 @@ export class RoomService {
         created_at: dateIso(row.created_at)!,
         last_message_at: dateIso(row.last_message_at),
         last_message_role: row.last_message_role,
-        last_message_preview: row.last_message_preview,
+        last_message_preview: notice ? null : row.last_message_preview,
+        last_message_notice: notice && { kind: notice.kind, error_code: notice.error_code },
         message_count: Number(row.message_count),
         is_running: running.get(row.id)!.running,
         running_runs: running.get(row.id)!.runs,
         audience: audienceOut(row),
         workspace_integration_status: integrations.get(integrationSessionKey(identity.spaceId, row.id))?.status,
-      })),
+        };
+      }),
       empty_rooms: emptyRooms.rows.map((row) => ({
         room_id: row.room_id,
         room_is_mainline: row.room_is_mainline,
@@ -747,6 +757,11 @@ export class RoomService {
     await requireRoom(roomRepository, identity, roomId);
     const conversation = await requireConversation(roomRepository, identity, roomId, sessionId);
     const sessions = new PgSessionRepository(this.pool);
+    const chair = await roomRepository.conversationChair(identity.spaceId, sessionId);
+    const execution = new PgConversationExecutionContextRepository(this.pool);
+    const target = { id: sessionId, space_id: identity.spaceId, room_id: roomId, project_id: conversation.project_id ?? null, project_folder_id: conversation.project_folder_id ?? null };
+    const available = chair && (await execution.listConversationParticipantAgentIds(target)).includes(chair)
+      && await execution.canAgentParticipate(target, chair, identity.userId);
     const messages = input.message_id
       ? await sessions.roomMessageById(identity.spaceId, identity.userId, roomId, sessionId, input.message_id).then(message => message ? [message] : [])
       : await sessions.listRoomMessages(
@@ -771,7 +786,7 @@ export class RoomService {
         roomId,
         sessionId,
       ),
-      conversation,
+      conversation: chair ? { ...conversation, chair_agent_id: available ? chair : null, chair_unavailable: !available } : conversation,
       limit: input.limit,
       offset: input.offset,
     };
@@ -858,7 +873,12 @@ export class RoomService {
       const ordinary = () => { if (explicit) throw liveTargetUnavailable(); return null; };
       if (await hasQueuedRoomMessage(client, identity.spaceId, conversation.id)) return ordinary();
       const members = (await rooms.listAgentMembers(identity.spaceId, room.id, identity.userId)).filter(member => member.status === "active");
-      const agentId = liveInputRecipient(input, members.find(member => member.role === "manager")?.agent_id ?? null);
+      const chair = await rooms.conversationChair(identity.spaceId, sessionId);
+      const agentId = liveInputRecipient(input, chair ?? members.find(member => member.role === "manager")?.agent_id ?? null);
+      const targetSession = { id: sessionId, space_id: identity.spaceId, room_id: roomId, project_id: room.project_id, project_folder_id: room.project_folder_id };
+      const execution = new PgConversationExecutionContextRepository(client);
+      if (!agentId || !(await execution.listConversationParticipantAgentIds(targetSession)).includes(agentId)
+        || !await execution.canAgentParticipate(targetSession, agentId, identity.userId)) return ordinary();
       if (!agentId || !members.some(member => member.agent_id === agentId)) return ordinary();
       await client.query("SAVEPOINT room_live_input");
       try {
@@ -880,7 +900,8 @@ export class RoomService {
 
   private async sendInTransaction(client: Queryable, identity: RoomIdentity, roomId: string, sessionId: string, input: RoomSendInput) {
     const rooms = new PgRoomRepository(client);
-    const room = await requireRoom(rooms, identity, roomId, true);
+    // claimTurn serializes one conversation. Joining a discussion still takes the writer lock.
+    const room = await requireRoom(rooms, identity, roomId, input.discussion_id ? true : "send");
     const conversation = await requireConversation(rooms, identity, roomId, sessionId);
     const dispatched = await this.dispatchRoomMessage(client, rooms, room, identity, conversation.id, {
       content: input.content.trim(),
@@ -891,6 +912,7 @@ export class RoomService {
       coordination_target_agent_ids: input.coordination_target_agent_ids ?? null,
       backends: input.backends ?? [],
       kind: "user",
+      defer_room_resume: true,
       discussion_intent: input.discussion_id ? "join" : "separate",
       text_origin: input.text_origin,
     });
@@ -909,7 +931,8 @@ export class RoomService {
    */
   async sendMessageInTransaction(client: Queryable, identity: RoomIdentity, roomId: string, sessionId: string, input: {
     content: string;
-    preserve_content?: true;
+    private_excerpt?: true;
+    external_input?: true;
     /** A queued person's send's declared text origin (`RoomMessageQueue`); no other caller passes one. */
     text_origin?: RoomMessageTextOrigin;
     wechat_reply?: true;
@@ -926,7 +949,7 @@ export class RoomService {
     const room = await requireRoom(rooms, identity, roomId, true);
     const conversation = await requireConversation(rooms, identity, roomId, sessionId);
     const dispatched = await this.dispatchRoomMessage(client, rooms, room, identity, conversation.id, {
-      content: input.preserve_content ? input.content : input.content.trim(),
+      content: input.external_input ? input.content : input.content.trim(),
       input_parts: [],
       focus_refs: input.focus_refs ?? null,
       routing_mode: input.routing_mode ?? "direct",
@@ -934,6 +957,8 @@ export class RoomService {
       coordination_target_agent_ids: input.coordination_target_agent_ids ?? null,
       backends: input.backends ?? [],
       kind: "user",
+      private_excerpt: input.private_excerpt,
+      external_input: input.external_input,
       wechat_reply: input.wechat_reply,
       wechat_model_alternatives: input.wechat_model_alternatives,
       discussion_intent: input.discussion_intent ?? (input.discussion_id ? "join" : "separate"),
@@ -1399,6 +1424,8 @@ export class RoomService {
        * records none.
        */
       text_origin?: RoomMessageTextOrigin;
+      private_excerpt?: true;
+      external_input?: true;
       wechat_reply?: true;
       wechat_model_alternatives?: string[];
       focus_refs?: Array<{ type: "task"; id: string }> | null;
@@ -1429,7 +1456,7 @@ export class RoomService {
       /** The container's remaining delegation budget; the per-turn default when absent. */
       delegation_budget?: RoomDelegationBudget | null;
     } & (
-      | { kind: "user"; proposal?: never }
+      | { kind: "user"; proposal?: never; defer_room_resume?: true }
       | {
           kind: "proposal_continuation";
           proposal: { id: string; status: "accepted" | "rejected"; type: string };
@@ -1464,13 +1491,42 @@ export class RoomService {
       );
       const projectStateContext = projectState.text;
       const agentMembers = await rooms.listAgentMembers(identity.spaceId, roomId, identity.userId);
-      const manager = agentMembers.find((member) => member.role === "manager");
+      // Retry and Agent-origin work belong to the original dispatch group.
+      // A later Web chair change cannot transfer that group's authority or backend.
+      const sourceRun = input.retry_of_run_id ?? (input.kind === "domain_event_continuation"
+        && ["agent_delegation_result", "agent_discussion_closing", "agent_mention"].includes(input.event.kind)
+        ? input.cause.run_id : null);
+      let chair: string | null = null;
+      if (sourceRun) {
+        chair = (await client.query<{ manager_agent_id: string }>(
+          `SELECT g.manager_agent_id FROM runs r JOIN agent_run_groups g
+             ON g.id=r.run_group_id AND g.space_id=r.space_id AND g.session_id=r.session_id
+           WHERE r.space_id=$1 AND r.session_id=$2 AND r.id=$3 AND g.room_id=$4`,
+          [identity.spaceId, sessionId, sourceRun, roomId],
+        )).rows[0]?.manager_agent_id ?? null;
+        if (!chair) throw new RoomMutationError(409, "The source conversation chair is unavailable");
+      } else if (input.kind === "proposal_continuation" ||
+          (input.kind === "user" && !input.wechat_reply && !input.external_input)) {
+        chair = await rooms.conversationChair(identity.spaceId, sessionId);
+      }
+      const execution = new PgConversationExecutionContextRepository(client);
+      const target = { id: sessionId, space_id: identity.spaceId, room_id: roomId,
+        project_id: room.project_id, project_folder_id: room.project_folder_id };
+      const participantIds = new Set(await execution.listConversationParticipantAgentIds(target));
+      const participants = agentMembers.filter(member => participantIds.has(member.agent_id));
+      if (chair && (!participants.some(member => member.agent_id === chair)
+          || !await execution.canAgentParticipate(target, chair, identity.userId))) {
+        if (input.kind !== "user" || input.routing_mode !== "direct" || !input.recipient_segments?.length) {
+          throw new RoomMutationError(409, "Conversation chair unavailable. Choose another participating Agent.");
+        }
+        // The managed member anchors the group only. Explicit segments own delivery.
+        chair = null;
+      }
+      const manager = participants.find(member => chair ? member.agent_id === chair : member.role === "manager");
       if (!manager) throw new RoomMutationError(409, "Room has no active manager agent");
       if (input.wechat_reply && (input.backends.length !== 1 || input.backends[0]?.agent_id !== manager.agent_id)) {
         throw new ConversationBackendError("The WeChat reply runtime no longer matches the Room manager", 409);
       }
-      const participantIds = new Set(await new PgConversationExecutionContextRepository(client).listConversationParticipantAgentIds({id:sessionId,space_id:identity.spaceId,room_id:roomId,project_id:room.project_id,project_folder_id:room.project_folder_id}));
-      const participants = agentMembers.filter(member => participantIds.has(member.agent_id));
       const activeAgentIds = new Set(participants.map((member) => member.agent_id));
       const segments = input.recipient_segments?.length
         ? input.recipient_segments
@@ -1490,7 +1546,7 @@ export class RoomService {
         ? input.input_parts
         : input.capability_input_parts ?? [];
       if (input.kind === "user" && capabilityInputParts.length) {
-        const backendRepository = new PgConversationBackendRepository(client);
+        const backendRepository = new PgConversationBackendRepository(client, this.config);
         const recipientIds = roomRecipientIds(input, manager.agent_id);
         const requestedBackends = new Map((input.backends ?? []).map((backend) => [backend.agent_id, backend]));
         // Resolve and validate every recipient before claiming the turn or
@@ -1605,6 +1661,7 @@ export class RoomService {
               sessionId,
               { content, metadata: {
                 room_id: roomId,
+                ...(input.private_excerpt && { shared_from: "private_assistant_excerpt" as const }),
                 ...(input.discussion_intent ? { discussion_intent: input.discussion_intent } : {}),
               }, created_at: input.created_at },
             );
@@ -1629,6 +1686,11 @@ export class RoomService {
           throw error;
         }
       }
+      // Preserve the entire reviewed message on the transcript. Only the
+      // request can supply a task, title or resource-tool link, also on retry.
+      const excerpt = record(roomMessage.metadata_json).shared_from === "private_assistant_excerpt"
+        ? readTransferMessage(content) : null;
+      const requestText = excerpt?.content ?? content;
       const renamedConversation = input.kind === "user" && !input.existing_user_message
         ? await requestRoomConversationTitle(client, {
             spaceId: identity.spaceId,
@@ -1636,7 +1698,7 @@ export class RoomService {
             sessionId,
             sourceMessageId: roomMessage.id,
             sourceUserId: identity.userId,
-            content,
+            content: requestText,
           })
         : null;
 
@@ -1659,7 +1721,7 @@ export class RoomService {
       const groups = new AgentGroupRunService(this.config, this.pool);
       const created = await groups.createGroupInTransaction(client, identity, {
         space_id: identity.spaceId,
-        title: input.kind === "user" ? firstLine(content) || "Conversation input" : continuationGroupTitle(input),
+        title: input.kind === "user" ? firstLine(requestText) || "Conversation input" : continuationGroupTitle(input),
         goal: "",
         manager_agent_id: manager.agent_id,
         member_agent_ids: participants.map((member) => member.agent_id),
@@ -1702,7 +1764,8 @@ export class RoomService {
       const dispatched = await groups.sendRoomMessageInTransaction(client, identity, {
         space_id: identity.spaceId,
         group_id: created.group.id,
-        content,
+        defer_room_resume: input.kind === "user" && input.defer_room_resume,
+        content: requestText,
         // A domain-event continuation is an Agent-triggered turn: admitted
         // through the subscription quota gate (`quotaGate.ts`).
         agent_origin: input.kind === "domain_event_continuation",
@@ -1723,7 +1786,7 @@ export class RoomService {
         capability_input_parts: input.capability_input_parts,
         retry_of_run_id: input.retry_of_run_id,
         routing_mode: input.routing_mode,
-        recipient_segments: effectiveSegments,
+        recipient_segments: excerpt ? effectiveSegments?.map(segment => ({ ...segment, content: requestText })) ?? null : effectiveSegments,
         coordination_targets: coordinationTargets,
         metadata_json: {
           room_id: roomId,
@@ -1961,7 +2024,7 @@ async function requireRoom(
   repository: PgRoomRepository,
   identity: RoomIdentity,
   roomId: string,
-  lock = false,
+  lock: boolean | "send" = false,
 ): Promise<RoomRecord> {
   const room = await repository.getVisibleRoom(identity.spaceId, identity.userId, roomId, lock);
   if (!room) throw new HttpError(404, "Room not found in this space");

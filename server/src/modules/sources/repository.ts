@@ -1,3 +1,4 @@
+import { channelTopicSql } from "./sourceConnectionScheduler.js";
 import { excerptHead } from "../../text.js";
 import {assertLegacySourceOwner} from './goals/compatibility.js';
 import {withQueryableTransaction} from '../routeUtils/common.js';
@@ -22,6 +23,7 @@ import {
   type SpaceUserIdentity,
 } from "../routeUtils/common.js";
 import { SourceExtractionWorker } from "./extractionWorker.js";
+import { ITEM_FETCH_JOB_SQL } from "./extractionJobScope.js";
 import type { OutboundGuard } from "./outboundUrlSafety.js";
 import { upsertCanonicalEvidence } from "./evidenceIdentity.js";
 import { runCustomSourceHandlerScanJob } from "./customSources/customSourceScanWorker.js";
@@ -183,6 +185,14 @@ function itemRetentionPolicy(item: SourceItemRow): "metadata_only" | "summary_on
     return item.retention_policy;
   }
   return "metadata_only";
+}
+
+export interface ChannelScanOptions {
+  /** Only a regular scan (not a history backfill segment) in flight refuses. */
+  regularScanOnly?: boolean;
+  /** Who queued it; a person's scan now by default. */
+  createdBy?: "manual_scan" | "source_goal_schedule";
+  metadata?: Record<string, unknown>;
 }
 
 export class SourceChannelScanInProgress extends HttpError {
@@ -429,13 +439,14 @@ export class PgSourcesRepository {
       const retention = action === "queue_content" ? "full_text" : "full_snapshot";
       const jobType = action === "queue_content" ? "extract_text" : "snapshot";
       await this.enforceItemRetentionPolicy(identity, item, retention);
+      // The same fetch already pending (a collection's own follow-up or an earlier request) is that one job:
+      // a repeat neither queues a second nor rewrites the item's state under it.
+      if (await this.hasActiveItemJob(identity, item.id, jobType)) return this.getItem(identity, itemId);
       await this.db.query(
         `UPDATE source_items SET content_state = $3, retention_policy = $4, updated_at = $5 WHERE space_id = $1 AND id = $2`,
         [identity.spaceId, itemId, contentState, retention, new Date().toISOString()],
       );
-      if (!(await this.hasActiveItemJob(identity, item.id, jobType))) {
-        await this.createJob({ identity, connectionId: item.connection_id, sourceItemId: item.id, jobType, metadata: { action } });
-      }
+      await this.createJob({ identity, connectionId: item.connection_id, sourceItemId: item.id, jobType, metadata: { action } });
       return this.getItem(identity, itemId);
     }
     if (action === "mark_selected" || action === "mark_ignored" || action === "read_later" || action === "mark_discussed") {
@@ -1085,9 +1096,9 @@ export class PgSourcesRepository {
               ch.name AS source_name,
               sc.status AS connection_status,
               ch.status AS channel_status,
-              st.status AS scheduler_status,
-              st.next_run_at,
-              st.last_run_at,
+              ctt.status AS scheduler_status,
+              ctt.next_run_at,
+              COALESCE(st.last_run_at, ctt.last_run_at) AS last_run_at,
               ls.completed_at AS last_success_at,
               lf.completed_at AS last_failure_at,
               lf.error_message AS last_error,
@@ -1110,6 +1121,9 @@ export class PgSourcesRepository {
            ON st.space_id = ch.space_id
           AND st.task_type = 'source_channel_scan'
           AND st.task_key = ch.id
+         LEFT JOIN scheduler_tasks ctt
+           ON ctt.task_type = 'source_goal_tick'
+          AND ctt.task_key = (SELECT g.id FROM source_goals g WHERE g.space_id = ch.space_id AND g.legacy_channel_id = ch.id AND ${channelTopicSql("g")} AND g.status <> 'deleted')
          LEFT JOIN last_success ls
            ON ls.space_id = ch.space_id
           AND ls.source_channel_id = ch.id
@@ -1362,10 +1376,15 @@ export class PgSourcesRepository {
     if (!result.rows[0]) throw new HttpError(404, "Source connection not found");
   }
 
-  async scanChannel(identity: SpaceUserIdentity, channelId: string, options: { regularScanOnly?: boolean } = {}) {
+  /**
+   * The one scan admission for a Channel: a person's scan now, a topic's check and the goal scheduler's due collection
+   * of a channel topic (`createdBy: source_goal_schedule`) all queue here, so the implementation (built-in, recipe,
+   * Custom Source) and the one-pending-scan rule are the same for each.
+   */
+  async scanChannel(identity: SpaceUserIdentity, channelId: string, options: ChannelScanOptions = {}) {
     return withQueryableTransaction(this.db,db=>new PgSourcesRepository(db,this.config).scanChannelLocked(identity,channelId,options));
   }
-  private async scanChannelLocked(identity: SpaceUserIdentity, channelId: string, options: { regularScanOnly?: boolean }) {
+  private async scanChannelLocked(identity: SpaceUserIdentity, channelId: string, options: ChannelScanOptions) {
     await this.db.query('SELECT id FROM source_channels WHERE id=$1 AND space_id=$2 FOR UPDATE',[channelId,identity.spaceId]);
     const channel = await this.db.query<{
       id: string;
@@ -1402,7 +1421,7 @@ export class PgSourcesRepository {
       [identity.spaceId, channelId, options.regularScanOnly ?? false],
     );
     if (inFlight.rows.length) throw new SourceChannelScanInProgress();
-    const metadata: Record<string, unknown> = { created_by: "manual_scan", source_channel_id: row.id };
+    const metadata: Record<string, unknown> = { ...(options.metadata ?? {}), created_by: options.createdBy ?? "manual_scan", source_channel_id: row.id };
     if (row.handler_kind === "generated_custom") metadata.handler_kind = "generated_custom";
     if (row.handler_kind === "recipe") {
       metadata.implementation = RECIPE_SCAN_JOB_IMPLEMENTATION;
@@ -1468,7 +1487,7 @@ export class PgSourcesRepository {
           AND source_item_id = $2
           AND job_type = $3
           AND status IN ('pending', 'running')
-          AND NOT COALESCE(metadata_json ? 'deep_project',false)
+          AND ${ITEM_FETCH_JOB_SQL}
         LIMIT 1`,
       [identity.spaceId, sourceItemId, jobType],
     );

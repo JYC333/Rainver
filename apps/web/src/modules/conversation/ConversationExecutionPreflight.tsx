@@ -490,7 +490,7 @@ export function ConversationExecutionPreflightContent({
         id, name: member?.agent_name ?? t('conversation_ui.preflight.unknown_agent'),
         options: [], value: [], persistedValue: pin?.session_config ?? [], onChange: () => undefined,
         unavailableReason: profiles.some(profile => profile.agent_id === id && profile.usable) ? undefined : t('conversation_ui.settings.unavailable'),
-      }} disabled={configLocked} actions={actions} defaultExpanded={ids.length === 1} />
+      }} disabled={configLocked} backendSwitchDisabled={locked} actions={actions} defaultExpanded={ids.length === 1} />
     }
     const unavailable = sessionId && !preflight
     const recovery = <div className="space-y-2 text-xs" role="status">

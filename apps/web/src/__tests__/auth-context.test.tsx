@@ -20,10 +20,11 @@ vi.mock('../api/client', () => ({
 }))
 
 function Probe() {
-  const { currentUser, isLoading, logout, reloadUser } = useAuth()
+  const { currentUser, isLoading, sessionUnavailable, logout, reloadUser } = useAuth()
   if (isLoading) return <div>loading</div>
   return (
     <div>
+      {sessionUnavailable && <span>waiting for verification</span>}
       <span>{currentUser ? currentUser.display_name : 'signed out'}</span>
       <button type="button" onClick={() => { void logout() }}>sign out</button>
       <button type="button" onClick={() => { void reloadUser() }}>check session</button>
@@ -56,6 +57,26 @@ describe('AuthProvider', () => {
     act(() => window.dispatchEvent(new Event('online')))
     await waitFor(() => expect(authApi.me).toHaveBeenCalledTimes(previousReads + 2))
     expect(screen.getByText('Ada')).toBeVisible()
+  })
+
+  it('bounds a hung check and cancels its retry when the tab signs out', async () => {
+    render(<AuthProvider><Probe /></AuthProvider>)
+    await screen.findByText('Ada')
+    const reads = vi.mocked(authApi.me).mock.calls.length
+    vi.useFakeTimers()
+    try {
+      vi.mocked(authApi.me).mockImplementationOnce(signal => new Promise((_, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason))
+      }))
+      act(() => window.dispatchEvent(new Event('auth:check')))
+      await act(async () => vi.advanceTimersByTimeAsync(12_000))
+      expect(screen.getByText('waiting for verification')).toBeVisible()
+      await act(async () => screen.getByRole('button', { name: 'sign out' }).click())
+      await act(async () => vi.advanceTimersByTimeAsync(60_000))
+      expect(screen.getByText('signed out')).toBeVisible()
+      expect(screen.queryByText('waiting for verification')).toBeNull()
+      expect(authApi.me).toHaveBeenCalledTimes(reads + 1)
+    } finally { vi.useRealTimers() }
   })
 
   it('keeps a failed sign-out across a reload and retries without reading the old session', async () => {

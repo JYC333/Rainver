@@ -1,4 +1,3 @@
-import { upsertSourceChannelScanTask } from "../src/modules/sources/sourceConnectionScheduler.js";
 import { computeNextCheckAt } from "../src/modules/sources/sourceScanCadence.js";
 import {AUTHORIZATION_REQUEST_OPERATION_SCHEMAS} from '@rainver/protocol';
 import {SKILL_LOCAL_OPERATION_SCHEMAS,SKILL_IO_OPERATION_SCHEMAS} from '@rainver/protocol';
@@ -44,7 +43,8 @@ import { seedSpaceOwnerProject, seedSpaceMember, seedRun } from './support/domai
 import { loadConfig } from '../src/config.js';
 import { OperationExecutor } from '../src/modules/systemActions/operations/executor.js';
 import { sessionActor, runActor } from '../src/modules/systemActions/operations/actor.js';
-import { hidden,OperationBusinessError } from '../src/modules/systemActions/operations/errors.js';
+import { hidden,OperationBusinessError,policyDenied } from '../src/modules/systemActions/operations/errors.js';
+import { formatOperationForAgent } from '../src/modules/systemActions/operations/agentResult.js';
 import { HttpError, withQueryableTransaction } from '../src/modules/routeUtils/common.js';
 import type { OperationRegistration } from '../src/modules/systemActions/operations/types.js';
 import { buildModuleServer } from './support/moduleServer.js';
@@ -67,16 +67,26 @@ ENABLED_USER_OPERATIONS.push('artifact.document.upload');
 // Settings block: system settings / tool configuration commands (human-only, never grantable).
 ENABLED_USER_OPERATIONS.push(...Object.keys(SETTINGS_COMMAND_OPERATION_SCHEMAS),...Object.keys(SETTINGS_DIRECT_OPERATION_SCHEMAS));
 // Note/Source block: human-only Source item/evidence and Note link/jot commands (explicit, not registry-derived).
-ENABLED_USER_OPERATIONS.push('knowledge.note.jot','knowledge.note.link.create','knowledge.note.link.delete','source.evidence.create','source.evidence.link','source.evidence.update','source.item.queue','source.item.save_url','source.item.triage','source.item.update');
+ENABLED_USER_OPERATIONS.push('notes.organizer.change','knowledge.note.jot','knowledge.note.link.create','knowledge.note.link.delete','source.evidence.create','source.evidence.link','source.evidence.update','source.item.queue','source.item.save_url','source.item.triage','source.item.update');
 // Note/Source block continuation: material processing, post-processing, retrieval/preview, backfill start, recipes,
 // Custom Sources and Note trash purge (human-only, never grantable; listed explicitly, not registry-derived).
 ENABLED_USER_OPERATIONS.push('knowledge.note.trash.purge','source.backfill.start.propose','source.custom.credential.create','source.custom.draft.create','source.custom.handler.activate','source.custom.handler.generate','source.custom.handler.test.request','source.custom.pipeline_bridge','source.custom.repair.request','source.custom.rollback','source.custom.settings.instance.update','source.custom.settings.space.update','source.material.cancel','source.material.request_storage','source.material.show_markdown','source.material.start','source.processing.decision.queue','source.processing.decision.review','source.processing.run_once','source.query.preview','source.recipe.activate','source.recipe.dry_run.request','source.recipe.plan.request','source.retrieval.brief.request','source.retrieval.reindex','source.retrieval.search.request');
 // Note/Source block, Gmail: the owner's own connection disconnect/forget and thread selection add/remove (human-only, never grantable; explicit).
 // The owner's opt-in for on-demand Agent reads (ADR 0032) is a human command too; the Agent read itself is not a user operation.
-ENABLED_USER_OPERATIONS.push('source.gmail.application_updates.execution_options','source.gmail.application_updates.select_execution','source.gmail.application_updates.project_list','source.gmail.application_updates.project_set_status','source.gmail.connection.disconnect','source.gmail.connection.forget','source.gmail.connection.set_agent_read','source.gmail.selection.remove','source.gmail.monitor.set_status','source.gmail.monitor.delete',
+ENABLED_USER_OPERATIONS.push('source.gmail.application_updates.execution_options','source.gmail.application_updates.select_execution','source.gmail.application_updates.project_list','source.gmail.application_updates.project_set_status','source.gmail.application_updates.project_set_schedule','source.gmail.application_updates.project_create','project.resource_grant.list','project.resource_grant.save','project.resource_grant.revoke','source.gmail.connection.disconnect','source.gmail.connection.forget','source.gmail.connection.set_agent_read','source.gmail.selection.remove','source.gmail.monitor.mailbox_options','source.gmail.monitor.select_mailbox','source.gmail.monitor.set_status','source.gmail.monitor.delete',
   'source.gmail.delegation.revoke','source.gmail.digest.set_status','source.gmail.digest.set_time','source.gmail.digest.end','source.gmail.summary.preview','source.gmail.summary.share');
 // Note/Source block, Goals family: goal setup, controls, preview request and theme analysis (human-only, never grantable; explicit).
-ENABLED_USER_OPERATIONS.push('source.goal.binding.confirm_source','source.goal.binding.rollback','source.goal.check','source.goal.create','source.goal.delete','source.goal.edit','source.goal.explore','source.goal.feedback','source.goal.follow','source.goal.pause','source.goal.preview.request','source.goal.repair.publish','source.goal.resume','source.goal.save','source.goal.setup.begin','source.goal.setup.compatibility_rollback','source.goal.setup.legacy','source.goal.setup.message','source.goal.theme.cancel','source.goal.theme.configure','source.goal.theme.retry');
+// The person's own monitoring panel in a conversation others read: their own status, to their browser only.
+ENABLED_USER_OPERATIONS.push('monitoring.status.mine','schedule.request.options','schedule.request.choose');
+// Information Center commands available to the person managing their topics.
+ENABLED_USER_OPERATIONS.push(
+  'information.supply.create', 'information.supply.revoke',
+  'information.topic_relation.create', 'information.topic_relation.revoke',
+  'information.library.keep', 'information.library.remove', 'information.library.block', 'information.library.unblock', 'information.library.backfill',
+  'information.recommendation.feedback', 'information.recommendation.shown', 'information.recommendation.preference.set', 'information.recommendation.reset',
+  'information.alert.rule.create', 'information.alert.rule.update', 'information.alert.rule.cancel', 'information.alert.settings.set',
+);
+ENABLED_USER_OPERATIONS.push('source.goal.binding.confirm_source','source.goal.binding.rollback','source.goal.check','source.goal.create','source.goal.delete','source.goal.edit','source.goal.explore','source.goal.feedback','source.goal.follow','source.goal.pause','source.goal.preview.request','source.goal.repair.publish','source.goal.resume','source.goal.save','source.goal.setup.begin','source.goal.setup.message','source.goal.source_preference.set','source.goal.source_preference.undo','source.goal.theme.cancel','source.goal.theme.configure','source.goal.theme.retry');
 // Knowledge/Relations/Memory block: Relations, Knowledge item/Claim/relation and object-kind proposals, Knowledge
 // retrieval feedback/reindex and a person's own Memory commands (human-only, never grantable; explicit).
 ENABLED_USER_OPERATIONS.push(...Object.keys(ACADEMIC_OPERATION_SCHEMAS),...Object.keys(CONTENT_RETRIEVAL_OPERATION_SCHEMAS));
@@ -935,7 +945,7 @@ describe('review regressions: independent audits and compatibility', () => {
     expect(pending.http_status).toBe(202);
     const id = (pending.body as {proposal_id:string}).proposal_id;
     active = false;
-    await expect(service.accept(id, {spaceId:space, userId:owner})).rejects.toMatchObject({statusCode:404});
+    await expect(service.accept(id, {spaceId:space, userId:owner})).rejects.toMatchObject({statusCode:403});
     const audits = (await db.pool.query('SELECT action,decision,metadata_json FROM policy_decision_records WHERE proposal_id=$1 ORDER BY action', [id])).rows;
     expect(audits).toHaveLength(2);
     expect(audits).toEqual(expect.arrayContaining([
@@ -1309,8 +1319,26 @@ it('query policy denial persists independently and never executes its reader',as
   let called=false;const r=registration(async()=>{called=true;return {name:'secret',version:1};},'query');
   r.definition={...r.definition,policy_action:'runtime.execute'};r.policyContext=()=>({agent_status:'paused'});
   const denied=await core(r).execute(r.definition.id,{name:'read'},actor(),'query-denied');
-  expect(denied.http_status).toBe(404);expect(called).toBe(false);expect(denied.body).not.toHaveProperty('data');
+  expect(denied.http_status).toBe(403);expect(called).toBe(false);expect(denied.body).not.toHaveProperty('data');
   expect((await db.pool.query("SELECT decision FROM policy_decision_records WHERE space_id=$1",[space])).rows).toEqual([{decision:'deny'}]);
+});
+it('tells a person who may change the target that a policy refused it, and tells anyone else nothing',async()=>{
+  const stranger=randomUUID();await seedSpaceMember(db.pool,{space,user:stranger});
+  let wrote=false;const r=registration(async()=>{wrote=true;return {name:'x',version:1};});
+  r.definition={...r.definition,policy_action:'runtime.execute'};r.policyContext=()=>({agent_status:'paused'});
+  const authorize=r.authorize;r.authorize=async(...args)=>{try{await authorize(...args);}catch{throw hidden();}};
+  const run=(user:string)=>core(r).execute(r.definition.id,{name:'PRIVATE words'},sessionActor({spaceId:space,userId:user}),randomUUID(),randomUUID());
+  const denied=await run(owner);
+  expect(denied).toMatchObject({http_status:403,body:{error:{code:'operation_policy_denied',retryable:false,
+    metadata:{code:'policy_denied',policy_rule_id:expect.any(String)}}}});
+  expect((denied.body as any).error.message).toBe('You can access this object, but a policy does not allow this action from here. Nothing was changed.');
+  expect(JSON.stringify(formatOperationForAgent(denied,'task.set_status'))).toContain('tell the person which action was refused');
+  expect(JSON.stringify(denied.body)).not.toContain('PRIVATE');expect(JSON.stringify(denied.body)).not.toContain(project);
+  // Without authority over the same target the answer never mentions a policy or the target.
+  expect(await run(stranger)).toMatchObject({http_status:404,body:{error:{code:'operation_not_found',metadata:{}}}});
+  // A rule whose existence is itself private stays hidden too.
+  expect(policyDenied({policy_rule_id:'space_boundary'})).toMatchObject({code:'operation_not_found',httpStatus:404});
+  expect(wrote).toBe(false);
 });
 it('mandatory approval audit failure leaves both pending and retries through canonical apply once',async()=>{
   const {r,engine,service}=approvalFixture();const pending=await engine.execute(r.definition.id,{name:'after audit restored'},actor(),'pending',randomUUID()),id=(pending.body as {proposal_id:string}).proposal_id;
@@ -1346,7 +1374,7 @@ it('isolates the same Agent/key by instructing person and reauthorizes a revoked
   expect((await engine.execute(r.definition.id,{name:'second-person'},second,'revoked',key)).http_status).toBe(404);
 });
 
-it.each(["weekly", "manual"] as const)("synchronizes the scan task when approving a %s source channel", async (frequency) => {
+it.each(["weekly", "manual"] as const)("synchronizes the Channel's collection tick when approving a %s source channel", async (frequency) => {
   if (!db.available) return;
   const channel = randomUUID();
   const connection = randomUUID();
@@ -1358,10 +1386,6 @@ it.each(["weekly", "manual"] as const)("synchronizes the scan task when approvin
     "UPDATE source_channels SET status='paused',fetch_frequency=$2,schedule_rule_json=$3::jsonb WHERE id=$1",
     [channel, frequency, JSON.stringify(rule)],
   );
-  await upsertSourceChannelScanTask(db.pool, {
-    channel: { id: channel, space_id: space, owner_user_id: owner, status: "paused", fetch_frequency: frequency },
-    nextRunAt: null,
-  });
   const proposal = await insertProposalRow(db.pool, {
     spaceId: space,
     proposalType: "source_channel_activation",
@@ -1379,10 +1403,12 @@ it.each(["weekly", "manual"] as const)("synchronizes the scan task when approvin
   expect(active?.status).toBe("active");
   const expected = computeNextCheckAt(frequency, active.updated_at, { scheduleRule: rule });
   const task = await db.pool.query(
-    "SELECT status,user_id,next_run_at FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1",
+    `SELECT t.status,t.user_id,t.next_run_at,g.agent_id FROM scheduler_tasks t JOIN source_goals g ON g.id::text=t.task_key
+      WHERE t.task_type='source_goal_tick' AND g.legacy_channel_id=$1`,
     [channel],
   );
-  expect(task.rows).toEqual([{ status: "active", user_id: owner, next_run_at: expected ? new Date(expected) : null }]);
+  // A manual Channel is collected only when asked; an Agent is never bound by approval.
+  expect(task.rows).toEqual(expected ? [{ status: "active", user_id: owner, next_run_at: new Date(expected), agent_id: null }] : []);
 });
 
 describe('P5 canonical Proposal writer transitions',()=>{

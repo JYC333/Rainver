@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 
 // Factory is hoisted — define the mocks inline, then import the (mocked) module for assertions.
 vi.mock('../api/client', () => ({
@@ -21,6 +21,12 @@ vi.mock('../api/client', () => ({
   informationDigestsApi: { reading: vi.fn().mockResolvedValue({items:[],total:0,next_cursor:null}) },
 }))
 
+const needsYou = vi.hoisted(() => ({ value: 0, items: [] as unknown[], error: null as string | null }))
+vi.mock('../modules/agent_work/useAgentWorkList', async original => ({
+  ...await original<typeof import('../modules/agent_work/useAgentWorkList')>(),
+  useOptionalAgentWorkList: () => needsYou.error ? { page: null, error: needsYou.error } : ({ page: { items: needsYou.items, next_cursor: null, as_of: '2026-10-20T12:00:00Z', counts: { needs_you: needsYou.value, recently_finished: 0, working: 0, waiting: 0, idle: 0 } }, error: null }),
+}))
+
 vi.mock('../contexts/SpaceContext', () => ({
   useSpace: () => ({
     spaces: [
@@ -38,6 +44,8 @@ vi.mock('../contexts/AuthContext', () => ({
 
 import { meApi, homeApi } from '../api/client'
 import HomePage from '../modules/home/HomePage'
+import i18n from '../i18n'
+import { work } from '../modules/agent_work/fixtures.test-support'
 
 const routerFuture = { v7_relativeSplatPath: true, v7_startTransition: true } as const
 
@@ -73,7 +81,8 @@ describe('HomePage (user-scoped Today Command Center)', () => {
     expect((await screen.findAllByText('Acme Team')).length).toBeGreaterThan(0)
   })
 
-  it('counts the failed runs By Space counts, not the failures among the few recent runs listed', async () => {
+  it('counts the work that needs the person, never single failed executions', async () => {
+    needsYou.value = 4
     vi.mocked(meApi.summary).mockResolvedValueOnce({
       pending_proposals_count: 1, assigned_tasks_count: 0, recent_runs: [], recent_participation: [], accessible_spaces_count: 2,
       spaces: [
@@ -84,8 +93,35 @@ describe('HomePage (user-scoped Today Command Center)', () => {
     renderHome()
     await waitForHomeData()
 
-    expect(screen.getByRole('button', { name: /failed runs \(recent\)/ })).toHaveTextContent('5')
-    expect(screen.getByText('Inspect failed runs')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Agent work needing you/ })).toHaveTextContent('4')
+    expect(document.body.textContent).not.toMatch(/\bruns?\b/i)
+    needsYou.value = 0
+  })
+
+  it('gives a Space that only has work needing the person its own entry there', async () => {
+    needsYou.value = 3
+    needsYou.items = [work({ space_id: 'personal-1', group: 'needs_you' })]
+    function Where() { const { pathname, search } = useLocation(); return <p data-testid="where">{pathname + search}</p> }
+    const { container } = render(<MemoryRouter future={routerFuture}><HomePage /><Where /></MemoryRouter>)
+    await waitForHomeData()
+    const personal = container.querySelector<HTMLElement>('[data-space-rollup="personal-1"]')!
+    // Each kind of entry names itself and opens its own list; kinds with nothing are not offered.
+    expect(within(personal).getAllByRole('button')).toHaveLength(1)
+    expect(container.querySelector('[data-space-rollup="team-1"]')).toHaveTextContent('1')
+    // Two more are waiting than the loaded rows can place: said, not attributed to a Space.
+    expect(screen.getByRole('button', { name: /2 more/ })).toBeVisible()
+    fireEvent.click(within(personal).getByRole('button'))
+    expect(screen.getByTestId('where')).toHaveTextContent('/agent-work?space=personal-1')
+    needsYou.value = 0; needsYou.items = []
+  })
+
+  it('says so when it cannot tell which Space has work waiting', async () => {
+    needsYou.error = 'server'
+    const { container } = render(<MemoryRouter future={routerFuture}><HomePage /></MemoryRouter>)
+    await waitForHomeData()
+    expect(screen.getByText(i18n.t('home.space_work_unknown'))).toBeVisible()
+    expect(container.querySelector('[data-space-rollup="team-1"]')).not.toBeNull()
+    needsYou.error = null
   })
 
   it('keeps the aside sections in the page so a stacked narrow layout still has them', async () => {

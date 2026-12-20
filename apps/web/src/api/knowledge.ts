@@ -1,3 +1,4 @@
+import type { MyNotesOrganizer, MyNotesChange, MyNotesPage } from "@rainver/protocol"
 import type { NoteQueryRequest, NoteQueryResult } from '@rainver/protocol'
 import type { NoteBlockReference, NoteBlockReferenceRead } from '@rainver/protocol'
 import { sessionEpoch } from '../lib/sessionResidue'
@@ -90,25 +91,25 @@ import type {
 
 // ── Content access and targeted publication ───────────────────────────────
 export const contentAccessApi = {
-  get: (resourceType: string, resourceId: string) =>
-    get<ContentAccessPolicy>(`/content-access/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`),
+  get: (resourceType: string, resourceId: string, options?: RequestOptions) =>
+    get<ContentAccessPolicy>(`/content-access/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`, options),
   /** Keyed command, then the policy reread under current access (Memory answers with its new version's id). */
-  update: async (resourceType: string, resourceId: string, body: ContentAccessUpdate, idempotencyKey: string = crypto.randomUUID()): Promise<ContentAccessPolicy> => {
-    const receipt = await commandReceipt('content.access.update', { ...body, resource_type: resourceType, resource_id: resourceId }, idempotencyKey)
-    return contentAccessApi.get(receipt.resource_type, receipt.resource_id)
+  update: async (resourceType: string, resourceId: string, body: ContentAccessUpdate, idempotencyKey: string = crypto.randomUUID(), options?: RequestOptions): Promise<ContentAccessPolicy> => {
+    const receipt = await commandReceipt('content.access.update', { ...body, resource_type: resourceType, resource_id: resourceId }, idempotencyKey, options)
+    return contentAccessApi.get(receipt.resource_type, receipt.resource_id, options)
   },
-  accessLogs: (resourceType: string, resourceId: string, limit = 50, offset = 0) =>
-    get<ContentAccessLogList>(`/content-access/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}/access-logs?limit=${limit}&offset=${offset}`),
+  accessLogs: (resourceType: string, resourceId: string, options?: RequestOptions, limit = 50, offset = 0) =>
+    get<ContentAccessLogList>(`/content-access/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}/access-logs?limit=${limit}&offset=${offset}`, options),
   /** Keyed disclosure command; the recorded exposure is read back by its owner-only reader. */
-  discloseDemotion: async (resourceType: string, resourceId: string, targetVisibility: Exclude<ContentVisibility, 'space_shared'>, idempotencyKey: string = crypto.randomUUID()): Promise<ContentDemotionDisclosure> => {
-    const receipt = await commandReceipt('content.demotion.disclose', { resource_type: resourceType, resource_id: resourceId, target_visibility: targetVisibility }, idempotencyKey)
-    return get<ContentDemotionDisclosure>(`/content-access/${encodeURIComponent(receipt.resource_type)}/${encodeURIComponent(receipt.resource_id)}/demotion-disclosures/${encodeURIComponent(receipt.confirmation_id)}`)
+  discloseDemotion: async (resourceType: string, resourceId: string, targetVisibility: Exclude<ContentVisibility, 'space_shared'>, idempotencyKey: string = crypto.randomUUID(), options?: RequestOptions): Promise<ContentDemotionDisclosure> => {
+    const receipt = await commandReceipt('content.demotion.disclose', { resource_type: resourceType, resource_id: resourceId, target_visibility: targetVisibility }, idempotencyKey, options)
+    return get<ContentDemotionDisclosure>(`/content-access/${encodeURIComponent(receipt.resource_type)}/${encodeURIComponent(receipt.resource_id)}/demotion-disclosures/${encodeURIComponent(receipt.confirmation_id)}`, options)
   },
 }
 
 export const focusAreasApi = {
-  list: (includeArchived = false) =>
-    get<FocusArea[]>(`/focus-areas${includeArchived ? '?include_archived=true' : ''}`),
+  list: (includeArchived = false, options?: RequestOptions) =>
+    get<FocusArea[]>(`/focus-areas${includeArchived ? '?include_archived=true' : ''}`, options),
   get: (id: string) =>
     get<FocusArea>(`/focus-areas/${encodeURIComponent(id)}`),
   create: (body: { name: string; description?: string | null }, key:string=crypto.randomUUID()) =>
@@ -124,8 +125,8 @@ export const focusAreasApi = {
     const search = new URLSearchParams(q).toString()
     return get<FocusAreaContents>(`/focus-areas/${encodeURIComponent(id)}/contents${search ? `?${search}` : ''}`)
   },
-  setForObject: async (objectId: string, focusAreaId: string | null, key:string=crypto.randomUUID()):Promise<void> => {
-    await commandReceipt('focus_area.object.set', {object_id:objectId,focus_area_id:focusAreaId}, key)
+  setForObject: async (objectId: string, focusAreaId: string | null, key:string=crypto.randomUUID(), options?: RequestOptions):Promise<void> => {
+    await commandReceipt('focus_area.object.set', {object_id:objectId,focus_area_id:focusAreaId}, key, options)
   },
   setForProject: async (projectId:string,focusAreaId:string|null,key:string=crypto.randomUUID()) => {await projectManagementCall('project.focus_area.set',{project_id:projectId,focus_area_id:focusAreaId},key);},
 }
@@ -135,8 +136,8 @@ export const publicationsApi = {
     get<ContentPublicationList>(`/publications?view=${view}`),
   get: (publicationId: string) =>
     get<ContentPublication>(`/publications/${encodeURIComponent(publicationId)}`),
-  create: (body: CreatePublicationRequest, key:string = crypto.randomUUID()) =>
-    operationAt<ContentPublication>('POST', '/publications', body, key),
+  create: (body: CreatePublicationRequest, key:string = crypto.randomUUID(), options?: RequestOptions) =>
+    operationAt<ContentPublication>('POST', '/publications', body, key, options),
   import: (publicationId: string, key:string = crypto.randomUUID()) =>
     operationAt<PublicationImport>('POST', `/publications/${encodeURIComponent(publicationId)}/import`, {}, key),
   revoke: (publicationId: string, key:string = crypto.randomUUID()) =>
@@ -241,7 +242,7 @@ export const knowledgeApi = {
     q?: string
     limit?: number
     offset?: number
-  } = {}) => {
+  } = {}, options?: RequestOptions) => {
     const q: Record<string, string> = {}
     if (params.knowledge_kind !== undefined) q.knowledge_kind = params.knowledge_kind
     if (params.status !== undefined) q.status = params.status
@@ -249,7 +250,7 @@ export const knowledgeApi = {
     if (params.q !== undefined) q.q = params.q
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<Page<KnowledgeItemSummary>>('/knowledge/items?' + new URLSearchParams(q))
+    return get<Page<KnowledgeItemSummary>>('/knowledge/items?' + new URLSearchParams(q), options)
   },
   get: (id: string) => get<KnowledgeItem>(`/knowledge/items/${id}`),
   relations: (id: string) => get<KnowledgeRelation[]>(`/knowledge/items/${id}/relations`),
@@ -284,8 +285,8 @@ export const knowledgeApi = {
     return proposalsApi.get(receipt.id, {spaceId: receipt.space_id})
   },
   summary: () => get<KnowledgeSummary>('/knowledge/summary'),
-  search: (data: RetrievalSearchRequest) =>
-    contentRequest<RetrievalSearchResponse>('knowledge.retrieval.search.request', data),
+  search: (data: RetrievalSearchRequest, options?: RequestOptions) =>
+    contentRequest<RetrievalSearchResponse>('knowledge.retrieval.search.request', data, undefined, options),
   brief: (data: RetrievalBriefRequest) =>
     contentRequest<RetrievalBriefResponse>('knowledge.retrieval.brief.request', data),
   diagnosticsReport: (data: RetrievalDiagnosticsReportRequest) =>
@@ -396,22 +397,30 @@ async function currentNote(receipt:{id:string;space_id:string}){return get<Note>
 async function currentCollection(receipt:{id:string;space_id:string}){const rows=await get<NoteCollection[]>('/notes/collections',{spaceId:receipt.space_id});const row=rows.find(r=>r.id===receipt.id);if(!row)throw new Error('Collection no longer available');return row;}
 
 export const notesCollectionsApi = {
+  operations: {
+    create: (body: NoteCollectionCreateBody, key: string, options: RequestOptions) =>
+      noteObjectCall('knowledge.collection.create', body, key, options),
+    update: (id: string, changes: NoteCollectionUpdateBody, expect: string, key: string, options: RequestOptions) =>
+      noteObjectCall('knowledge.collection.update', { collection_id: id, changes, expect_updated_at: expect }, key, options),
+    delete: (id: string, expect: string, key: string, options: RequestOptions) =>
+      noteObjectCall('knowledge.collection.delete', { collection_id: id, expect_updated_at: expect }, key, options),
+  },
   list: (options?: RequestOptions) => get<NoteCollection[]>('/notes/collections', options),
   /**
    * The Project's notes folder, created on first use. The Project notes surface
    * is hoisted to it, so it has to exist before the surface can show anything.
    */
   ensureForProject: async (projectId:string,key:string=crypto.randomUUID(),options?:RequestOptions) => currentCollection(await noteObjectCall('knowledge.collection.ensure_project',{project_id:projectId},key,options)),
-  create: async (body:NoteCollectionCreateBody,key:string=crypto.randomUUID()) => currentCollection(await noteObjectCall('knowledge.collection.create',body,key)),
-  update: async (id:string,body:NoteCollectionUpdateBody,key:string=crypto.randomUUID()) => currentCollection(await noteObjectCall('knowledge.collection.update',{collection_id:id,changes:body},key)),
-  delete: async (id:string,key:string=crypto.randomUUID()) => {await noteObjectCall('knowledge.collection.delete',{collection_id:id},key)},
+  create: async (body:NoteCollectionCreateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentCollection(await noteObjectCall('knowledge.collection.create',body,key,options)),
+  update: async (id:string,body:NoteCollectionUpdateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentCollection(await noteObjectCall('knowledge.collection.update',{collection_id:id,changes:body},key,options)),
+  delete: async (id:string,key:string=crypto.randomUUID(),options?:RequestOptions) => {await noteObjectCall('knowledge.collection.delete',{collection_id:id},key,options)},
 }
 
 /**
  * Discuss and edit the Project's notes. The routes are Project-level.
  * Do not put them under `.../research/`.
  */
-type NotebookChatReply={session_id:string;run_id:string;ok:boolean;reply?:string;error?:string;notebook_edit?:{note_id:string;version:number;conflict:boolean}|null;daily_limit:number;daily_used:number};
+type NotebookChatReply={session_id:string;run_id:string;ok:boolean;reply?:string;error?:string;notebook_review?:true;notebook_edit?:{note_id:string;version:number;conflict:boolean}|null;daily_limit:number;daily_used:number};
 
 type NotebookChatInput = Omit<OperationInput<'project.notebook.chat'>, 'project_id'>
 
@@ -443,14 +452,46 @@ export const notesTreeApi = {
     if (noteId) q.set('note_id', noteId)
     return get<{ items: NoteTreeEntry[]; next_cursor: string | null }>(`/knowledge/notes?${q}`)
   },
-  reorder: (body:NotesTreeReorderBody,key:string=crypto.randomUUID()) => noteObjectCall('knowledge.note.tree.reorder',body,key),
+  reorder: (body:NotesTreeReorderBody,key:string=crypto.randomUUID(),options?:RequestOptions) => noteObjectCall('knowledge.note.tree.reorder',body,key,options),
 }
 
 function updateNoteReceipt(id: string, body: NoteUpdateBody, key: string, options?: RequestOptions) {
   return noteObjectCall('knowledge.note.update', { note_id: id, changes: body }, key, options)
 }
 
+async function trashNoteReceipt(id: string, key: string = crypto.randomUUID(), options?: RequestOptions) {
+  const result = await callOperation('knowledge.note.delete', { note_id: id }, key, options)
+  if (!('status' in result) || result.status !== 'succeeded') throw new Error('Note trash action did not complete')
+  return result.data
+}
+
 export const notesApi = {
+  trashReceipt: trashNoteReceipt,
+  createPrivate: (spaceId: string, body: NoteCreateBody, key: string, signal: AbortSignal) =>
+    noteObjectCall('knowledge.note.create', { ...body, visibility: 'private' }, key, { spaceId, signal }),
+  personalGraph: (params: URLSearchParams, signal?: AbortSignal) =>
+    get<import('@rainver/protocol').MyNoteGraph>('/me/notes/graph?' + params, { signal, includeSpaceContext: false }),
+  citations: (root: string, signal: AbortSignal) =>
+    get<Pick<import('@rainver/protocol').MyNoteGraph, 'incoming' | 'outgoing'>>(
+      '/me/notes/graph?' + new URLSearchParams({ root, citations: 'only' }), { signal, includeSpaceContext: false }),
+  preview: async (host: string, hostSpace: string, pointer: import('@rainver/protocol').NotePointer, signal: AbortSignal, etag?: string) => {
+    const params = new URLSearchParams({ host, hostSpace, noteId: pointer.noteId, spaceId: pointer.spaceId })
+    if (pointer.sourceBlockId) params.set('sourceBlockId', pointer.sourceBlockId)
+    if (pointer.version) params.set('version', String(pointer.version))
+    const startedIn = sessionEpoch()
+    const response = await accountFetch(BASE + '/me/notes/preview?' + params, {
+      signal, cache: 'no-store', headers: { ...accountHeaders(), ...(etag ? { 'If-None-Match': etag } : {}) },
+    })
+    if (response.status === 304 && etag) return null
+    if (!response.ok) throw await streamRefusal(response, 'Reference unavailable', startedIn, signal)
+    return { body: await response.json() as import('@rainver/protocol').MyNotePreview, etag: response.headers.get('ETag') ?? undefined }
+  },
+  mine: (params: URLSearchParams, signal?: AbortSignal) =>
+    get<MyNotesPage>('/me/notes?' + params, { signal, includeSpaceContext: false }),
+  organizer: (signal?: AbortSignal) =>
+    get<MyNotesOrganizer>('/me/notes/organizer', { signal, includeSpaceContext: false }),
+  organize: (change: MyNotesChange, key = crypto.randomUUID()) =>
+    operationAt<{ updated: true }>('PATCH', '/me/notes/organizer', change, key, { includeSpaceContext: false }),
   evaluateQuery: (definition: NoteQueryRequest, options: RequestOptions) =>
     post<NoteQueryResult>('/knowledge/notes/query', definition, options),
   /**
@@ -471,15 +512,12 @@ export const notesApi = {
     if (params.offset !== undefined) q.offset = String(params.offset)
     return get<Page<NoteSummary>>('/knowledge/notes?' + new URLSearchParams(q), options)
   },
-  get: (id: string, options?: RequestOptions) => get<Note>(`/knowledge/notes/${id}`, options),
+  get: (id: string, options?: RequestOptions & { editor?: boolean | "project" }) =>
+    get<Note>(`/knowledge/notes/${encodeURIComponent(id)}${options?.editor ? `?editor=${options.editor}` : ''}`, options),
   create: async (body:NoteCreateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentNote(await noteObjectCall('knowledge.note.create',body,key,options)),
   updateReceipt: updateNoteReceipt,
-  update: async (id:string,body:NoteUpdateBody,key:string=crypto.randomUUID()) => currentNote(await updateNoteReceipt(id,body,key)),
-  delete: async (id:string,key:string=crypto.randomUUID()) => {
-    const result=await callOperation('knowledge.note.delete',{note_id:id},key);
-    if(!('status' in result)||result.status!=='succeeded')throw new Error('Note trash action did not complete');
-    return get<Note>(`/knowledge/notes/${encodeURIComponent(result.data.id)}`,{spaceId:result.data.space_id});
-  },
+  update: async (id:string,body:NoteUpdateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentNote(await updateNoteReceipt(id,body,key,options)),
+  delete: async (id: string, key?: string, options?: RequestOptions) => currentNote(await trashNoteReceipt(id, key, options)),
   /** One explicit-key purge; a retry with the same key replays its count and never deletes another batch. */
   purgeDeleted: async (key: string = crypto.randomUUID()) => {
     const { deleted, retention_days } = await noteObjectCall('knowledge.note.trash.purge', {}, key)
@@ -489,12 +527,14 @@ export const notesApi = {
    * Place a note in a further folder, keeping the ones it is already in —
    * distinct from moving it, which the tree reorder does.
    */
+  fileOriginal: (noteId: string, collectionId: string, share: boolean, spaceId: string) =>
+    noteObjectCall('knowledge.note.placement.add', { note_id: noteId, collection_id: collectionId, share_with_project: share }, crypto.randomUUID(), { spaceId }),
   addPlacement: async (id:string,collectionId:string,shareWithProject=false,key:string=crypto.randomUUID()) => currentNote(await noteObjectCall('knowledge.note.placement.add',{note_id:id,collection_id:collectionId,share_with_project:shareWithProject},key)),
-  shares: (id:string) => get<NoteProjectShare[]>(`/knowledge/notes/${id}/shares`),
-  revokeShare: async (id:string,projectId:string,key:string=crypto.randomUUID()) => currentNote(await noteObjectCall('knowledge.note.share.revoke',{note_id:id,project_id:projectId},key)),
+  shares: (id:string, options?: RequestOptions) => get<NoteProjectShare[]>(`/knowledge/notes/${id}/shares`, options),
+  revokeShare: async (id:string,projectId:string,key:string=crypto.randomUUID(),options?:RequestOptions) => currentNote(await noteObjectCall('knowledge.note.share.revoke',{note_id:id,project_id:projectId},key, options)),
   removePlacement: async (id:string,collectionId:string,key:string=crypto.randomUUID()) => currentNote(await noteObjectCall('knowledge.note.placement.remove',{note_id:id,collection_id:collectionId},key)),
-  links: (id: string) => get<EntityLink[]>(`/knowledge/notes/${id}/links`),
-  backlinks: (id: string) => get<EntityLink[]>(`/knowledge/notes/${id}/backlinks`),
+  links: (id: string, options?: RequestOptions) => get<EntityLink[]>(`/knowledge/notes/${id}/links`, options),
+  backlinks: (id: string, options?: RequestOptions) => get<EntityLink[]>(`/knowledge/notes/${id}/backlinks`, options),
   readBlockReference: async (pointer: NoteBlockReference, options: { spaceId: string; signal: AbortSignal }, etag?: string) => {
     const startedIn = sessionEpoch()
     const query = new URLSearchParams({ block_id: pointer.sourceBlockId })
@@ -514,20 +554,20 @@ export const notesApi = {
     get<NoteBlockBacklink[]>(`/knowledge/block-backlinks/${kind}/${encodeURIComponent(id)}`, options),
   relationGraph: (id: string, options?: RequestOptions) =>
     get<GraphProjection>(`/knowledge/notes/${encodeURIComponent(id)}/relation-graph`, options),
-  blockBacklinks: (id: string) => get<NoteBlockBacklink[]>(`/knowledge/notes/${id}/block-backlinks`),
+  blockBacklinks: (id: string, options?: RequestOptions) => get<NoteBlockBacklink[]>(`/knowledge/notes/${id}/block-backlinks`, options),
   /** Link receipts carry identity only; current links are reread through links/backlinks. */
-  createLink: (id: string, body: NoteLinkCreateBody, key: string = crypto.randomUUID()) =>
-    noteObjectCall('knowledge.note.link.create', { ...body, note_id: id }, key),
-  deleteLink: async (id: string, linkId: string, key: string = crypto.randomUUID()) => {
-    await noteObjectCall('knowledge.note.link.delete', { note_id: id, link_id: linkId }, key)
+  createLink: (id: string, body: NoteLinkCreateBody, key: string = crypto.randomUUID(), options?: RequestOptions) =>
+    noteObjectCall('knowledge.note.link.create', { ...body, note_id: id }, key, options),
+  deleteLink: async (id: string, linkId: string, key: string = crypto.randomUUID(), options?: RequestOptions) => {
+    await noteObjectCall('knowledge.note.link.delete', { note_id: id, link_id: linkId }, key, options)
   },
-  revisions: (id: string, limit?: number) =>
-    get<NoteRevision[]>(`/knowledge/notes/${id}/revisions` + (limit ? `?limit=${limit}` : '')),
+  revisions: (id: string, limit?: number, options?: RequestOptions) =>
+    get<NoteRevision[]>(`/knowledge/notes/${id}/revisions` + (limit ? `?limit=${limit}` : ''), options),
   /** With `expectVersion`, refused (409) unless the note is still at that version. */
-  rollback: async (id:string,toVersion:number,expectVersion?:number,key:string=crypto.randomUUID()) => {
-    const result=await callOperation('knowledge.note.rollback',{note_id:id,to_version:toVersion,expect_version:expectVersion??null},key);
+  rollback: async (id:string,toVersion:number,expectVersion?:number,key:string=crypto.randomUUID(),options?:RequestOptions) => {
+    const result=await callOperation('knowledge.note.rollback',{note_id:id,to_version:toVersion,expect_version:expectVersion??null},key, options);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Note revision restore did not complete');
-    return get<Note>(`/knowledge/notes/${encodeURIComponent(result.data.id)}`,{spaceId:result.data.space_id});
+    return get<Note>(`/knowledge/notes/${encodeURIComponent(result.data.id)}?editor=true`,{spaceId:result.data.space_id});
   },
   /**
    * Jot a note against an object and link it in one call. Two calls would
@@ -543,8 +583,8 @@ export const notesApi = {
    * proposal — the review gate still applies — with the note recorded as
    * provenance.
    */
-  promote: async (id: string, body: NotePromoteBody, key:string=crypto.randomUUID()) => {
-    const receipt=await noteObjectCall('note.promote_to_knowledge',{...body,note_id:id},key);
+  promote: async (id: string, body: NotePromoteBody, key:string=crypto.randomUUID(),options?:RequestOptions) => {
+    const receipt=await noteObjectCall('note.promote_to_knowledge',{...body,note_id:id},key, options);
     return get<Proposal>(`/proposals/${receipt.id}`,{spaceId:receipt.space_id});
   },
   /** Knowledge items this note produced. */

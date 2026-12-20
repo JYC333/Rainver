@@ -281,7 +281,7 @@ Old page links preserve query context before navigation is reduced:
 |---|---|
 | `/research?research=new&thread=…`, `tab=focus` | `/inquiry?thread=…&section=research`; without Thread only the chooser |
 | `/research?tab=standing` | `/inquiry?section=standing`: Project monitoring summary, no automatic creation |
-| `/research?tab=reading|checklist|reports|runs` | `/inquiry/records`, same tab, object IDs and filters |
+| `/research?tab=reading\|checklist\|reports\|runs` | `/inquiry/records`, same tab, object IDs and filters |
 | `/operations` | `/inquiry/records?tab=runs`, retaining `open` and other context |
 | `/research/reports/:id` | Same report object route; return preserves explicit context |
 

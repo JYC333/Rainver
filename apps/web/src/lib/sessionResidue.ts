@@ -1,5 +1,5 @@
 /**
- * Authenticated browser leftovers that must not survive logout or a 401.
+ * Authenticated browser leftovers that must not survive logout or confirmed expiry.
  *
  * Stated as what to **keep**, not what to delete. A delete-list is wrong by
  * default: every new feature that stores a note id, a thread, a draft or a
@@ -32,6 +32,10 @@ const KEEP_LOCAL_EXACT = [
   // Which Reader panels were open (two booleans), and the Reading list density.
   'rainver:reader-layout',
   'rainver:reading-density',
+  // Explicitly trusted Notes store pointers. Account changes and sign-out
+  // clear the active pointer, while expiry can still open that local scope.
+  'rainver:personal-notes-devices',
+  'rainver:personal-notes-active',
 ]
 /**
  * Do not keep a prefix wholesale. `project.sidecar.`
@@ -67,7 +71,7 @@ function clearExcept(storage: Storage, keep: (key: string) => boolean): void {
 /**
  * Authenticated state held only in this tab's memory (never in browser
  * storage), such as unsent Reader comments. Each owner registers how to drop
- * it; logout, a 401 and another tab's logout all run these.
+ * it; logout, confirmed expiry and another tab's logout all run these.
  */
 const inMemoryResidue = new Set<() => void>()
 
@@ -76,7 +80,7 @@ export function registerInMemoryResidue(clear: () => void): () => void {
   return () => { inMemoryResidue.delete(clear) }
 }
 
-// Advanced by every clear (logout, 401, another tab's logout): work started in
+// Advanced by every clear (logout, confirmed expiry, another tab's logout): work started in
 // an earlier session compares its epoch and changes nothing afterwards.
 let epoch = 0
 export function sessionEpoch(): number { return epoch }

@@ -5,6 +5,8 @@ import type {SourceGoalExecutionProgress,SourceGoalFollowState} from '@rainver/p
 import type {Queryable} from '../../routeUtils/common.js';
 import {goalSourceRow,goalSourceFingerprint,type GoalSourceRow,type GoalRow} from './access.js';
 import {canRestoreGoalChannel} from './channelRestoration.js';
+import {channelTopicFollowState} from './channelFollowState.js';
+import {isChannelTopic} from '../sourceConnectionScheduler.js';
 /** Errors that mean "an authorization or setup decision is needed", which must
  * never be shown as "no new items" or as an ordinary transient failure. */
 const PERMISSION_ERRORS=new Set(['source_unavailable','source_authority_revoked','source_credential_decision_required','source_credential_policy_disabled','source_native_context_refused','source_search_path_confirmation_required','source_scope_changed','source_policy_disabled','source_permission_denied']);
@@ -27,6 +29,8 @@ export async function goalFollowState(db:Queryable,g:GoalWithFollow,explore:Sour
  const intent=g.status==='deleted'?'deleted':g.status==='paused'?'paused':following?'following':'unconfirmed';
  const facts=page?page.facts:(await goalFollowFacts(db,g.space_id,[{id:g.id,unavailable:[...unavailable]}],viewerId)).get(g.id);
  if(!facts)throw new Error("Goal follow state unavailable");
+ // A channel topic's collections are its Channel's scans, not goal collection audits.
+ if(isChannelTopic(g)&&facts.channel)return channelTopicFollowState(g,facts,facts.channel);
  const {bindings,counts,flight,schedule}=facts;
  const latest=new Map(facts.latest.map(row=>[row.binding_id,row]));
  const owner=viewerId===g.owner_user_id?'you' as const:'topic_owner' as const;
@@ -57,10 +61,13 @@ export async function goalFollowState(db:Queryable,g:GoalWithFollow,explore:Sour
   const recorded=b.fixture_json?.collection_error??b.fixture_json?.repair_block_reason??(last&&last.status!=='succeeded'&&last.status!=='insufficient'&&!confirmedSince(b,last.ended_at)?last.error:null)??null;
   const inactive=current&&(current.status!=='active'||current.channel_status!=='active');
   const error=unavailable.has(b.source_connection_id)?'source_unavailable':inactive&&(!recorded||!CHANGED_ERRORS.has(recorded))?'source_goal_source_inactive':recorded;
+  // Excluded for this follow by its owner or Agent (sourcePreferences.ts): not collected, not a failure.
+  if((b as {excluded?:boolean}).excluded)return {retryable:false,binding_id:b.id,source_connection_id:b.source_connection_id,status:b.status,health:'stopped' as const,error:'source_goal_source_excluded',failures:b.failures,last_success_at:b.last_success_at?new Date(b.last_success_at).toISOString():null,retry_at:null,attention:null,resolvable_by:null} as SourceGoalFollowState['sources'][number];
   const {attention,resolvable_by}=attentionOf(b,error,current);
   const health=attention==='source_changed'||attention==='access'?'needs_permission':b.status==='collecting'?'collecting':b.status==='active'?'ok':b.status==='cooldown'?'backoff':['repair_required','repairing'].includes(b.status)?'failing':b.status==='paused'?(error?'failing':'stopped'):'failing';
   return {retryable:mayRetry&&!attention&&!!current&&b.fixture_json?.authority_sha256===goalSourceFingerprint(current)&&retryableNativeCollection(b),binding_id:b.id,source_connection_id:b.source_connection_id,status:b.status,health,error,failures:b.failures,last_success_at:b.last_success_at?new Date(b.last_success_at).toISOString():null,retry_at:b.retry_at?new Date(b.retry_at).toISOString():null,attention,resolvable_by} as SourceGoalFollowState['sources'][number];}));
- const health:SourceGoalFollowState['health']=!sources.length?'unknown':sources.some(s=>s.health==='needs_permission')?'needs_permission':sources.every(s=>['ok','collecting'].includes(s.health))?'ok':sources.some(s=>['ok','collecting'].includes(s.health))?'partial':'failing';
+ const counted=sources.filter(s=>s.error!=='source_goal_source_excluded');
+ const health:SourceGoalFollowState['health']=!counted.length?'unknown':counted.some(s=>s.health==='needs_permission')?'needs_permission':counted.every(s=>['ok','collecting'].includes(s.health))?'ok':counted.some(s=>['ok','collecting'].includes(s.health))?'partial':'failing';
  const bindingIds = new Set(bindings.map(binding => binding.id));
  const checks = [...latest.values()].filter(check => bindingIds.has(check.binding_id));
  const inFlight=flight.queued+flight.running;

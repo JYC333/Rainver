@@ -12,7 +12,9 @@ import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { errorEnvelope, sendErrorEnvelope } from "../../gateway/errorEnvelope.js";
 import { REQUEST_ID_HEADER, resolveRequestId } from "../../gateway/requestContext.js";
 import { HostDaemonFrameSchema, HostHelloInfoSchema, HostRunDiffUploadSchema,
-  HostRunOutputsUploadSchema, repositoryAcpAdapter, type HostHelloInfo, LOGIN_CALLBACK_URL_MAX_CHARS, LOGIN_INPUT_MAX_CHARS, HOST_RUN_TOOL_IMAGE_FILES } from "@rainver/protocol";
+  HostRunOutputsUploadSchema, repositoryAcpAdapter, type HostHelloInfo, LOGIN_CALLBACK_URL_MAX_CHARS, LOGIN_INPUT_MAX_CHARS,
+  HOST_RUN_TOOL_IMAGE_FILES, HOST_RUN_TOOL_CAPTURE_POINT,
+  GuidedLoginFlowSchema, isOfficialLoginPrompt, supportsGuidedLogin } from "@rainver/protocol";
 import { scheduleAmbientSyncs } from "../importedSessions/syncScheduler.js";
 import { authRepositoryFromConfig, sessionRefreshSink, sessionTokenFromRequest, introspectIdentity, type AuthFailure } from "../auth/identity.js";
 import { hostRepositoryFromConfig, type HostFailure, type DaemonHelloInfo, type HostRow, type HostUploadRefusal } from "./repository.js";
@@ -23,6 +25,7 @@ import { hostRegisterRateLimited } from "./pairingRateLimit.js";
 import { MIN_HOST_DAEMON_VERSION, hostDaemonMeetsMinimumVersion, hostUploadAdmitted } from "./daemonCompatibility.js";
 import type { Pool } from "../../db/pool.js";
 import { sharedHostConnectionRegistry, type HostFrameSink } from "./connectionRegistry.js";
+import { markHostCopyAuthChanged } from "../sessions/observedSessionOptions.js";
 import { HostRunToolChannel } from "./runToolChannel.js";
 import { parseFolderReadResultFrame } from "./folderReadFrames.js";
 import { parseFolderWriteResultFrame } from "./folderWriteFrames.js";
@@ -172,14 +175,18 @@ const wsUpgradeHosts = new WeakMap<FastifyRequest, string>();
  * rebuild it that way. The one transformation is the
  * capabilities blob, normalized into the shape every reader uses. Its wire
  * format is `capabilities.ts`'s concern alone.
+ *
+ * Legacy daemons omit the flag. An empty hello precedes discovery, while a
+ * reconnect with copies already present and all heartbeats carry inventory.
  */
-function daemonHelloInfo(frame: HostHelloInfo): DaemonHelloInfo {
-  const { capabilities_json, ...info } = frame;
+function daemonHelloInfo(frame: HostHelloInfo, kind: "hello" | "heartbeat" | "register"): DaemonHelloInfo {
+  const { capabilities_json, runtime_probes_applied, ...info } = frame;
+  const capabilities = capabilities_json ? normalizeHostCapabilities(capabilities_json) : null;
   return {
     ...info,
-    capabilities_json: capabilities_json
-      ? (normalizeHostCapabilities(capabilities_json) as unknown as Record<string, unknown>)
-      : null,
+    capabilities_json: capabilities as unknown as Record<string, unknown> | null,
+    runtime_probes_applied: runtime_probes_applied ??
+      (kind === "heartbeat" || Object.keys(capabilities?.installations ?? {}).length > 0),
   };
 }
 
@@ -227,7 +234,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     // The same hello info the daemon later sends over the socket, in the same shape.
     const info = HostHelloInfoSchema.safeParse(payload);
     if (!info.success) return reply.code(422).send({ detail: `Malformed host info: ${info.error.issues[0]?.path.join(".") ?? "body"}` });
-    const result = await hosts.registerViaPairingCode(code, daemonHelloInfo(info.data));
+    const result = await hosts.registerViaPairingCode(code, daemonHelloInfo(info.data, "register"));
     if (isFailure(result)) return reply.code(result.statusCode).send({ detail: result.detail });
     return reply.code(201).send(result);
   });
@@ -436,10 +443,13 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       ? String((request.query as Record<string, unknown>).auth_method_id)
       : null;
     const rawLoginAction = (request.query as Record<string, unknown>).login_action;
-    const loginAction = rawLoginAction === "cli" ? "cli" as const : rawLoginAction === "logout" ? "logout" as const : null;
+    const loginAction = rawLoginAction === "cli" ? "cli" as const : rawLoginAction === "logout" ? "logout" as const
+      : rawLoginAction === "guided" ? "guided" as const : null;
     if (rawLoginAction !== undefined && !loginAction) {
-      return reply.code(400).send({ detail: "login_action must be 'cli' or 'logout'" });
+      return reply.code(400).send({ detail: "login_action must be 'cli', 'logout' or 'guided'" });
     }
+    const guidedFlow = GuidedLoginFlowSchema.safeParse((request.query as Record<string, unknown>).guided_flow ?? "device_code");
+    if (!guidedFlow.success) return reply.code(400).send({ detail: "guided_flow must be 'device_code' or 'browser'" });
     if (authMethodId && loginAction) {
       return reply.code(400).send({ detail: "Choose either auth_method_id or login_action" });
     }
@@ -449,6 +459,15 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const authMethod = authMethodId ? authMethods.find((candidate) => candidate.id === authMethodId) ?? null : null;
     if (authMethodId && !authMethod) {
       return reply.code(422).send({ detail: `Authentication method '${authMethodId}' is not advertised by this installation` });
+    }
+    if (loginAction === "guided") {
+      if (!supportsGuidedLogin(runtimeKey) || !probe.login) {
+        return reply.code(422).send({ detail: "This runtime has no guided login; use the terminal login" });
+      }
+      // An older daemon refuses the whole frame and never answers.
+      if (normalizeHostCapabilities(host.rows[0]?.capabilities_json).guided_login !== 1) {
+        return reply.code(409).send({ detail: "guided_login_host_update_required" });
+      }
     }
     if (loginAction === "cli" && !cliLoginAvailable) {
       return reply.code(422).send({ detail: "CLI login is not available for this installation" });
@@ -469,6 +488,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       });
     }
     await invalidateHostUsage(resolved.pool, resolved.hostId, runtimeKey, installation);
+    await markHostCopyAuthChanged(resolved.pool, resolved.hostId, runtimeKey, installation).catch(() => undefined);
     reply.raw.writeHead(200, sseResponseHeaders());
     const emit = (event: unknown) => {
       if (!reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -478,10 +498,16 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (previous) sharedHostConnectionRegistry.closeLoginSession(resolved.hostId, previous);
     const sessionId = sharedHostConnectionRegistry.openLoginSession(
       resolved.hostId,
-      { runtime_key: runtimeKey, installation, login: probe.login, state: probe.state ?? null, argv: probe.argv, auth_method: authMethod, login_action: loginAction },
-      (event) => {
+      { runtime_key: runtimeKey, installation, login: probe.login, state: probe.state ?? null, argv: probe.argv, auth_method: authMethod, login_action: loginAction,
+        ...(loginAction === "guided" ? { guided_flow: guidedFlow.data } : {}) },
+      (reported) => {
+        // The Host has already judged its links; one it should not have offered ends here, before any browser sees it.
+        const event = reported.type === "prompt" && !isOfficialLoginPrompt(runtimeKey, reported.prompt)
+          ? { type: "exit" as const, exit_code: 1, logged_in: null, outcome: "unavailable" as const, detail: null } : reported;
+        if (event !== reported && sessionId) sharedHostConnectionRegistry.closeLoginSession(resolved.hostId, sessionId);
         emit(event);
         if (event.type === "exit") {
+          void markHostCopyAuthChanged(resolved.pool, resolved.hostId, runtimeKey, installation).catch(() => undefined);
           if (activeLoginSessions.get(key) === sessionId) activeLoginSessions.delete(key);
           reply.raw.end();
         }
@@ -493,7 +519,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       return reply;
     }
     activeLoginSessions.set(key, sessionId);
-    const hint = loginAction === "logout" ? null : authMethod?.description ?? probe.login?.hint;
+    const hint = loginAction === "logout" || loginAction === "guided" ? null : authMethod?.description ?? probe.login?.hint;
     if (hint) emit({ type: "hint", text: hint });
     reply.raw.once("close", () => {
       if (activeLoginSessions.get(key) === sessionId) {
@@ -677,6 +703,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       let acknowledgesRunCompletion = false;
       // Learned at hello: this daemon saves captured images from Run tool responses as private files.
       let runToolImageFiles = false;
+      let runToolCapturePoint = false;
       const hosts = hostRepositoryFromConfig(context.config);
       const frameSink: HostFrameSink = {
         send: (frame) => socket.send(JSON.stringify(frame)),
@@ -687,12 +714,20 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         return;
       }
       const hostId = upgradeHostId;
+      const reconcileBrowserBindings = (bindings: readonly { grant: string; task: string }[] = []) => {
+        if (probeHostKind !== "remote") return;
+        for (const binding of bindings) sharedHostConnectionRegistry.browserPages.track({ ...binding, host: hostId });
+        void sharedHostConnectionRegistry.browserPages.reconcile(dbPool(context.config), hostId, async (binding, success) => {
+          const reply = await sharedHostConnectionRegistry.browser({ ...binding, kind: success ? "finish" : "stop" });
+          return reply.status === "released";
+        }).catch(() => undefined);
+      };
       const runTools = new HostRunToolChannel(
         context.config,
         (ref) => !socketGone() && sharedHostConnectionRegistry.acceptsRunToolRequest(hostId, frameSink, ref.run_id, ref.launch_id),
         (frame) => { if (socketGone()) throw new Error("Host socket closed"); frameSink.send(frame); },
         (error) => request.log.warn({ err: error, host_id: hostId }, "Host Run tool request failed"),
-        () => runToolImageFiles,
+        () => ({ imageFiles: runToolImageFiles, capturePoint: runToolCapturePoint }),
       );
 
       socket.on("message", (raw: Buffer) => {
@@ -762,7 +797,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
               // Closed while authenticating: the host was never online on
               // this socket, so its row is not written online either.
               if (socketGone()) return;
-              await hosts.recordHeartbeat(host.id, daemonHelloInfo(frame));
+              await hosts.recordHeartbeat(host.id, daemonHelloInfo(frame, "hello"));
               // Closed while the heartbeat was being recorded: the `close`
               // handler ran before the row went online, so it is taken back
               // here, and the dead sink is not registered.
@@ -774,10 +809,12 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
               // closed the socket; no acknowledgement, no connection.
               acknowledgesRunCompletion = frame.capabilities_json.run_completion_ack === 1;
               runToolImageFiles = frame.capabilities_json[HOST_RUN_TOOL_IMAGE_FILES] === 1;
+              runToolCapturePoint = runToolImageFiles && frame.capabilities_json[HOST_RUN_TOOL_CAPTURE_POINT] === 1;
               if (!sharedHostConnectionRegistry.registerConnection(host.id, frameSink, frame.capabilities_json.sources_execution === "isolated-v1", acknowledgesRunCompletion)) return;
               frameSink.send({ type: "hello_ack", host_liveness: true, host_id: host.id, runtime_probes: acpRuntimeProbes(probeHostKind),
                 ...(acknowledgesRunCompletion ? { run_completion_ack: true as const } : {}) });
               if (acknowledgesRunCompletion) sharedHostConnectionRegistry.probeReconnectedRuns(host.id, frameSink);
+              reconcileBrowserBindings(frame.browser_bindings);
               void reconcilePendingManagedWorkspaceArchives(getDbPool(context.config.databaseUrl!), host.id,context.config.workspaceRoot)
                 .catch(() => undefined);
               void wakeTaskBranchJobs(getDbPool(context.config.databaseUrl!), host.id)
@@ -812,11 +849,12 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
             case "heartbeat": {
               // A revoke this process did not see (or whose immediate cut-off was lost) is
               // enforced here: the row is revoked, so the connection ends.
-              if (!await hosts.recordHeartbeat(upgradeHostId, daemonHelloInfo(frame))) {
+              if (!await hosts.recordHeartbeat(upgradeHostId, daemonHelloInfo(frame, "heartbeat"))) {
                 cutOffRevokedHost(upgradeHostId);
                 return;
               }
               frameSink.send({ type: "heartbeat_ack", runtime_probes: acpRuntimeProbes(probeHostKind) });
+              reconcileBrowserBindings(frame.browser_bindings);
               void reconcilePendingManagedWorkspaceArchives(getDbPool(context.config.databaseUrl!), hostId,context.config.workspaceRoot)
                 .catch(() => undefined);
               // Standing consent on a Location is what makes a new terminal
@@ -869,7 +907,13 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
               sharedHostConnectionRegistry.receiveLoginEvent(hostId, frame.session_id, { type: "callback_wanted", port: frame.port, authorize_url: frame.authorize_url });
               return;
             case "login_exit":
-              sharedHostConnectionRegistry.receiveLoginEvent(hostId, frame.session_id, { type: "exit", exit_code: frame.exit_code, logged_in: frame.logged_in });
+              sharedHostConnectionRegistry.receiveLoginEvent(hostId, frame.session_id, {
+                type: "exit", exit_code: frame.exit_code, logged_in: frame.logged_in,
+                ...(frame.outcome ? { outcome: frame.outcome, detail: frame.detail ?? null } : {}),
+              });
+              return;
+            case "login_prompt":
+              sharedHostConnectionRegistry.receiveLoginEvent(hostId, frame.session_id, { type: "prompt", prompt: frame.prompt });
               return;
             case "ambient_import_session":
               sharedHostConnectionRegistry.receiveAmbientImportSession(hostId, frame.request_id, frame.session);
@@ -883,6 +927,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
                 candidates: frame.candidates,
                 next_cursor: frame.next_cursor,
               });
+              return;
+            case "browser_reply":
+              sharedHostConnectionRegistry.browserReply(hostId, frame.request_id, frame.reply);
               return;
             case "folder_read_result": {
               // The shape is the contract's; what the result *contains* is

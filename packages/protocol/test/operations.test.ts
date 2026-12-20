@@ -117,14 +117,13 @@ it('shares strict Board operation schemas with Agent metadata and typed callers'
 });
 
 it('keeps Task lifecycle inputs strict and command semantics distinct',()=>{
- const input=(id:keyof typeof OPERATION_SCHEMA_TABLE)=>OPERATION_SCHEMA_TABLE[id].input;
- expect(input('task.set_status').parse({task_id:'task',status:'done'})).toMatchObject({reason:null,override_completion:null});
- expect(input('task.set_status').safeParse({task_id:'task',status:'act'}).success).toBe(false);
- expect(input('task.delete').parse({task_id:'task'})).toEqual({task_id:'task',reason:null});
- expect(input('task.report').parse({task_id:'task',summary:'Progress'})).toMatchObject({outcome:'progress',refs:[]});
- expect(input('task.report').safeParse({task_id:'task',summary:'Progress',refs:[{type:'note',id:'n',secret:true}]}).success).toBe(false);
- expect(input('task.handoff').safeParse({task_id:'task',to:null}).success).toBe(true);
- expect(input('task.complete').safeParse({task_id:'task',summary:'Done',override_completion:{acknowledged:['file']}}).success).toBe(false);
+ expect(OPERATION_SCHEMA_TABLE['task.set_status'].input.parse({task_id:'task',status:'done'})).toMatchObject({reason:null,override_completion:null});
+ expect(OPERATION_SCHEMA_TABLE['task.set_status'].input.safeParse({task_id:'task',status:'act'}).success).toBe(false);
+ expect(OPERATION_SCHEMA_TABLE['task.delete'].input.parse({task_id:'task'})).toEqual({task_id:'task',reason:null});
+ expect(OPERATION_SCHEMA_TABLE['task.report'].input.parse({task_id:'task',summary:'Progress'})).toMatchObject({outcome:'progress',refs:[]});
+ expect(OPERATION_SCHEMA_TABLE['task.report'].input.safeParse({task_id:'task',summary:'Progress',refs:[{type:'note',id:'n',secret:true}]}).success).toBe(false);
+ expect(OPERATION_SCHEMA_TABLE['task.handoff'].input.safeParse({task_id:'task',to:null}).success).toBe(true);
+ expect(OPERATION_SCHEMA_TABLE['task.complete'].input.safeParse({task_id:'task',summary:'Done',override_completion:{acknowledged:['file']}}).success).toBe(false);
 });
 
 it('binds Source planning/control to strict human-only contracts without changing proposal grants',()=>{
@@ -257,4 +256,15 @@ it('declares curated evidence and Candidate commands as strict human-only core o
 
 it('keeps Candidate extraction a strict human-only queued intent with no source body in its receipt',()=>{
  const definition=SYSTEM_ACTION_REGISTRY.find(d=>d.id==='knowledge.candidate.extract')!;expect(definition.allowed_actor_types).toEqual(['user']);expect(definition.visibility.has('agent_tool')).toBe(false);expect(definition.execution?.tx).toBe('core_owned');const schema=OPERATION_SCHEMA_TABLE['knowledge.candidate.extract'];expect(schema.input.parse({project_id:'p',source_kind:'note',source_id:'n',agent_id:'a'})).toMatchObject({runtime_profile_id:null});expect(schema.input.safeParse({project_id:'p',source_kind:'note',source_id:'n',agent_id:'a',prompt:'untrusted'}).success).toBe(false);expect(schema.output.safeParse({run_id:'r',space_id:'s',status:'succeeded'}).success).toBe(false);
+});
+
+it('keeps confirmed conversation backend switches mutually exclusive with session config and auto-continue',()=>{
+ const schema=OPERATION_SCHEMA_TABLE['conversation.session_config.save'].input;
+ const adopt={agent_id:'agent',session_id:'session',runtime_profile_id:'profile',adopt_backend:{backend_mode:'model_provider',model_provider_id:'provider',model_name:'MiniMax-M4'}};
+ expect(schema.safeParse(adopt).success).toBe(true);
+ expect(schema.safeParse({...adopt,adopt_backend:{backend_mode:'runtime_native',model_provider_id:null,model_name:null}}).success).toBe(true);
+ expect(schema.safeParse({...adopt,session_config:[]}).success).toBe(false);
+ expect(schema.safeParse({...adopt,allow_quota_model_switch:true}).success).toBe(false);
+ expect(schema.safeParse({...adopt,allow_quota_auto_continue:true}).success).toBe(false);
+ expect(schema.safeParse({agent_id:'agent',session_id:'session',adopt_backend:adopt.adopt_backend}).success).toBe(false);
 });

@@ -3,6 +3,8 @@ import type { ServerConfig } from "../../config.js";
 import { PERSONAL_ACCOUNT_READ_ACTION, ROOM_CONVERSATION_PROJECTION, ROOM_MESSAGE_PROJECTION, type PersonalAssistantModelSource } from "@rainver/protocol";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
+import { type ScopedReleaseSink, lockScopedNoteSession, recordScopedRelease, scopedNoteInputs, scopedNoteRelease, scopedReleaseMemo, scopedVendorRuns } from "./scopedNoteContext.js";
+import { lockNoteAudienceRows } from "./conversationNotes.js";
 import { PgHostThreadRepository } from "../hosts/threadRepository.js";
 import { ConversationTurnInProgressError } from "../sessions/conversationRuntimeSessionRepository.js";
 import type { LaunchResumeGuard } from "../runs/repository.js";
@@ -1283,7 +1285,7 @@ export type ResumeLaunch = { launchId: string; providerId: string | null; leases
 type PersonalRun = {
   id: string; space_id: string; session_id: string | null; instructed_by_user_id?: string | null; model_override_json?: unknown;
   /** The Agent, runtime and ModelProvider a resumed context is given to (`personalResumeStale`). */
-  agent_id?: string; runtime_key?: string | null; model_provider_id?: string | null; runtime_profile_snapshot_json?: unknown;
+  host_task_thread_id?: string | null; agent_id?: string; runtime_key?: string | null; model_provider_id?: string | null; runtime_profile_snapshot_json?: unknown;
 };
 
 const personalReply = (run: PersonalRun) =>
@@ -1300,9 +1302,20 @@ const personalReply = (run: PersonalRun) =>
  * deadlock — and the sources it checks are pinned until the bind commits.
  */
 export async function personalResumeStale(
-  db: Queryable, run: PersonalRun, options: { lock: boolean; launch?: ResumeLaunch; continued?: ContinuationSink; config?: ServerConfig },
+  db: Queryable, run: PersonalRun, options: { lock: boolean; vendor?: string; launch?: ResumeLaunch; continued?: ContinuationSink; scoped?: ScopedReleaseSink; config?: ServerConfig },
 ): Promise<boolean> {
-  if (!personalReply(run) || !run.session_id || !run.instructed_by_user_id) return false;
+  if (!run.session_id || !run.instructed_by_user_id) return false;
+  if (run.host_task_thread_id && options.vendor) {
+    const producers = await scopedVendorRuns(db,run.space_id,run.host_task_thread_id,options.vendor);
+    const release = await scopedNoteRelease(db, run, producers, options);
+    if (!release) return true;
+    if (options.lock) options.scoped?.(release);
+  } else if (!personalReply(run)) {
+    return !!(await db.query(`SELECT 1 FROM sessions WHERE id=$1 AND space_id=$2
+      AND (metadata_json->'scoped_note_runs' ? $3 OR metadata_json->'scoped_note_context'='true')`,
+      [run.session_id,run.space_id,run.id])).rows.length;
+  }
+  if (!personalReply(run)) return false;
   const meta = (await db.query<{ meta: Meta }>(
     `SELECT metadata_json AS meta FROM sessions WHERE id=$1 AND space_id=$2${options.lock ? " FOR UPDATE" : ""}`, [run.session_id, run.space_id],
   )).rows[0]?.meta;
@@ -1343,9 +1356,25 @@ export async function personalContextHoldsOtherSpaces(db: Queryable, run: Person
   return state.unattributed || state.received.some(space => space !== run.space_id);
 }
 
+/** Include earlier launches and released history, even after a retry of
+ * this Run. Scoped reads by other Agents never join the Assistant lineage. */
+export async function noteInputRuns(db: Queryable, run: PersonalRun) {
+  const scoped = await scopedNoteInputs(db,run,[run.id]);
+  if (!personalReply(run) || !run.session_id) return { runs:[run.id], scoped };
+  const meta = (await db.query<{meta:Meta}>(`SELECT metadata_json AS meta FROM sessions
+    WHERE id=$1 AND space_id=$2 FOR SHARE`,[run.session_id,run.space_id])).rows[0]?.meta ?? {};
+  const roots = retainedRuns(meta);
+  if (sessionRuns(meta).includes(run.id)) roots.push(run.id);
+  const ids = union([run.id],runLineage(meta,roots));
+  if (ids.some(id => strings(byRun(meta)[id]).some(space => space !== run.space_id))) {
+    throw new HttpError(403, "Other Space content cannot be written to a private Note");
+  }
+  return { runs:ids, scoped };
+}
+
 /** After a launch refused a stale resume and retired that vendor session: the retained list starts empty. */
 export async function retireRefusedModelContext(db: Queryable, run: PersonalRun) {
-  if (personalReply(run) && run.session_id) await clearRetainedContext(db, run.session_id);
+  if (run.session_id && personalReply(run)) await clearRetainedContext(db, run.session_id);
 }
 
 /**
@@ -1371,25 +1400,69 @@ export async function retireRefusedModelContext(db: Queryable, run: PersonalRun)
  *
  * The person still sees every reply. Null for any other Session.
  */
+export type HistoryFilterOptions = {
+  lock?: boolean; recipient?: HistoryRecipient;
+  /** Runs whose records the caller may return; a scoped Run outside it is left withheld without being judged. */
+  candidates?: ReadonlySet<string>;
+};
+
 export async function personalHistoryWithheld(
-  db: Queryable, session: { spaceId: string; sessionId: string }, options: { lock?: boolean; recipient?: HistoryRecipient } = {},
+  db: Queryable, session: { spaceId: string; sessionId: string }, options: HistoryFilterOptions = {},
 ) {
   // Locked, every Provider route the judgement reads is held together once it is judged (`withProviderRouteHold`).
   return options.lock ? withProviderRouteHold(db, () => historyWithheld(db, session, options)) : historyWithheld(db, session, options);
 }
 
 async function historyWithheld(
-  db: Queryable, session: { spaceId: string; sessionId: string }, options: { lock?: boolean; recipient?: HistoryRecipient },
+  db: Queryable, session: { spaceId: string; sessionId: string }, options: HistoryFilterOptions,
 ): Promise<{
   runs: Set<string>; personalRuns: Set<string>; unattributed: "all" | null; verified: Set<string> | null;
   /** Per given-back Run, the Source dependencies its replies carry, judged for `recipient` (`recordHistoryRelease`). */
   personalSources: Map<string, SourceDependencies>; destination: RetrievalEgressDestination | null;
+  scopedReleases?: Map<string, NonNullable<Awaited<ReturnType<typeof scopedNoteRelease>>>>;
 } | null> {
-  const row = (await db.query<{ meta: Meta; user_id: string | null }>(
-    "SELECT metadata_json AS meta,user_id FROM sessions WHERE id=$1 AND space_id=$2", [session.sessionId, session.spaceId],
+  const row = (await db.query<{ meta: Meta; user_id: string | null; copied: string[] }>(
+    // Read proofs only for the candidate producers below. Large Rooms can
+    // carry thousands of copies, none of which belong in the history filter.
+    `SELECT metadata_json - ARRAY['scoped_note_dependencies','scoped_note_index','scoped_note_fragments'] AS meta,user_id,
+       ARRAY(SELECT jsonb_object_keys(metadata_json->'scoped_note_dependencies')) AS copied
+       FROM sessions WHERE id=$1 AND space_id=$2`, [session.sessionId, session.spaceId],
   )).rows[0];
-  if (!row || row.meta?.wechat_personal !== true || !row.user_id) return null;
-  const runs = new Set<string>();
+  const scoped = new Set(Object.keys(row?.meta?.scoped_note_runs ?? {}));
+  if (row?.meta?.scoped_note_context === true) for (const id of sessionRuns(row.meta)) scoped.add(id);
+  if (row?.meta?.wechat_personal === true && scoped.size) {
+    // Older automatic account reads also wrote the scoped marker. Prefer
+    // their account proof only if there is no separate scoped read or copy.
+    const account = await db.query<{run_id:string}>(`SELECT DISTINCT e.run_id FROM run_events e
+      WHERE e.space_id=$1 AND e.run_id=ANY($2::varchar[])
+        AND e.metadata_json->>'action_id'='personal.account.read' AND e.metadata_json->'automatic_note_recall'='true'
+        AND NOT EXISTS (SELECT 1 FROM run_events n WHERE n.space_id=e.space_id AND n.run_id=e.run_id
+          AND n.metadata_json->>'action_id'='conversation.notes.read')`,[session.spaceId,[...scoped]]);
+    const copied = new Set(row.copied);
+    for (const {run_id} of account.rows) {
+      if (Object.hasOwn(byRun(row.meta),run_id) && !copied.has(run_id)) scoped.delete(run_id);
+    }
+  }
+  const scopedReleases = new Map<string, NonNullable<Awaited<ReturnType<typeof scopedNoteRelease>>>>();
+  if (options.recipient?.runId) {
+    // One recipient per call: its gate and each receipt (with the copy it carries) are judged once and
+    // shared by every producer citing them. Producers outside `candidates` stay withheld unjudged.
+    const memo = scopedReleaseMemo();
+    for (const id of [...scoped].sort()) {
+      if (options.candidates && !options.candidates.has(id)) continue;
+      const release = await scopedNoteRelease(db, {id:options.recipient.runId, space_id:session.spaceId, session_id:session.sessionId}, [id], {
+        config:options.recipient.config, lock:options.lock, destination:options.recipient.destination, memo,
+      });
+      if (!release) continue;
+      scoped.delete(id);
+      scopedReleases.set(id,release);
+    }
+  }
+  if (row?.meta?.wechat_personal !== true || !row.user_id) {
+    return scoped.size || scopedReleases.size ? { runs: scoped, personalRuns: new Set<string>(),
+      unattributed: null, verified: null, personalSources: new Map(), destination: null, scopedReleases } : null;
+  }
+  const runs = scoped;
   const personalRuns = new Set<string>();
   const personalSources = new Map<string, SourceDependencies>();
   const recorded = runSources(row.meta);
@@ -1402,6 +1475,8 @@ async function historyWithheld(
   let legacyRecovery: Promise<Set<string>> | undefined;
   let legacyResearch: Promise<Set<string>> | undefined;
   for (const [runId, spaces] of Object.entries(byRun(row.meta)).sort(([a], [b]) => a.localeCompare(b))) {
+    // Not returnable by this call: withheld without being judged.
+    if (options.candidates && !options.candidates.has(runId)) { runs.add(runId); continue; }
     // A Run's record in another form cannot say which Spaces its replies drew on.
     if (!idList(spaces)) { runs.add(runId); continue; }
     const ids = strings(spaces);
@@ -1466,7 +1541,7 @@ async function historyWithheld(
     unattributed: (await sessionContextState(db, row.meta, session)).unattributed || legacyAttribution(row.meta) ? "all" : null,
     verified: row.meta[LEGACY] === true ? new Set(strings(row.meta[VERIFIED])) : null,
     personalSources,
-    destination,
+    destination, scopedReleases,
   };
 }
 
@@ -1477,6 +1552,7 @@ async function historyWithheld(
  * Space is withheld by its caller anyway.
  */
 export type HistoryRecipient = {
+  runId?: string;
   agentId: string | null; destination: (spaceId: string) => Promise<RetrievalEgressDestination | null>;
   /** The running server's configuration, by which a plugin Role's offer is judged again (`pluginRoleRootGrants`). */
   config?: ServerConfig;
@@ -1502,6 +1578,7 @@ export async function releasableModelOutputRuns(
   );
   const released = new Set<string>();
   for (const run of rows) {
+    if (Object.hasOwn(run.meta?.scoped_note_runs ?? {},run.id) || (run.meta?.scoped_note_context === true && sessionRuns(run.meta).includes(run.id))) continue;
     if (!personalReply(run) && run.meta?.wechat_personal !== true) {
       released.add(run.id);
       continue;
@@ -1527,18 +1604,23 @@ export async function releasableModelOutputRuns(
 export async function personalHistoryWithheldForRun(
   db: Queryable, run: { id: string; space_id: string; session_id: string | null }, active: (db: Queryable) => Promise<boolean>,
   recipient: (db: Queryable) => Promise<HistoryRecipient | null>,
+  scope: { candidates?: (db: Queryable) => Promise<ReadonlySet<string>> } = {},
 ) {
   if (!run.session_id) return null;
   const owner = (await db.query<{ user_id: string | null; personal: boolean }>(
-    "SELECT user_id, COALESCE(metadata_json->'wechat_personal'='true'::jsonb,false) AS personal FROM sessions WHERE id=$1 AND space_id=$2",
+    "SELECT user_id, COALESCE(metadata_json->'wechat_personal'='true'::jsonb OR metadata_json->'scoped_note_context'='true'::jsonb OR metadata_json ? 'scoped_note_runs',false) AS personal FROM sessions WHERE id=$1 AND space_id=$2",
     [run.session_id, run.space_id],
   )).rows[0];
-  if (!owner?.personal || !owner.user_id) return null;
-  await lockPersonalAssistant(db, owner.user_id);
+  if (!owner?.personal) return null;
+  if (owner.user_id) await lockPersonalAssistant(db, owner.user_id);
+  await lockNoteAudienceRows(db, run);
+  await lockScopedNoteSession(db, run);
   if (!await active(db)) throw new HttpError(403, "This conversation's history may be read only by its Run's current launch.");
   // Without a recipient whose destination can be judged, nothing drawing on a Source is given back.
   const to = await recipient(db) ?? { agentId: null, destination: async () => null };
-  return personalHistoryWithheld(db, { spaceId: run.space_id, sessionId: run.session_id }, { lock: true, recipient: to });
+  const candidates = scope.candidates ? await scope.candidates(db) : undefined;
+  return personalHistoryWithheld(db, { spaceId: run.space_id, sessionId: run.session_id },
+    { lock: true, recipient: to, candidates });
 }
 
 /**
@@ -1553,8 +1635,16 @@ export async function recordHistoryRelease(
   db: Queryable, filter: PersonalHistoryFilter, run: { id: string; space_id: string; session_id: string | null }, releasedRunIds: Iterable<string | null>,
 ) {
   if (!run.session_id) return;
+  const released = new Set(releasedRunIds);
+  const copies = [];
+  for (const id of released) {
+    if (!id || filter.runs.has(id)) continue;
+    const scoped = filter.scopedReleases?.get(id);
+    if (scoped) copies.push(scoped);
+  }
+  await recordScopedRelease(db,run,...copies);
   let carried: SourceDependencies | null | undefined;
-  for (const runId of new Set(releasedRunIds)) {
+  for (const runId of released) {
     if (!runId || !filter.personalRuns.has(runId)) continue;
     const sources = filter.personalSources.get(runId) ?? null;
     carried = carried === undefined ? sources : carried && sources && mergeSourceDependencies(carried, sources);
@@ -1565,7 +1655,7 @@ export async function recordHistoryRelease(
   const sourced = !!carried && Object.keys(carried.connections).length > 0;
   await recordModelContextSources(db, { sessionId: run.session_id, runId: run.id }, [run.space_id], new Map(), new Map([[run.space_id,
     carried && { ...carried, destinations: sourced && filter.destination ? [filter.destination] : [] }]]),
-  [...new Set(releasedRunIds)].filter((id): id is string => !!id && filter.personalRuns.has(id)));
+  [...released].filter((id): id is string => !!id && filter.personalRuns.has(id)));
 }
 
 /**

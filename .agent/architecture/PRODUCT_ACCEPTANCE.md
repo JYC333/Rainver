@@ -274,3 +274,33 @@ real model generation from a deterministic external-Agent fixture.
 
 Do not make paid calls or widen permissions solely to reproduce historical
 evidence; use the authorized Profile and record unknown monetary cost honestly.
+
+## Browser connector
+
+Use disposable profiles and synthetic content throughout. See the
+[focused commands](../COMMANDS.md#frontend). Check both themes from the
+desktop rail and mobile More menu through browser detection, custom grant,
+pause, resume and revocation. Record viewport, language and screenshots.
+Verify PostgreSQL denies an administrator acting for another person, ignores
+an unrelated Host reply and withholds a read revoked during execution.
+Check the official MCP in isolated Chromium for text filtering, one-use
+targets, masked capture, origin mismatch, rich text and conservative pause.
+
+Run the [Linux extension check](../../packages/host-daemon/README.md#browser-acceptance-on-linux)
+in addition to the isolated MCP test. It exercises real extension approval
+in a disposable profile and verifies grouping, foreground tab visibility,
+control filtering, image masking, verified rich text insertion and tab retention.
+Choose one non-root tab locally for a single private browser task, then
+verify same-origin history updates, a second task’s isolated page,
+and retention of the original page after release.
+The test drives local approval only in this synthetic profile. Before
+desktop acceptance, record actual Chrome, Edge, Playwright Extension and
+Host versions, verify local confirmation, background focus, Windows Node
+from WSL, simultaneous groups and manual takeover. Check redirects, popups,
+moving sensitive fields, hostile scripts, expired grants, interrupted writes
+and the original audience after delegation. Require independent evidence
+that no extension token enters process arguments, child environments,
+diagnostic files or network traffic outside the browser machine. Keep
+unverified items open. Token-based setup and unattended reconnection are disabled.
+Check the latest-only schedule, dirty-page retention, fresh inspection on
+handoff, and interruption between text insertion and Enter separately.

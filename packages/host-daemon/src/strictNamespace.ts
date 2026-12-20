@@ -1,3 +1,4 @@
+import { pathBoundMounts, type PathBoundLogin } from "./pathBoundLogin.js";
 import { lstatSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { HostLaunchIsolation } from "@rainver/protocol";
@@ -23,6 +24,7 @@ export interface StrictBind {
 }
 
 export interface StrictNamespaceRequest {
+  pathBoundLogin?: PathBoundLogin;
   command: string;
   args: string[];
   /** The Run's working directory on this machine; bound per `sandbox_mode`. */
@@ -228,6 +230,8 @@ export function buildStrictNamespaceCommand(request: StrictNamespaceRequest): { 
   }
   // After every bind, so none can shadow a link or the directory it is made in.
   for (const link of links) args.push("--symlink", link.target, link.path);
+
+  if (request.pathBoundLogin) args.push(...pathBoundMounts(request.pathBoundLogin));
 
   if (channel) {
     // The forwarder gets no stdin, stdout or readiness fd: those belong to the

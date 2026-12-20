@@ -18,8 +18,8 @@ vi.mock('../../../core/spaceNav', async importOriginal => ({
   SpaceLink: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
 }))
 vi.mock('../../../components/ContentAccessControl', () => ({ ContentAccessControl: () => null }))
-const gmail = vi.hoisted(() => ({ applicationExecutionOptions: vi.fn(), selectApplicationExecution: vi.fn() }))
-vi.mock('../../../api/gmail', () => ({ gmailApi: gmail }))
+const gmail = vi.hoisted(() => ({ applicationExecutionOptions: vi.fn(), selectApplicationExecution: vi.fn(), monitorMailboxOptions: vi.fn(), selectMonitorMailbox: vi.fn(), startOAuth: vi.fn() }))
+vi.mock('../../../api/gmail', async importOriginal => ({ ...await importOriginal<typeof import('../../../api/gmail')>(), gmailApi: gmail }))
 vi.mock('../../../api/client', () => ({
   proposalsApi: { get: mocked.get, accept: mocked.accept, reject: mocked.reject, approveEgressGrantingUserProposal: mocked.approveEgress },
   memoryApi: { get: mocked.memoryGet, reviseProposal: mocked.reviseProposal },
@@ -132,6 +132,79 @@ describe('ProposalDetailPage application-update card', () => {
   })
 })
 
+// A Gmail monitor card drafted where others read: its mailbox (not an Agent and model) is chosen on it. Its detail shows
+// the owner the same mailbox choice as the conversation card and never asks for an execution choice it does not have.
+const monitorCard = (owner: string) => ProposalOutSchema.parse({
+  ...applicationCard(owner), proposal_type: 'gmail_monitor_create', proposed_title: 'Gmail new-mail monitor', project_id: null,
+}) as unknown as Proposal
+const REV = (c: string) => c.repeat(64)
+const mailboxOptions = (selected: string | null, revision = REV('a')) => ({
+  proposal_id: 'proposal-1', applies: true, card_revision: revision,
+  summary: selected ? `Mailbox ${selected === 'c2' ? 'work' : 'home'}@gmail.example: a private reminder in your Inbox.` : 'Choose the mailbox below: a private reminder in your Inbox.',
+  choices: [
+    { connection_id: 'c1', mailbox_email: 'home@gmail.example', available: true, selected: selected === 'c1' },
+    { connection_id: 'c2', mailbox_email: 'work@gmail.example', available: true, selected: selected === 'c2' },
+  ],
+})
+
+describe('ProposalDetailPage Gmail monitor card', () => {
+  it('lets its owner choose the mailbox, then accepts on the revision it shows, never asking for an Agent and model', async () => {
+    mocked.get.mockResolvedValue(monitorCard('user-owner'))
+    gmail.monitorMailboxOptions.mockResolvedValue(mailboxOptions(null))
+    gmail.selectMonitorMailbox.mockResolvedValue(mailboxOptions('c2', REV('b')))
+    mocked.accept.mockResolvedValue({ result_type: 'gmail_monitor', result: {}, proposal: { id: 'proposal-1', status: 'accepted' } })
+    renderPage()
+    expect(await screen.findByText('Choose the mailbox below: a private reminder in your Inbox.')).toBeInTheDocument()
+    const accept = screen.getByRole('button', { name: 'Accept' })
+    expect(accept).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Which mailbox should it watch?' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'work@gmail.example' }))
+    await waitFor(() => expect(gmail.selectMonitorMailbox).toHaveBeenCalledWith('proposal-1', 'c2', expect.any(String), expect.objectContaining({ spaceId: 'space-1' })))
+    expect(await screen.findByText(/Mailbox work@gmail.example/)).toBeInTheDocument()
+    await waitFor(() => expect(accept).toBeEnabled())
+    fireEvent.click(accept)
+    await waitFor(() => expect(mocked.accept).toHaveBeenCalledWith('proposal-1', expect.objectContaining({ expectedRevision: REV('b') })))
+    expect(gmail.applicationExecutionOptions).not.toHaveBeenCalled()
+    expect(screen.queryByText(/Agent and model/)).not.toBeInTheDocument()
+  })
+
+  it('rejects without a choice', async () => {
+    mocked.get.mockResolvedValue(monitorCard('user-owner'))
+    gmail.monitorMailboxOptions.mockResolvedValue(mailboxOptions(null))
+    mocked.reject.mockResolvedValue({ id: 'proposal-1', status: 'rejected' })
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Reject' }))
+    await waitFor(() => expect(mocked.reject).toHaveBeenCalledWith('proposal-1'))
+    expect(mocked.accept).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['proposal_revision_changed', /It now shows its current mailbox/],
+    ['gmail_monitor_card_outdated', /You paused this same monitor after this card was drafted/],
+  ])('reloads the choice when acceptance is refused (%s) and says why', async (code, message) => {
+    mocked.get.mockResolvedValue(monitorCard('user-owner'))
+    gmail.monitorMailboxOptions.mockResolvedValueOnce(mailboxOptions('c1')).mockResolvedValueOnce(mailboxOptions('c2', REV('c')))
+    const { ApiRequestError } = await import('../../../api/transport')
+    mocked.accept.mockRejectedValueOnce(new ApiRequestError('refused', 409, 'proposal_apply_refused', { error: { metadata: { code } } }))
+    renderPage()
+    const accept = await screen.findByRole('button', { name: 'Accept' })
+    await waitFor(() => expect(accept).toBeEnabled())
+    fireEvent.click(accept)
+    expect(await screen.findByText(/Mailbox work@gmail.example/)).toBeInTheDocument()
+    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(message))
+    expect(mocked.accept).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows no mailbox choice to anyone but its owner, and offers them no Accept they could use', async () => {
+    mocked.get.mockResolvedValue(monitorCard('user-someone-else'))
+    renderPage()
+    expect(await screen.findByText(/Only the person who asked for this monitor chooses its mailbox/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Accept' })).toBeDisabled()
+    expect(gmail.monitorMailboxOptions).not.toHaveBeenCalled()
+    expect(gmail.applicationExecutionOptions).not.toHaveBeenCalled()
+  })
+})
+
 describe('ProposalDetailPage', () => {
   it.each(['Accept', 'Reject', 'Approve egress review'])('retries only the read after %s succeeds', async action => {
     const pending = proposal({ proposal_type: 'egress_review', required_approver_user_ids: ['user-owner'], requires_approval_type: 'egress_content_owner' })
@@ -229,19 +302,6 @@ describe('ProposalDetailPage', () => {
     await waitFor(() => expect(mocked.get).toHaveBeenCalledTimes(2))
   })
 
-  it('shows the fixed reason and recovery of a Gmail-derived write refused when its approval applied, never the stored text', async () => {
-    const pending = proposal({ proposal_type: 'plugin_proposal' })
-    mocked.get.mockResolvedValueOnce(pending).mockResolvedValue({ ...pending, status: 'superseded' })
-    mocked.accept.mockResolvedValue({ proposal: { ...pending, status: 'superseded' }, result_type: 'operation_failure',
-      result: { error: { code: 'operation_conflict', message: 'Stored text naming owner@gmail.example', request_id: 'r',
-        metadata: { code: 'phd_application_restricted_context', reason: 'gmail_share_required' } } } })
-    renderPage()
-    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }))
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('Start a new conversation in this Project and read the mail there under a Project-wide share, or enter the verified change in Applications or Contacts.')))
-    expect(JSON.stringify(vi.mocked(toast.error).mock.calls)).not.toContain('owner@gmail.example')
-    expect(toast.success).not.toHaveBeenCalled()
-  })
-
   it('offers no decision once a refresh shows the proposal expired, and a refused decision shows the live state', async () => {
     const pending = proposal({ proposal_type: 'plugin_proposal' })
     mocked.get.mockResolvedValueOnce(pending).mockResolvedValue({ ...pending, expired: true })
@@ -270,19 +330,19 @@ describe('ProposalDetailPage', () => {
     expect(mocked.accept).toHaveBeenCalledWith('proposal-1', expect.anything())
   })
 
-  it('keeps queued file decisions pending, reads the receipt and offers the existing Job destination', async () => {
+  it('keeps queued file decisions pending, and reads the receipt in place', async () => {
     const pending = proposal({proposal_type:'code_patch'})
     const decision = {id:'decision-1',proposal_id:pending.id,phase:'apply' as const,status:'pending' as const,job_id:'job-1',error:null}
     mocked.get.mockResolvedValueOnce(pending).mockResolvedValue({...pending,code_patch_decision:decision})
     mocked.accept.mockResolvedValue({proposal:pending,result_type:'code_patch_pending',result:decision})
     renderPage()
     fireEvent.click(await screen.findByRole('button',{name:'Accept'}))
-    expect(await screen.findByText('File execution is queued. The proposal remains pending.')).toBeInTheDocument()
+    expect(await screen.findByText('The file update is queued. The proposal remains pending.')).toBeInTheDocument()
     expect(screen.queryByRole('button',{name:'Accept'})).not.toBeInTheDocument()
-    expect(screen.getByRole('link',{name:'Open Job Queue'})).toHaveAttribute('href','/jobs')
+    expect(document.querySelector('a[href*="/jobs"]')).toBeNull()
     mocked.get.mockResolvedValue({...pending,status:'accepted',code_patch_decision:{...decision,status:'succeeded'}})
     fireEvent.click(screen.getByRole('button',{name:'Refresh decision'}))
-    expect(await screen.findByText('File execution and the decision receipt are complete.')).toBeInTheDocument()
+    expect(await screen.findByText('The files are updated and the decision is complete.')).toBeInTheDocument()
     expect(mocked.accept).toHaveBeenCalledTimes(1)
   })
 

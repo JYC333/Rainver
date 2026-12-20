@@ -74,9 +74,9 @@ export default function RoleDetailPage() {
           <Card className="space-y-2">
             <OutputsView version={current} />
             <div className="border-t border-border pt-3 text-xs text-muted-foreground space-y-1">
-              <p><span className="text-foreground font-medium">Output selection:</span> {classification ? 'the model selects which output type(s) to emit inside the allowed set' : 'fixed outputs'}{multiRun ? '; a run may produce multiple outputs' : ''}.</p>
+              <p><span className="text-foreground font-medium">Output selection:</span> {classification ? 'the model selects which output type(s) to emit inside the allowed set' : 'fixed outputs'}{multiRun ? '; one turn may produce multiple outputs' : ''}.</p>
               {required.length > 0 && (
-                <p><span className="text-foreground font-medium">Required per run:</span> {required.map(r => outputTypeLabel(r)).join(', ')}.</p>
+                <p><span className="text-foreground font-medium">Required each time:</span> {required.map(r => outputTypeLabel(r)).join(', ')}.</p>
               )}
             </div>
           </Card>

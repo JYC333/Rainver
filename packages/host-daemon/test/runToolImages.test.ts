@@ -8,9 +8,9 @@ import { runToolImageFiles } from "../src/runToolImages.js";
 
 // The smallest valid PNG header and IHDR, enough for the raster signature check.
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
-const captured = (data = png.toString("base64"), tool = "browser.page.use") => JSON.stringify({
+const captured = (data = png.toString("base64"), tool = "browser.page.use", capture_id?: string) => JSON.stringify({
   ok: true, tool, status: "succeeded", http_status: 200,
-  data: { status: "image", image: { mime_type: "image/png", data, width: 1, height: 1 }, masked: 2 },
+  data: { status: "image", image: { mime_type: "image/png", data, width: 1, height: 1 }, masked: 2, capture_id },
 });
 
 let root: string;
@@ -22,11 +22,12 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-it("saves a captured image as a private Run file and returns only its path", async () => {
-  const responses = [captured(), ...Array.from({ length: 9 }, () => captured())];
+it("saves a captured image as a private Run file and preserves its point-click handle without returning bytes", async () => {
+  const capture_id = randomUUID();
+  const responses = [captured(undefined, undefined, capture_id), ...Array.from({ length: 9 }, () => captured())];
   bridge = await startLocalToolBridge(root, async () => ({ status: 200, text: responses.shift()! }), { transform: runToolImageFiles() });
   const first = JSON.parse((await localToolRequest(bridge.endpoint, { id: randomUUID(), method: "POST", path: "tools/browser.page.use", body: { action: "capture" } })).text);
-  expect(first.data).toEqual({ status: "image", masked: 2,
+  expect(first.data).toEqual({ status: "image", masked: 2, capture_id,
     image_file: { path: expect.stringMatching(/\/browser-page-use-capture-[0-9a-f-]{36}\.png$/), mime_type: "image/png", width: 1, height: 1 } });
   expect(JSON.stringify(first)).not.toContain(png.toString("base64").slice(0, 24));
   const path = first.data.image_file.path as string;

@@ -108,11 +108,26 @@ export function monitoringFixture(filename: string) {
     const draft = (await service().state(identity, project)).draft!;
     const apply = new PgProposalApplyService(config());
     for (const dep of result.dependencies ?? []) await apply.accept(String(dep.id), identity);
-    await apply.accept(String(result.proposal.id), identity);
+    await apply.accept(String(result.proposal!.id), identity);
     await service().setPaused(identity, project, draft.id, false);
     return (await service().state(identity, project)).active!;
   }
+  /**
+   * The Source owner offers their Source to the Project (ADR 0039 §2) through the real command, for Project monitoring
+   * by default and to every writer; an offer requires the Source shared with the Space at full access.
+   */
+  async function offerSource(patch: Record<string, unknown> = {}): Promise<{ grant_id: string; revision: number }> {
+    await db.pool.query(`UPDATE source_connections SET access_level='full' WHERE id=$1`, [connection]);
+    const { operationRuntime } = await import('../../src/modules/systemActions/operations/runtime.js');
+    const { sessionActor } = await import('../../src/modules/systemActions/operations/actor.js');
+    const out = await (await operationRuntime(config())).execute('project.resource_grant.save', {
+      project_id: project, resource_kind: 'source_connection', resource_id: connection, purposes: ['project_monitoring'], member_scope: 'future', ...patch
+    }, sessionActor(identity), randomUUID(), randomUUID());
+    if (out.http_status !== 200) throw new Error(JSON.stringify(out.body));
+    return (out.body as { data: { grant: { grant_id: string; revision: number } } }).data.grant;
+  }
   return {
+    offerSource,
     db,
     space,
     owner,

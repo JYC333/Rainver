@@ -170,7 +170,7 @@ export function FloatingQuickCapture() {
         onClick={() => setOpen(true)}
         aria-label={t('capture.quick')}
         title={t('capture.quick')}
-        className="fixed bottom-[calc(5rem+var(--app-safe-bottom))] right-5 md:bottom-5 md:right-[calc(1.25rem+var(--project-content-right-inset,0px))] z-40 flex items-center justify-center size-12 rounded-full shadow-lg transition-transform hover:scale-105 active:scale-95"
+        data-floating-launcher="" className="fixed bottom-[calc(5rem+var(--app-safe-bottom))] right-5 md:bottom-5 md:right-[calc(1.25rem+var(--project-content-right-inset,0px))] z-40 flex items-center justify-center size-12 max-md:size-[44px] rounded-full shadow-lg transition-transform hover:scale-105 active:scale-95"
         style={{ background: 'var(--primary)', color: 'var(--primary-foreground)', border: '1px solid var(--primary)' }}
       >
         <Plus className="size-5" />
@@ -179,7 +179,7 @@ export function FloatingQuickCapture() {
   }
 
   return (
-    <section aria-label={t('capture.quick')}
+    <section data-quick-capture-panel aria-label={t('capture.quick')}
       className="fixed bottom-[calc(12rem+var(--app-safe-bottom))] right-5 max-h-[calc(100dvh-13rem-var(--app-safe-bottom))] overflow-y-auto md:bottom-[4.75rem] md:max-h-[calc(100dvh-6rem)] md:right-[clamp(1.25rem,calc(1.25rem+var(--project-content-right-inset,0px)),calc(100vw-var(--project-content-left-edge,0px)-1.25rem-360px))] z-40 w-[min(360px,calc(100vw-2.5rem))] rounded-xl border border-border bg-card shadow-2xl"
       onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
       onDragLeave={() => setDragOver(false)}

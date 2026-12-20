@@ -10,7 +10,6 @@ import { useAppTranslation } from '../../i18n'
 import type {
   EvolutionExperience,
   EvolutionProposal,
-  EvolutionRunListItem,
   EvolutionSelectorDecision,
   EvolutionSignal,
   EvolutionStrategy,
@@ -36,7 +35,6 @@ import {
   type TargetDialogMode,
   type TargetListTab,
   EvolutionProposalsList,
-  EvolutionRunsList,
   EvolutionSelectorDecisionsList,
   EvolutionSignalsList,
   EvolutionStrategiesList,
@@ -105,7 +103,13 @@ function AssetList({
   )
 }
 
-function AssetPinList({ pins }: { pins: EvolvableAssetPin[] }) {
+/** The version people know by number; an id that is not listed is not worth showing. */
+function versionLabel(versions: EvolvableAssetVersion[], id: string): string {
+  const found = versions.find(version => version.id === id)
+  return found ? `v${found.version}` : '-'
+}
+
+function AssetPinList({ pins, versions }: { pins: EvolvableAssetPin[]; versions: EvolvableAssetVersion[] }) {
   const { t } = useAppTranslation()
   if (pins.length === 0) {
     return <EmptyState title={t('evolution.no_active_pins')} description={t('evolution.no_active_pins_description')} />
@@ -116,10 +120,9 @@ function AssetPinList({ pins }: { pins: EvolvableAssetPin[] }) {
         <div key={pin.id} className="rounded-md border border-border p-3">
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline">{pin.scope_type}</Badge>
-            <span className="font-mono text-xs">{pin.scope_id}</span>
             <EvolutionStatusBadge status={pin.status} />
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">{t('evolution.pin_version', { version: pin.version_id.slice(-8), reason: pin.reason ?? t('evolution.no_reason') })}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{t('evolution.pin_version', { version: versionLabel(versions, pin.version_id), reason: pin.reason ?? t('evolution.no_reason') })}</p>
         </div>
       ))}
     </div>
@@ -139,7 +142,6 @@ function AssetEvaluationList({ evaluations }: { evaluations: EvolvableAssetEvalu
             <div className="flex flex-wrap items-center gap-2">
               <EvolutionStatusBadge status={run.status} />
               <Badge variant="outline">{run.evaluator_version}</Badge>
-              <span className="font-mono text-xs text-muted-foreground">{run.candidate_version_id.slice(-8)}</span>
             </div>
             <span className="text-xs text-muted-foreground">{fmt(run.created_at, locale)}</span>
           </div>
@@ -177,7 +179,6 @@ function ScopedEvolutionPage() {
   const [strategies, setStrategies] = useState<EvolutionStrategy[]>([])
   const [selectorDecisions, setSelectorDecisions] = useState<EvolutionSelectorDecision[]>([])
   const [experiences, setExperiences] = useState<EvolutionExperience[]>([])
-  const [runs, setRuns] = useState<EvolutionRunListItem[]>([])
   const [proposals, setProposals] = useState<EvolutionProposal[]>([])
   const [validationResults, setValidationResults] = useState<EvolutionValidationResult[]>([])
   const [assets, setAssets] = useState<EvolvableAsset[]>([])
@@ -222,10 +223,6 @@ function ScopedEvolutionPage() {
     () => assets.find(asset => asset.id === selectedAssetId) ?? null,
     [assets, selectedAssetId],
   )
-  const selectedRuns = useMemo(
-    () => runs.filter(run => run.target_id === selectedTargetId),
-    [runs, selectedTargetId],
-  )
   const selectedProposals = useMemo(
     () => proposals.filter(proposal => proposal.target_id === selectedTargetId),
     [proposals, selectedTargetId],
@@ -262,7 +259,6 @@ function ScopedEvolutionPage() {
       setStrategies([])
       setSelectorDecisions([])
       setExperiences([])
-      setRuns([])
       setProposals([])
       setValidationResults([])
       setAssets([])
@@ -282,7 +278,6 @@ function ScopedEvolutionPage() {
         nextStrategies,
         nextSelectorDecisions,
         nextExperiences,
-        nextRuns,
         nextProposals,
         nextValidationResults,
         nextAssets,
@@ -292,7 +287,6 @@ function ScopedEvolutionPage() {
         evolutionApi.strategies({ status: 'active', limit: 100 }),
         evolutionApi.selectorDecisions({ limit: 50 }),
         evolutionApi.experiences({ limit: 50 }),
-        evolutionApi.runs({ limit: 50 }),
         evolutionApi.proposals({ limit: 50 }),
         evolutionApi.validation(),
         evolutionApi.assets(),
@@ -306,7 +300,6 @@ function ScopedEvolutionPage() {
       setStrategies(nextStrategies)
       setSelectorDecisions(nextSelectorDecisions)
       setExperiences(nextExperiences)
-      setRuns(nextRuns)
       setProposals(nextProposals)
       setValidationResults(nextValidationResults)
       setAssets(nextAssets)
@@ -332,7 +325,6 @@ function ScopedEvolutionPage() {
       setStrategies([])
       setSelectorDecisions([])
       setExperiences([])
-      setRuns([])
       setProposals([])
       setValidationResults([])
       setAssets([])
@@ -438,7 +430,7 @@ function ScopedEvolutionPage() {
     try {
       const resolved = await evolutionApi.resolveAsset(selectedAssetId)
       const fallback = resolved.fallbackReason ? ` · ${resolved.fallbackReason}` : ''
-      toast.success(t('evolution.asset_resolved', { version: resolved.versionId.slice(-8), fallback }))
+      toast.success(t('evolution.asset_resolved', { version: versionLabel(assetVersions, resolved.versionId), fallback }))
     } catch (e) {
       toast.error(errMsg(e))
     } finally {
@@ -453,9 +445,8 @@ function ScopedEvolutionPage() {
     }
     setRunningTargetId(targetId)
     try {
-      const result = await evolutionApi.runTarget(targetId, { agent_id: selectedAgentId, mode: 'dry_run' })
-      // Queued with its Job; the Run list shows it as it executes.
-      toast.success(t('evolution.run_queued', { id: result.run_id.slice(-8) }))
+      await evolutionApi.runTarget(targetId, { agent_id: selectedAgentId, mode: 'dry_run' })
+      toast.success(t('evolution.run_queued'))
       await load()
       await loadTargetSignals(targetId)
     } catch (e) {
@@ -726,7 +717,6 @@ function ScopedEvolutionPage() {
                       <TabsTrigger value="strategies">{t('evolution.tab_strategies')}</TabsTrigger>
                       <TabsTrigger value="decisions">{t('evolution.tab_decisions')}</TabsTrigger>
                       <TabsTrigger value="experiences">{t('evolution.tab_experiences')}</TabsTrigger>
-                      <TabsTrigger value="runs">{t('evolution.tab_runs')}</TabsTrigger>
                       <TabsTrigger value="proposals">{t('evolution.tab_proposals')}</TabsTrigger>
                       <TabsTrigger value="validation">{t('evolution.tab_validation')}</TabsTrigger>
                     </TabsList>
@@ -745,9 +735,6 @@ function ScopedEvolutionPage() {
                     </TabsContent>
                     <TabsContent value="experiences" className="mt-4">
                       <EvolutionExperiencesList experiences={selectedExperiences} />
-                    </TabsContent>
-                    <TabsContent value="runs" className="mt-4">
-                      <EvolutionRunsList runs={selectedRuns} />
                     </TabsContent>
                     <TabsContent value="proposals" className="mt-4">
                       <EvolutionProposalsList proposals={selectedProposals} />
@@ -797,7 +784,7 @@ function ScopedEvolutionPage() {
                       <AssetLifecyclePanel key={selectedAsset.id} asset={selectedAsset} versions={assetVersions} evaluations={assetEvaluations} onReload={() => loadAssetDetails(selectedAsset.id)} />
                     </TabsContent>
                     <TabsContent value="pins" className="mt-4">
-                      <AssetPinList pins={assetPins} />
+                      <AssetPinList pins={assetPins} versions={assetVersions} />
                     </TabsContent>
                     <TabsContent value="evaluations" className="mt-4">
                       <AssetEvaluationList evaluations={assetEvaluations} />

@@ -65,9 +65,9 @@ export default function RegistrationPage() {
   }
 
   return (
-    <div className="relative min-h-screen flex items-center justify-center bg-background">
+    <div className="relative min-h-screen flex items-center justify-center bg-canvas px-4 py-16">
       <PublicLocaleSwitcher />
-      <form onSubmit={submit} className="w-full max-w-md space-y-4 p-8 rounded-2xl border border-border bg-card">
+      <form onSubmit={submit} className="w-full max-w-md space-y-4 p-8 rounded-2xl border border-border bg-card shadow-sm">
         <h1 className="text-xl font-semibold">{t('public_auth.registration.title')}</h1>
         <p className="text-sm text-muted-foreground">{t('public_auth.registration.subtitle')}</p>
         {error && <p className="text-sm text-destructive">{t(error)}</p>}
@@ -75,7 +75,7 @@ export default function RegistrationPage() {
           value={name}
           onChange={event => setName(event.target.value)}
           placeholder={t('public_auth.registration.display_name')}
-          className="w-full h-10 px-3 rounded-lg border border-border bg-background"
+          className="w-full h-10 px-3 rounded-lg border border-border bg-input"
         />
         <input
           value={email}
@@ -83,14 +83,14 @@ export default function RegistrationPage() {
           type="email"
           required
           placeholder={t('public_auth.registration.email')}
-          className="w-full h-10 px-3 rounded-lg border border-border bg-background"
+          className="w-full h-10 px-3 rounded-lg border border-border bg-input"
         />
         <input
           value={password}
           onChange={event => setPassword(event.target.value)}
           type="password"
           placeholder={t('public_auth.registration.password_bounds', { min: passwordMinLength, max: passwordMaxLength })}
-          className="w-full h-10 px-3 rounded-lg border border-border bg-background"
+          className="w-full h-10 px-3 rounded-lg border border-border bg-input"
         />
         <Button disabled={busy || !canPasswordRegister} className="w-full h-10">
           {busy ? t('public_auth.registration.creating') : t('public_auth.registration.create_password')}

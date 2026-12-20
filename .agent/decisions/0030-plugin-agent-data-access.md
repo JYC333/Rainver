@@ -111,8 +111,8 @@ and [SECURITY_AND_ACCESS_BOUNDARIES](../architecture/SECURITY_AND_ACCESS_BOUNDAR
    core tools never take this launch: they read through the server's broker
    on the conversation's own runtime
    ([ADR 0033](0033-gmail-project-consent-and-private-delivery.md) §6). Model
-   reception is part of the consented Run; every other outward path stays
-   refused (decision 7).
+   reception is part of the consented Run; the process has no other network path.
+   Rainver's own tools still run on the server under their own checks (decision 7).
 5. **Frozen snapshot, live recheck.** The Run snapshot pins each plugin tool's
    contract. Every call — and every idempotent replay — rechecks pin, live
    audience, origin, enablement and the consent row. An upgrade never widens a
@@ -122,7 +122,7 @@ and [SECURITY_AND_ACCESS_BOUNDARIES](../architecture/SECURITY_AND_ACCESS_BOUNDAR
    (`plugin_data_consent_required`, error `operation_consent_required`); the
    Agent uses `authorization.request`, and the existing Run controls let only
    the data owner (sensitive) or a Space owner (personal) decide it.
-7. **Release, taint, egress, Memory.** Classification reads the raw plugin
+7. **Release, provenance, Memory.** Classification reads the raw plugin
    output before DTO validation (a label may raise, never lower, and any label
    above the pinned class withholds). Every released body — query, command
    after commit, idempotent command replay (with host-only release facts kept
@@ -131,53 +131,57 @@ and [SECURITY_AND_ACCESS_BOUNDARIES](../architecture/SECURITY_AND_ACCESS_BOUNDAR
    enablements → consent (`FOR SHARE`); disable and revocation take the install
    and consent rows `FOR UPDATE`. It rechecks actor, audience, dependency
    enablement and consent, merges `plugin_reads` into the Run's merge-only taint
-   and writes the content-free attribution row. After an egress-restricted
-   sensitive read, outward Agent writes are refused by a hard invariant; Memory writes become
-   gated proposals carrying at least `sensitive`; persona changes are refused.
-   There is no owner-approved egress review path; outward writes stay refused.
-   A browser tab explicitly shared by the instructing person is audited as
-   `core:browser_page`. Its marker protects content visibility and follows the
-   conversation's history. Ordinary browser-tab inspection alone does not
-   restrict workspace integration, public web collection or other explicitly
-   authorized operations. This applies to current and previously recorded
-   inspections. A direct observation from listing or preparing interaction
-   controls remains subject to the outward-write gate in the Run that obtained
-   it. The instructing person's own ordinary inspections do not prevent that
-   person's explicitly enabled interaction with the current shared tab.
-   Current-conversation runtime selections may be saved after a sensitive read
-   when directly instructed by the person and validated against the bound
-   backend's advertised choices. The existing session and Room checks apply.
-   An on-demand Gmail read with server-verified Project and owner provenance
-   may feed Applications record edits, confirmed submission, progress, decision
-   proposals, deadlines, funding links, checklist and material references,
-   library entries and contacts in the same Project. The current operation grant
-   and live Gmail consent are checked. Deadline Tasks still go through the core
-   Task writer and material references go through their own core ACL.
-   The Task create, batch create, and text-update commands may also use the same provenance for
-   their canonical Project destination. Working Note changes in the same Project
-   use the same live Gmail consent and run provenance check. Linked creates remain subject to the
-   outward gate. The same conversation retains verified Gmail Project and grant
-   provenance in later Runs. Applications writes may use the owner's current
-   on-demand consent for the same mailbox connection and Project after the
-   original grant is revoked and the owner confirms again. The write checks
-   the live conversation audience against the Project and preserves the
-   original grant and read audit. Each other write rechecks its original grant.
-   A Project writer may explicitly ask their Agent to cancel a duplicate in a
-   manual turn with this verified provenance, including a peer's read inherited
-   in the same conversation. The core checks the same Project and original
-   live consents. Under the Task row lock it admits only a Project-shared,
-   unstarted Task with no prior work or execution/publication dependencies.
-   The fixed reason `Duplicate task` bounds event text. The person's request
-   supplies the intent, and the server performs no duplicate check. See
-   [Core Task lifecycle boundary](../architecture/PROJECT_WORK.md#core-task-lifecycle-boundary).
-   Unscoped history and copied excerpts carry sensitivity without granting
-   write authority.
+   and writes the content-free attribution row. Memory writes
+   after a sensitive read become gated proposals carrying at least
+   `sensitive`; persona changes are refused.
+
+   **A read never decides a later write (revised 2026-12-13).** The taint is
+   provenance. It sets who may see what the Run produces, how Memory is
+   proposed, and what later turns and copies must remember about whose data
+   they hold. It is not an input to the policy decision on another operation,
+   whether the read was made by this Run or inherited from its conversation.
+   There is no hard invariant, exception list or per-command consent for
+   "this Run read sensitive data", and none may be added for a single command.
+
+   An earlier version refused every outward Agent write after such a read, and
+   then exempted commands one at a time. Every ordinary conversation that had
+   opened one signed-in page or one message lost Task, Note, Application and
+   workspace writes for good, and each repair added another exception. It was
+   removed as a whole, so a conversation that already holds such a read works
+   without any change to its stored data.
+
+   What protects the data is checked at the operation that could expose it:
+
+   - the reader's and the target's own authority, both accounts' identity,
+     Project write access and the Run's tool grant, on every call;
+   - the release gate above, consent, and the isolated launch (decision 4);
+   - the audience of the result: outputs of a Run holding another person's or
+     sensitive data stay private or with the named readers
+     (`outputVisibilityForTaint`), read from the taint stored when they are
+     written;
+   - a plugin write port's own declared `data_class`, the actions that require
+     a person's approval, and exact-version verification of workspace changes;
+   - another person's private content and personal Memory grants
+     (`holdsRestrictedOrdinarySource`), which still refuse browser interaction,
+     Household calendar writes, public original reads and unattended
+     publication of a shared change;
+   - one live, revocable grant per site for browser interaction.
+
+   The accepted cost: a Project member who read a colleague's mail under the
+   colleague's delegation can have their Agent write what they learned into
+   anything that member may write, as they could by hand. The delegation says
+   who may read; the target says who may write there.
+
+   The Browser connector can open a signed-in page under a standing grant or
+   inspect an existing page selected locally by the owner. Every released
+   inspection, image and control observation is sensitive `core:browser_page`
+   data. Shared Runs receive only the approved coarse signals and named
+   controls. Private images stay in the requesting Run's private delivery path.
+
    A scheduled Run of the owner's application-update automation
-   ([ADR 0034](0034-gmail-application-updates.md)) may make exactly one write after
-   reading their mail: `plugin.applications.mail_fact.apply`, admitted by its own host
-   gate for a message frozen for and released to that Run; nothing else is exempted.
-   A Run may checkpoint its own bound batch before an integration exists.
-   Prepare, publish and integration retries retain their outgoing-data gate.
+   ([ADR 0034](0034-gmail-application-updates.md)) writes facts through
+   `plugin.applications.mail_fact.apply`, admitted by its own host gate for a
+   message frozen for and released to that Run.
 8. **Attribution (B11 unchanged).** `content_access_logs` keeps recording only
    cross-person reads. A separate contentAccess-owned `agent_data_read_logs`
    records Agent reads on the owner's behalf — plugin reads, typed references,

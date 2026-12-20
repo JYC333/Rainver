@@ -29,7 +29,7 @@ export function ConversationCollaborationReminder({ message, dismissalKey }: {
 
   return (
     <div className="flex shrink-0 items-start gap-2 border-t border-border bg-card px-3 py-2 text-xs"
-      data-testid="conversation-collaboration-reminder">
+      data-conversation-reminder data-testid="conversation-collaboration-reminder">
       <Bell aria-hidden="true" className="mt-1 size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1 self-center">
         <p role="status">{typeof count === 'number'

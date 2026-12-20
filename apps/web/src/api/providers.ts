@@ -1,10 +1,13 @@
 import { readLoginEvents } from './streams'
 import { sessionEpoch } from '../lib/sessionResidue'
 import type { SubscriptionQuotaPolicy, SubscriptionQuotaPolicyUpdate } from '../types/api'
-import { systemCommand } from './jobReads'
+import { systemCommand, systemCommandJoiningOwnActive } from './jobReads'
 import { operationAt } from './operations'
-import { _spaceId, accountFetch, accountHeaders, BASE, get, post, streamRefusal } from './transport'
-import type { ApiPlanUsageProvider, ApiPlanUsageSnapshot } from '@rainver/protocol'
+import { _spaceId, accountFetch, accountHeaders, BASE, get, post, refusalMetadata, streamRefusal, type RequestOptions } from './transport'
+import type { ApiPlanUsageList, ApiPlanUsageSnapshot } from '@rainver/protocol'
+
+/** A plan read refused because its connection moved (key, grant, profile) while the vendor read was on the wire. */
+export const planSourceChanged = (error: unknown) => refusalMetadata(error)?.code === 'plan_source_changed'
 
 // ── Providers ─────────────────────────────────────────────────────────────
 export type ProviderType =
@@ -150,16 +153,35 @@ export type ManagedSubscriptionLoginEvent =
   | { type: 'connected'; provider: ModelProviderOut }
   | { type: 'error'; message: string }
 
+const planUsageLinkPath = (copy: { host_id: string; runtime_key: string; installation: string }) =>
+  `/providers/plan-usage/links/${[copy.host_id, copy.runtime_key, copy.installation].map(encodeURIComponent).join('/')}`
+
 export const providersApi = {
-  planUsageProviders: () => get<{ items: ApiPlanUsageProvider[] }>('/providers/plan-usage'),
-  refreshPlanUsage: (id: string, key?: string) => systemCommand<ApiPlanUsageSnapshot>('POST', `/providers/${encodeURIComponent(id)}/plan-usage`, {}, 'Plan usage refresh', key, 3 * 60 * 1000),
+  planUsageProviders: () => get<ApiPlanUsageList>('/providers/plan-usage'),
+  /** Records which of my plan connections a CLI copy I manage bills to; contacts no vendor or Host. */
+  linkPlanUsage: (copy: { host_id: string; runtime_key: string; installation: string }, providerId: string, key: string = crypto.randomUUID()) =>
+    operationAt('PUT', planUsageLinkPath(copy), { provider_id: providerId }, key),
+  unlinkPlanUsage: (copy: { host_id: string; runtime_key: string; installation: string }, key: string = crypto.randomUUID()) =>
+    operationAt('DELETE', planUsageLinkPath(copy), undefined, key),
+  /**
+   * `options.spaceId` reads the plan in that Space (a conversation's), not the active one. A read of the
+   * same connection already running for me (another tab, the Usage page) is joined, not refused.
+   */
+  /**
+   * With `revision` (the connection revision the caller knows), a joined
+   * command that read an earlier revision — its answer carries another
+   * `source_revision`, or it was refused `plan_source_changed` — is followed
+   * by one read of the caller's own (`systemCommandJoiningOwnActive`).
+   */
+  refreshPlanUsage: (id: string, key?: string, options: RequestOptions = {}, revision?: string) => systemCommandJoiningOwnActive<ApiPlanUsageSnapshot>('POST', `/providers/${encodeURIComponent(id)}/plan-usage`, {}, 'Plan usage refresh', key, 3 * 60 * 1000, options,
+    revision ? { superseded: outcome => 'value' in outcome ? !!outcome.value.source_revision && outcome.value.source_revision !== revision : planSourceChanged(outcome.error) } : undefined),
   /** Every Provider this person may see here, including the ones they own and disabled. For management. */
   list: () => get<ModelProviderOut[]>('/providers'),
-  /** The Providers a run can use here: enabled, with an enabled grant. For pickers. */
-  usable: () => get<ModelProviderOut[]>('/providers')
+  /** The Providers a run can use here: enabled, with an enabled grant. For pickers. `options.spaceId` reads another Space than the one on screen. */
+  usable: (options: RequestOptions = {}) => get<ModelProviderOut[]>('/providers', options)
     .then(rows => rows.filter(row => row.enabled && row.grant_enabled !== false)),
 
-  presets: () => get<ProviderPresetOut[]>('/providers/presets'),
+  presets: (options: RequestOptions = {}) => get<ProviderPresetOut[]>('/providers/presets', options),
 
   create: (data: {
     name: string
@@ -174,10 +196,10 @@ export const providersApi = {
     openai_compatible_base_url?: string
     enabled?: boolean
     is_default?: boolean
-  }, key: string = crypto.randomUUID()) => operationAt<ModelProviderOut>('POST', '/providers', data, key),
+  }, key: string = crypto.randomUUID(), options: RequestOptions = {}) => operationAt<ModelProviderOut>('POST', '/providers', data, key, options),
 
-  createFromPreset: (data: ProviderFromPresetCreateRequest, key: string = crypto.randomUUID()) =>
-    operationAt<ProviderFromPresetCreateResponse>('POST', '/providers/from-preset', data, key),
+  createFromPreset: (data: ProviderFromPresetCreateRequest, key: string = crypto.randomUUID(), options: RequestOptions = {}) =>
+    operationAt<ProviderFromPresetCreateResponse>('POST', '/providers/from-preset', data, key, options),
 
   patch: (id: string, data: Partial<{
     name: string
@@ -197,7 +219,7 @@ export const providersApi = {
 
   delete: async (id: string, key: string = crypto.randomUUID()): Promise<void> => { await operationAt('DELETE', `/providers/${encodeURIComponent(id)}`, undefined, key) },
 
-  models: (id: string, live = false) => get<ModelProviderModelsOut>(`/providers/${id}/models${live ? '?live=true' : ''}`),
+  models: (id: string, live = false, options: RequestOptions = {}) => get<ModelProviderModelsOut>(`/providers/${id}/models${live ? '?live=true' : ''}`, options),
 
   /** A connection test spends one small completion; it runs after commit and is never resubmitted. */
   test: (id: string, key?: string) => systemCommand<TestConnectionOut>('POST', `/providers/${encodeURIComponent(id)}/test`, {}, 'Connection test', key, 3 * 60 * 1000),
@@ -245,6 +267,6 @@ export const providersApi = {
     network_profile_id?: string | null
   }, key: string = crypto.randomUUID()) => operationAt<unknown>('PUT', `/providers/${encodeURIComponent(id)}/grants`, data, key),
 
-  vendors: () => get<ProviderVendorOut[]>('/providers/vendors'),
+  vendors: (options: RequestOptions = {}) => get<ProviderVendorOut[]>('/providers/vendors', options),
 
 }

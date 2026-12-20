@@ -1,4 +1,3 @@
-import { conversationConfigOptions } from "./sessionConfig.js";
 import { randomUUID } from "node:crypto";
 import type {
   ConversationBackendBinding,
@@ -12,13 +11,24 @@ import type { RunGitSnapshot } from "../runs/contractSnapshot.js";
 import { getRuntimeAdapterSpec, isAcpRuntimeAdapter, isLocalCliRuntimeAdapter } from "../runtimeAdapters/index.js";
 import {
   isProviderEligibleForUser,
+  loadProviderEligibility,
   providerCredentialEligibilitySql,
 } from "../providers/eligibility.js";
 import { isStale } from "../hosts/liveness.js";
 import { hostInstallationIds, hostInstallationOptions, hostInstallationPromptCapabilities } from "../hosts/capabilities.js";
+import type { ServerConfig } from "../../config.js";
 import { withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
+import { hostProviderProxyBaseUrl, PROVIDER_PROXY_UNREACHABLE } from "../runs/hostProviderProxyAddress.js";
+import { decorateOpenCodeModelSources } from "./conversationModelSource.js";
+import {
+  liveMiniMaxConversationModels,
+  modelsFromCapabilities,
+  providerConversationModels,
+  sessionOptionsForBackend,
+} from "./providerConversationModels.js";
 import { loadRuntimeProfileSnapshot, projectRuntimeProfileSnapshot } from "./runtimeProfileSnapshot.js";
 import {rebindConversationRuntime} from '../hosts/conversationRuntimeBindings.js';
+import { hasSelectableModelOptions, readObservedSessionConfigOptions } from "./observedSessionOptions.js";
 
 interface BackendRow {
   agent_kind: string;
@@ -44,7 +54,9 @@ interface BackendRow {
   host_status: string | null;
   host_last_heartbeat_at: string | null;
   host_capabilities_json: unknown;
+  host_provider_proxy_base_url: string | null;
   provider_capabilities_json: unknown;
+  provider_default_model: string | null;
   location_status: string | null;
   location_project_id: string | null;
   location_folder_name: string | null;
@@ -53,6 +65,10 @@ interface BackendRow {
   location_git_head: string | null;
   location_dirty: boolean | null;
   is_default: boolean;
+  profile_backend_mode: "runtime_native" | "model_provider";
+  profile_model_provider_id: string | null;
+  profile_model_name: string | null;
+  provider_name: string | null;
 }
 
 interface BindingRow {
@@ -87,10 +103,14 @@ export interface ResolvedConversationBackend extends ConversationBackendBinding 
   prompt_capabilities?: RuntimePromptCapabilities | null;
   /** Git snapshot captured with the backend's current execution target. */
   git_snapshot?: RunGitSnapshot | null;
+  /** Set for a Provider binding. Denied means this user must not see or save its models. */
+  provider_access?: "granted" | "denied";
 }
 
+/** `model_provider_id` present: the backend this conversation froze, which answers instead of the Profile's current one. */
 type PinnedBackendWorkspace = Pick<ResolvedConversationBackend,
-  "runtime_profile_id" | "execution_host_id" | "workspace_mode" | "workspace_location_id">;
+  "runtime_profile_id" | "execution_host_id" | "workspace_mode" | "workspace_location_id">
+  & Partial<Pick<ResolvedConversationBackend, "model_provider_id" | "model_name" | "runtime_key" | "runtime_installation">>;
 
 function effectivePromptCapabilities(profile: BackendRow): RuntimePromptCapabilities | null {
   const hostBound = Boolean(profile.execution_host_id && profile.workspace_mode && profile.runtime_installation);
@@ -173,7 +193,11 @@ export class ConversationBackendError extends Error {
 }
 
 export class PgConversationBackendRepository {
-  constructor(private readonly db: Queryable) {}
+  constructor(
+    private readonly db: Queryable,
+    /** Present on conversation settings and send. Absent callers do not block on a derived proxy address. */
+    private readonly config: ServerConfig | null = null,
+  ) {}
 
   /** Only the member binding owns the model. Old Runs may have injected defaults. */
   async sessionConfig(spaceId: string, sessionId: string, agentId: string): Promise<RuntimeSessionConfigSelection[]> {
@@ -211,14 +235,16 @@ export class PgConversationBackendRepository {
     projectId: string | null = null,
     workspaceScope?: PinnedBackendWorkspace | "room-runtime",
     onlyProfileId?: string,
+    modelSourceSessionId?: string,
+    catalog: "live" | "local" = "live",
   ): Promise<ConversationBackendOption[]> {
     const runtimeOnly = workspaceScope === "room-runtime";
     const pinned = runtimeOnly ? undefined : workspaceScope;
     const profiles = await this.db.query<BackendRow>(
         `SELECT agent.agent_kind,
                 profile.id AS runtime_profile_id, profile.name,
-                profile.runtime_key, profile.model_name,
-                profile.model_provider_id,
+                backend.runtime_key, backend.model_name,
+                backend.model_provider_id,
                 provider.provider_type,
                 provider.enabled AS provider_enabled,
                 provider_grant.enabled AS provider_grant_enabled,
@@ -229,14 +255,16 @@ export class PgConversationBackendRepository {
                 profile.execution_host_id,
                 workspace.location_id AS workspace_location_id,
                 workspace.mode AS workspace_mode,
-                profile.runtime_installation,
+                backend.runtime_installation,
                 host.kind AS host_kind,
                 host.name AS host_name,
                 host.owner_user_id AS host_owner_user_id,
                 host.status AS host_status,
                 host.last_heartbeat_at AS host_last_heartbeat_at,
                 host.capabilities_json AS host_capabilities_json,
+                host.provider_proxy_base_url AS host_provider_proxy_base_url,
                 provider.capabilities_json AS provider_capabilities_json,
+                provider.default_model AS provider_default_model,
                 location.status AS location_status,
                 location.project_folder_id AS location_project_folder_id,
                 location_folder.project_id AS location_project_id,
@@ -245,15 +273,25 @@ export class PgConversationBackendRepository {
                 location.branch AS location_branch,
                 location.git_head AS location_git_head,
                 location.dirty AS location_dirty,
-                profile.is_default
+                profile.is_default,
+                profile.backend_mode AS profile_backend_mode,
+                profile.model_provider_id AS profile_model_provider_id,
+                profile.model_name AS profile_model_name,
+                provider.name AS provider_name
            FROM agent_runtime_profiles profile
            JOIN agents agent
              ON agent.id = profile.agent_id
             AND agent.space_id = profile.space_id
+           CROSS JOIN LATERAL (
+             SELECT CASE WHEN $9 AND profile.id = $3 THEN $10::varchar ELSE profile.model_provider_id END AS model_provider_id,
+                    CASE WHEN $9 AND profile.id = $3 THEN $11::varchar ELSE profile.model_name END AS model_name,
+                    CASE WHEN $12::varchar IS NOT NULL AND profile.id = $3 THEN $12::varchar ELSE profile.runtime_key END AS runtime_key,
+                    CASE WHEN $13::varchar IS NOT NULL AND profile.id = $3 THEN $13::varchar ELSE profile.runtime_installation END AS runtime_installation
+           ) backend
            LEFT JOIN model_providers provider
-             ON provider.id = profile.model_provider_id
+             ON provider.id = backend.model_provider_id
            LEFT JOIN model_provider_space_grants provider_grant
-            ON provider_grant.provider_id = profile.model_provider_id
+            ON provider_grant.provider_id = backend.model_provider_id
             AND provider_grant.space_id = profile.space_id
            LEFT JOIN credentials provider_credential
              ON provider_credential.id = provider.credential_id
@@ -281,10 +319,16 @@ export class PgConversationBackendRepository {
                    profile.is_default DESC,
                    profile.created_at ASC, profile.id ASC`,
       [spaceId, agentId, pinned?.runtime_profile_id ?? null, pinned?.execution_host_id ?? null,
-        pinned?.workspace_location_id ?? null, pinned?.workspace_mode ?? null, runtimeOnly, onlyProfileId ?? null],
+        pinned?.workspace_location_id ?? null, pinned?.workspace_mode ?? null, runtimeOnly, onlyProfileId ?? null,
+        pinned?.model_provider_id !== undefined, pinned?.model_provider_id ?? null, pinned?.model_name ?? null,
+        pinned?.runtime_key ?? null, pinned?.runtime_installation ?? null],
     );
 
-    return profiles.rows.flatMap((profile) => {
+    // The composer needs the saved binding and Host capabilities. Only the
+    // settings picker needs a live model list. Proxy checks still use config.
+    const catalogConfig = catalog === "live" ? this.config : null;
+    const snapshotKnown = Boolean(pinned && "model_provider_id" in pinned);
+    const described = await Promise.all(profiles.rows.map(async (profile) => {
       const usesProfileLocation = !runtimeOnly && profile.workspace_mode === "location";
       if (usesProfileLocation && (!projectId || profile.location_project_id !== projectId)) return [];
       const spec = getRuntimeAdapterSpec(profile.runtime_key);
@@ -337,7 +381,28 @@ export class PgConversationBackendRepository {
       } else if (hostBound && !installationAvailable) {
         usable = false;
         reason = "The selected runtime installation is unavailable on the Host.";
+      } else if (hostBound && profile.model_provider_id !== null && !providerAvailable) {
+        usable = false;
+        reason = "The bound model Provider is unavailable in this Space.";
+      } else if (
+        hostBound && profile.model_provider_id !== null && this.config
+        && (!profile.host_kind || !hostProviderProxyBaseUrl({
+          kind: profile.host_kind,
+          provider_proxy_base_url: profile.host_provider_proxy_base_url,
+        }, this.config))
+      ) {
+        usable = false;
+        reason = PROVIDER_PROXY_UNREACHABLE;
       }
+      const sessionOptions = hostBound && profile.runtime_installation
+        ? await this.sessionOptions(profile, spaceId, userId, agentId, modelSourceSessionId ?? null, hostOwnerIsMe, providerAvailable, catalogConfig)
+        : [];
+      const decorated = modelSourceSessionId
+        ? await decorateOpenCodeModelSources(this.db, catalogConfig, {
+          spaceId, userId, sessionId: modelSourceSessionId, agentId, profile,
+          options: sessionOptions, providerAvailable, snapshotKnown,
+        })
+        : null;
       return [{
         runtime_profile_id: profile.runtime_profile_id,
         name: profile.name,
@@ -358,23 +423,75 @@ export class PgConversationBackendRepository {
         host_online: hostBound ? hostOnline : null,
         host_owner_is_me: hostBound ? hostOwnerIsMe : null,
         git: runtimeOnly ? null : backendGitSnapshot(profile, hostBound),
-        session_config_options: hostBound && profile.runtime_installation
-          ? conversationConfigOptions(hostInstallationOptions(
-              profile.host_capabilities_json,
-              profile.runtime_key,
-              profile.runtime_installation,
-            ).filter((option) => !(profile.model_provider_id && option.category === "model")))
-          : [],
+        session_config_options: decorated?.options ?? sessionOptions,
+        ...(decorated ? { model_sources: decorated.model_sources } : {}),
         prompt_capabilities: effectivePromptCapabilities(profile),
       }];
-    });
+    }));
+    return described.flat();
+  }
+
+  private async sessionOptions(
+    profile: BackendRow,
+    spaceId: string,
+    userId: string,
+    agentId: string,
+    sessionId: string | null,
+    hostOwnerIsMe: boolean,
+    providerAvailable: boolean,
+    catalogConfig: ServerConfig | null,
+  ): Promise<RuntimeSessionConfigOption[]> {
+    const native = hostInstallationOptions(profile.host_capabilities_json, profile.runtime_key, profile.runtime_installation!);
+    if (!profile.model_provider_id) {
+      if (hasSelectableModelOptions(native) || !sessionId || !hostOwnerIsMe || !profile.execution_host_id || !profile.runtime_installation) {
+        return sessionOptionsForBackend(native, null, null);
+      }
+      const observed = await readObservedSessionConfigOptions(this.db, {
+        spaceId,
+        sessionId,
+        agentId,
+        userId,
+        hostId: profile.execution_host_id,
+        hostCapabilities: profile.host_capabilities_json,
+        runtimeKey: profile.runtime_key,
+        installation: profile.runtime_installation,
+      });
+      const merged = observed.length > 0
+        ? [...native.filter((option) => option.category !== "model"), ...observed]
+        : native;
+      return sessionOptionsForBackend(merged, null, null);
+    }
+    // An unauthorized person sees mode options only. No configured or default model ids.
+    if (!providerAvailable) return sessionOptionsForBackend(native, [], null);
+    const live = catalogConfig
+      ? await liveMiniMaxConversationModels(catalogConfig, {
+        spaceId,
+        providerId: profile.model_provider_id,
+        providerType: profile.provider_type,
+        spend: { kind: "person", user_id: userId },
+      })
+      : { models: [], verified: profile.provider_type !== "minimax" };
+    return sessionOptionsForBackend(native, providerConversationModels({
+      fixed: profile.model_name,
+      defaultModel: profile.provider_default_model,
+      configured: modelsFromCapabilities(profile.provider_capabilities_json),
+      live: live.models,
+    }), profile.model_name);
+  }
+
+  private async providerAccess(spaceId: string, userId: string, providerId: string): Promise<"granted" | "denied"> {
+    const row = await loadProviderEligibility(this.db, spaceId, providerId);
+    return row && isProviderEligibleForUser(row, userId) ? "granted" : "denied";
   }
 
   async listOptionsForSession(
     spaceId: string, userId: string, agentId: string, projectId: string | null, sessionId: string | null,
+    catalog: "live" | "local" = "live",
   ): Promise<ConversationBackendOption[]> {
-    const pinned = sessionId ? await this.findConversationResolvedBinding(spaceId, sessionId, agentId) : null;
-    return this.listOptions(spaceId, userId, agentId, projectId, pinned ?? undefined);
+    const pinned = sessionId
+      ? await this.findConversationResolvedBinding(spaceId, sessionId, agentId, this.db, { allowPendingRebind: true })
+      : null;
+    return this.listOptions(spaceId, userId, agentId, projectId, pinned ?? undefined, undefined, sessionId ?? undefined, pinned ? catalog : "live");
   }
 
   async resolveBinding(input: {
@@ -435,8 +552,16 @@ export class PgConversationBackendRepository {
       // workspace even when the Profile now defaults to another Project.
       // ACP option metadata is read afresh because the installed Agent may
       // legitimately change its catalog without changing this binding.
-      const [option] = await this.listOptions(input.space_id, input.user_id, input.agent_id, projectId, existing, existing.runtime_profile_id);
-      return { ...existing, session_config_options: option?.session_config_options ?? [], prompt_capabilities: option?.prompt_capabilities ?? null };
+      const [option] = await this.listOptions(input.space_id, input.user_id, input.agent_id, projectId, existing, existing.runtime_profile_id, input.session_id);
+      const provider_access = existing.model_provider_id
+        ? await this.providerAccess(input.space_id, input.user_id, existing.model_provider_id)
+        : undefined;
+      return {
+        ...existing,
+        session_config_options: option?.session_config_options ?? [],
+        prompt_capabilities: option?.prompt_capabilities ?? null,
+        ...(provider_access ? { provider_access } : {}),
+      };
     }
     return this.selectBinding(input, projectId, existing);
   }
@@ -470,6 +595,7 @@ export class PgConversationBackendRepository {
       projectId,
       undefined,
       input.requested?.runtime_profile_id,
+      input.session_id,
     );
     const stored = input.requested ? null : existing;
     const storedOption = stored
@@ -527,7 +653,7 @@ export class PgConversationBackendRepository {
     // Like resolveBinding: once the Conversation is initialized, its one
     // pinned binding answers for every member, not only the one who bound it.
     const binding = await this.isInitialized(spaceId, sessionId)
-      ? await this.findConversationResolvedBinding(spaceId, sessionId, agentId)
+      ? await this.findConversationResolvedBinding(spaceId, sessionId, agentId, this.db, { allowPendingRebind: true })
       : await this.findResolvedBinding(spaceId, userId, sessionId, agentId);
     return binding
       ? { runtime_profile_id: binding.runtime_profile_id, runtime_key: binding.runtime_key }
@@ -589,7 +715,9 @@ export class PgConversationBackendRepository {
     sessionId: string,
     agentId: string,
     db: Queryable = this.db,
+    options?: { allowPendingRebind?: boolean },
   ): Promise<ResolvedConversationBackend | null> {
+    const allowPendingRebind = options?.allowPendingRebind === true;
     const result = await db.query<BindingRow>(
       `SELECT agent.agent_kind,
               binding.id AS binding_id,
@@ -646,7 +774,8 @@ export class PgConversationBackendRepository {
           AND thread.workspace_mode = context.primary_workspace_mode
           AND thread.workspace_location_id IS NOT DISTINCT FROM context.primary_workspace_location_id
           AND thread.runtime_key = binding.runtime_key_snapshot
-          AND thread.runtime_installation = profile.runtime_installation
+          AND (($4::boolean AND thread.container_kind = 'conversation')
+            OR thread.runtime_installation = profile.runtime_installation)
          JOIN agents agent
            ON agent.id = binding.agent_id
           AND agent.space_id = binding.space_id
@@ -656,7 +785,7 @@ export class PgConversationBackendRepository {
           AND profile.enabled = true
         ORDER BY binding.created_at ASC, binding.id ASC
         LIMIT 1`,
-      [spaceId, sessionId, agentId],
+      [spaceId, sessionId, agentId, allowPendingRebind],
     );
     const row = result.rows[0];
     return row ? projectRuntimeProfileSnapshot(row) : null;

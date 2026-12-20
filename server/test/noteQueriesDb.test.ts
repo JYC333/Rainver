@@ -108,12 +108,10 @@ it("stores a definition only and evaluates bounded results with the current view
         [randomUUID(), space, note, randomUUID(), JSON.stringify({ source_connection_ids: [inaccessibleSource] })],
       );
     }
-    expect(await read()).toEqual({
-      items: [{ id: sharedNote, title: "needle", excerpt: null, status: "active" }], has_more: false,
-    });
+    expect(await read()).toEqual({ items: [], has_more: false });
     expect(await read({ q: "in the body" })).toEqual({ items: [], has_more: false });
     expect((await read({ status: "archived" })).items[0]?.id).toBe(archivedNote);
-    expect((await read({ collection_id: folder })).items[0]?.id).toBe(sharedNote);
+    expect(await read({ collection_id: folder })).toEqual({ items: [], has_more: false });
     expect(await read({ project_id: project })).toEqual({ items: [], has_more: false });
     await db.pool.query(
       `INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at)

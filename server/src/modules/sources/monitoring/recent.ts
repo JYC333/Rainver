@@ -4,7 +4,10 @@ import type { ServerConfig } from '../../../config.js';
 import type { Queryable, SpaceUserIdentity } from '../../routeUtils/common.js';
 import { SourceBackfillPlanningService } from '../sourceBackfillService.js';
 
-/** Called under Project lock after confirmation and Sources authority checks. No public direct-start. */
+/**
+ * Called under Project lock after confirmation and Sources authority checks (the run's own admission: a manager of the
+ * Source, or within its owner's offer, ADR 0039 §2), so the plan needs no management of the Source. No public direct-start.
+ */
 export async function prepareMonitoringRecent(db: Queryable, config: ServerConfig, identity: SpaceUserIdentity, projectId: string, versionId: string, cfg: ProjectMonitoringConfig, cutoff: string, scheduled = false) {
   const channel = await db.query<{
     connector_key: string;
@@ -37,7 +40,7 @@ export async function prepareMonitoringRecent(db: Queryable, config: ServerConfi
       window: 'minute',
       limit_count: 10
     }
-  });
+  }, { sourceAuthorized: true });
   // This is the accepted daily scope's finite recent window, never a generic history approval.
   await db.query(`UPDATE source_backfill_plans SET status='approved',strategy_json=strategy_json||jsonb_build_object('information_monitoring_version_id',$3::text,'monitoring_purpose','recent','local_date',$4::text),updated_at=now() WHERE id=$1 AND space_id=$2 AND status='draft'`, [plan.id, identity.spaceId, versionId, day]);
 }

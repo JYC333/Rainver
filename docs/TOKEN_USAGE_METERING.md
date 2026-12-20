@@ -126,6 +126,11 @@ Schema authoring lives in `server/src/db/schema/usage.ts`. A change is appended
 to `server/migrations/` with `pnpm run schema:generate -- --name <name>` from
 `server/`; the usage tables are in `0000_baseline.sql`.
 
+A person's trial of a model service, from an Agent's settings or before creating
+one, is metered to that person (`meter_subject_type = user`, `task = runtime_trial`). Its row names no
+Agent, Run, conversation or Project, so only that person's own usage shows it. A
+trial on a Host's own account is not metered.
+
 CLI subscription cards show the full authenticated login email and available
 organization/workspace name in Command Center and Usage. This display metadata
 is independent of quota grouping and uses the existing Host-owner/server-admin

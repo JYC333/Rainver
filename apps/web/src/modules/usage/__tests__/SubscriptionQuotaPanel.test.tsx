@@ -271,3 +271,37 @@ it('keeps the queue going when only one copy is gone (404)', async () => {
   expect(screen.queryByRole('heading', { name: 'Pool 0' })).toBeNull()
   expect(screen.getByRole('heading', { name: 'Pool 4' })).toBeInTheDocument()
 })
+it('labels an installed CLI without a quota reader as unsupported and never probes it', async () => {
+  const minimax = { host_id: 'online-host', host_name: 'Online desk', runtime_key: 'acp_minimax_code', runtime_name: 'MiniMax Code', installation: 'managed:0.8.8' }
+  vi.mocked(hostsApi.subscriptionUsage).mockResolvedValue({ items: [], unsupported: [minimax] })
+  view()
+  const section = (await screen.findByRole('heading', { name: 'Installed CLIs without quota reading' })).closest('[aria-labelledby]') as HTMLElement
+  expect(within(section).getByRole('link', { name: 'Online desk · MiniMax Code · managed:0.8.8' })).toHaveAttribute('href', expect.stringContaining('runtime=acp_minimax_code'))
+  expect(within(section).getByText('No CLI quota reader')).toBeInTheDocument()
+  await settled()
+  expect(screen.queryByText('No CLI subscriptions are available to view.')).toBeNull()
+  expect(screen.queryByRole('progressbar')).toBeNull()
+  expect(screen.queryByText(/0%/)).toBeNull()
+  expect(hostsApi.refreshUsage).not.toHaveBeenCalled()
+})
+it('keeps working with an older control plane that sends no unsupported list', async () => {
+  vi.mocked(hostsApi.subscriptionUsage).mockResolvedValue({ items: [] })
+  view()
+  expect(await screen.findByText('No CLI subscriptions are available to view.')).toBeInTheDocument()
+  expect(screen.queryByRole('heading', { name: 'Installed CLIs without quota reading' })).toBeNull()
+})
+it('shows the chosen API plan as a copy\'s quota source instead of calling it unsupported, still without probing', async () => {
+  const minimax = { host_id: 'online-host', host_name: 'Online desk', runtime_key: 'acp_minimax_code', runtime_name: 'MiniMax Code', installation: 'own' }
+  const lost = { ...minimax, installation: 'managed:0.8.9' }
+  vi.mocked(hostsApi.subscriptionUsage).mockResolvedValue({ items: [], unsupported: [minimax, lost] })
+  render(<MemoryRouter><SubscriptionQuotaPanel planLinks={{
+    [JSON.stringify(['online-host', 'acp_minimax_code', 'own'])]: { provider_id: 'mini', name: 'My MiniMax' },
+    [JSON.stringify(['online-host', 'acp_minimax_code', 'managed:0.8.9'])]: null,
+  }} /></MemoryRouter>)
+  const section = (await screen.findByRole('heading', { name: 'Installed CLIs without quota reading' })).closest('[aria-labelledby]') as HTMLElement
+  expect(within(section).getByRole('link', { name: 'Uses API plan quota: My MiniMax' })).toHaveAttribute('href', '#api-plan-mini')
+  expect(within(section).getByText(/no longer available/)).toBeInTheDocument()
+  expect(within(section).queryByText('No CLI quota reader')).toBeNull()
+  await settled()
+  expect(hostsApi.refreshUsage).not.toHaveBeenCalled()
+})

@@ -1,8 +1,10 @@
 import type {
   ContextItem,
+  ContextTraceRetrievalOmitted,
   RetrievalObjectType,
   RetrievalSearchResponse,
 } from "@rainver/protocol";
+import { RUN_CONTEXT_TRACE_LIMITS } from "@rainver/protocol";
 import { normalizeContextItem } from "./itemNormalizer.js";
 import type { RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
 import type { RetrievalCandidateScope } from "../retrieval/index.js";
@@ -67,6 +69,18 @@ const DEFAULT_RETRIEVAL_RESULTS = 10;
 const MAX_SCOPED_CANDIDATES = 50;
 const SCOPED_OVERFETCH = 4;
 
+export interface RetrievalCoordinatorDiagnostics {
+  status: "executed" | "skipped";
+  reason: string;
+  mode: "exact" | "hybrid" | "broad";
+  object_types: string[];
+  max_results: number;
+  isolated_project_id: string | null;
+  authorized_candidates_found: number;
+  selected_count: number;
+  omitted_candidates: ContextTraceRetrievalOmitted[];
+}
+
 /** The only relevance-driven acquisition seam owned by Runtime Context. */
 export class RetrievalCoordinator {
   constructor(
@@ -77,9 +91,24 @@ export class RetrievalCoordinator {
   async retrieve(input: RuntimeContextRetrievalRequest): Promise<{
     items: ContextItem[];
     trace: Record<string, unknown>;
+    diagnostics: RetrievalCoordinatorDiagnostics;
   }> {
     if (input.maxResults === 0 || input.objectTypes?.length === 0) {
-      return { items: [], trace: { skipped: "explicit_empty_retrieval_scope" } };
+      return {
+        items: [],
+        trace: { skipped: "explicit_empty_retrieval_scope" },
+        diagnostics: {
+          status: "skipped",
+          reason: "explicit_empty_retrieval_scope",
+          mode: input.mode,
+          object_types: [...(input.objectTypes ?? [])].slice(0, 16),
+          max_results: input.maxResults,
+          isolated_project_id: input.isolatedProjectId ?? null,
+          authorized_candidates_found: 0,
+          selected_count: 0,
+          omitted_candidates: [],
+        },
+      };
     }
     // Search applies the scope (isolated Project, excluded/allowed refs) to
     // its candidates before ranking and truncation and at every graph hop, so
@@ -115,11 +144,26 @@ export class RetrievalCoordinator {
         },
       } satisfies RetrievalCandidateScope } : {}),
     });
-    const visible = result.items.filter((item) => inRefScope(`${item.object_type}:${item.object_id}`));
-    const authorized = await Promise.all(visible.map(async (item, index) => {
+    const omitted: ContextTraceRetrievalOmitted[] = [];
+    const pushOmitted = (sourceRef: { type: string; id: string }, rank: number, reason: ContextTraceRetrievalOmitted["reason"]) => {
+      if (omitted.length < RUN_CONTEXT_TRACE_LIMITS.maxRetrievalOmitted) {
+        omitted.push({ source_ref: sourceRef, rank, reason });
+      }
+    };
+    const visible: Array<{ item: RetrievalSearchResponse["items"][number]; searchRank: number }> = [];
+    for (const [index, item] of result.items.entries()) {
+      if (inRefScope(`${item.object_type}:${item.object_id}`)) {
+        visible.push({ item, searchRank: index + 1 });
+      } else {
+        pushOmitted({ type: item.object_type, id: item.object_id }, index + 1, "excluded_or_outside_ref_scope");
+      }
+    }
+    const authorized = await Promise.all(visible.map(async ({ item, searchRank }, index) => {
       const authorization = await this.authorization.authorize({ request: input, result: item });
-      if (!authorization.egressEligible) return null;
-      return { source: item, context: normalizeContextItem({
+      if (!authorization.egressEligible) {
+        return { omitted: { source_ref: { type: item.object_type, id: item.object_id }, rank: searchRank, reason: "egress_or_version_ineligible" as const } };
+      }
+      return { source: item, searchRank, context: normalizeContextItem({
         sourceRef: { type: item.object_type, id: item.object_id },
         acquisition: "retrieval",
         selection: "ranked",
@@ -137,7 +181,18 @@ export class RetrievalCoordinator {
         score: item.score ?? null,
       }) };
     }));
-    const accepted = authorized.filter((item): item is NonNullable<typeof item> => item !== null).slice(0, wanted);
+    const eligible: Array<{ source: RetrievalSearchResponse["items"][number]; searchRank: number; context: ContextItem }> = [];
+    for (const entry of authorized) {
+      if ("omitted" in entry && entry.omitted) {
+        pushOmitted(entry.omitted.source_ref, entry.omitted.rank, entry.omitted.reason);
+      } else if ("context" in entry) {
+        eligible.push(entry);
+      }
+    }
+    const accepted = eligible.slice(0, wanted);
+    for (const overflow of eligible.slice(wanted)) {
+      pushOmitted({ type: overflow.source.object_type, id: overflow.source.object_id }, overflow.searchRank, "truncated_by_max_results");
+    }
     if (accepted.length > 0) {
       await this.retrieval.recordReads?.({
         spaceId: input.spaceId,
@@ -150,6 +205,17 @@ export class RetrievalCoordinator {
     return {
       items: accepted.map((item) => item.context),
       trace: result.trace ?? {},
+      diagnostics: {
+        status: "executed",
+        reason: "executed",
+        mode: input.mode,
+        object_types: [...(input.objectTypes ?? [])].slice(0, 16),
+        max_results: wanted,
+        isolated_project_id: input.isolatedProjectId ?? null,
+        authorized_candidates_found: result.items.length,
+        selected_count: accepted.length,
+        omitted_candidates: omitted,
+      },
     };
   }
 }

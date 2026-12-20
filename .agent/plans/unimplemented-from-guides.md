@@ -513,7 +513,9 @@ Extracted from `FRONTEND_INFORMATION_ARCHITECTURE.md` §9.
 
 **Current fact:** Graph at `/graph` is implemented. Cards and Time are
 stubs (see §2–§3). Files & Code edits complete text files in CodeMirror with
-draft-backed Save to Folder (ADR 0021). There is no Calendar module.
+draft-backed Save to Folder (ADR 0021). Calendar is available at
+`/spaces/:spaceId/calendar` in the user's own Personal Space and in Household
+Spaces.
 
 **Extracted design**
 - Calendar/scheduling model.

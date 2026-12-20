@@ -8,8 +8,11 @@
 Governance UI for long-term memory and pending proposals.
 
 ## Owns
-- Memory list, filters (including written-by-Agent / by-a-person /
-  archived), `?session=` / `?run=` deep links
+- Memory list with author filters (**Everyone**, **Written by an Agent**,
+  **Written by a person**) and a separate **Archived** toggle between active
+  and archived entries. In the list view, filters from
+  [session and Run deep links](../architecture/MEMORY_MODEL.md#writes-and-proposals)
+  can be cleared individually.
 - Memory detail and version History
 - Owner Archive / Restore on their own entry (no proposal)
 - Proposal list/detail accept/reject (shared Review scene)

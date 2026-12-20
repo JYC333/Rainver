@@ -8,9 +8,12 @@ import { parseAcpAuthMethods } from "./acpProbe.js";
 import { holdRuntimeKey, resolveAcpLaunch, substituteCwd } from "./execution.js";
 import { terminalAuthAvailable, ptyArgv } from "./terminalAuth.js";
 import { get as httpGet } from "node:http";
-import { LOGIN_CALLBACK_URL_MAX_CHARS, parseLoopbackCallbackUrl } from "@rainver/protocol";
+import { LOGIN_CALLBACK_URL_MAX_CHARS, parseLoopbackCallbackUrl, supportsGuidedLogin } from "@rainver/protocol";
 import { clearVendorCredentialEnv } from "./providerBinding.js";
 import { probeVersion } from "./capabilities.js";
+import { copyLoginEmbedded } from "./embeddedLogin.js";
+import { openGuidedLogin } from "./guidedLogin.js";
+import { managedCliEntry } from "./usageProbe.js";
 
 /**
  * An interactive login for one installation of a runtime, run on this
@@ -396,6 +399,46 @@ export function createLoginInputGovernor(now: () => number = Date.now): (data: s
   };
 }
 
+/** Codex or Claude Code sign-in without a terminal; the same copy, HOME and state a terminal login uses. */
+function openGuidedSession(
+  frame: LoginOpenFrame,
+  send: (frame: HostDaemonFrame) => void,
+  log: (line: string) => void,
+): LoginSession {
+  if (!supportsGuidedLogin(frame.runtime_key)) throw new Error("This runtime has no guided login");
+  const resolved = resolveLoginCommand(frame);
+  const own = frame.installation === OWN_INSTALLATION;
+  const entry = own
+    ? { command: resolved.command[0]!, args: [] }
+    : managedCliEntry({ ...readToolManifestSync(frame.runtime_key, frame.installation)!, login_command: resolved.command, login: resolved.login });
+  if (!entry) throw new Error("Reinstall this managed copy before signing in");
+  const env = { ...resolved.env, TERM: "dumb" };
+  // As for a terminal login: replacing this copy waits until the session ends.
+  const releaseLogin = holdRuntimeKey(frame.runtime_key);
+  log(`guided login ${frame.runtime_key} ${frame.installation}: started`);
+  const opened = openGuidedLogin({
+    runtimeKey: frame.runtime_key, flow: frame.guided_flow ?? "device_code", entry, env, home: resolved.home,
+    prompt: (prompt) => send({ type: "login_prompt", session_id: frame.session_id, prompt }),
+    async verify() {
+      if (await loggedIn(frame.runtime_key, resolved.home, resolved.state) !== true) return false;
+      const [command, ...args] = resolved.verification_command ?? [];
+      return !command || await probeVersion(command, 4000, { args, env, cwd: resolved.home }) ? true : null;
+    },
+    done({ outcome, loggedIn: state, detail }) {
+      releaseLogin();
+      terminalSessions.delete(session);
+      if (sessions.get(frame.session_id) === session) sessions.delete(frame.session_id);
+      log(`guided login ${frame.runtime_key} ${frame.installation}: ${outcome}`);
+      send({ type: "login_exit", session_id: frame.session_id, exit_code: outcome === "completed" ? 0 : 1, logged_in: state, outcome, detail });
+    },
+  });
+  // Input is bounded by the wire schema and read at most once, as one code.
+  const session: LoginSession = opened;
+  sessions.set(frame.session_id, session);
+  terminalSessions.add(session);
+  return session;
+}
+
 export function openLoginSession(
   frame: LoginOpenFrame,
   send: (frame: HostDaemonFrame) => void,
@@ -408,6 +451,7 @@ export function openLoginSession(
     sessions.set(frame.session_id, session);
     return session;
   }
+  if (frame.login_action === "guided") return openGuidedSession(frame, send, log);
   if (!terminalAuthAvailable()) throw new Error("Interactive login requires the script(1) terminal utility on this host.");
   const resolved = resolveLoginCommand(frame);
   const pty = ptyArgv(resolved.command);
@@ -434,6 +478,9 @@ export function openLoginSession(
           loginState = code === 0 ? false : null;
         } else if (frame.auth_method?.type === "terminal" || frame.login_action === "cli") {
           loginState = code === 0;
+        } else if (await copyLoginEmbedded(resolved.state, frame.runtime_key, frame.installation, resolved.command[0]!)) {
+          send({ type: "login_output", session_id: frame.session_id,
+            data: "\r\n[rainver] This CLI version stores accounts together with its own sessions, so isolated Agent sessions cannot use an account added here. Use a Model Provider for Agents.\r\n" });
         } else {
           loginState = await loggedIn(frame.runtime_key, resolved.home, resolved.state);
         }

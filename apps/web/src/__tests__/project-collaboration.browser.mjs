@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
-import { phdPluginId, phdFrontendEntries } from './phd-plugin-fixture.mjs'
+import { phdPluginId, phdDescriptor } from './phd-plugin-fixture.mjs'
 import { work as attentionWork, page as attentionPage } from '../modules/agent_work/fixtures.test-support.ts'
 
 // The built app's Project Agents and Rooms entries, with synthetic APIs only.
@@ -938,7 +938,11 @@ for (const [locale, theme] of [['en', 'dark'], ['zh-CN', 'light']]) {
         const content = page.locator('[data-project-area-content]')
         const fab = page.getByRole('button', { name: capture, exact: true })
         const footer = sidecar.getByRole('link', { name: locale === 'en' ? 'Open in Room' : '在 Room 中打开' }).locator('..')
+        // Below 1280px the chat starts closed, so the content is not squeezed.
+        if (width === 1024) await page.getByRole('button', { name: locale === 'en' ? 'Open Project chat' : '打开项目对话' }).click()
         await footer.waitFor()
+        // The conversation body is its own chunk; the panel reaches its shape once it is in.
+        await sidecar.getByRole('textbox').first().waitFor()
         const viewport = await page.evaluate(() => document.documentElement.clientWidth)
         // Its Tailwind offset: 1.25rem from the content edge and the bottom.
         const gap = await page.evaluate(() => 1.25 * parseFloat(getComputedStyle(document.documentElement).fontSize))
@@ -965,7 +969,9 @@ for (const [locale, theme] of [['en', 'dark'], ['zh-CN', 'light']]) {
         await page.keyboard.press('ArrowLeft')
         await page.keyboard.press('ArrowLeft')
         const resized = await box(sidecar)
-        assert.ok(resized.width > panel.width + 30, JSON.stringify({ panel, resized }))
+        // Where the row is narrow the chat already has all the page beside it can spare.
+        if (width === 1024) assert.ok(Math.abs(resized.width - panel.width) <= 1, JSON.stringify({ panel, resized }))
+        else assert.ok(resized.width > panel.width + 30, JSON.stringify({ panel, resized }))
         await placed(resized.left, 'resized')
         // The open capture box sits at the same corner, still outside the chat, and closes again.
         await fab.click()
@@ -986,19 +992,19 @@ for (const [locale, theme] of [['en', 'dark'], ['zh-CN', 'light']]) {
           await page.mouse.move(x - 300, y, { steps: 8 })
           await page.mouse.up()
           const widest = await box(sidecar)
-          assert.ok(widest.width > resized.width + 100, JSON.stringify({ widest, resized }))
+          assert.ok(Math.abs(widest.width - resized.width) <= 1 && widest.left - area.left >= 419, JSON.stringify({ widest, resized, area }))
           await placed(widest.left, 'max-width')
           await fab.click()
           const fallback = await box(dialog)
           assert.ok(fallback.left >= area.left + gap - 1, JSON.stringify({ fallback, area }))
-          assert.ok(fallback.right > widest.left && fallback.right <= viewport - gap + 1, JSON.stringify({ fallback, widest }))
+          assert.ok(fallback.right <= viewport - gap + 1, JSON.stringify({ fallback, widest }))
           await page.screenshot({ path: `${shots}/capture-max-chat-${locale}-${theme}.png` })
           await page.getByRole('button', { name: closeCapture, exact: true }).click()
         }
-        // Closing the chat returns the content edge, and the control, to the viewport edge.
+        // Closing the chat returns the content edge, and the control, to the workspace edge.
         await sidecar.getByRole('button', { name: locale === 'en' ? 'Close Project chat' : '关闭项目对话' }).click()
         await sidecar.waitFor({ state: 'detached' })
-        await placed(viewport, 'closed')
+        await placed((await box(content)).right, 'closed')
         await page.screenshot({ path: `${shots}/capture-closed-chat-${locale}-${theme}-${width}.png` })
         await page.getByRole('button', { name: locale === 'en' ? 'Open Project chat' : '打开项目对话' }).click()
         await sidecar.waitFor()
@@ -1190,6 +1196,184 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 1
   })
 }
 
+for (const theme of ['light', 'dark']) {
+  test(`PhD navigation keeps the same selected entry in standalone and Project views (${theme})`, async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, serviceWorkers: 'block' })
+    try {
+      await page.addInitScript(theme => {
+        localStorage.setItem('rainver:locale', 'en')
+        localStorage.setItem('rainver:theme', theme)
+        localStorage.setItem('project.sidecar.project-collab.open', 'false')
+      }, theme)
+      await mockApi(page)
+      const phd = { ...project, overview_template: phdPluginId }
+      await page.route('**/api/v1/**', route => {
+        const path = new URL(route.request().url()).pathname.replace('/api/v1', '')
+        const ok = json => route.fulfill({ json })
+        const result = data => ok({ status: 'succeeded', data })
+        switch (path) {
+          case '/projects': return ok(pageOf([phd]))
+          case `/projects/${project.id}`: return ok(phd)
+          case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled: true, visible: true } } })
+          case '/plugins': return ok({ items: [{ descriptor: phdDescriptor, effective: { enabled: true } }] })
+          case '/queries/official_plugin.project_binding.list': return result({ project_id: project.id, can_manage: true, items: [
+            { plugin_id: phdPluginId, status: 'bound', effective: true, plugin_enabled: true },
+          ] })
+          case '/sources/gmail/digests': return ok({ digests: [] })
+          case '/queries/source.gmail.application_updates.project_list': return result({ automations: [] })
+          case '/queries/plugin.phd_application.reminder.get': return result({enabled: true, zone: 'UTC', snooze_until: null, item_snoozes: {}})
+          case `/projects/${project.id}/board`: return ok({cards: []})
+          case '/activity': return ok([])
+          case '/queries/plugin.phd_application.application.summary': return result({
+            total: 0, open: 0, by_status: {}, materials: {done: 0, total: 0}, funding: {total: 0, open: 0},
+            upcoming: [], overview: {records: []}, recent_changes: [],
+          })
+          case '/queries/plugin.phd_application.opportunity_schedule.get': return result(null)
+          case '/queries/plugin.phd_application.opportunity_schedule.list': return result({items: []})
+          case '/queries/plugin.phd_application.opportunity.list':
+          case '/queries/plugin.phd_application.application.list':
+          case '/queries/plugin.phd_application.contact.list': return result({ items: [] })
+          default: return route.fallback()
+        }
+      })
+      await page.goto(baseUrl + '/apply')
+      await page.getByRole('link', { name: project.name }).click()
+      const standaloneNav = page.locator('[data-plugin-standalone] nav')
+      await standaloneNav.getByRole('link', {name: 'Applications', exact: true}).click()
+      const background = link => link.evaluate(el => getComputedStyle(el).backgroundColor)
+      const selection = []
+      for (const standalone of [true, false]) {
+        await page.getByText('No applications yet.', { exact: true }).waitFor()
+        const nav = page.locator(standalone ? '[data-plugin-standalone] nav' : '[data-project-navigation]')
+        const selected = nav.locator('a[aria-current="page"]')
+        assert.equal(await selected.innerText(), 'Applications')
+        const sibling = nav.getByRole('link', { name: 'Supervisors' })
+        const surface = await background(standalone ? page.locator('[data-plugin-standalone] header') : nav)
+        const resting = await background(sibling)
+        await sibling.hover()
+        const hovered = await background(sibling)
+        assert.notEqual(hovered, resting)
+        assert.notEqual(hovered, surface)
+        const active = await background(selected)
+        assert.notEqual(active, surface)
+        assert.notEqual(hovered, active)
+        selection.push(active)
+        await page.screenshot({ path: `${shots}/phd-nav-${standalone ? 'standalone' : 'project'}-${theme}.png`, animations: 'disabled' })
+        if (standalone) await page.getByRole('link', { name: 'Open in Rainver' }).click()
+      }
+      assert.equal(new URL(page.url()).pathname, `${base}/plugins/${phdPluginId}/board`)
+      const rooms = page.locator('[data-project-navigation] a[href$="/rooms"]')
+      await rooms.click()
+      await page.locator('[data-project-navigation] a[href$="/rooms"][aria-current="page"]').waitFor()
+      const builtIn = await background(rooms)
+      assert.deepEqual(selection, [builtIn, builtIn])
+    } finally { await page.close() }
+  })
+}
+
+// A search rule set through schedule control in a conversation (e.g. every 17 minutes) reads as that rule, in the
+// reader's language, on the Opportunities search view and its compact line; once the rule has no run left (its end
+// passed, or its single round ran) the page says what brings the search back.
+for (const [locale, theme, width] of [['en', 'light', 390], ['zh-CN', 'light', 390], ['en', 'dark', 1280], ['zh-CN', 'dark', 1280]]) {
+  test(`PhD custom search schedule reads as its rule (${locale}, ${theme}, ${width})`, async () => {
+    const en = locale === 'en'
+    const mobile = width < 1024
+    const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile })
+    page.setDefaultTimeout(12000)
+    try {
+      await page.addInitScript(([nextLocale, nextTheme, projectId]) => {
+        localStorage.setItem('rainver:locale', nextLocale)
+        localStorage.setItem('rainver:theme', nextTheme)
+        localStorage.setItem(`project.sidecar.${projectId}.open`, 'false')
+      }, [locale, theme, project.id])
+      await mockApi(page)
+      const phd = { ...project, overview_template: phdPluginId }
+      const searchDefaults = {search_id: 'search-1', frequency: 'weekly', timezone: 'Asia/Tokyo', criteria: ['Systems PhD positions with a deliberately long direction that wraps on a phone'],
+        scope_kind: 'specific', source_preset: 'uk_then_europe', revision: 'schedule-revision', status: 'active', batch_id: null,
+        immediate_pending: false, outcome: 'saved', failure_reason: null, consecutive_failures: 0, auto_paused: false, last_success: null}
+      let schedule = {...searchDefaults, next_run_at: '2026-11-10T09:17:00.000Z', schedule: {kind: 'interval', every_minutes: 17, timezone: 'Asia/Tokyo'}}
+      let searches = null
+      const controls = []
+      await page.route('**/api/v1/**', route => {
+        const path = new URL(route.request().url()).pathname.replace('/api/v1', '')
+        const ok = json => route.fulfill({ json })
+        const result = data => ok({ status: 'succeeded', data })
+        switch (path) {
+          case '/projects': return ok(pageOf([phd]))
+          case `/projects/${project.id}`: return ok(phd)
+          case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled: true, visible: true } } })
+          case '/plugins': return ok({ items: [{ descriptor: phdDescriptor, effective: { enabled: true } }] })
+          case '/queries/official_plugin.project_binding.list': return result({ project_id: project.id, can_manage: true, items: [
+            { plugin_id: phdPluginId, status: 'bound', effective: true, plugin_enabled: true },
+          ] })
+          case '/sources/gmail/digests': return ok({ digests: [] })
+          case '/queries/source.gmail.application_updates.project_list': return result({ automations: [] })
+          case '/queries/plugin.phd_application.reminder.get': return result({enabled: true, zone: 'UTC', snooze_until: null, item_snoozes: {}})
+          case '/activity': return ok([])
+          case '/queries/plugin.phd_application.opportunity_schedule.get': return result(schedule)
+          case '/queries/plugin.phd_application.opportunity_schedule.list': return result({items: searches ?? (schedule ? [schedule] : [])})
+          case '/actions/plugin.phd_application.opportunity_schedule.control': {
+            const body = route.request().postDataJSON()
+            controls.push(body)
+            const target = searches.find(item => item.search_id === body.search_id)
+            return result({...target, status: 'paused', next_run_at: null, revision: 'paused-revision'})
+          }
+          case '/queries/plugin.phd_application.opportunity_schedule.readiness': return result('ready')
+          case '/queries/plugin.phd_application.opportunity.list':
+          case '/queries/plugin.phd_application.application.list':
+          case '/queries/plugin.phd_application.contact.list': return result({ items: [] })
+          default: return route.fallback()
+        }
+      })
+      const opportunities = `${baseUrl}${base}/plugins/${phdPluginId}/opportunities`
+      const content = page.locator('main')
+      const custom = en ? 'Custom schedule (set in conversation)' : '自定义时间（在对话中设置）'
+      const every17 = en ? /Every 17 minute/ : /每 ?17 ?分钟/
+      const noOverflow = async (label) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), `no overflow: ${label}`)
+
+      await page.goto(`${opportunities}?view=search`)
+      const line = content.getByText(custom, {exact: false}).first()
+      await line.waitFor()
+      assert.match(await line.innerText(), every17)
+      await content.getByText(en ? 'The custom schedule stays while frequency and time zone are unchanged; changing either replaces it.'
+        : '频率和时区不变时保留自定义时间；修改其中任一项会替换它。', {exact: true}).waitFor()
+      await noOverflow('active rule')
+      await page.screenshot({path: `${shots}/phd-search-rule-${locale}-${theme}-${width}.png`, animations: 'disabled', fullPage: true})
+
+      // A single round that already ran: still on, nothing due; the page says what brings it back.
+      schedule = {...searchDefaults, next_run_at: null, schedule: {kind: 'once', at: '2026-11-10T09:00:00.000Z'}}
+      await page.goto(`${opportunities}?view=search`)
+      await content.getByText(en ? 'This custom schedule has no further run. Set a new one in a conversation, or save the search here to return to its daily or weekly time.'
+        : '此自定义时间已没有后续运行。可在对话中设置新的时间，或在此保存搜索以恢复每天或每周的时间。', {exact: true}).waitFor()
+      await noOverflow('ended rule')
+      await page.screenshot({path: `${shots}/phd-search-rule-ended-${locale}-${theme}-${width}.png`, animations: 'disabled', fullPage: true})
+
+      // Several independent searches in one Project (ADR 0039 §3): each its own card, controlled by its own id, and
+      // another one — also identical — added on purpose.
+      const second = {...searchDefaults, search_id: 'search-2', criteria: ['Systems PhD positions with a deliberately long direction that wraps on a phone'],
+        frequency: 'daily', timezone: 'Europe/London', next_run_at: '2026-11-11T09:00:00.000Z', revision: 'second-revision'}
+      searches = [{...schedule, revision: 'first-revision'}, second]
+      await page.goto(`${opportunities}?view=search`)
+      const searchTitle = en ? 'Recurring search' : '定时搜索'
+      await content.getByText(`${searchTitle} 1`, {exact: true}).waitFor()
+      await content.getByText(`${searchTitle} 2`, {exact: true}).waitFor()
+      await content.getByText(en ? 'Another recurring search' : '另一个定时搜索', {exact: true}).waitFor()
+      const pauses = content.getByRole('button', {name: en ? 'Pause search' : '暂停搜索', exact: true})
+      assert.equal(await pauses.count(), 2)
+      await pauses.nth(1).click()
+      await content.getByText(en ? 'Paused' : '已暂停', {exact: false}).first().waitFor()
+      assert.deepEqual(controls.map(({search_id, action, expected_revision}) => ({search_id, action, expected_revision})),
+        [{search_id: 'search-2', action: 'pause', expected_revision: 'second-revision'}])
+      assert.equal(await pauses.count(), 1, 'only the paused search lost its pause control')
+      await content.getByRole('button', {name: en ? 'Add another search' : '再添加一个搜索', exact: true}).click()
+      await content.getByText(en ? 'This starts a separate search with its own schedule, even if its criteria match one you already have. Your other searches stay as they are.'
+        : '这会新建一个独立的搜索，有自己的时间安排，即使条件与已有搜索相同。已有的搜索保持不变。', {exact: true}).waitFor()
+      await noOverflow('several searches')
+      await page.screenshot({path: `${shots}/phd-search-several-${locale}-${theme}-${width}.png`, animations: 'disabled', fullPage: true})
+    } finally { await page.close() }
+  })
+}
+
 for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 390], ['en', 'light', 1280], ['zh-CN', 'dark', 390]]) {
   test(`PhD Project layout and assistant entry (${locale}, ${theme}, ${width})`, async () => {
     const en = locale === 'en'
@@ -1242,7 +1426,6 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       let alerts = [alert('home-alert'), alert('other-alert', `${base}/tasks/phd-task`),
         alert('unmatched-alert', batchTarget, 'A result outside this batch')]
       const archived = []
-      let snapshots = 0
       let failBatch = false
       let failArchive = false
       let failedArchiveKey
@@ -1255,7 +1438,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       const application = {
         id: 'history-application', track: 'phd', institution: 'Fixture University', program: 'Systems PhD',
         department: null, intake: null, submission: null, status: 'interview', result_note: null, source: null,
-        archived: false, revision: 2, updated_at: now, next_deadline: null, deadlines: 0, materials: {done: 0, total: 0},
+        archived: false, revision: 2, updated_at: now, next_deadline: null, deadline_count: 0, materials: {done: 0, total: 0},
         funding_ids: [], applies_to: [], owned_by_caller: true,
       }
       const applicationChange = {
@@ -1286,7 +1469,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
         switch (path) {
           case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled, visible: enabled } } })
           case '/plugins': return catalogFails ? route.fulfill({ status: 503, json: {} }) : ok({ items: [{
-            descriptor: { id: phdPluginId, version: '1.0.0', frontend_entries: phdFrontendEntries },
+            descriptor: phdDescriptor,
             effective: { enabled },
           }] })
           case '/queries/official_plugin.project_binding.list': return result({ project_id: phd.id, can_manage: true, items: [{
@@ -1368,11 +1551,17 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
           case `/runtime-context/room-conversations/${conversation.id}/retrieval`: return ok({ enabled: false, preferred_domains: [] })
           case '/agent-roles': return ok([role])
           case '/agents': return ok([reviewer])
+          case '/queries/plugin.phd_application.reminder.get': return result({enabled: true, zone: 'UTC', snooze_until: null, item_snoozes: {}})
           case '/queries/plugin.phd_application.application.summary': return result({
             total: 0, open: 0, by_status: {}, materials: { done: 0, total: 0 }, funding: { total: 0, open: 0 }, upcoming: [], recent_changes: [applicationChange],
+            overview: {records: [{
+              id: application.id, revision: application.revision, track: application.track, institution: application.institution,
+              program: application.program, status: application.status, submission: null, archived: false,
+              opportunity_closed: false, pending_materials: 0, items: [],
+            }]},
           })
           case '/queries/plugin.phd_application.application.get':
-            return result({application: {...application, notes: null, created_at: now}, deadlines: [], materials: [], funding: [], applies_to: [], history: [applicationChange]})
+            return result({application: {...application, notes: null, created_at: now}, items: [], materials: [], funding: [], applies_to: [], history: [applicationChange]})
           case '/queries/plugin.phd_application.contact.list': return result({items: []})
           case '/queries/plugin.phd_application.application.list': return result({items: []})
           case '/queries/plugin.phd_application.opportunity.list':
@@ -1384,10 +1573,10 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
           case '/queries/plugin.phd_application.opportunity_search.get':
             return failBatch ? route.fulfill({status: 503, json: {}}) : result(batch)
           case '/queries/plugin.phd_application.opportunity_schedule.get': return result(schedule)
+          case '/queries/plugin.phd_application.opportunity_schedule.list': return result({items: schedule ? [schedule] : []})
           case '/queries/plugin.phd_application.opportunity_schedule.readiness': return result('ready')
           case '/activity':
             if (new URL(route.request().url()).searchParams.get('source_type') !== 'operational_alert') return route.fallback()
-            ++snapshots
             return ok(alerts)
           case '/actions/plugin.phd_application.opportunity.prepare_outreach':
             outreach.push(route.request().postDataJSON())
@@ -1413,10 +1602,10 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       const toggle = navigation.getByRole('button', { name: en ? /Project navigation/ : /项目导航/ })
       const nav = navigation.locator('nav')
       const content = page.locator('[data-project-area-content]')
-      const overview = en ? 'Overview' : '概览'
-      const applications = en ? 'Applications' : '申请'
+      const overview = en ? 'Overview' : '工作台'
+      const applications = en ? 'Applications' : '申请总表'
       const shortcut = content.getByRole('button', { name: en ? 'Find opportunities with the assistant' : '请助手查找机会' })
-      const pulse = content.getByRole('link', { name: 'All updates', exact: true })
+      const pulse = content.getByRole('link', { name: en ? 'All updates' : '全部动态', exact: true })
       await pulse.waitFor()
       await page.screenshot({ path: `${shots}/phd-fallback-${locale}-${theme}-${width}.png`, animations: 'disabled' })
       catalogFails = false
@@ -1424,15 +1613,16 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       await shortcut.waitFor()
       const setup = content.getByTestId('plugin-agent-setup')
       await setup.waitFor()
-      const nextUp = content.getByRole('heading', { name: en ? 'Next up' : '接下来', exact: true })
+      const nextUp = content.getByRole('region', { name: en ? 'Coming up' : '近期日程', exact: true })
       const nextUpHandle = await nextUp.elementHandle()
-      assert.ok(await setup.evaluate((card, heading) => Boolean(heading && card.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING), nextUpHandle))
+      assert.ok(await setup.evaluate((card, heading) => Boolean(heading && heading.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING), nextUpHandle))
       await pulse.waitFor({ state: 'detached' })
       await content.getByRole('link', { name: en ? 'Draft research statement' : '准备研究陈述' }).waitFor()
       await page.getByText('Unavailable in collaboration fixture', { exact: true }).waitFor({ state: 'hidden' })
-      await content.getByRole('heading', { name: en ? 'Recent application changes' : '最近申请变更' }).waitFor()
+      const recentChanges = content.getByRole('button', { name: en ? /^Recent application changes/ : /^最近申请变更/ })
+      await recentChanges.click()
       await page.screenshot({ path: `${shots}/phd-overview-${locale}-${theme}-${width}.png`, animations: 'disabled' })
-      await content.getByRole('link', { name: 'Fixture University · Systems PhD' }).click()
+      await content.getByRole('link', {name: 'Fixture University · Systems PhD'}).and(content.locator('a[href*="history=history-status"]')).click()
       const historySection = content.getByRole('region', {name: en ? 'Application history' : '申请历史'})
       const selectedChange = historySection.locator('[aria-current="true"]')
       await selectedChange.waitFor()
@@ -1443,11 +1633,11 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       await shortcut.waitFor()
       if (mobile) await toggle.click()
       assert.deepEqual(await nav.getByRole('link').allTextContents(), en
-        ? [overview, 'Opportunities', applications, 'Supervisors', 'Materials', 'Tasks', 'Agents', 'Rooms', 'Updates']
-        : [overview, '机会', applications, '导师', '材料', '任务', 'Agent', 'Room', '动态'])
+        ? [overview, applications, 'Opportunities', 'Supervisors', 'Materials', 'Tasks', 'Notes', 'Files & Code', 'Agents', 'Rooms', 'Updates']
+        : [overview, applications, '申请机会', '导师联系', '申请材料', '任务看板', '项目笔记', '文件与代码', '项目助手', '讨论室', '项目动态'])
       await page.screenshot({ path: `${shots}/phd-navigation-${locale}-${theme}-${width}.png`, animations: 'disabled' })
-      assert.equal(snapshots, 0, 'Project overview previews never capture or acknowledge inbox alerts')
-      const opportunitiesEntry = nav.getByRole('link', { name: en ? 'Opportunities' : '机会', exact: true })
+      assert.deepEqual(archived, [], 'Reading reminders in Overview does not acknowledge them')
+      const opportunitiesEntry = nav.getByRole('link', { name: en ? 'Opportunities' : '申请机会', exact: true })
       if (mobile) await opportunitiesEntry.tap()
       else await opportunitiesEntry.press('Enter')
       const resultsHeading = content.getByRole('heading', {name: en ? 'Opportunity results' : '机会结果', exact: true})
@@ -1595,7 +1785,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
         await content.getByRole('link', {name: lead.title, exact: true}).scrollIntoViewIfNeeded()
         await leadAcknowledgement
         phd.current_user_can_write = true
-        schedule = {frequency: 'weekly', timezone: 'Europe/London', criteria: ['Current direction'],
+        schedule = {search_id: 'search-1', frequency: 'weekly', timezone: 'Europe/London', criteria: ['Current direction'],
           scope_kind: 'specific', source_preset: 'uk_then_europe', revision: 'schedule-revision',
           status: 'paused', batch_id: null, next_run_at: null, immediate_pending: false, outcome: 'failed',
           failure_reason: 'round_ended_without_batch', consecutive_failures: 1, auto_paused: true, last_success: null}
@@ -1612,10 +1802,21 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
         assert.equal(await content.getByRole('textbox', {name: /Criteria used/}).inputValue(), 'Proposed direction')
         await content.getByRole('button', {name: 'Cancel', exact: true}).click()
         await content.getByText('Current direction', {exact: true}).waitFor()
+        // A rule set through schedule control in a conversation reads as a custom schedule, with what keeps it.
+        schedule = {...schedule, status: 'active', auto_paused: false, failure_reason: null, outcome: 'saved', timezone: 'Asia/Tokyo',
+          next_run_at: '2026-11-10T23:30:00.000Z', schedule: {kind: 'calendar', times: ['08:30', '20:00'], weekdays: [1, 2, 3, 4, 5], timezone: 'Asia/Tokyo'},
+          schedule_description: 'on weekdays at 08:30, 20:00 (Asia/Tokyo)'}
+        await page.goto(`${baseUrl}${opportunitiesPath}?view=search`)
+        await content.getByText(/Custom schedule \(set in conversation\): .*08:30.*20:00/).waitFor()
+        await content.getByText('The custom schedule stays while frequency and time zone are unchanged; changing either replaces it.', {exact: true}).waitFor()
+        await page.screenshot({path: `${shots}/phd-search-custom-schedule-${locale}-${theme}-${width}.png`, animations: 'disabled'})
+        // The compact line above results shows the rule itself.
+        await page.goto(baseUrl + opportunitiesPath)
+        await content.getByText(/^Active · .*08:30.*20:00/).first().waitFor()
       }
       if (mobile) await toggle.click()
-      await nav.getByRole('link', { name: en ? 'Updates' : '动态', exact: true }).click()
-      await content.getByRole('heading', { name: 'Updates', exact: true }).waitFor()
+      await nav.getByRole('link', { name: en ? 'Updates' : '项目动态', exact: true }).click()
+      await content.getByRole('heading', { name: en ? 'Updates' : '项目动态', exact: true }).waitFor()
       if (mobile) await toggle.click()
       const applicationsLink = nav.getByRole('link', { name: applications, exact: true })
       if (mobile) await applicationsLink.tap()
@@ -1625,7 +1826,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
       assert.match(page.url(), /\/plugins\/phd_application\/board$/)
       await page.screenshot({ path: `${shots}/phd-applications-${locale}-${theme}-${width}.png`, animations: 'disabled' })
       if (mobile) await toggle.click()
-      const materialsLink = nav.getByRole('link', { name: en ? 'Materials' : '材料', exact: true })
+      const materialsLink = nav.getByRole('link', { name: en ? 'Materials' : '申请材料', exact: true })
       if (mobile) await materialsLink.tap()
       else await materialsLink.press('Enter')
       await content.getByText('Unlinked note', { exact: false }).waitFor()
@@ -1716,7 +1917,7 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 3
         await page.evaluate(([kind, projectId]) => window.dispatchEvent(kind === 'disable'
           ? new CustomEvent('rainver:plugin-state-changed')
           : new CustomEvent('rainver:project-plugin-bindings-changed', { detail: { projectId } })), [change, phd.id])
-        await nav.getByRole('link', { name: en ? 'Board' : '看板', exact: true }).waitFor()
+        await nav.getByRole('link', { name: en ? 'Board' : '任务看板', exact: true }).waitFor()
         await shortcut.waitFor({ state: 'detached' })
         await pulse.waitFor()
         await page.screenshot({ path: `${shots}/phd-${change}-${locale}-${theme}-${width}.png`, animations: 'disabled' })
@@ -1741,6 +1942,11 @@ for (const width of [1280, 390]) {
     try {
       await mockApi(page)
       await page.goto(baseUrl + `${base}/rooms?room=${mainline.id}&conversation=${conversation.id}`)
+      const details = page.getByRole('button', { name: width < 1024 ? 'Conversations and Room details' : 'Conversation details and notes' })
+      await details.waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Citing notes' }).count(), 0)
+      await details.click()
+      await page.getByRole('button', { name: 'Copy link for Notes' }).waitFor()
       await page.getByRole('button', { name: 'Citing notes' }).click()
       const link = page.getByRole('link', { name: 'Discussion notes' })
       assert.equal(await link.getAttribute('href'),
@@ -1754,6 +1960,8 @@ for (const width of [1280, 390]) {
         route.fulfill({ json: pageOf([{ ...conversation, status: 'archived' }]) }))
       await page.reload()
       await page.getByText(conversation.title, { exact: true }).first().waitFor()
+      if (!await page.getByRole('dialog').isVisible()) await details.click()
+      await page.getByText(/Who answers is chosen per message/).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Citing notes' }).count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Copy link for Notes' }).count(), 0)
     } finally {
@@ -1839,8 +2047,8 @@ for (const [width, locale, theme] of [[1024, 'en', 'dark'], [390, 'zh-CN', 'ligh
         json: { items: [{ id: 'key-note', title: 'Comparison notes', excerpt: 'Use the archived baseline.', updated_at: '2026-11-01T12:00:00.000Z' }], has_more: false },
       }))
       await page.route(`**/api/v1/projects/${project.id}/board`, route => route.fulfill({ json: { cards: [
-        { id: 'finished-task', title: 'Prepare comparison baseline', status: 'done', completed_at: capturedAt },
-        { id: 'older-task', title: 'Old completed task', status: 'done', completed_at: '2026-11-29T12:00:00.000Z' },
+        { id: 'finished-task', title: 'Prepare comparison baseline', status: 'done', responsible: { kind: 'user', id: 'user-collab', display_name: 'Avery' }, active_run_count: 0, updated_at: capturedAt, due_at: null, completed_at: capturedAt },
+        { id: 'older-task', title: 'Old completed task', status: 'done', responsible: { kind: 'user', id: 'user-collab', display_name: 'Avery' }, active_run_count: 0, updated_at: capturedAt, due_at: null, completed_at: '2026-11-29T12:00:00.000Z' },
       ] } }))
       await page.route(`**/api/v1/projects/${project.id}/updates?*`, route => {
         const cursor = new URL(route.request().url()).searchParams.get('cursor')
@@ -1940,7 +2148,7 @@ for (const [locale, width] of [['en', 1280], ['zh-CN', 390]]) {
         const result = data => ok({ status: 'succeeded', data })
         switch (path) {
           case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled: true, visible: true } } })
-          case '/plugins': return ok({ items: [{descriptor: {id: phdPluginId, version: '1.0.0', frontend_entries: phdFrontendEntries}, effective: {enabled: true}}] })
+          case '/plugins': return ok({ items: [{descriptor: phdDescriptor, effective: {enabled: true}}] })
           case '/queries/official_plugin.project_binding.list': return result({project_id: project.id, can_manage: true, items: [{
             plugin_id: phdPluginId, status: 'bound', effective: true, plugin_enabled: true,
           }]})

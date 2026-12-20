@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { link as link_, lstat, mkdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import type { ProviderBindingFrame } from "./execution.js";
 
 /** Replaced with the absolute profile directory when files are written. */
@@ -74,6 +75,7 @@ const ALLOWED_AMBIENT_KEYS = new Set([
  *   needs, so dropping them costs nothing this rule is protecting.
  */
 const ALL_VENDOR_CREDENTIAL_PREFIXES = [
+  "MINIMAX_", "MAVIS_", "__MAVIS_", "MCODE_",
   "ANTHROPIC_",
   "CLAUDE_",
   "CODEX_",
@@ -193,6 +195,7 @@ const VENDOR_STATE_ROOT_KEYS = [
   "CLAUDE_CONFIG_DIR",
   "CODEX_HOME",
   "OPENCODE_CONFIG",
+  "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR",
   "GEMINI_CONFIG_DIR",
   "RAINVER_ANTIGRAVITY_STATE_DIR",
 ] as const;
@@ -240,6 +243,8 @@ export async function materializeProviderBinding(
   profileRoot: string,
   loginHome: string | null,
   log: (line: string) => void = () => {},
+  /** This copy keeps its login inside its state store (`embeddedLogin.ts`): nothing is linked. */
+  loginEmbedded = false,
 ): Promise<Record<string, string>> {
   const root = resolve(profileRoot);
   await mkdir(root, { recursive: true, mode: 0o700 });
@@ -247,7 +252,15 @@ export async function materializeProviderBinding(
   if (login && binding.credential_source !== "host_login") {
     throw new Error("A provider-bound runtime must not use the Host's login credential");
   }
-  if (login && !login.shared_credential_env) await linkLoginCredential(root, login, loginHome, log);
+  if (login?.path_bound_login) throw new Error("A path-bound login requires an isolated mount");
+  if (login && loginEmbedded) {
+    const file = join(login.home_subdir, login.credential_file);
+    await withholdLegacyCredential(
+      resolveInsideProfile(root, file),
+      loginHome ? resolveInsideProfile(resolve(loginHome), file) : null,
+      log,
+    );
+  } else if (login && !login.shared_credential_env) await linkLoginCredential(root, login, loginHome, log);
 
   for (const file of binding.files) {
     const target = resolveInsideProfile(root, file.relative_path);
@@ -264,7 +277,7 @@ export async function materializeProviderBinding(
   for (const [key, relative] of Object.entries(binding.profile_env)) {
     env[key] = relative === "." ? root : resolveInsideProfile(root, relative);
   }
-  if (login?.shared_credential_env) {
+  if (login?.shared_credential_env && !loginEmbedded) {
     if (!loginHome) throw new Error("Cannot locate this installation's shared login home");
     const storage = resolveInsideProfile(resolve(loginHome), login.home_subdir);
     resolveInsideProfile(storage, login.credential_file);
@@ -311,7 +324,7 @@ export async function materializeProviderBinding(
  */
 async function linkLoginCredential(
   profileRoot: string,
-  link: NonNullable<ProviderBindingFrame["login_link"]>,
+  link: Extract<NonNullable<ProviderBindingFrame["login_link"]>, { credential_file: string }>,
   loginHome: string | null,
   log: (line: string) => void,
 ): Promise<void> {
@@ -384,6 +397,35 @@ async function linkLoginCredential(
   }
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   await linkOrHardLink(source, target);
+}
+
+/**
+ * Takes a credential file an older version of the CLI used out of the way
+ * before a version that embeds its login starts. That version imports the file
+ * into a new store, and the imported account would stay there after the person
+ * logged out. Removes only what this daemon put there (a symlink, or the hard
+ * link Windows falls back to). A private file may hold the only live refresh
+ * token, so it is kept under a name of its own: going back to the older version
+ * and upgrading again sets another one aside, and `rename` replaces silently.
+ */
+async function withholdLegacyCredential(
+  target: string,
+  source: string | null,
+  log: (line: string) => void,
+): Promise<void> {
+  // `bigint`: an NTFS file id does not fit a double, and two ids that round to
+  // the same number would have this delete a private credential.
+  const current = await lstat(target, { bigint: true }).catch(() => null);
+  if (!current) return;
+  const original = source ? await stat(source, { bigint: true }).catch(() => null) : null;
+  if (current.isSymbolicLink() || (original && original.ino === current.ino && original.dev === current.dev)) {
+    await rm(target, { force: true });
+    log(`${target}: removed the login link; this CLI version would import the login into the Agent's own store`);
+    return;
+  }
+  const kept = `${target}.rainver-withheld-${randomUUID()}`;
+  await rename(target, kept);
+  log(`${target}: set aside as ${basename(kept)}; this CLI version would import it into the Agent's own store`);
 }
 
 /**

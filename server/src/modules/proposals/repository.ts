@@ -2,7 +2,7 @@ import type { ServerConfig } from "../../config.js";
 import { proposalChosenOnCard } from "./cardChoice.js";
 import { getDbPool } from "../../db/pool.js";
 import { assertProjectInSpace } from "../projects/access.js";
-import {CodePatchDecisionReceiptSchema, type ProposalOut, type ProposalPage } from "@rainver/protocol";
+import {CodePatchDecisionReceiptSchema, INFORMATION_FOLLOW_PROPOSAL, InformationFollowProposalPayloadSchema, type ProposalOut, type ProposalPage } from "@rainver/protocol";
 import { contentReadSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
 import { isProvenanceSourceType } from "../ontology/entities.js";
 import { proposalTitleParts } from "./titleParts.js";
@@ -355,8 +355,19 @@ export function proposalToOut(row: ProposalRow, now: Date): ProposalOut {
     target_memory_id: stringValue(payload.target_memory_id),
     ...operatorRevision(row.proposal_type, payload),
     ...(proposalChosenOnCard(row.proposal_type, payload) ? { chosen_on_card: true } : {}),
+    ...informationFollowCard(row.proposal_type, payload),
     ...codePatchFields,
   };
+}
+
+/** An owner-only Information follow card's details (only its owner reads the private Proposal). Malformed: none. */
+function informationFollowCard(proposalType: string, payload: Record<string, unknown>): Pick<ProposalOut, "information_follow"> {
+  if (proposalType !== INFORMATION_FOLLOW_PROPOSAL) return {};
+  const parsed = InformationFollowProposalPayloadSchema.safeParse(payload);
+  if (!parsed.success) return {};
+  // The executor binding and similar-set digests are server-only.
+  const { proposal_type: _type, action_id: _action, executor_binding: _binding, similar_here_digest: _similar, ...card } = parsed.data;
+  return { information_follow: card };
 }
 
 /** Whether a maintenance update still waits for the person's revision. */

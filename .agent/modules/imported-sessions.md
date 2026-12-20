@@ -110,8 +110,12 @@ decision.
   not all historical sessions. Browser focus and minute refreshes read cached
   metadata only; they never trigger imports or increase the discovery window.
 - **Browse local conversations** opens a dedicated history picker from
-  Folder settings. The paginated list scrolls inside the picker and keeps the
-  import action visible. It covers the full history the paired CLI exposes for that folder.
+  Folder settings. The paginated list scrolls inside the picker, above a
+  separate footer. The footer shows **Import selected** only when the list
+  contains conversations. It shows **Retry** on error and **Load more** when a
+  next-page cursor is present without an error. The empty message appears only
+  when loading has finished and there are no conversations, no next-page cursor,
+  and no error. The picker covers the full history the paired CLI exposes for that folder.
   Each response includes up to 50 redacted titles, timestamps and selection IDs,
   excludes managed sessions, and is never cached or stored. Preview calls ACP
   `session/list` only. The Host owner with Project write can check up to 200
@@ -240,9 +244,9 @@ being present, and attended consent does not stand in for unattended spending
   batch fixed until the person confirms or cancels. Deleting warns first: the host's copy may already be gone,
   so this can be the only one, and anything already extracted keeps its text
   while its citations stop resolving.
-- **Project conversations** — separate tabs for Rainver conversations and imported history. Rainver
-  conversations open by default. Imported rows and transcripts are marked
-  read-only and use the same localized status badges as Folder settings for
+- **Project conversations** — **Rainver conversations** is the default tab.
+  Open **Imported conversations** to see imported sessions. Rows and transcripts
+  are marked read-only and use the same localized status badges as Folder settings for
   private, partial, in-use and missing-on-host sessions. Only private sessions
   are marked "Only you". The in-use guidance stays beside the transcript and
   folder import controls, with user-facing text in place of raw vendor errors.

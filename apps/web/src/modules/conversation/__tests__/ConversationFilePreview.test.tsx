@@ -66,7 +66,7 @@ describe('Run output links in the current turn', () => {
     </ConversationFilePreview></ConversationScope></MemoryRouter>)
     expect(await screen.findByText(/Already readable/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('link', { name: 'Report' }))
-    expect(await screen.findByRole('dialog')).toHaveTextContent('uploaded files do not include this name')
+    expect(await screen.findByRole('dialog')).toHaveTextContent('files saved with this reply do not include this name')
     expect(runsApi.filePreview).toHaveBeenCalledWith('run-1', '/__run_output__/a.txt', expect.anything(), REF_B)
   })
 })

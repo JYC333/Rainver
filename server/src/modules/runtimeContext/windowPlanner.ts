@@ -12,6 +12,7 @@ import {
   type ModelWindowOverride,
 } from "../usage/modelCatalog.js";
 import { contextItemText } from "./itemNormalizer.js";
+import type { ContextWindowItemMetric } from "./contextTrace.js";
 
 // A product-side cap on optional estimated context, not a claim about any ACP model.
 const RUNTIME_MANAGED_OPTIONAL_ESTIMATE_BUDGET = 16_384;
@@ -37,7 +38,7 @@ export interface WindowPlannerInput {
 }
 
 export class ContextWindowPlanner {
-  plan(input: WindowPlannerInput): { items: ContextItem[]; windowPlan: ContextWindowPlan } {
+  plan(input: WindowPlannerInput): { items: ContextItem[]; windowPlan: ContextWindowPlan; itemMetrics: ContextWindowItemMetric[] } {
     const conflicts = resolveTypedConflicts(input.items);
     const items = conflicts.items;
     assertItems(items, input.currentMessageItemId);
@@ -78,16 +79,28 @@ export class ContextWindowPlanner {
     const decisions: ContextWindowDecision[] = [];
     const allocations: ContextWindowAllocations = {};
     const deliveredItems: ContextItem[] = [];
+    const itemMetrics: ContextWindowItemMetric[] = [];
     for (const originalItem of ordered) {
       let item = originalItem;
+      const originalText = typeof originalItem.payload.text === "string" ? originalItem.payload.text : "";
+      const originalChars = originalText.length;
       if (conflicts.suppressed.has(item.id)) {
         decisions.push({ item_id: item.id, decision: "blocked", reason: "typed_conflict_lower_authority", planned_tokens: 0 });
+        itemMetrics.push({
+          item_id: item.id,
+          original_tokens: originalItem.token_estimate,
+          original_chars: originalChars,
+          delivered_chars: 0,
+          trim_side: null,
+        });
         deliveredItems.push(item);
         continue;
       }
       let plannedTokens = item.token_estimate;
       let decision: ContextWindowDecision["decision"] = "included";
       let reason = item.selection === "ranked" ? "ranked_item_fits" : `${item.selection}_item_reserved`;
+      let deliveredChars = originalChars;
+      let trimSide: "head" | "tail" | null = null;
       if (item.selection === "ranked" && plannedTokens > remaining) {
         if (remaining > 0) {
           const text = trimContextText(contextItemText(item), item.acquisition, remaining);
@@ -95,6 +108,7 @@ export class ContextWindowPlanner {
           if (plannedTokens === 0) {
             decision = "blocked";
             reason = "ranked_item_cannot_materialize_within_window";
+            deliveredChars = 0;
           } else {
             item = {
               ...item,
@@ -103,14 +117,24 @@ export class ContextWindowPlanner {
             };
             decision = "trimmed";
             reason = "ranked_item_trimmed_to_window";
+            deliveredChars = text.length;
+            trimSide = item.acquisition === "continuity" ? "tail" : "head";
           }
         } else {
           plannedTokens = 0;
           decision = "blocked";
           reason = "ranked_item_outside_window";
+          deliveredChars = 0;
         }
       }
       decisions.push({ item_id: item.id, decision, reason, planned_tokens: plannedTokens });
+      itemMetrics.push({
+        item_id: item.id,
+        original_tokens: originalItem.token_estimate,
+        original_chars: originalChars,
+        delivered_chars: deliveredChars,
+        trim_side: trimSide,
+      });
       deliveredItems.push(item);
       if (available !== null || originalItem.selection === "ranked") {
         remaining -= decision === "blocked" ? 0 : plannedTokens;
@@ -123,6 +147,7 @@ export class ContextWindowPlanner {
       .reduce((total, decision) => total + decision.planned_tokens, 0);
     return {
       items: deliveredItems,
+      itemMetrics,
       windowPlan: {
         model: spec.model,
         model_catalog_version: spec.catalogVersion,

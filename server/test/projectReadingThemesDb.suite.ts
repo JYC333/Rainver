@@ -520,6 +520,37 @@ it.each(['capture','egress','project'] as const)('a no-new check cannot copy an 
  expect(await w.count('runs')).toBe(before);const n=await compositionCount();await composeProjectReading(db.pool,SPACE,PROJECT,check);expect(await compositionCount()).toBe(n);
 });
 
+it('a collection-queued snapshot is the one original fetch and wakes the round; an excluded Source is never a round target',async()=>{
+ await db.pool.query('DELETE FROM source_snapshots WHERE source_item_id=$1',[itemId]);await db.pool.query("UPDATE source_items SET extracted_artifact_id=NULL,content_state='metadata_only',content_hash=NULL WHERE id=$1",[itemId]);
+ await db.pool.query(`UPDATE source_connections SET capture_policy='archive_original',policy_json=policy_json||'{"retention_policy":"full_snapshot"}' WHERE id=$1`,[CONNECTION]);
+ await db.pool.query('UPDATE source_goal_bindings SET fixture_json=$2 WHERE id=$1',[bindingId,{authority_sha256:goalSourceFingerprint((await goalSourceRow(db.pool,SPACE,spec))!)}]);
+ await enable();const id=await collect();
+ // The collection's own follow-up (snapshot) is the only fetch: theme preparation adds no extract_text beside it.
+ const jobs=(await db.pool.query("SELECT id,job_type,metadata_json FROM extraction_jobs WHERE source_item_id=$1 AND NOT COALESCE(metadata_json ? 'deep_project',false)",[itemId])).rows;
+ expect(jobs.map(j=>[j.job_type,j.metadata_json.created_by])).toEqual([['snapshot','source_goal_collection']]);
+ expect((await db.pool.query('SELECT content_state FROM source_items WHERE id=$1',[itemId])).rows[0].content_state).toBe('snapshot_queued');
+ await settleThemeRound(db.pool,config(),id);expect((await round(id)).status).toBe('collecting');
+ // Its settlement (here a failure) wakes the waiting round through the durable queue.
+ vi.spyOn(globalThis,'fetch').mockRejectedValue(new Error('offline'));
+ await db.pool.query("UPDATE jobs SET status='running' WHERE job_type='project_reading_theme' AND scheduled_at<=now()");
+ await new SourceExtractionWorker(db.pool,config(),publicAddressGuard).runPendingJob(jobs[0].id,SPACE).catch(()=>undefined);
+ expect((await db.pool.query("SELECT count(*)::int n FROM jobs WHERE job_type='project_reading_theme' AND payload_json->>'round_id'=$1 AND status='pending' AND scheduled_at<=now()",[id])).rows[0].n).toBe(1);
+ // Excluding the Source for this follow: a new round has no target to wait for, and its pending originals hold no barrier.
+ await db.pool.query(`INSERT INTO source_goal_source_changes(id,space_id,goal_id,source_connection_id,preference,previous_preference,actor_kind,actor_user_id,reason) VALUES($1,$2,$3,$4,'excluded','none','person',$5,'test')`,[randomUUID(),SPACE,goalId,CONNECTION,OWNER]);
+ const {beginThemeRound}=await import('../src/modules/informationDigest/topics/rounds.js');
+ const g=(await db.pool.query('SELECT * FROM source_goals WHERE id=$1',[goalId])).rows[0];
+ const next=await beginThemeRound(db.pool,g,'manual:excluded-test');
+ expect(next?.targets_json).toEqual([]);
+});
+it('a lowered Source retention queues no follow-up fetch from a collection',async()=>{
+ await db.pool.query('DELETE FROM source_snapshots WHERE source_item_id=$1',[itemId]);await db.pool.query("UPDATE source_items SET extracted_artifact_id=NULL,content_state='metadata_only',content_hash=NULL WHERE id=$1",[itemId]);
+ const {queueGoalFollowUpExtraction}=await import('../src/modules/sources/goals/followUpExtraction.js');
+ const g=(await db.pool.query('SELECT * FROM source_goals WHERE id=$1',[goalId])).rows[0];const b=(await db.pool.query('SELECT * FROM source_goal_bindings WHERE id=$1',[bindingId])).rows[0];
+ await db.pool.query(`UPDATE source_connections SET policy_json=policy_json||'{"retention_policy":"summary_only"}' WHERE id=$1`,[CONNECTION]);
+ expect(await queueGoalFollowUpExtraction(db.pool,g,b,CONNECTION,randomUUID(),[itemId])).toEqual([]);
+ await db.pool.query(`UPDATE source_connections SET policy_json=policy_json||'{"retention_policy":"full_text"}' WHERE id=$1`,[CONNECTION]);
+ expect(await queueGoalFollowUpExtraction(db.pool,g,b,CONNECTION,randomUUID(),[itemId])).toEqual([itemId]);
+});
 it('private deep operations do not delay or disclose into the shared original barrier',async()=>{
  const {startDeepReading}=await import('../src/modules/sources/deepReading/service.js');
  await syncBuiltinPrompts(db.pool,config().catalogRoot,['reading.project_investigation']);await enable();const id=await collect();

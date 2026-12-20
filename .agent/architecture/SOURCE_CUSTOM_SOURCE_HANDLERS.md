@@ -209,20 +209,21 @@ includes the envelope deltas in the proposal payload, and keeps the tested
 version in `pending_approval` until the proposal is accepted or rejected.
 Accepting activates the version; rejecting releases it back to `draft`.
 
-`customSourceScanSchedule.ts` enqueues generated Custom Source connections into
-paired `extraction_jobs` and `source_handler_runs` rows written in one
-transaction through the shared locked Channel enqueue (`enqueueChannelScanIfDue`,
-`scanSchedule.ts`; the recipe scheduler uses it too), excludes built-in
-connections, deduplicates queued/running handler runs, and reclaims stale
-`running` runs so a crashed process cannot block a connection forever.
+Scheduled Custom Source scans are queued by the one collection scheduler (the
+Channel topic's `source_goal_tick`, see
+[Channel topics](SOURCE_GOALS.md#channel-topics-one-collection-scheduler)) through
+`PgSourcesRepository.scanChannel`, which writes the paired `extraction_jobs` and
+`source_handler_runs` rows in one transaction and deduplicates queued/running
+work. `customSourceScanSchedule.ts` only reclaims stale `running` runs so a
+crashed process cannot block a connection forever.
 
 `customSourceScanWorker.ts` conditionally claims queued runs, marks paired
 extraction jobs running/terminal, records blocked/timeout/nonzero-exit/fetch
 failures, settles queued work from an earlier activation before fetching and leaves the
 current schedule due. The Handler receipt is blocked and its ExtractionJob
 is skipped. Scans that start under the current activation advance
-the `source_connection_scan` scheduler task even on failure
-to avoid tight retry loops, and materializes validated output through
+the Channel's scan state (last run) even on failure; the next
+attempt waits for the Channel topic's next slot, and materializes validated output through
 `CustomSourceMaterializationService`. Failed scans store a message based on the
 failure class for Source Health. Credential resolution and endpoint retrieval
 have separate classes. Materialization uses its terminal status when no class

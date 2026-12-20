@@ -36,7 +36,7 @@ import {
 } from "../agentGroups/runtimeDelegationMaterializer.js";
 import { inheritContentAccessGrants } from "../access/contentAccessInheritance.js";
 import { runOutputResult } from "./orchestrationResults.js";
-import { hasSensitivePluginRead, outputVisibilityForTaint, parseRunContextTaint, readRunContextTaint } from "./contextTaint.js";
+import { hasSensitivePluginRead, outputVisibilityForTaint, parseRunContextTaint } from "./contextTaint.js";
 import type { ContentVisibility } from "../access/contentAccessTypes.js";
 
 interface RunMaterializationResult {
@@ -117,19 +117,14 @@ export class RunMaterializationService {
   } = {}): Promise<RunMaterializationResult> {
     const items: RunMaterializationItemSummary[] = [];
     const errors: string[] = [];
+    // What the Run read is recorded while it runs, so every output's audience is narrowed by the taint stored now,
+    // never by the copy the caller loaded at claim time.
+    const recorded = (await this.db.query<{context_taint_json: unknown}>(
+      "SELECT context_taint_json FROM runs WHERE id=$1 AND space_id=$2", [input.run.id, input.run.space_id])).rows[0];
+    if (recorded) input = {...input, run: {...input.run, context_taint_json: recorded.context_taint_json as RunRecord["context_taint_json"]}};
     // This consumer only creates its validated method draft at domain settlement.
     // Model output is data, never authority to materialize files/proposals/delegation.
     const privateDeepReading=!!(input.run.contract_snapshot_json as {workflow_input_json?:{deep_read?:unknown}}|null)?.workflow_input_json?.deep_read;
-    // A Run that read sensitive data (ADR 0030/0032: the owner's mail, a sensitive plugin read, or a
-    // conversation already holding one) keeps it in its owner-only reply: no artifact, proposal or
-    // activity is derived from its output, since those have readers and lifetimes of their own.
-    // A malformed stored taint is read conservatively (readRunContextTaint), never as no read.
-    const sensitiveRead = hasSensitivePluginRead(await readRunContextTaint(this.db, input.run.space_id, input.run.id));
-    if (sensitiveRead) {
-      const output=recordValue(input.adapterResult.output_json);
-      const attempted=[input.adapterResult.produced_artifact_paths,input.adapterResult.exchange_artifact_paths,output.artifacts,output.proposed_changes,output.activities].some(value=>arrayValue(value).length>0);
-      return {items:[],errors:attempted?['A Run that read sensitive data materializes no artifacts, proposals or activities; its reply stays in the owner\'s conversation']:[]};
-    }
     if(generationOf(input.run)||privateDeepReading){
       const output=recordValue(input.adapterResult.output_json);
       const attempted=[input.adapterResult.produced_artifact_paths,input.adapterResult.exchange_artifact_paths,output.artifacts,output.proposed_changes,output.activities].some(value=>arrayValue(value).length>0);
@@ -428,6 +423,10 @@ export class RunMaterializationService {
       if (!proposalType) throw new Error("proposal_type is required");
       if (!SUPPORTED_PROPOSAL_TYPES.has(proposalType)) {
         throw new Error(`unsupported proposal_type ${JSON.stringify(proposalType)}`);
+      }
+      // Memory keeps its own rule (ADR 0003, 0033): only memory.remember/memory.revise carry a read's sensitivity.
+      if (proposalType.startsWith("memory_") && hasSensitivePluginRead(contextTaintForRun(input.run))) {
+        throw new Error("a Run that read sensitive data proposes memory only through memory.remember or memory.revise");
       }
       const payload = proposalPayload(spec, proposalType, input.run, STRUCTURED_PACKET_PROPOSAL_TYPES.has(proposalType));
       if (proposalType === "code_patch") validateCodePatchPayload(payload);

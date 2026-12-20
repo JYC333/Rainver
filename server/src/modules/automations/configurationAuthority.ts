@@ -7,6 +7,7 @@ import {canReadAgent} from '../agents/agentAccess.js';
 import {lockEvolutionAssets,lockEvolutionAssetKeys} from '../evolution/assetLocks.js';
 import {assertProjectWriter} from '../projects/access.js';
 import {fireResponsibility} from './targetSupport.js';
+import {canManageAutomation} from './sharedAuthority.js';
 
 export type ConfigurationInput={
  space_id:string;automation_id?:string;agent_id?:string;project_id?:string|null;project_folder_id?:string|null;
@@ -30,6 +31,11 @@ async function discover(db:Queryable,space:string,user:string,i:ConfigurationInp
  return {row,agent,projects,folders,assets,agents};
 }
 const signature=(d:Discovery)=>JSON.stringify(d);
+
+export class AutomationAuthorityChangedError extends HttpError {
+ constructor(message:string){super(409,message);}
+}
+
 export async function lockAutomationConfiguration(db:Queryable,space:string,user:string,i:ConfigurationInput,autonomy=false){
  return lockAutomationAuthority(db,space,user,i,autonomy,false);
 }
@@ -66,23 +72,29 @@ async function lockAutomationAuthority(db:Queryable,space:string,user:string,i:C
 
  if(before.row)await db.query('SELECT id FROM automations WHERE space_id=$1 AND id=$2 FOR UPDATE',[space,before.row.id]);
  if(fire&&before.row)await db.query('SELECT id FROM automation_credential_grants WHERE space_id=$1 AND automation_id=$2 ORDER BY id FOR SHARE',[space,before.row.id]);
- if(signature(before)!==signature(await discover(db,space,user,i,autonomy)))throw new HttpError(409,'Automation configuration changed');
+ if(signature(before)!==signature(await discover(db,space,user,i,autonomy)))throw new AutomationAuthorityChangedError('Automation configuration changed');
  const repo=new PgAutomationRepository(db);
  const row=before.row;
  const role=await repo.getMembershipRole(space,user);
+ const manages=row?await canManageAutomation(db,row,user):true;
  if(fire){
   if(!row||!await repo.get(space,row.id,{readableBy:user}))throw new HttpError(404,'Automation not found');
   if(!await canReadAgent(db,{spaceId:space,userId:responsible},before.agent))throw new HttpError(404,'Agent not found');
-  if(row.project_id){await assertProjectWriter(db,space,row.project_id,user);await assertProjectWriter(db,space,row.project_id,responsible);}
+  if(row.project_id){
+   await assertProjectWriter(db,space,row.project_id,user);await assertProjectWriter(db,space,row.project_id,responsible);
+   // The presser and the person the run is for must both still manage it.
+   if(!manages||!await canManageAutomation(db,row,responsible))throw new HttpError(403,'Only the people who manage this Project Automation can run it');
+  }
   const current=usesGrant?(await db.query<{id:string;granted_by_user_id:string}>("SELECT id,granted_by_user_id FROM automation_credential_grants WHERE space_id=$1 AND automation_id=$2 AND status='active' ORDER BY id",[space,row.id])).rows:[];
-  if(JSON.stringify(grants)!==JSON.stringify(current))throw new HttpError(409,'Automation credential authority changed');
- }else if(row&&row.owner_user_id!==user){
+  if(JSON.stringify(grants)!==JSON.stringify(current))throw new AutomationAuthorityChangedError('Automation credential authority changed');
+ }else if(row&&!manages){
   const visible=await repo.get(space,row.id,{readableBy:user,includeOpsView:true});
   if(!visible)throw new HttpError(404,'Automation not found');
   if(!['owner','admin'].includes(role??'')||Object.keys(i).some(k=>!['space_id','automation_id','status'].includes(k))||!['paused','archived'].includes(String(i.status)))
    throw new HttpError(403,'Only the owner can configure this Automation');
  }else{
-  if(i.agent_id&&!await canReadAgent(db,{spaceId:space,userId:user},before.agent))throw new HttpError(404,'Agent not found');
+  // A manager who changes what or when it runs takes it over, so the Agent must be theirs to use as well.
+  if((i.agent_id||(row&&row.owner_user_id!==user))&&!await canReadAgent(db,{spaceId:space,userId:user},before.agent))throw new HttpError(404,'Agent not found');
   for(const project of [...new Set([row?.project_id,i.project_id].filter((p):p is string=>!!p))])await assertProjectWriter(db,space,project,user);
  }
  // The Agent row fences current_version and profile mutations; also pin the
@@ -93,6 +105,6 @@ async function lockAutomationAuthority(db:Queryable,space:string,user:string,i:C
  const config=i.config_json??row?.config_json;
  const project=Object.hasOwn(i,'project_id')?i.project_id:row?.project_id;
  return {membership_role:role??'guest',agent_id:before.agent,target_type:autonomy?'autonomous_tick':config?.target_type??'agent_run',
-  project_id:project??row?.project_id??null,project_writer:!!(project??row?.project_id)&&(fire||!row||row.owner_user_id===user),
+  project_id:project??row?.project_id??null,project_writer:!!(project??row?.project_id)&&(fire||!row||manages),
   actor_is_owner:!row||row.owner_user_id===user,trigger_type:row?.trigger_type??i.trigger_type??'manual'};
 }

@@ -12,7 +12,7 @@ import {
 } from "../access/contentAccessSql.js";
 import { canReadProject } from "../projects/access.js";
 import { collaborationLimits } from "./collaborationBudgetRepository.js";
-import { consecutiveFailures, containerResults, roomBudgetContainer, countContainerDelegations } from "../rooms/delegationBudget.js";
+import { consecutiveFailures, containerProgress, FAILURE_STREAK_LIMIT, roomBudgetContainer, countContainerDelegations } from "../rooms/delegationBudget.js";
 
 export interface AgentRunGroupRecord {
   id: string;
@@ -219,8 +219,8 @@ export class PgAgentGroupRepository {
   }
 
   /** A container's admitted children in a row, newest first, that ended without a result. */
-  async containerConsecutiveFailures(spaceId: string, containerId: string): Promise<number> {
-    return consecutiveFailures(await containerResults(this.db, spaceId, containerId));
+  async containerStalled(spaceId: string, containerId: string): Promise<boolean> {
+    return consecutiveFailures((await containerProgress(this.db, spaceId, containerId)).recent) >= FAILURE_STREAK_LIMIT;
   }
 
   /** The Agent-triggered turns charged to a container group, or to the discussion it is a wave of. */

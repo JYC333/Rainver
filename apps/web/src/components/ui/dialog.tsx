@@ -1,4 +1,4 @@
-import { forwardRef } from 'react'
+import { forwardRef, useRef } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import { cn } from '../../lib/utils'
@@ -37,16 +37,27 @@ interface DialogContentProps extends React.ComponentPropsWithoutRef<typeof Dialo
 export const DialogContent = forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   DialogContentProps
->(function DialogContent({ className, children, showClose = true, showOverlay = true, slideFromCenter = true, ...props }, ref) {
+>(function DialogContent({ className, children, showClose = true, showOverlay = true, slideFromCenter = true, onOpenAutoFocus, onCloseAutoFocus, ...props }, ref) {
   const { t } = useAppTranslation()
+  // Radix returns focus to a DialogTrigger only. A dialog opened from state, such as a menu
+  // item, has none, so it goes back to whatever held the focus when the dialog opened.
+  const opener = useRef<Element | null>(null)
   return (
     <DialogPrimitive.Portal>
       {showOverlay && <DialogOverlay />}
       <DialogPrimitive.Content
         ref={ref}
+        onOpenAutoFocus={event => { opener.current = document.activeElement; onOpenAutoFocus?.(event) }}
+        onCloseAutoFocus={event => {
+          onCloseAutoFocus?.(event)
+          const target = opener.current
+          if (event.defaultPrevented || !(target instanceof HTMLElement) || target === document.body || !target.isConnected) return
+          event.preventDefault()
+          target.focus({ preventScroll: true })
+        }}
         className={cn(
           'fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2',
-          'w-full max-w-lg rounded-lg bg-card p-6 shadow-xl',
+          'w-full max-w-lg rounded-xl border border-border bg-popover p-6 shadow-xl',
           'data-[state=open]:animate-in   data-[state=closed]:animate-out',
           'data-[state=open]:fade-in-0    data-[state=closed]:fade-out-0',
           'data-[state=open]:zoom-in-95   data-[state=closed]:zoom-out-95',

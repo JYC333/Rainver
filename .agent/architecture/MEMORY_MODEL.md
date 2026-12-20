@@ -106,22 +106,31 @@ Run's Project. Per person rather than per session, because a Room
 conversation is one session shared by its members and only the owner of an
 entry can archive it.
 
-Archive and restore move one version: `setOwnStatus` takes the active head to
-`archived` and back, and restores a `superseded` version once no newer one is
-active — which is how the chain answers "put back what the Agent replaced".
+A person proposes content edits even as owner. Direct owner archive, restore
+and revert change status on existing versions. `setOwnStatus` archives an
+active entry unless it is an Agent persona. It can reactivate an `archived`
+or `superseded` version only when the chain has no active head. Approved
+archive proposals follow a separate `applyArchive` path.
 
-The counterpart is that the writes are visible and reversible: the Memory
-page filters to what Agents wrote, shows each version with its rationale, run
-and session, and archives or restores the owner's own entry in one request
-(`DELETE /memory/:id` returns 200 with the entry ID and `outcome: archived`,
-or with a proposal ID and `outcome: proposed` for an active entry the requester does not own, including an ownerless entry.
-An archive request for a visible inactive entry returns 409. Repeating the latter request reuses that person's pending proposal for the same entry). In a Project run the write also appears in the Project's
-updates as `memory.remembered` / `memory.revised` with a one-step
-`archive_memory` undo — except a persona **revision**, which is
-`agent.persona_revised`, carries what it replaced, and undoes as
-`restore_memory`: an Agent must always have some persona, so archiving the head
-alone would leave it with none. Outside a Project the same reversal is
-`POST /memory/:id/revert`.
+`DELETE /memory/:id` returns 200 with `space_id`, `id` and `outcome` in
+`data`. For `archived`, `id` names the owner's archived entry. For `proposed`,
+it names the archive proposal for another person's or an ownerless active
+entry. Repeating that request reuses the caller's pending proposal for the
+same entry. A visible inactive target or a direct owner request to archive
+an Agent persona returns 409.
+
+The Memory page filters Agent writes and shows version history. For direct
+writes in a Project, Updates may offer `archive_memory` on active
+`memory.remembered` or `memory.revised` entries. A first persona produces
+`memory.remembered`, but that undo calls the same owner archive operation
+and is refused. With no predecessor, the first persona cannot be reverted.
+
+A direct persona revision in a Project produces `agent.persona_revised`.
+Its `restore_memory` action checks the recorded predecessor ID. Owners can
+also request a revert through `POST /memory/:id/revert` outside a Project.
+Both use `revertToPreviousVersion` to archive the active head and restore its
+immediate predecessor atomically. If the owner cannot restore that version,
+the archive does not commit.
 
 Who may read an entry is part of its version. The owner changes it through
 the content-access API, and the Memory applier
@@ -149,9 +158,13 @@ context taint instead), or the apply fails with `memory_source_audience` and
 the owner shares the source first (`memory/memoryAudience.ts`). An accepted
 update that would leave the entry exactly as it is writes no version.
 
-Everything else — post-session reflection, activity-to-memory pipelines,
-consolidation, maintenance packets and every import — continues through
-**proposal → approval**. Proposal payloads
+Post-session reflection, Activity-to-Memory pipelines, consolidation,
+maintenance packets and external source imports still require proposal approval.
+A person can [manually import a user Memory snapshot](../modules/memory.md#ownership-and-invariants)
+published to their Space without a proposal. The applier preserves source
+trust in the importer's private, normal-sensitivity copy.
+
+Proposal payloads
 carry `owner_user_id`, `subject_user_id`, `visibility`, `access_level`, and
 `sensitivity_level`; acceptance must not conflate approving user, owner, and subject.
 
@@ -189,12 +202,13 @@ Room's conversations, and oversight is not it.
   (grants that follow the head, audience, source readability).
 - Paused-session attention: `server/src/modules/memory/projectIntegration.ts`;
   Project-free persona-change pointer: `server/src/modules/activity/notificationPointers.ts`.
-- Persistence of cross-person reads: `server/src/modules/contentAccess/audit.ts`;
-  table `content_access_logs`. Only the resource owner may query a resource's
-  audit log by default. `GET /memory/:id` logs; the list and
-  `GET /memory/:id/versions` do not — a browse is not a read of one person's
-  memory, and logging every row of a filtered list would bury the reads that
-  matter.
+- Persistence of cross-person reads uses `content_access_logs` through
+  `server/src/modules/contentAccess/audit.ts`. By default, only the resource
+  owner may query its audit log. Like `GET /memory/:id`, the history endpoint
+  `GET /memory/:id/versions` records explicit reads. It passes each returned
+  Memory version and each Run disclosed in the returned provenance to the
+  shared audit service, which logs eligible cross-person reads. The Memory
+  list does not log reads for its returned rows.
 
 
 ## Non-goals

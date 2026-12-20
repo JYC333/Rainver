@@ -466,27 +466,155 @@ describeWithPostgres("Automation × Project binding (real Postgres)", () => {
     expect(stored.rows[0]!.config_json.prompt).toBe("Mine");
   });
 
-  it("does not let a Project writer rewrite another member's Project Automation", async () => {
+  it("lets every Project writer manage a Project Automation as themselves; a viewer only reads it", async () => {
     if (!db.available) return;
     await db.pool.query(`UPDATE spaces SET type = 'team' WHERE id = $1`, [SPACE]);
     const now = new Date().toISOString();
+    const VIEWER = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    await db.pool.query(
+      `INSERT INTO users (id, display_name, status, created_at, updated_at, email, registration_source)
+       VALUES ($1,$1,'active',$2,$2, lower(gen_random_uuid()::text || '@test.invalid'), 'system')`, [VIEWER, now]);
+    await db.pool.query(
+      `INSERT INTO space_memberships (id, space_id, user_id, role, status, created_at, updated_at)
+       VALUES ($1,$2,$3,'member','active',$4,$4)`, [randomUUID(), SPACE, VIEWER, now]);
     await db.pool.query(
       `INSERT INTO project_members (id, space_id, project_id, user_id, role, status, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,'member','active',$5,$5)`,
-      [randomUUID(), SPACE, PROJECT, MEMBER, now],
+       VALUES ($1,$2,$3,$4,'member','active',$6,$6), ($5,$2,$3,$7,'viewer','active',$6,$6)`,
+      [randomUUID(), SPACE, PROJECT, MEMBER, randomUUID(), now, VIEWER],
     );
+    const repo = new PgAutomationRepository(db.pool);
     const bound = await createAutomation({
       spaceId: SPACE,
       ownerUserId: OWNER,
-      body: { name: "Project prompt", agent_id: AGENT, project_id: PROJECT, trigger_type: "manual", config_json: { target_type: "agent_run", prompt: "Owner's" } },
+      body: {
+        name: "Weekly review", agent_id: AGENT, project_id: PROJECT, trigger_type: "schedule",
+        config_json: { target_type: "agent_run", prompt: "Review the week", schedule: { kind: "calendar", times: ["09:00"], timezone: "UTC" } },
+      },
     });
-    // A Project reader sees it…
-    expect(await new PgAutomationRepository(db.pool).get(SPACE, bound.id, { readableBy: MEMBER })).toMatchObject({ access: "full" });
-    // …and still cannot change what it runs.
-    await expect(service().update({
+    expect(bound).toMatchObject({ owner_user_id: OWNER, created_by_user_id: OWNER, manager_user_ids: null });
+    const grants = async () => (await db.pool.query<{ granted_by_user_id: string; status: string; revoked_by_user_id: string | null }>(
+      `SELECT granted_by_user_id, status, revoked_by_user_id FROM automation_credential_grants
+        WHERE automation_id = $1 ORDER BY created_at, granted_by_user_id`, [bound.id])).rows;
+
+    // Every reader sees whether they manage it.
+    expect(await repo.get(SPACE, bound.id, { readableBy: MEMBER })).toMatchObject({ access: "full", can_manage: true });
+    expect(await repo.get(SPACE, bound.id, { readableBy: VIEWER })).toMatchObject({ access: "full", can_manage: false });
+    expect((await repo.list(SPACE, { readableBy: VIEWER })).map((row) => row.can_manage)).toEqual([false]);
+
+    // A writer reschedules it in place and becomes the responsible person; the creator stays recorded and the
+    // previous person's unattended-credential consent ends — nobody's schedule runs on another person's grant.
+    const rescheduled = await service().update({
       spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER,
-      body: { config_json: { target_type: "agent_run", prompt: "Mine" } },
-    })).rejects.toMatchObject({ statusCode: 403 });
+      body: { config_json: { target_type: "agent_run", prompt: "Review the week", schedule: { kind: "calendar", times: ["18:00"], timezone: "UTC" } } },
+    });
+    expect(rescheduled).toMatchObject({ owner_user_id: MEMBER, created_by_user_id: OWNER, status: "active", trigger_type: "schedule" });
+    expect(await grants()).toEqual([
+      { granted_by_user_id: OWNER, status: "revoked", revoked_by_user_id: MEMBER },
+      { granted_by_user_id: MEMBER, status: "active", revoked_by_user_id: null },
+    ]);
+
+    // Pausing hands nothing over; resuming turns the work back on as the person who resumes it.
+    const paused = await service().update({ spaceId: SPACE, automationId: bound.id, actorUserId: OWNER, body: { status: "paused" } });
+    expect(paused).toMatchObject({ status: "paused", owner_user_id: MEMBER });
+    const resumed = await service().update({ spaceId: SPACE, automationId: bound.id, actorUserId: OWNER, body: { status: "active" } });
+    expect(resumed).toMatchObject({ status: "active", owner_user_id: OWNER });
+    expect((await grants()).filter((grant) => grant.status === "active")).toEqual([
+      { granted_by_user_id: OWNER, status: "active", revoked_by_user_id: null },
+    ]);
+
+    // A viewer reads it and changes or runs nothing.
+    await expect(service().update({ spaceId: SPACE, automationId: bound.id, actorUserId: VIEWER, body: { status: "paused" } }))
+      .rejects.toMatchObject({ statusCode: 403 });
+    await expect(service().fire({ spaceId: SPACE, automationId: bound.id, actorUserId: VIEWER }))
+      .rejects.toMatchObject({ statusCode: 403 });
+
+    // Run now by another writer: the configured prompt stays the responsible person's work (ADR 0003 §5), the
+    // person who pressed it is the audit fact, and the next slot does not move.
+    const before = await repo.get(SPACE, bound.id);
+    const fired = await service().fire({ spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER });
+    const run = await db.pool.query<{ instructed_by_user_id: string }>(`SELECT instructed_by_user_id FROM runs WHERE id = $1`, [String(fired.run_id)]);
+    expect(run.rows[0]?.instructed_by_user_id).toBe(OWNER);
+    const audit = await db.pool.query<{ triggered_by_user_id: string }>(`SELECT triggered_by_user_id FROM automation_runs WHERE id = $1`, [String(fired.automation_run_id)]);
+    expect(audit.rows[0]?.triggered_by_user_id).toBe(MEMBER);
+    expect((await repo.get(SPACE, bound.id))?.next_run_at).toBe(before?.next_run_at);
+
+    // An explicit restriction narrows who manages it; the Project owner keeps managing it.
+    await expect(service().update({
+      spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER, body: { manager_user_ids: [OWNER] },
+    })).rejects.toMatchObject({ statusCode: 422 });
+    await expect(service().update({
+      spaceId: SPACE, automationId: bound.id, actorUserId: OWNER, body: { manager_user_ids: [VIEWER] },
+    })).rejects.toMatchObject({ statusCode: 422 });
+    const restricted = await service().update({
+      spaceId: SPACE, automationId: bound.id, actorUserId: OWNER, body: { manager_user_ids: [OWNER] },
+    });
+    expect(restricted).toMatchObject({ manager_user_ids: [OWNER], owner_user_id: OWNER });
+    expect(await repo.get(SPACE, bound.id, { readableBy: MEMBER })).toMatchObject({ access: "full", can_manage: false });
+    await expect(service().update({ spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER, body: { status: "paused" } }))
+      .rejects.toMatchObject({ statusCode: 403 });
+    await expect(service().fire({ spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER }))
+      .rejects.toMatchObject({ statusCode: 403 });
+    // A manager the restriction admits may narrow it but never lift or widen what the Project owner set.
+    await service().update({
+      spaceId: SPACE, automationId: bound.id, actorUserId: OWNER, body: { manager_user_ids: [MEMBER, OWNER] },
+    });
+    for (const widened of [null, [], [MEMBER, OWNER, VIEWER], [ADMIN, MEMBER, OWNER]]) {
+      await expect(service().update({
+        spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER, body: { manager_user_ids: widened },
+      })).rejects.toMatchObject({ statusCode: 403 });
+    }
+    expect((await repo.get(SPACE, bound.id))?.manager_user_ids).toEqual([MEMBER, OWNER].sort());
+    const narrowed = await service().update({
+      spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER, body: { manager_user_ids: [MEMBER] },
+    });
+    expect(narrowed.manager_user_ids).toEqual([MEMBER]);
+    // Unbinding or moving it would hand the Project's content and history to another audience: a manager may not,
+    // and the Project owner may not once it has run (it ran above).
+    await expect(service().update({ spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER, body: { project_id: null } }))
+      .rejects.toMatchObject({ statusCode: 403 });
+    await expect(service().update({ spaceId: SPACE, automationId: bound.id, actorUserId: OWNER, body: { project_id: null } }))
+      .rejects.toMatchObject({ statusCode: 409 });
+    expect((await repo.get(SPACE, bound.id))?.project_id).toBe(PROJECT);
+    const reopened = await service().update({
+      spaceId: SPACE, automationId: bound.id, actorUserId: OWNER, body: { manager_user_ids: null },
+    });
+    expect(reopened.manager_user_ids).toBeNull();
+
+    // Leaving the Project ends the authority at once: the departed person's schedule no longer fires.
+    await service().update({
+      spaceId: SPACE, automationId: bound.id, actorUserId: MEMBER,
+      body: { config_json: { target_type: "agent_run", prompt: "Review the week", schedule: { kind: "calendar", times: ["07:00"], timezone: "UTC" } } },
+    });
+    await db.pool.query(`DELETE FROM project_members WHERE project_id = $1 AND user_id = $2`, [PROJECT, MEMBER]);
+    await db.pool.query(
+      `UPDATE scheduler_tasks SET next_run_at = now() - interval '1 minute' WHERE task_type = 'automation' AND task_key = $1`, [bound.id]);
+    const runsBefore = await db.pool.query(`SELECT count(*)::int AS n FROM automation_runs WHERE automation_id = $1`, [bound.id]);
+    await expect(service().scanAndFire()).resolves.toBe(0);
+    const runsAfter = await db.pool.query(`SELECT count(*)::int AS n FROM automation_runs WHERE automation_id = $1`, [bound.id]);
+    expect(runsAfter.rows[0]).toEqual(runsBefore.rows[0]);
+    expect(await db.pool.query(`SELECT 1 FROM jobs WHERE job_type = 'automation_fire'`)).toMatchObject({ rowCount: 0 });
+    // Another writer takes it over by confirming its schedule; the creator is still recorded.
+    const takenOver = await service().update({
+      spaceId: SPACE, automationId: bound.id, actorUserId: OWNER,
+      body: { config_json: { target_type: "agent_run", prompt: "Review the week", schedule: { kind: "calendar", times: ["07:00"], timezone: "UTC" } } },
+    });
+    expect(takenOver).toMatchObject({ owner_user_id: OWNER, created_by_user_id: OWNER, status: "active" });
+  });
+
+  it("keeps identical Project Automations independent: each has its own schedule, state and history", async () => {
+    if (!db.available) return;
+    const body = {
+      name: "Same task", agent_id: AGENT, project_id: PROJECT, trigger_type: "schedule",
+      config_json: { target_type: "agent_run", prompt: "Same prompt", schedule: { kind: "calendar", times: ["09:00"], timezone: "UTC" } },
+    };
+    const first = await createAutomation({ spaceId: SPACE, ownerUserId: OWNER, body });
+    const second = await createAutomation({ spaceId: SPACE, ownerUserId: OWNER, body });
+    expect(first.id).not.toBe(second.id);
+    await service().update({ spaceId: SPACE, automationId: first.id, actorUserId: OWNER, body: { status: "paused" } });
+    const repo = new PgAutomationRepository(db.pool);
+    expect(await repo.get(SPACE, first.id)).toMatchObject({ status: "paused", next_run_at: null });
+    expect(await repo.get(SPACE, second.id)).toMatchObject({ status: "active" });
+    expect((await repo.get(SPACE, second.id))?.next_run_at).toBeTruthy();
   });
 
   it("rejects project binding for non-agent_run targets with 422", async () => {
@@ -680,7 +808,7 @@ describeWithPostgres("Automation × Project binding (real Postgres)", () => {
       `UPDATE scheduler_tasks SET next_run_at = $2, last_run_at = NULL WHERE task_type = 'automation' AND task_key = $1`,
       [created.id, written],
     );
-    await repo.advanceSchedule(stale);
+    expect(await repo.advanceSchedule(stale)).toBe(false);
     const task = async () => (await db.pool.query<{ next_run_at: Date | null; last_run_at: Date | null }>(
       `SELECT next_run_at, last_run_at FROM scheduler_tasks WHERE task_type = 'automation' AND task_key = $1`,
       [created.id],
@@ -703,7 +831,12 @@ describeWithPostgres("Automation × Project binding (real Postgres)", () => {
     ]));
 
     // The current slot still advances normally.
-    await repo.advanceSchedule((await repo.get(SPACE, created.id))!);
+    const originalConfig = (await repo.get(SPACE, created.id))!;
+    await db.pool.query("UPDATE automations SET config_json=config_json || '{\"prompt\":\"New check\"}', updated_at=clock_timestamp() WHERE id=$1",
+      [created.id]);
+    expect(await repo.advanceSchedule(originalConfig)).toBe(false);
+    expect(await task()).toEqual({ next_run_at: new Date(written), last_run_at: null });
+    expect(await repo.advanceSchedule((await repo.get(SPACE, created.id))!)).toBe(true);
     const advanced = await task();
     expect(advanced.last_run_at).not.toBeNull();
     expect(advanced.next_run_at!.getTime()).toBeLessThan(new Date(written).getTime());

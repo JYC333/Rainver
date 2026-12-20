@@ -1,9 +1,8 @@
 export const runtimeFailureUiZhCN = {
   runtime_failure_ui: {
     guidance: '运行恢复指引', open_login: '去登录', open_host: '查看执行机',
-    refresh: '刷新执行机状态', refreshing: '正在刷新…', details: '诊断详情',
+    refresh: '刷新执行机状态', refreshing: '正在刷新…',
     failed_during: '失败发生在{{phase}}阶段。', reported_at: '执行机上报时间：{{at}}',
-    phase_duration: '本阶段耗时：{{seconds}} 秒',
     located: '已定位恢复目标：{{runtime}} · {{installation}}。可在下方查看这份安装的状态，处理方式请以原请求的失败指引为准。',
     target_missing: '执行本次请求的安装版本已不在上报列表中。请检查下方已安装版本；系统未替你选择其他版本。',
     cause: {
@@ -21,7 +20,7 @@ export const runtimeFailureUiZhCN = {
       rate_limit: '稍后再重试，立即重复请求可能仍会遇到相同限制。',
       transient: '检查执行机和服务状态后再重试；部分工作可能已经完成。',
       configuration: '检查所选运行时、模型和选项后再重试。',
-      unknown: '现有证据尚不能确定原因，请先查看诊断详情再决定是否重试。',
+      unknown: '暂时无法确定原因。可能已有部分完成的内容，请先核对再决定是否重试。',
       host_unavailable: '请先让执行机恢复连接，再重试本次请求。',
       timeout: '请先检查时间限制和已完成的工作，再决定是否重试。',
       session_invalid: '请使用原对话中的重试操作，可能需要新建运行时会话；此前的对话记录仍会保留。',

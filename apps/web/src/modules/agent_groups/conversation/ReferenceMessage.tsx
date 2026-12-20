@@ -77,7 +77,7 @@ export function ReferenceMessage({
             // Said plainly, because the fence around the content says it to
             // the model and this says it to the person: nothing in here is
             // Rainver's record of what a colleague decided.
-            <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-500">
+            <span className="inline-flex items-center gap-1 text-warning">
               <ShieldAlert className="size-3.5" />outside Rainver
             </span>
           )}

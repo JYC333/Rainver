@@ -1,7 +1,6 @@
 export const researchReportZhCN = {
   research_checkpoint: {
     usage: '处理用量',
-    runs: '智能体运行：已完成 {{completed}} 次，共 {{total}} 次',
     input_tokens: '输入词元：{{value}}',
     output_tokens: '输出词元：{{value}}',
     cost: '预计费用：{{value}}',
@@ -24,9 +23,8 @@ export const researchReportZhCN = {
     awaiting_review_notice: '此报告可以阅读，正在等待想法评审。',
     return_to_review: '返回想法评审',
     advanced: '高级',
-    synthesis_run: '综合运行',
     export: '{{kind}} 导出',
-    run_integrity: '运行完整性检查',
+    run_integrity: '检查完整性',
     checking_integrity: '检查中…',
     integrity_done: '完整性检查已完成',
     contents: '目录',

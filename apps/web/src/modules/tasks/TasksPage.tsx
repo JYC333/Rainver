@@ -196,7 +196,7 @@ export default function TasksPage() {
           </div>
           <div>
             <h1 className="text-xl font-semibold tracking-tight">Tasks</h1>
-            <p className="text-sm text-muted-foreground">Board work items, runs, and downstream artifacts.</p>
+            <p className="text-sm text-muted-foreground">Work items on your Boards, their progress and outputs.</p>
             <p className="text-xs text-muted-foreground">Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}</p>
           </div>
         </div>

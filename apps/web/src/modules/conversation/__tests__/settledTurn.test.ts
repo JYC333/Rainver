@@ -102,7 +102,9 @@ describe('refusedReplySettlement', () => {
 
   it('keeps a failed turn failed, with its own reason, when the saved reply is refused', () => {
     const settled = refusedReplySettlement({ content: 'Report written', turn: failedTurn }, 'failed', 'Could not complete')
-    expect(settled).toMatchObject({ error: true, content: 'Report written\n\nChecks failed.', turn: { state: 'failed' } })
+    expect(settled).toMatchObject({ error: true, content: 'Report written\n\nCould not complete', turn: { state: 'failed' } })
+    // The turn tells its own failure, so its prose stays what the Agent wrote.
+    expect(settled.turn!.parts.filter(part => part.type === 'text')).toEqual([expect.objectContaining({ text: 'Report written' })])
     expect(refusedReplySettlement({ content: '', turn: null }, 'failed', 'Could not complete'))
       .toEqual({ content: 'Could not complete', error: true, turn: null })
   })

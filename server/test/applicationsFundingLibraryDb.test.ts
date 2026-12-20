@@ -3,7 +3,7 @@ import {afterEach, beforeAll, beforeEach, describe, expect, it} from 'vitest';
 import type {RainverPlugin} from '@rainver/protocol';
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
 import {PluginHost} from '../src/modules/plugins/host/index.js';
-import {migrateOperationPlugin} from '../src/modules/plugins/operationMigrations.js';
+import {migrateOperationPlugin, reconcileOperationPlugins} from '../src/modules/plugins/operationMigrations.js';
 import {convertBundledPluginMigrationHistory} from '../src/modules/plugins/migrationConversion.js';
 import {originalPluginMigrations} from '../src/modules/plugins/migrationSql.js';
 import {pluginServiceFor} from '../src/modules/plugins/service.js';
@@ -11,6 +11,7 @@ import {withTransaction} from '../src/db/tx.js';
 import {loadConfig} from '../src/config.js';
 import {waitForBlockedBy} from './support/lockWait.js';
 import {useTestDatabase} from './support/testDatabase.js';
+import {postgresFixtureCommand} from './support/pgFixtureCommand.js';
 import {retiredApplicationsRelease} from './support/retiredApplicationsRelease.js';
 import {seedRun, seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
@@ -32,6 +33,7 @@ import {markdownToPm} from '../src/modules/knowledge/noteDocument.js';
  * every existing contact binding.
  */
 const db = useTestDatabase(import.meta.filename);
+const restoreDb = useTestDatabase(import.meta.filename + '.item-cutover-restore', {empty: true});
 const pid = 'phd_application';
 const opId = (name: string) => `plugin.${pid}.${name}`;
 const plugin = BUILT_IN_PLUGINS.find(p => p.id === pid) as RainverPlugin;
@@ -40,6 +42,9 @@ const legacyRelease = retiredApplicationsRelease();
 let space: string, owner: string, writer: string, projectA: string, projectB: string, config: ReturnType<typeof loadConfig>, app: ReturnType<typeof buildModuleServer>;
 const legacy = {space: randomUUID(), user: randomUUID(), project: randomUUID(), application: randomUUID(), bound: randomUUID(), general: randomUUID(), event: randomUUID()};
 /** Funding records written under 0003, before an approved submission was kept as history (0004). */
+let preCutoverDump: Buffer;
+const deletedLegacyTask = randomUUID();
+const activeLegacyTask = randomUUID();
 const legacyFunding = {submitted: randomUUID(), progressedOnce: randomUUID(), underReview: randomUUID(), movedBack: randomUUID(), edited: randomUUID(), ready: randomUUID(), planned: randomUUID(), automatic: randomUUID(), createdAfter0004: randomUUID(), submittedAfter0004: randomUUID()};
 
 /**
@@ -112,8 +117,37 @@ beforeAll(async () => {
   await install(legacyRelease);
   expect(await migrationJournal()).toEqual(upgradedJournal);
   // Verify that the current package serves the upgraded rows copied from the historical fixture.
-  await install(plugin);
+  const preItems = plugin.migrations!.slice(0, 6);
+  await install({...plugin, migrations: preItems, operationManifest: {...plugin.operationManifest!, migrations: preItems.map(m => m.id)}});
+  await seedSpaceOwnerProject(db.pool, {space: legacy.space, owner: legacy.user, project: legacy.project, spaceType: 'team'});
+  await db.pool.query(`INSERT INTO tasks(id,space_id,project_id,owner_user_id,title,due_at,due_date_only,created_at,updated_at,deleted_at)
+    VALUES($4,$1,$3,$2,'Deleted legacy task','2027-01-10',true,now(),now(),now()),
+          ($5,$1,$3,$2,'Open legacy task','2027-01-15',true,now(),now(),NULL)`,
+  [...own, deletedLegacyTask, activeLegacyTask]);
   await copyLegacyRows();
+  await db.pool.query(`INSERT INTO plugin_phd_application.application_deadlines
+    (space_id,user_id,project_id,id,application_id,kind,label,due_on,task_id,created_at)
+    VALUES($1,$2,$3,'legacy-deadline-a',$4,'application','Portal','2027-01-10',$6,'2026-01-01'),
+          ($1,$2,$3,'legacy-deadline-b',$4,'application','Portal','2027-01-10',$6,'2026-01-02'),
+          ($1,$2,$3,'legacy-decision',$5,'decision','Reply by','2027-02-20',NULL,'2026-01-01')`,
+  [...own, legacy.application, legacyFunding.automatic, deletedLegacyTask]);
+  const ambiguous = randomUUID();
+  await db.pool.query(`INSERT INTO plugin_phd_application.applications(space_id,user_id,project_id,id,track,institution,program,status)
+    VALUES($1,$2,$3,$4,'phd','Fixture university','Ambiguous dates','preparing')`, [...own, ambiguous]);
+  await db.pool.query(`INSERT INTO plugin_phd_application.application_deadlines
+    (space_id,user_id,project_id,id,application_id,kind,label,due_on,attended,task_id)
+    VALUES($1,$2,$3,'review-date-a',$4,'application','Portal','2027-01-10',false,$6),
+          ($1,$2,$3,'review-date-b',$4,'application','Portal','2027-01-12',false,NULL),
+          ($1,$2,$3,'legacy-meeting',$4,'other','Supervisor meeting','2026-01-15',true,NULL),
+          ($1,$2,$3,'legacy-deadline-unlinked',$5,'application','Portal','2027-01-10',false,NULL),
+          ($1,$2,$3,'legacy-fellowship-a',$4,'funding','College award','2027-01-11',false,NULL),
+          ($1,$2,$3,'legacy-fellowship-b',$4,'funding','External award','2027-01-13',false,NULL)`,
+  [...own, ambiguous, legacy.application, activeLegacyTask]);
+  const meetings = originalPluginMigrations(preItems[5].sql)!.find(step => step.id === '0006_normalize_meetings')!;
+  await db.pool.query(meetings.sql);
+  preCutoverDump = postgresFixtureCommand(db.connectionUri).exec('pg_dump', ['-Fc','--no-owner','--no-acl'], {maxBuffer: 16 * 1024 * 1024});
+  await install(plugin);
+  await install(plugin);
 });
 /** Every upgraded row of the retired schema, column by name, into the renamed package's schema. */
 async function copyLegacyRows() {
@@ -193,6 +227,43 @@ const agentCall = async (runId: string, name: string, args: Record<string, unkno
 const phd = {institution: 'ETH Zurich', program: 'PhD in Computer Science'};
 
 describe('Application module: funding, material library and contacts', () => {
+  it('cuts over exact deadline duplicates and preserves offer response dates, original IDs and task linkage', async () => {
+    const result = await db.pool.query(`SELECT id,kind,state,due_on::text,task_id,prior_task_id,duplicate_of,identity_key
+      FROM plugin_phd_application.application_items WHERE id LIKE 'legacy-%' ORDER BY id`);
+    expect(result.rows).toEqual([
+      {id: 'legacy-deadline-a', kind: 'application', state: 'action', due_on: '2027-01-10', task_id: deletedLegacyTask, prior_task_id: null, duplicate_of: null, identity_key: 'submission'},
+      {id: 'legacy-deadline-b', kind: 'application', state: 'cancelled', due_on: '2027-01-10', task_id: null, prior_task_id: deletedLegacyTask, duplicate_of: 'legacy-deadline-a', identity_key: null},
+      {id: 'legacy-deadline-unlinked', kind: 'application', state: 'cancelled', due_on: '2027-01-10', task_id: null, prior_task_id: null, duplicate_of: 'legacy-deadline-a', identity_key: null},
+      {id: 'legacy-decision', kind: 'offer_reply', state: 'action', due_on: '2027-02-20', task_id: null, prior_task_id: null, duplicate_of: null, identity_key: 'offer_reply'},
+      {id: 'legacy-fellowship-a', kind: 'funding', state: 'action', due_on: '2027-01-11', task_id: null, prior_task_id: null, duplicate_of: null, identity_key: '["funding",null,"college award",null]'},
+      {id: 'legacy-fellowship-b', kind: 'funding', state: 'action', due_on: '2027-01-13', task_id: null, prior_task_id: null, duplicate_of: null, identity_key: '["funding",null,"external award",null]'},
+      {id: 'legacy-meeting', kind: 'meeting', state: 'done', due_on: '2026-01-15', task_id: null, prior_task_id: null, duplicate_of: null, identity_key: '["meeting",null,"supervisor meeting","2026-01-15"]'},
+    ]);
+    expect((await db.pool.query(`SELECT id,effective_state FROM plugin_phd_application.application_item_schedule
+      WHERE id LIKE 'review-date-%' ORDER BY id`)).rows).toEqual([
+      {id: 'review-date-a', effective_state: 'review'}, {id: 'review-date-b', effective_state: 'review'},
+    ]);
+    expect((await db.pool.query("SELECT to_regclass('plugin_phd_application.application_deadlines') AS old")).rows).toEqual([{old: null}]);
+  });
+
+  it('restores a pre-0006 archive and obtains the same cutover without changing the recorded Task set', async () => {
+    const pg = postgresFixtureCommand(restoreDb.connectionUri);
+    const restored = restoreDb.pool;
+    expect(pg.exec('pg_restore', ['--list'], {input: preCutoverDump}).toString()).toContain('application_deadlines');
+    pg.exec('pg_restore', ['--exit-on-error','--no-owner','--no-acl'], {input: preCutoverDump});
+    await withPluginRoleRetry(() => reconcileOperationPlugins(restored, [plugin, legacyRelease]));
+    const before = await restored.query('SELECT id FROM tasks ORDER BY id');
+    expect((await restored.query("SELECT count(*)::int AS n FROM plugin_phd_application.application_deadlines WHERE id LIKE 'legacy-%' OR id LIKE 'review-date-%'")).rows).toEqual([{n: 9}]);
+    await withPluginRoleRetry(attempt => migrateOperationPlugin(restored, plugin, attempt ? {repairFailed: true} : {}));
+    const items = 'SELECT id,state,task_id,duplicate_of,identity_key FROM plugin_phd_application.application_items ORDER BY id';
+    expect((await restored.query(items)).rows).toEqual((await db.pool.query(items)).rows);
+    expect((await restored.query('SELECT id FROM tasks ORDER BY id')).rows).toEqual(before.rows);
+    const journal = "SELECT migration_id,checksum FROM plugin_migrations WHERE plugin_id='phd_application' AND status='applied' ORDER BY migration_id";
+    expect((await restored.query(journal)).rows).toEqual((await db.pool.query(journal)).rows);
+    await withPluginRoleRetry(() => migrateOperationPlugin(restored, plugin));
+    expect((await restored.query(journal)).rows).toEqual((await db.pool.query(journal)).rows);
+  });
+
   it('the upgrade keeps every contact binding as a link, Project-level contacts unlinked, and their history', async () => {
     const own = [legacy.space, legacy.user, legacy.project];
     expect((await db.pool.query(`SELECT contact_id,application_id FROM plugin_phd_application.application_contact_links WHERE space_id=$1 AND user_id=$2 AND project_id=$3`, own)).rows)
@@ -225,11 +296,26 @@ describe('Application module: funding, material library and contacts', () => {
   });
 
   it('after the upgrade the real update entry refuses automatic for a record submitted and moved back, and allows it for one never submitted', async () => {
-    // The upgraded instance's person, Project and package binding, reached through the same action route as every other test.
-    await seedSpaceOwnerProject(db.pool, {space: legacy.space, owner: legacy.user, project: legacy.project, spaceType: 'team'});
+    // The upgraded instance's person and Project use the same action route as every other test.
     await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, legacy.space, legacy.user, {}));
     __setAuthIdentityForTests({spaceId: legacy.space, userId: legacy.user});
     await ok(action('official_plugin.project_binding.bind', {plugin_id: pid, project_id: legacy.project}));
+    const review = await db.pool.query("SELECT application_id,revision FROM plugin_phd_application.application_items WHERE id='review-date-a'");
+    const {application_id, revision} = review.rows[0];
+    const detail = await ok(read('application.get', {application_id}, legacy.project));
+    expect(detail.items).toContainEqual(expect.objectContaining({id: 'review-date-a', due_on: '2027-01-10', state: 'review', task_id: activeLegacyTask}));
+    const itemTarget = (item_id: string) => ({application_id, item_id,
+      expected_revision: detail.items.find((item: {id: string}) => item.id === item_id).revision});
+    await ok(command('item.update', {...itemTarget('review-date-b'), transition: 'cancel'}, legacy.project));
+    await ok(command('item.update', {application_id, item_id: 'review-date-a', expected_revision: revision, transition: 'reopen'}, legacy.project));
+    const confirmed = (await db.pool.query("SELECT state,identity_key FROM plugin_phd_application.application_items WHERE id='review-date-a'")).rows[0];
+    expect(confirmed).toEqual({state: 'action', identity_key: 'submission'});
+    expect(await ok(command('item.create', {application_id, kind: 'application', due_on: '2027-01-15'}, legacy.project)))
+      .toMatchObject({item_id: 'review-date-a', task_id: activeLegacyTask, created: false});
+    await ok(command('item.update', {...itemTarget('legacy-meeting'), due_on: '2027-03-01'}, legacy.project));
+    expect((await db.pool.query("SELECT state,attended FROM plugin_phd_application.application_items WHERE id='legacy-meeting'")).rows)
+      .toEqual([{state: 'event', attended: false}]);
+
     const row = async (id: string) => (await db.pool.query(`SELECT submission,status,revision,submission_recorded_at IS NOT NULL AS recorded FROM plugin_phd_application.applications WHERE id=$1`, [id])).rows[0];
     const switchToAutomatic = async (id: string) => command('application.update', {application_id: id, revision: (await row(id)).revision, submission: 'automatic'}, legacy.project);
     for (const id of [legacyFunding.movedBack, legacyFunding.underReview, legacyFunding.submitted, legacyFunding.submittedAfter0004]) {
@@ -248,7 +334,7 @@ describe('Application module: funding, material library and contacts', () => {
 
   it('one funding record applies to several program applications and both sides read the same record', async () => {
     const cs = await create(phd), stats = await create({...phd, program: 'PhD in Statistics'});
-    const fund = await create({track: 'funding', institution: 'ETH Foundation', program: 'Excellence Scholarship', submission: 'separate', applies_to: [cs], deadlines: [{kind: 'funding', due_on: future(15)}]});
+    const fund = await create({track: 'funding', institution: 'ETH Foundation', program: 'Excellence Scholarship', submission: 'separate', applies_to: [cs], items: [{kind: 'funding', due_on: future(15)}]});
     // A separately submitted funding record reuses the application records: its own checklist, deadlines and progress.
     const detail = await get(fund);
     expect(detail.application).toMatchObject({track: 'funding', submission: 'separate', applies_to: [cs], funding_ids: []});
@@ -325,7 +411,7 @@ describe('Application module: funding, material library and contacts', () => {
     expect(await linked()).toBe(50);
     // Full: a new linked record is refused through the real entry and nothing of it is kept.
     const before = await fundingCount();
-    const refused = await command('application.create', {track: 'funding', institution: 'Funder', program: 'Late', submission: 'separate', applies_to: [cs], deadlines: [{kind: 'funding', due_on: future(9)}]});
+    const refused = await command('application.create', {track: 'funding', institution: 'Funder', program: 'Late', submission: 'separate', applies_to: [cs], items: [{kind: 'funding', due_on: future(9)}]});
     expect(refused.statusCode, refused.body).toBe(409);
     expect(reason(refused)).toBe('link_limit');
     expect(await fundingCount()).toBe(before);
@@ -364,13 +450,15 @@ describe('Application module: funding, material library and contacts', () => {
     await ok(action('proposal.accept', {proposal_id: submitted.json().proposal_id}));
     const switchToAutomatic = async () => command('application.update', {application_id: fund, revision: (await get(fund)).application.revision, submission: 'automatic'});
     // Ordinary progress replaces the status; the recorded submission stays.
-    for (const status of ['under_review', 'interview', 'waitlisted', 'rejected', 'preparing']) {
+    for (const status of ['under_review', 'interview', 'waitlisted', 'rejected']) {
       await ok(command('application.update_status', {application_id: fund, status}));
       const refused = await switchToAutomatic();
       expect(refused.statusCode, `${status}: ${refused.body}`).toBe(409);
       expect(reason(refused)).toBe('submission_recorded');
       expect((await get(fund)).application).toMatchObject({submission: 'separate', status});
     }
+    expect(reason(await command('application.update_status', {application_id: fund, status: 'preparing'}))).toBe('submission_progress_locked');
+    expect((await get(fund)).application.status).toBe('rejected');
     // A later approved decision does not clear it either.
     const withdrawn = await command('application.propose_status', {application_id: fund, status: 'withdrawn'});
     await ok(action('proposal.accept', {proposal_id: withdrawn.json().proposal_id}));

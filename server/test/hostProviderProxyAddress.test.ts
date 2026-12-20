@@ -29,12 +29,22 @@ describe("where a host reaches the provider proxy", () => {
     expect(hostProviderProxyBaseUrl(paired, config())).toBe("http://space.example.com:8021");
   });
 
-  it("does not derive a plaintext proxy address from an https control plane", () => {
+  it("uses the authenticated API path for an https control plane and does not relabel the plaintext listener", () => {
     setProviderProxyBaseUrlForProcess("http://server:8021", null);
-    // The listener is plaintext: TLS terminates somewhere this port is not
-    // behind, so a derived `https:` URL would fail the handshake or quietly
-    // drop TLS around the lease token.
-    expect(hostProviderProxyBaseUrl(paired, config({ PUBLIC_BASE_URL: "https://space.example.com" }))).toBeNull();
+    const derived = hostProviderProxyBaseUrl(paired, config({ PUBLIC_BASE_URL: "https://space.example.com" }));
+    expect(derived).toBe("https://space.example.com/api/v1/provider-proxy");
+    expect(derived).not.toBe("https://space.example.com:8021");
+    expect(derived).not.toBe("http://space.example.com:8021");
+  });
+
+  it("does not guess a same-origin path when the control plane is not at the origin root", () => {
+    setProviderProxyBaseUrlForProcess("http://server:8021", null);
+    const pathful = config({ PUBLIC_BASE_URL: "https://space.example.com" });
+    pathful.frontendUrl = "https://space.example.com/app";
+    expect(hostProviderProxyBaseUrl(paired, pathful)).toBeNull();
+    const embedded = config({ PUBLIC_BASE_URL: "https://space.example.com" });
+    embedded.frontendUrl = "https://user:secret@space.example.com";
+    expect(hostProviderProxyBaseUrl(paired, embedded)).toBeNull();
   });
 
   it("keeps the built-in host on the in-network listener even when an external address is published", () => {
@@ -54,10 +64,10 @@ describe("where a host reaches the provider proxy", () => {
     expect(hostProviderProxyBaseUrl(paired, config())).toBe("https://proxy.instance.example");
   });
 
-  it("declines to guess with an OS-assigned proxy port and nothing configured", () => {
+  it("does not invent a plaintext port when the proxy port is OS-assigned", () => {
     setProviderProxyBaseUrlForProcess("http://server:8021", null);
-    // PROVIDER_PROXY_PORT unset is the OS-assigned case (port 0): there is no
-    // port to put in a derived URL, so no address applies.
-    expect(hostProviderProxyBaseUrl(paired, loadConfig({ PUBLIC_BASE_URL: "http://space.example.com" }))).toBeNull();
+    const derived = hostProviderProxyBaseUrl(paired, loadConfig({ PUBLIC_BASE_URL: "http://space.example.com" }));
+    expect(derived).toBe("http://space.example.com/api/v1/provider-proxy");
+    expect(derived).not.toContain(":8021");
   });
 });

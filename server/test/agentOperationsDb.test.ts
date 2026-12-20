@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
-import {seedAgentWithVersion,seedSpaceMember,seedSpaceOwnerProject} from './support/domainSeeds.js';
+import {seedAgentWithVersion,seedServerHost,seedSpaceMember,seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {loadConfig} from '../src/config.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
@@ -33,6 +33,7 @@ afterEach(async()=>{__setAuthIdentityForTests(null);await app.close();});
 
 describe('Agent definition operations (real PostgreSQL)',()=>{
  it('creates in the Personal Space through formal and generic entries with one key, and keeps the definition policies it was sent',async()=>{
+  await db.pool.query('UPDATE spaces SET created_by_user_id=$1 WHERE id=$2',[user,personal]);
   const key=randomUUID(),body={name:'  Writer  ',description:'Drafts',system_prompt:'Write plainly.',tool_policy_json:{domains:['notes']},schedule_config_json:{cron:null}};
   const formal=await inject('POST','/api/v1/agents',body,key);
   expect(formal.statusCode,formal.body).toBe(201);
@@ -43,6 +44,14 @@ describe('Agent definition operations (real PostgreSQL)',()=>{
   expect(await rows('SELECT name,visibility,space_id FROM agents WHERE id=$1',[receipt.id])).toEqual([{name:'Writer',visibility:'private',space_id:personal}]);
   expect((await rows('SELECT av.tool_policy_json FROM agents a JOIN agent_versions av ON av.id=a.current_version_id WHERE a.id=$1',[receipt.id]))[0].tool_policy_json).toEqual({domains:['notes']});
   // Retired deployment fields and unknown keys never reach the writer.
+  as(personal,user);
+  expect(await rows('SELECT note_access FROM agents WHERE id=$1',[receipt.id])).toEqual([{note_access:'write'}]);
+  const grant={agent_id:receipt.id,note_grant:{mode:'read',folder_id:null,revision:0}};
+  const result=await call('agent.update',grant);
+  expect(result.statusCode,result.body).toBe(200);
+  expect((await call('agent.update',grant)).statusCode).toBe(409);
+  expect(await rows('SELECT note_access FROM agents WHERE id=$1',[receipt.id])).toEqual([{note_access:'read'}]);
+  as(team,user);
   expect((await call('agent.create',{name:'X',runtime_key:'codex'})).statusCode).toBe(422);
   expect((await call('agent.create',{name:'   '})).json().error.code).toBe('operation_invalid_input');
   expect((await rows('SELECT count(*)::int AS n FROM agents WHERE owner_user_id=$1',[user]))[0].n).toBe(1);
@@ -182,6 +191,129 @@ describe('Agent definition operations (real PostgreSQL)',()=>{
   )).toEqual([{name:'Reader',space_id:personal,source_role_id:'research_reader',source_role_version_id:'research_reader:v1'}]);
   expect((await inject('POST','/api/v1/agent-roles/absent/agents',{name:'None'})).statusCode).toBe(404);
   expect((await inject('POST','/api/v1/agent-templates/research_reader/agents',{name:'Legacy'})).statusCode).toBe(404);
+ });
+
+ it('creates from the model source the person chose, once, and from the Space default when none is named',async()=>{
+  const server=randomUUID(),paired=randomUUID(),mine=randomUUID(),shared=randomUUID();
+  await seedServerHost(db.pool,{id:paired,installations:{opencode:[{id:'own',version:'2.0.1',logged_in:true,options:null}]}});
+  await db.pool.query("UPDATE hosts SET kind='remote',environment_kind='linux_native',owner_user_id=$2 WHERE id=$1",[paired,member]);
+  await seedServerHost(db.pool,{id:server,installations:{opencode:[{id:'managed:2.0.1',version:'2.0.1',logged_in:null,options:null}]}});
+  for(const [id,space] of [[mine,personal],[shared,team]]){
+   await db.pool.query("INSERT INTO model_providers(id,space_id,owner_user_id,name,provider_type,capabilities_json,config_json,enabled,created_at,updated_at) VALUES($1,$2,$3,$4,'openai_compatible','{}','{}',true,now(),now())",[id,space,user,id===mine?'Mine':'Shared']);
+   await db.pool.query("INSERT INTO model_provider_space_grants(id,provider_id,space_id,owner_user_id,granted_by_user_id,enabled,is_default,created_at,updated_at) VALUES($1,$2,$3,$4,$4,true,false,now(),now())",[randomUUID(),id,space,user]);
+  }
+  const runtime=(provider:string|null,patch:object={})=>({runtime_key:'opencode',execution_host_id:server,runtime_installation:'managed:2.0.1',model_provider_id:provider,model_name:provider?'model-a':null,...patch});
+  const profiles=(agent:string)=>rows('SELECT space_id,name,execution_host_id,runtime_installation,workspace_mode,backend_mode,model_provider_id,model_name,is_default,enabled FROM agent_runtime_profiles WHERE agent_id=$1',[agent]);
+  const bound={name:'Default',execution_host_id:server,runtime_installation:'managed:2.0.1',workspace_mode:'managed',backend_mode:'model_provider',model_name:'model-a',is_default:true,enabled:true};
+
+  // The same request sent again after a lost answer is the same Agent.
+  const key=randomUUID(),body={name:'Chosen',runtime:runtime(mine)};
+  const first=await inject('POST','/api/v1/agents',body,key),again=await inject('POST','/api/v1/agents',body,key);
+  expect(first.statusCode,first.body).toBe(201);expect(again.json()).toEqual(first.json());
+  expect(await profiles(first.json().data.id)).toEqual([{...bound,space_id:personal,model_provider_id:mine}]);
+
+  // A broken Space default stops only someone who relies on it.
+  await db.pool.query("INSERT INTO space_agent_runtime_defaults(id,space_id,runtime_key,backend_mode,model_provider_id,model_name,runtime_config_json,created_at,updated_at) VALUES($1,$2,'opencode','model_provider',$3,'model-a','{}',now(),now())",[randomUUID(),team,mine]);
+  expect((await call('agent.create',{name:'Default',project_id:project})).statusCode).toBe(409);
+  const role=await inject('POST','/api/v1/agent-roles/research_reader/agents',{name:'Reader',project_id:project,runtime:runtime(shared)});
+  expect(role.statusCode,role.body).toBe(201);
+  expect(await profiles(role.json().data.id)).toEqual([{...bound,space_id:team,model_provider_id:shared}]);
+  const native=await call('agent.create',{name:'Native',project_id:project,runtime:runtime(null)});
+  expect(native.statusCode,native.body).toBe(201);
+  expect(await profiles(native.json().data.id)).toMatchObject([{backend_mode:'runtime_native',model_provider_id:null,model_name:null}]);
+
+  // A service of another Space, another person's Host, a copy the Host does not have and half a choice all write nothing.
+  const count=async()=>(await rows('SELECT count(*)::int AS n FROM agents'))[0].n;
+  const before=await count();
+  for(const [input,status] of [
+   [{runtime:runtime(shared)},422],[{runtime:runtime(mine),project_id:project},422],
+   [{runtime:runtime(null,{execution_host_id:paired,runtime_installation:'own'})},404],
+   [{runtime:runtime(null,{runtime_installation:'managed:9.9.9'})},422],
+   [{runtime:runtime(mine,{model_name:null})},422],[{runtime:runtime(null,{workspace_location_id:randomUUID()})},422],
+  ] as const){const refused=await call('agent.create',{name:'Refused',...input});expect([refused.statusCode,refused.body]).toEqual([status,refused.body]);}
+  expect(await count()).toBe(before);
+ });
+
+ it('creates with the default that was shown only while it is that one and is installed, and never by an older copy during an upgrade',async()=>{
+  const server=randomUUID(),mine=randomUUID();
+  const reports=(...versions:string[])=>db.pool.query("UPDATE hosts SET capabilities_json=$2::jsonb WHERE id=$1",[server,JSON.stringify({runtimes:[],versions:{},installations:{opencode:versions.map(v=>({id:`managed:${v}`,version:v,logged_in:null,options:null,health_check_protocol:'acp'}))}})]);
+  const provisioned=(desired:string,installed:string|null,state:string)=>db.pool.query("INSERT INTO host_runtime_provisioning(host_id,runtime_key,desired_version,state,installed_version,attempts,created_at,updated_at) VALUES($1,'opencode',$2,$3,$4,0,now(),now()) ON CONFLICT(host_id,runtime_key) DO UPDATE SET desired_version=$2,state=$3,installed_version=$4",[server,desired,state,installed]);
+  const shown=async(space=personal)=>{as(space,user);const answer=await app.inject({method:'GET',url:'/api/v1/agents/runtime-default/target'});as(team,user);expect(answer.statusCode,answer.body).toBe(200);return answer.json();};
+  const expectation=({state:_state,...target}:Record<string,unknown>)=>target;
+  const count=async()=>(await rows('SELECT count(*)::int AS n FROM agents'))[0].n;
+  const installation=async(agent:string)=>(await rows('SELECT runtime_installation FROM agent_runtime_profiles WHERE agent_id=$1',[agent]))[0].runtime_installation;
+  await seedServerHost(db.pool,{id:server,installations:{}});
+  await reports('2.0.1');await provisioned('2.0.1','2.0.1','ready');
+
+  const first=await shown();
+  expect(first).toEqual({state:'ready',runtime_key:'opencode',execution_host_id:server,runtime_installation:'managed:2.0.1',model_provider_id:null,model_name:null});
+  const key=randomUUID(),body={name:'Shown',expected_default_runtime:expectation(first)};
+  const made=await call('agent.create',body,key);
+  expect(made.statusCode,made.body).toBe(201);
+  expect(await installation(made.json().data.id)).toBe('managed:2.0.1');
+
+  // An upgrade is wanted or under way: the older copy still answers on the Host, but a new Agent would not get it.
+  for(const state of ['queued','installing','failed'] as const){
+   await provisioned('2.1.0','2.0.1',state);
+   expect(await shown()).toMatchObject({state:state==='failed'?'failed':'preparing',runtime_installation:null});
+   for(const [id,input] of [['agent.create',{}],['agent.role.instantiate',{role_id:'research_reader'}]] as const){
+    const before=await count(),refused=await call(id,{...input,name:'Upgrading',expected_default_runtime:expectation(first)});
+    expect([refused.statusCode,refused.json().error.metadata.code]).toEqual([409,'space_runtime_default_not_ready']);
+    expect(await count()).toBe(before);
+   }
+  }
+  // What an answer already lost had made is still found by the same command.
+  expect((await call('agent.create',body,key)).json()).toEqual(made.json());
+  // Ready by the books while the Host does not report the copy is not ready either.
+  await provisioned('2.1.0','2.1.0','ready');
+  expect(await shown()).toMatchObject({state:'preparing'});
+  await reports('2.1.0');
+  const upgraded=await shown();
+  expect(upgraded).toMatchObject({state:'ready',runtime_installation:'managed:2.1.0'});
+  const stale=await call('agent.create',{name:'Stale',expected_default_runtime:expectation(first)});
+  expect([stale.statusCode,stale.json().error.metadata.code]).toEqual([409,'space_runtime_default_changed']);
+
+  // The Space's own choice changing is the same refusal, with the Role path alike.
+  await db.pool.query("INSERT INTO model_providers(id,space_id,owner_user_id,name,provider_type,capabilities_json,config_json,enabled,created_at,updated_at) VALUES($1,$2,$3,'Mine','openai_compatible','{}','{}',true,now(),now())",[mine,personal,user]);
+  await db.pool.query("INSERT INTO model_provider_space_grants(id,provider_id,space_id,owner_user_id,granted_by_user_id,enabled,is_default,created_at,updated_at) VALUES($1,$2,$3,$4,$4,true,false,now(),now())",[randomUUID(),mine,personal,user]);
+  await db.pool.query("INSERT INTO space_agent_runtime_defaults(id,space_id,runtime_key,backend_mode,model_provider_id,model_name,runtime_config_json,created_at,updated_at) VALUES($1,$2,'opencode','model_provider',$3,'model-a','{}',now(),now())",[randomUUID(),personal,mine]);
+  const before=await count(),moved=await call('agent.role.instantiate',{role_id:'research_reader',name:'Moved',expected_default_runtime:expectation(upgraded)});
+  expect([moved.statusCode,moved.json().error.metadata.code,await count()]).toEqual([409,'space_runtime_default_changed',before]);
+  const now=await shown();
+  expect(now).toMatchObject({state:'ready',model_provider_id:mine,model_name:'model-a'});
+  const role=await call('agent.role.instantiate',{role_id:'research_reader',name:'Now',expected_default_runtime:expectation(now)});
+  expect(role.statusCode,role.body).toBe(201);
+  // The team's default is another Space's, and stays the product's.
+  expect(await shown(team)).toMatchObject({model_provider_id:null});
+  await db.pool.query('UPDATE model_providers SET enabled=false WHERE id=$1',[mine]);
+  expect(await shown()).toMatchObject({state:'needs_repair'});
+  expect((await call('agent.create',{name:'Broken',expected_default_runtime:expectation(now)})).json().error.metadata.code).toBe('space_runtime_default_needs_repair');
+ });
+
+ it('lets only the default itself wait for an installation: not a runtime a person named, in either way of creating',async()=>{
+  const server=randomUUID();
+  await seedServerHost(db.pool,{id:server,installations:{opencode:[{id:'managed:2.0.1',version:'2.0.1',logged_in:null,options:null}]}});
+  await db.pool.query("INSERT INTO host_runtime_provisioning(host_id,runtime_key,desired_version,state,installed_version,attempts,created_at,updated_at) VALUES($1,'opencode','2.1.0','installing','2.0.1',1,now(),now())",[server]);
+  const pending={runtime_key:'opencode',execution_host_id:server,runtime_installation:'managed:pending',model_provider_id:null,model_name:null};
+  const before=(await rows('SELECT count(*)::int AS n FROM agents'))[0].n;
+  for(const [id,input] of [['agent.create',{}],['agent.role.instantiate',{role_id:'research_reader'}]] as const){
+   const named=await call(id,{...input,name:'Named',runtime:pending});
+   expect(named.statusCode,named.body).toBe(422);
+   expect((await call(id,{...input,name:'Shown',expected_default_runtime:pending})).statusCode).toBe(409);
+   expect((await call(id,{...input,name:'Both',runtime:{...pending,runtime_installation:'managed:2.0.1'},expected_default_runtime:pending})).statusCode).toBe(422);
+  }
+  expect((await rows('SELECT count(*)::int AS n FROM agents'))[0].n).toBe(before);
+  // A Profile of an existing Agent answers the same.
+  const agent=randomUUID();
+  await seedAgentWithVersion(db.pool,{agent,version:randomUUID(),space:personal,owner:user});
+  as(personal,user);
+  expect((await call('agent.runtime_profile.create',{agent_id:agent,name:'Named',runtime_key:'opencode',execution_host_id:server,workspace_mode:'managed',runtime_installation:'managed:pending'})).statusCode).toBe(422);
+  // A caller that names neither (an older client, Rainver's own provisioning) is served as before and filled in later.
+  for(const [id,input] of [['agent.create',{}],['agent.role.instantiate',{role_id:'research_reader'}]] as const){
+   const legacy=await call(id,{...input,name:'Legacy'});
+   expect(legacy.statusCode,legacy.body).toBe(201);
+   expect(await rows('SELECT runtime_installation FROM agent_runtime_profiles WHERE agent_id=$1',[legacy.json().data.agent_id])).toEqual([{runtime_installation:'managed:pending'}]);
+  }
  });
 
  it('resets a direct context only for its person and refuses during a dispatch',async()=>{

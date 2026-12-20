@@ -35,7 +35,9 @@ vi.mock('../manifestCatalog', async () => {
     people: () => <div>People view</div>,
     summary: () => <div>Summary view</div>,
   } };
-  const plugins = [{ manifest, projectLayout, load: async () => view }];
+  // A second package whose standalone home is its overview, as a real package's may be.
+  const plugins = [{ manifest, projectLayout, load: async () => view },
+    { manifest: { ...manifest, id: 'desk_probe' }, projectLayout: { ...projectLayout, standalone: { ...projectLayout.standalone, path: 'desk', home: 'summary' } }, load: async () => view }];
   return { bundledOperationPlugins: plugins, bundledPlugin: (id: string) => plugins.find(p => p.manifest.id === id), manifestModules: [] };
 });
 vi.mock('../../../api/client', () => ({
@@ -136,6 +138,49 @@ it('shows no navigation or Rainver link for a readable Project whose package is 
   await screen.findByText('This module is disabled or you no longer have access.');
   expect(screen.queryByRole('navigation', { name: 'Entry navigation' })).toBeNull();
   expect(screen.queryByRole('link', { name: 'Open in Rainver' })).toBeNull();
+});
+
+const deskBinding = (bound: boolean) => ({ ...bindings(bound), data: { ...bindings(bound).data, items: bindings(bound).data.items.map(item => ({ ...item, plugin_id: 'desk_probe' })) } });
+const desk = () => render(<MemoryRouter initialEntries={['/spaces/space/desk/projects/project/summary']}><Where /><Routes>
+  <Route path="/spaces/:spaceId/desk/projects/:projectId/*" element={<StandaloneWorkspace pluginId="desk_probe" />} />
+</Routes></MemoryRouter>);
+
+it.each([['active', false], ['archived', true]])('heads the overview of an %s Project as the Project page does', async (status, archived) => {
+  vi.mocked(queryOperation).mockResolvedValue(deskBinding(true) as never);
+  vi.mocked(projectsApi.get).mockResolvedValue({ ...project, status } as never);
+  desk();
+  await screen.findByText('Summary view');
+  expect(await screen.findByRole('heading', { level: 1, name: 'Overview' })).toBeInTheDocument();
+  expect(screen.queryAllByText('Archived')).toHaveLength(archived ? 1 : 0);
+});
+
+it.each([
+  ['cannot be read', () => vi.mocked(projectsApi.get).mockRejectedValue(Object.assign(new Error('Not found'), { status: 404 }))],
+  ['is not bound', () => vi.mocked(queryOperation).mockResolvedValue(deskBinding(false) as never)],
+])('never heads the overview of a Project that %s, while asking or after the refusal', async (_case, refuse) => {
+  vi.mocked(queryOperation).mockResolvedValue(deskBinding(true) as never);
+  refuse();
+  const headings: string[] = [];
+  const seen = new MutationObserver(() => { for (const heading of document.querySelectorAll('h1')) headings.push(heading.textContent ?? ''); });
+  seen.observe(document.body, { childList: true, subtree: true });
+  desk();
+  expect(screen.queryByRole('heading', { name: 'Overview' })).toBeNull();
+  await screen.findByText('This module is disabled or you no longer have access.');
+  seen.disconnect();
+  expect(headings).not.toContain('Overview');
+  expect(screen.queryByRole('heading', { name: 'Overview' })).toBeNull();
+  expect(screen.queryByText('Archived')).toBeNull();
+  expect(screen.queryByText('PhD 2027')).toBeNull();
+});
+
+it('takes the overview heading away when the package is unbound during the visit', async () => {
+  vi.mocked(queryOperation).mockResolvedValue(deskBinding(true) as never);
+  desk();
+  await screen.findByRole('heading', { level: 1, name: 'Overview' });
+  vi.mocked(queryOperation).mockResolvedValue(deskBinding(false) as never);
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  await screen.findByText('This module is disabled or you no longer have access.');
+  expect(screen.queryByRole('heading', { name: 'Overview' })).toBeNull();
 });
 
 it('sends an undeclared entry to the home entry', async () => {

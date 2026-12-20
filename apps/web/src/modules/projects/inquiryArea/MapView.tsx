@@ -76,7 +76,7 @@ function StructureTree({ threads, candidates, selectedId, onSelect }: {
               </span>
             )}
             {pending > 0 && (
-              <span className="flex shrink-0 items-center gap-1 text-[11px] text-amber-600">
+              <span className="flex shrink-0 items-center gap-1 text-[11px] text-warning">
                 <AlertTriangle className="size-3" />{pending}
               </span>
             )}

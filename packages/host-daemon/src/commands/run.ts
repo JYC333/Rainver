@@ -1,3 +1,4 @@
+import { browserBindings, browserRequest, interruptBrowserRequests, stopBrowsers } from "../browserHost.js";
 import {onWorkspaceSweepContinuation,takeWorkspaceSweepContinuation} from '../workspaceFilePages.js';
 import {acquireDaemonLease} from '../daemonLease.js';
 import {publicWorkspaceError,resolveWorkspaceScope} from '../workspaceScope.js';
@@ -281,7 +282,7 @@ async function runServiceHeld(options: { log?: (line: string) => void } = {}): P
 
   for (;;) {
     try {
-      const result = await connectOnce(config.server_url, config.token, log, sink, runTools, config.workspaces);
+      const result = await connectOnce(config.server_url, config.token, log, sink, runTools, config.workspaces, config);
       if (result === "update") {
         log("latest release is installed and the host is idle; restarting into it");
         process.exit(UPDATE_RESTART_EXIT_CODE);
@@ -352,7 +353,7 @@ export function isOutdatedDaemonClose(code: number, reason: string): boolean {
   return code === 1008 && reason === "daemon_outdated";
 }
 
-function connectOnce(serverUrl: string, token: string, log: (line: string) => void, sink: ReconnectableFrameSink, runTools: RunToolChannel, workspaces: Record<string, string>): Promise<"disconnected" | "update" | "revoked" | "outdated"> {
+function connectOnce(serverUrl: string, token: string, log: (line: string) => void, sink: ReconnectableFrameSink, runTools: RunToolChannel, workspaces: Record<string, string>, registration: { trust: string; host_id: string }): Promise<"disconnected" | "update" | "revoked" | "outdated"> {
   return new Promise((resolve, reject) => {
     const endpoint = wsUrl(serverUrl);
     log(`connecting to ${endpoint}`);
@@ -428,7 +429,7 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
       const snapshot = currentWorkspaces();
       void snapshot
         .then((ws) => helloInfo(ws, runtimeProbes, log))
-        .then((info) => sendOnThisConnection({ type: "heartbeat", ...info }))
+        .then((info) => sendOnThisConnection({ type: "heartbeat", ...info, browser_bindings: browserBindings() }))
         .catch((error) => log(`heartbeat failed: ${errorMessage(error)}`))
         .finally(() => {
           sampling = false;
@@ -455,7 +456,7 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
           if (moved) log("archived the pre-Agent-keyed profiles/ tree; it is swept after the retention window");
         }).catch((error) => log(`legacy profile tree archive failed: ${error instanceof Error ? error.message : String(error)}`));
         void sweepManagedWorkspaceArchives().catch((error) => log(`managed workspace sweep failed: ${error instanceof Error ? error.message : String(error)}`));
-        sendOnThisConnection({ type: "hello", token, ...info });
+        sendOnThisConnection({ type: "hello", token, ...info, browser_bindings: browserBindings() });
       }).catch((error) => {
         // Without a hello this connection can never be acknowledged; closing
         // it hands the retry to the reconnect loop.
@@ -909,6 +910,7 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
               );
               if (!promoted) throw new Error(`No previous version of ${frame.runtime_key} is kept on this host`);
               log(`rolled ${frame.runtime_key} back to ${promoted.version}`);
+              clearRuntimeOptionsCache(frame.runtime_key, managedInstallationId(promoted.version));
               sendHeartbeat();
               sink.send({
                 type: "tool_result",
@@ -955,6 +957,7 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
                 return managedInstallationId(frame.version);
               });
           void action.then((installation) => {
+            clearRuntimeOptionsCache(frame.runtime_key, installation);
             // Report the new capability now rather than on the next interval.
             sendHeartbeat();
             sink.send({ type: "tool_result", request_id: frame.request_id, ok: true, error: null, installation });
@@ -1078,6 +1081,16 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
           })();
           return;
         }
+        case "browser_request": {
+          if (!helloAcked || registration.trust !== "trusted" || registration.host_id !== frame.request.host) return;
+          // Apply control frames in arrival order using this authenticated
+          // registration. Async config reloads could reorder them.
+          void browserRequest(frame.request).catch(() => ({status:"unavailable" as const}))
+            .then(reply => sendOnThisConnection({type:"browser_reply", request_id:frame.request_id, reply}))
+            .catch(() => {});
+
+          return;
+        }
         case "folder_read": {
           const controller = new AbortController();
           folderReadControllers.set(frame.request_id, controller);
@@ -1142,8 +1155,10 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
       // A device-flow login nobody can see any more must not stay pending.
       closeAllOrdinaryAccountSessions();
       closeTerminalLoginSessions();
+      interruptBrowserRequests();
       sink.unbindIfCurrent(sendOnThisConnection);
       if (isRevocationClose(event.code, event.reason)) {
+        stopBrowsers();
         resolve("revoked");
         return;
       }

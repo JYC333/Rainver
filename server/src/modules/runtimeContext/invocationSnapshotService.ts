@@ -3,12 +3,15 @@ import { createHash, randomUUID } from "node:crypto";
 import * as protocol from "@rainver/protocol";
 import type {
   ContextItem,
+  ContextTraceActual,
+  ContextTracePlanned,
   DeliveryAcknowledgement,
   ExecutionControlSnapshot,
   InvocationDelivery,
   InvocationSnapshotSafe,
   RuntimeContextEnvelope,
 } from "@rainver/protocol";
+import { fallbackActualContextTrace } from "./contextTrace.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { HttpError, withQueryableTransaction } from "../routeUtils/common.js";
 import { renderManagedDelivery } from "./managedRenderer.js";
@@ -33,6 +36,7 @@ export interface InvocationAttemptInput {
   requireLiveAuthorization?: boolean;
   deliveryId?: string;
   snapshotId?: string;
+  plannedContextTrace?: ContextTracePlanned | null;
 }
 
 export interface InvocationAttemptDraft {
@@ -151,6 +155,7 @@ export class InvocationSnapshotService {
             ...safeDeliveryMetadata(parsedDelivery),
             // The destination the gate authorized this content for; a launch's lease must not be wider.
             ...(authorization ? { egress_destination: authorization.egress_destination } : {}),
+            ...(input.plannedContextTrace ? { context_trace: { planned: input.plannedContextTrace } } : {}),
           }), now],
       );
       await db.query(
@@ -246,6 +251,7 @@ export class InvocationSnapshotService {
     actualTokens?: number | null;
     adapterReceiptRef?: { type: string; id: string; version?: string | null } | null;
     errorCode?: string | null;
+    actualContextTrace?: ContextTraceActual | null;
   }): Promise<InvocationSnapshotSafe> {
     return withQueryableTransaction(this.db, async (db) => {
       const result = await db.query<{
@@ -254,9 +260,11 @@ export class InvocationSnapshotService {
         status: string;
         acknowledgement_fingerprint: string | null;
         delivery_metadata_json: unknown;
+        runtime_key: string;
       }>(
         `SELECT snapshot.id,snapshot.safe_snapshot_json,snapshot.status,
-                snapshot.acknowledgement_fingerprint,delivery.delivery_metadata_json
+                snapshot.acknowledgement_fingerprint,delivery.delivery_metadata_json,
+                delivery.runtime_key
            FROM invocation_snapshots snapshot
            JOIN invocation_deliveries delivery
              ON delivery.id=snapshot.delivery_id AND delivery.space_id=snapshot.space_id
@@ -301,6 +309,45 @@ export class InvocationSnapshotService {
         [input.spaceId, input.deliveryId, JSON.stringify(next), input.status,
           acknowledgementFingerprint, acknowledgedAt],
       );
+      const deliveryMeta = row.delivery_metadata_json && typeof row.delivery_metadata_json === "object"
+        && !Array.isArray(row.delivery_metadata_json)
+        ? row.delivery_metadata_json as Record<string, unknown>
+        : {};
+      const existingTrace = deliveryMeta.context_trace && typeof deliveryMeta.context_trace === "object"
+        && !Array.isArray(deliveryMeta.context_trace)
+        ? deliveryMeta.context_trace as Record<string, unknown>
+        : null;
+      const plannedStandingMode = (existingTrace?.planned as { project_context?: { standing_mode?: unknown } } | undefined)
+        ?.project_context?.standing_mode;
+      const derivedStandingSent = plannedStandingMode === "sent"
+        ? true
+        : plannedStandingMode === "held_in_resumed_session"
+          ? false
+          : null;
+      const rawActualTrace = input.actualContextTrace
+        ?? (existingTrace
+          ? fallbackActualContextTrace({
+              runtimeKey: row.runtime_key,
+              deliveryStatus: input.status,
+              errorCode: input.errorCode ?? null,
+            })
+          : null);
+      const actualTrace = rawActualTrace && rawActualTrace.standing_items_sent === null && derivedStandingSent !== null
+        ? { ...rawActualTrace, standing_items_sent: derivedStandingSent }
+        : rawActualTrace;
+      if (actualTrace) {
+        await db.query(
+          `UPDATE invocation_deliveries
+              SET delivery_metadata_json = jsonb_set(
+                delivery_metadata_json,
+                '{context_trace}',
+                COALESCE(delivery_metadata_json->'context_trace', '{}'::jsonb) || jsonb_build_object('actual', $3::jsonb),
+                true
+              )
+            WHERE space_id=$1 AND id=$2`,
+          [input.spaceId, input.deliveryId, JSON.stringify(actualTrace)],
+        );
+      }
       return next;
     });
   }

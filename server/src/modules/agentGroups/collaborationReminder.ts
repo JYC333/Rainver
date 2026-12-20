@@ -63,7 +63,7 @@ export async function postWorkReminder(db: Queryable, container: ReminderContain
   key: string;
   count: number;
   notifiedThrough: number;
-  results: readonly CollaborationResult[];
+  results: () => Promise<readonly CollaborationResult[]>;
   since: string | null;
   turnsOffset: number;
   taskId?: string;
@@ -78,7 +78,7 @@ export async function postWorkReminder(db: Queryable, container: ReminderContain
       AND metadata_json->>'execution_event'=$3 AND metadata_json->>'execution_event_key'=$4 LIMIT 1`,
   [container.space_id, container.session_id, event, eventKey]);
   if (existing.rows.length) return threshold;
-  const facts = await workFacts(db, container, input.results, input.since, input.turnsOffset);
+  const facts = await workFacts(db, container, await input.results(), input.since, input.turnsOffset);
   const latest = facts.latest_result
     ? `${facts.latest_result.agent_name ?? facts.latest_result.agent_id} — ${facts.latest_result.status} (${facts.latest_result.at})`
     : "none yet";
@@ -104,4 +104,32 @@ export async function postWorkReminder(db: Queryable, container: ReminderContain
     },
   });
   return threshold;
+}
+
+/** Budget feedback for long delegations, including just one expensive child.
+ * Called under the Room lifecycle lock. Count measured tokens across every
+ * attempt and model, never session occupancy or an estimate of subscription %. */
+export async function noteDelegationSpend(db: Queryable, space: string, session: string, parent: string) {
+  const totals = (await db.query<{ output: string; reads: string }>(
+    `SELECT sum(u.output_tokens)::text AS output,sum(u.cache_read_input_tokens)::text AS reads
+       FROM runs child JOIN token_usage_events u ON u.space_id=child.space_id AND u.run_id=child.id
+      WHERE child.space_id=$1 AND child.session_id=$2 AND child.parent_run_id=$3
+        AND child.delegation_id IS NOT NULL AND u.source_type='local_run'
+        AND u.usage_accuracy='provider_reported'`, [space, session, parent],
+  )).rows[0];
+  const output = Number(totals?.output ?? 0), reads = Number(totals?.reads ?? 0);
+  const ratio = Math.max(output / 100_000, reads / 20_000_000);
+  if (ratio < 1) return;
+  const key = `${parent}:usage:${Math.floor(Math.log2(ratio))}`;
+  const existing = await db.query(
+    `SELECT 1 FROM messages WHERE space_id=$1 AND session_id=$2 AND role='system'
+      AND metadata_json->>'execution_event'='delegation_usage_reminder'
+      AND metadata_json->>'execution_event_key'=$3 LIMIT 1`, [space, session, key],
+  );
+  if (existing.rows.length) return;
+  await new PgSessionRepository(db).addRoomConversationNotice(space, session, {
+    content: `Delegated work for this turn has used ${output.toLocaleString("en-US")} output tokens and ${reads.toLocaleString("en-US")} cached input tokens. You can stop further work from this conversation.`,
+    metadata: { execution_event: "delegation_usage_reminder", execution_event_key: key,
+      execution_details: { output_tokens: output, cache_read_input_tokens: reads } },
+  });
 }

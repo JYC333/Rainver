@@ -368,7 +368,8 @@ async function reorderNoteCollections(
   const result = await db.query(
     `UPDATE note_collections AS collection
         SET parent_id = ordering.parent_id,
-            sort_order = ordering.sort_order
+            sort_order = ordering.sort_order,
+            updated_at = GREATEST(clock_timestamp(), collection.updated_at + interval '1 millisecond')
        FROM unnest($2::varchar[], $3::varchar[], $4::integer[])
             AS ordering(id, parent_id, sort_order)
       WHERE collection.space_id = $1

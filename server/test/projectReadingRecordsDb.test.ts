@@ -291,3 +291,57 @@ it('Reading conversation checks destination egress on supporting Sources as well
  await expect(service.read({item_id:id,snapshot_id:saved.snapshotId})).rejects.toBeInstanceOf(Error);
  expect((await service.records({item_id:id})).items.some(r=>r.snapshot_id===saved.snapshotId)).toBe(false);
 });
+
+/** Copies of one address in this Project (one Reading row), each with its own title: the first is saved in the
+ * Project, a further one joins through the Project corpus (one saved copy per address and Project). */
+async function copyOf(title:string,uri='https://example.test/same',ownerId=owner,visibility='space_shared'){
+ const id=randomUUID(),saved=(await db.pool.query('SELECT 1 FROM source_items WHERE project_id=$1 AND canonical_uri=$2',[project,uri])).rows.length>0;
+ await db.pool.query(`INSERT INTO source_items(id,space_id,project_id,owner_user_id,created_by_user_id,visibility,item_type,title,canonical_uri,source_uri,reading_initial_hash,content_state,retention_policy,first_seen_at,last_seen_at,created_at,updated_at) VALUES($1,$2,$3,$4,$4,$5,'external_url',$6,$7,$8,'h-same','metadata_only','full_text',now(),now(),now(),now())`,[id,space,saved?null:project,ownerId,visibility,title,uri,`${uri}?copy=${title.length}`]);
+ if(saved)await db.pool.query(`INSERT INTO project_corpus_items(id,space_id,project_id,source_item_id,created_at,updated_at) VALUES($1,$2,$3,$4,now(),now())`,[randomUUID(),space,project,id]);
+ await original(id);return id;
+}
+let restricted:string|null=null;
+beforeEach(()=>{restricted=null;});
+/** A copy that may not reach this conversation's model: an internal-only Source, or one allowing only another Agent. */
+async function internalOnly(id:string,mode:'internal'|'other_agent'='internal'){
+ if(!restricted){
+  restricted=await sourceFor(id);
+  if(mode==='internal')await db.pool.query(`UPDATE source_connections SET policy_json=policy_json||'{"source_egress_class":"internal_only"}',consent_json=consent_json||'{"allow_external_model_egress":false,"allow_local_provider_egress":false}' WHERE id=$1`,[restricted]);
+  else await db.pool.query(`UPDATE source_connections SET consent_json=consent_json||jsonb_build_object('allowed_agent_ids',jsonb_build_array($2::text)) WHERE id=$1`,[restricted,randomUUID()]);
+ }else await db.pool.query('UPDATE source_items SET connection_id=$2 WHERE id=$1',[id,restricted]);
+}
+it('project.reading.list returns one copy that passes every check, with only its own title, address and reasons',async()=>{
+ const allowed=await copyOf('Allowed title'),forbidden=await copyOf('Forbidden secret title');
+ await internalOnly(forbidden,'other_agent');
+ // The forbidden copy is newer, so it is the row's representative copy.
+ await db.pool.query(`UPDATE source_items SET first_seen_at=now()-interval '1 minute',created_at=now()-interval '1 minute' WHERE id=$1`,[allowed]);
+ const service=await readingTools();
+ const page=await service.list({});
+ const row=page.items.filter(i=>([allowed,forbidden] as string[]).includes(i.item_id));
+ // One row, named by the copy that may reach this model, never mixing the other copy's title or address.
+ expect(row).toEqual([{item_id:allowed,title:'Allowed title',source_uri:`https://example.test/same?copy=${'Allowed title'.length}`,visible_because:['project_material']}]);
+ expect(JSON.stringify(page)).not.toMatch(/secret|copy=22/);
+ // A search hit only on the refused copy's title is not a hit at all; the allowed copy's own title is.
+ expect((await service.list({q:'secret'})).items).toEqual([]);
+ expect((await service.list({q:'Allowed'})).items.map(i=>i.item_id)).toEqual([allowed]);
+ // An origin filter needs that copy's own reason.
+ expect((await service.list({origin:'supply'})).items).toEqual([]);
+ // Losing the allowed copy leaves nothing to release: the forbidden copy never steps in.
+ await internalOnly(allowed);
+ expect((await service.list({})).items.filter(i=>([allowed,forbidden] as string[]).includes(i.item_id))).toEqual([]);
+});
+it('project.reading.list skips pages that are wholly refused, boundedly, and never joins two members\' copies',async()=>{
+ const listed=await copyOf('Listed','https://example.test/listed');
+ await db.pool.query(`UPDATE source_items SET first_seen_at=now()-interval '1 hour',created_at=now()-interval '1 hour' WHERE id=$1`,[listed]);
+ for(const n of [1,2]){const refused=await copyOf(`Refused ${n}`,`https://example.test/refused-${n}`);await internalOnly(refused);}
+ const service=await readingTools();
+ // Newest two rows are refused: one-row pages skip them instead of answering "nothing here".
+ const first=await service.list({limit:1});
+ expect(first.items.map(i=>i.item_id)).toEqual([listed]);
+ // Owner reads one private copy, the other member another; a shared conversation releases neither.
+ const mine=await copyOf('Mine only','https://example.test/split',owner,'private');
+ await copyOf('Theirs only','https://example.test/split',other,'private');
+ expect((await service.list({q:'only'})).items.map(i=>i.item_id)).toEqual([mine]);
+ const shared=await readingTools('space_shared');
+ expect((await shared.list({q:'only'})).items).toEqual([]);
+});

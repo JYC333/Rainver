@@ -410,12 +410,13 @@ describe("researchMonitorMaterializerDb", () => {
       const switched = await db.pool.query<{ id: string; status: string; scheduler_status: string }>(
         `SELECT ch.id,ch.status,st.status AS scheduler_status
            FROM source_channels ch
-           JOIN scheduler_tasks st ON st.space_id=ch.space_id AND st.task_type='source_channel_scan' AND st.task_key=ch.id
+           JOIN source_goals g ON g.space_id=ch.space_id AND g.legacy_channel_id=ch.id
+           JOIN scheduler_tasks st ON st.space_id=ch.space_id AND st.task_type='source_goal_tick' AND st.task_key=g.id
           WHERE ch.id=ANY($1::text[]) ORDER BY ch.id`,
         [[first.sources[0]!.source_channel_id, replacementMaterialized.sources[0]!.source_channel_id]],
       );
       expect(switched.rows.find((row) => row.id === first.sources[0]!.source_channel_id)?.status).toBe("archived");
-      expect(switched.rows.find((row) => row.id === first.sources[0]!.source_channel_id)?.scheduler_status).toBe("archived");
+      expect(switched.rows.find((row) => row.id === first.sources[0]!.source_channel_id)?.scheduler_status).toBe("paused"); // the archived Channel's collection tick, nothing due
       expect(switched.rows.find((row) => row.id === replacementMaterialized.sources[0]!.source_channel_id)?.status).toBe("active");
       expect((await strategyOf(sameContext)).query_strategy_id).toBe(replacement.id);
       expect((await strategyOf(otherThread)).query_strategy_id).toBe("another-threads-strategy");
@@ -451,7 +452,8 @@ describe("researchMonitorMaterializerDb", () => {
       const rolledBack = await db.pool.query<{ channel_status: string; scheduler_status: string }>(
         `SELECT ch.status AS channel_status,st.status AS scheduler_status
            FROM source_channels ch
-           JOIN scheduler_tasks st ON st.space_id=ch.space_id AND st.task_type='source_channel_scan' AND st.task_key=ch.id
+           JOIN source_goals g ON g.space_id=ch.space_id AND g.legacy_channel_id=ch.id
+           JOIN scheduler_tasks st ON st.space_id=ch.space_id AND st.task_type='source_goal_tick' AND st.task_key=g.id
           WHERE ch.id=$1`,
         [first.sources[0]!.source_channel_id],
       );

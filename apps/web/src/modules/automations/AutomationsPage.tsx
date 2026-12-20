@@ -1,8 +1,9 @@
+import { sourceWorkPath } from '../agent_work/workLinks'
 import { Textarea } from '../../components/ui/textarea'
 import { useState, useEffect, useId, useRef } from 'react'
 import { Archive, Clock, Loader2, Pause, Play, Plus, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
-import { AUTOMATION_TARGET_TYPES, automationTargetDefinition, type JsonValue } from '@rainver/protocol'
+import { AUTOMATION_TARGET_TYPES, automationTargetDefinition, ScheduleSpecSchema, type JsonValue, type ScheduleSpec } from '@rainver/protocol'
 import { automationsApi, agentsApi, evolutionApi, projectsApi } from '../../api/client'
 import type { AutomationOut, AutomationTargetType, AutomationTriggerType, AgentOut, EvolvableAsset, EvolvableAssetVersion, Project, WorkflowExecutionSummary } from '../../types/api'
 import { isCommandOutcomeUnknown } from '../../api/conversation'
@@ -17,8 +18,9 @@ import { Input } from '../../components/ui/input'
 import { Badge, StatusBadge } from '../../components/ui/badge'
 import { loadAllPages } from '../../lib/loadAllPages'
 import { errMsg } from '../../lib/utils'
-import { formatDateTime } from '../../i18n/format'
+import { formatDateTime, formatNumber } from '../../i18n/format'
 import i18n, { useAppTranslation } from '../../i18n'
+import { scheduleRuleText } from '../../i18n/scheduleRuleText'
 
 const BROWSER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 
@@ -31,6 +33,12 @@ const CRON_PRESETS: { label: string; expr: string }[] = [
 
 const fieldLabel = 'text-[11px] font-medium text-muted-foreground uppercase tracking-wider'
 const selectCls = 'flex h-9 w-full rounded-md border border-border bg-input px-3 text-sm'
+
+/** The Automation's time rule (`config_json.schedule`, any `ScheduleSpec`), or null for a legacy cron. */
+function storedRule(config: Record<string, unknown> | null | undefined): ScheduleSpec | null {
+  const rule = ScheduleSpecSchema.safeParse(config?.schedule)
+  return rule.success ? rule.data : null
+}
 
 function cfgString(cfg: Record<string, unknown> | null, key: string): string {
   const v = cfg?.[key]
@@ -230,7 +238,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
           disabled={saving}
           onChange={value => handleTargetChange(value as AutomationTargetType)}
           options={[
-            { value: 'agent_run', label: 'Agent run' },
+            { value: 'agent_run', label: 'Agent work' },
             { value: 'knowledge_retrieval_maintenance', label: 'Knowledge maintenance scan' },
             { value: 'context_ops_review_cycle', label: 'Context Review Cycle' },
             { value: 'workflow', label: 'Workflow' },
@@ -245,7 +253,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
             <option value="">No project</option>
             {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
-          <p className="text-xs text-muted-foreground">Bound runs read project evidence and memory, and their outputs are attributed to the project.</p>
+          <p className="text-xs text-muted-foreground">Its work reads project evidence and memory, and their outputs are attributed to the project.</p>
         </div>
       )}
 
@@ -334,8 +342,8 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
             <Input value={timezone} onChange={e => setTimezone(e.target.value)} placeholder="UTC" className="font-mono text-sm" />
           </div>
           {automationTargetDefinition(targetType)?.credential_grant_required ? (
-            <div className="flex items-start gap-2 text-xs text-muted-foreground p-2 rounded-md bg-amber-500/10">
-              <ShieldCheck className="size-3.5 mt-0.5 shrink-0 text-amber-600" />
+            <div className="flex items-start gap-2 text-xs text-muted-foreground p-2 rounded-md bg-warning/10">
+              <ShieldCheck className="size-3.5 mt-0.5 shrink-0 text-warning" />
               <span>Creating a schedule pre-authorizes this automation to run unattended with the agent's configured credentials. Archiving it revokes that authorization.</span>
             </div>
           ) : (
@@ -351,7 +359,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId 
         <div className="space-y-1.5">
           <label className={fieldLabel}>Prompt (optional)</label>
           <Textarea aria-label="Prompt (optional)" value={prompt} onChange={e => setPrompt(e.target.value)} rows={3}
-            placeholder="What should the agent do on each run?"
+            placeholder="What should the agent do each time?"
             className="min-h-0" />
         </div>
       ) : (targetType === 'knowledge_retrieval_maintenance' || targetType === 'context_ops_review_cycle') && (
@@ -406,7 +414,9 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
   const archived = auto.status === 'archived'
   const target = automationTarget(auto)
   const { currentUser } = useAuth()
-  // Only the owner changes an Automation's content, Project or enablement.
+  // A personal Automation is its owner's; a Project-bound one is managed by
+  // the Project's writers within any explicit restriction. The server says
+  // which (`current_user_can_manage`) and rechecks every write.
   const isOwner = currentUser?.id === auto.owner_user_id
   const opsOnly = auto.access === 'ops'
   const { spaces } = useSpace()
@@ -416,20 +426,23 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
   const projectActive = project?.status === 'active'
   const projectWritable = projectActive && project.current_user_can_write === true
   const canUseBinding = !auto.project_id || projectWritable
+  const sharedTarget = target === 'agent_run' || target === 'workflow'
+  const manages = !opsOnly && (auto.current_user_can_manage ?? (auto.project_id && sharedTarget ? projectWritable : isOwner))
   // Match the target branches of ruleAutomation, in addition to the service's
   // Project writer and content-access checks. The server rechecks every write.
   const selfService = isOwner && (role === 'member' || role === 'reviewer')
     && (target === 'autonomous_tick' || target === 'information_digest')
-  const allowedTarget = admin || selfService || (target === 'agent_run' && projectWritable)
-  const canConfigure = isOwner && !opsOnly && canUseBinding && allowedTarget
-  const canRun = !opsOnly && (isOwner || !!auto.project_id) && canUseBinding && allowedTarget && auto.status === 'active'
-  // Only the non-owner administrator path returns a redacted update receipt.
+  const allowedTarget = admin || selfService || (sharedTarget && projectWritable)
+  const canConfigure = manages && !opsOnly && canUseBinding && allowedTarget
+  const canRun = !opsOnly && manages && canUseBinding && allowedTarget && auto.status === 'active'
+  // Only the non-manager administrator path returns a redacted update receipt.
   // The repository requires any bound Project to be active in both paths.
-  const canStop = canConfigure || (!isOwner && admin && (!auto.project_id || projectActive))
+  const canStop = canConfigure || (!manages && admin && (!auto.project_id || projectActive))
   // A member may bind a personal agent_run to a writable Project. Update
   // evaluates the destination, or the old Project when clearing the binding.
-  const canEditBinding = !opsOnly && isOwner && canUseBinding && bindsProject(target)
-    && (admin || (target === 'agent_run' && writableProjects.length > 0))
+  const canEditBinding = !opsOnly && manages && canUseBinding && bindsProject(target)
+    && (admin || (sharedTarget && writableProjects.length > 0))
+  const shared = !opsOnly && !!auto.project_id && sharedTarget
 
   useEffect(() => () => fireWait.current?.abort(), [auto.id, auto.space_id])
 
@@ -491,8 +504,10 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
 
       {isSchedule && (
         <div className="text-xs text-muted-foreground space-y-0.5 mb-3">
-          <p>Cron: <span className="font-mono text-foreground">{cfgString(auto.config_json, 'cron') || '—'}</span> <span className="font-mono">({cfgString(auto.config_json, 'timezone') || 'UTC'})</span></p>
-          <p>Next run: <span className="text-foreground">{formatDateTime(auto.next_run_at)}</span></p>
+          {storedRule(auto.config_json)
+            ? <p>{t('schedule_rule.label')}: <span className="text-foreground" data-testid="automation-schedule-rule">{scheduleRuleText(storedRule(auto.config_json)!, t)}</span></p>
+            : <p>Cron: <span className="font-mono text-foreground">{cfgString(auto.config_json, 'cron') || '—'}</span> <span className="font-mono">({cfgString(auto.config_json, 'timezone') || 'UTC'})</span></p>}
+          <p>Next time: <span className="text-foreground">{formatDateTime(auto.next_run_at)}</span></p>
           <p>Last fired: {formatDateTime(auto.last_fired_at)}</p>
         </div>
       )}
@@ -503,6 +518,21 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
         <p className="text-xs mb-3 text-muted-foreground">
           {t('management_ui.automations.details_restricted')}
         </p>
+      )}
+      {shared && (
+        <div className="text-xs mb-3 text-muted-foreground space-y-0.5" data-testid="automation-collaboration">
+          <p>
+            {auto.manager_user_ids?.length
+              ? t('management_ui.automations.managers_restricted', { count: auto.manager_user_ids.length })
+              : t('management_ui.automations.managers_all')}
+            {' · '}
+            {t(auto.created_by_user_id && auto.created_by_user_id === currentUser?.id
+              ? 'management_ui.automations.created_by_you'
+              : 'management_ui.automations.created_by_other')}
+          </p>
+          {isSchedule && <p>{t(isOwner ? 'management_ui.automations.runs_as_you' : 'management_ui.automations.runs_as_other')}</p>}
+          {!manages && <p>{t('management_ui.automations.read_only')}</p>}
+        </div>
       )}
       {project?.status === 'archived' && (
         <p className="text-xs mb-3 text-muted-foreground">{t('management_ui.automations.project_archived')}</p>
@@ -530,7 +560,7 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
         <p className="text-xs mb-3 flex items-center gap-1.5 text-muted-foreground">
           <ShieldCheck className="size-3.5" />
           {target === 'workflow'
-            ? `Workflow ${cfgString(auto.config_json, 'workflow_asset_key') || '—'} · ${cfgString(auto.config_json, 'workflow_resolution') || 'pin'}${cfgString(auto.config_json, 'workflow_version_id') ? ` · version ${cfgString(auto.config_json, 'workflow_version_id').slice(-8)}` : ''}`
+            ? `Workflow ${cfgString(auto.config_json, 'workflow_asset_key') || '—'} · ${cfgString(auto.config_json, 'workflow_resolution') || 'pin'}${cfgString(auto.config_json, 'workflow_version_id') ? ' · fixed version' : ''}`
             : target === 'context_ops_review_cycle'
             ? `Context Review Cycle report${cfgBool(auto.config_json, 'create_packets') ? ' + review packets' : ''} · memory ${cfgBoolDefault(auto.config_json, 'include_memory_maintenance', true) ? 'on' : 'off'}`
             : target === 'information_digest'
@@ -543,8 +573,26 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
 
       {target === 'workflow' && (
         <div className="mb-3 rounded-md border border-border p-3">
-          <div className="flex items-center justify-between gap-2"><p className="text-xs font-medium">Workflow executions</p><span className="text-[10px] text-muted-foreground">{executions.length} recent</span></div>
-          {executions.length === 0 ? <p className="mt-2 text-xs text-muted-foreground">No Workflow Execution has been fired yet.</p> : <div className="mt-2 space-y-1.5">{executions.map(execution => <div key={execution.workflow_execution_id} className="flex flex-wrap items-center justify-between gap-2 text-xs"><span>{execution.completed_node_count}/{execution.node_count} nodes</span><StatusBadge status={execution.status} /><span className="text-muted-foreground">{formatDateTime(execution.created_at)}</span>{execution.root_run_id && <SpaceLink to={`/runs/${execution.root_run_id}`} className="text-accent-foreground hover:underline">root run</SpaceLink>}</div>)}</div>}
+          <div className="flex items-center justify-between gap-2"><p className="text-xs font-medium">Recent workflow work</p><span className="text-[10px] text-muted-foreground">{executions.length} recent</span></div>
+          {executions.length === 0 ? (
+            <p className="mt-2 text-xs text-muted-foreground">This workflow has not started yet.</p>
+          ) : (
+            <div className="mt-2 space-y-1.5">
+              {executions.map(execution => (
+                <div key={execution.workflow_execution_id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>{t('management_ui.automations.pending_nodes', {
+                    pending: formatNumber(execution.pending_node_count),
+                    total: formatNumber(execution.node_count),
+                  })}</span>
+                  <StatusBadge status={execution.status} />
+                  <span className="text-muted-foreground">{formatDateTime(execution.created_at)}</span>
+                  {execution.root_run_id && (
+                    <SpaceLink to={sourceWorkPath(execution.root_run_id)} className="text-accent-foreground hover:underline">{t('work_ui.view_source')}</SpaceLink>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -589,7 +637,7 @@ function AutomationCard({ auto, agentName, project, writableProjects, onChanged 
               <Play className="size-3.5 mr-1" /> Resume
             </Button>
           )}
-          {canStop && <Button aria-label="Archive" size="sm" variant="outline" disabled={!!busy} className="text-red-500"
+          {canStop && <Button aria-label="Archive" size="sm" variant="outline" disabled={!!busy} className="text-destructive"
             onClick={() => update({ status: 'archived' }, 'Archived')}>
             <Archive className="size-3.5" />
           </Button>}

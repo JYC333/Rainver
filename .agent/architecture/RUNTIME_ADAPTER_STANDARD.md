@@ -120,7 +120,11 @@ and, when its CLI has one, how it is logged into from a terminal
 (`credentials.login`: PATH command, `managed_command` inside a tree). A
 runtime without a login command is logged in through the ACP auth method it
 advertises; its credential still lands where `state` says. The server sends
-that spec; the daemon logs the copy in and reads nothing else. Do not keep a
+that spec and the daemon handles the login. For a path-dependent account,
+declare a reviewed `path_bound_login` layout from `PATH_BOUND_LOGINS`.
+The launch carries only the layout name in place of the ordinary file link.
+The Host resolves the file set locally and mounts it read-only over private
+state. Undeclared layouts cannot supply mount paths. Do not keep a
 second login procedure on the server, and do not branch on a runtime key to
 decide a state root — the declaration is the one source. See
 `modules/hosts.md` "Installations".

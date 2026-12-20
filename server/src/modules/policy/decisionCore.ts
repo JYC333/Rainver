@@ -178,29 +178,6 @@ const rawPrivateMemoryBlocksEgress: Invariant = (ctx) => {
   return null;
 };
 
-/**
- * Beside `rawPrivateMemoryBlocksEgress`: once a Run has read sensitive plugin
- * data (merge-only Run taint, ADR 0030) every outward Agent write is refused.
- * The context flags are host-computed from the stored taint, never call input.
- */
-const sensitivePluginReadBlocksOutward: Invariant = (ctx) => {
-  const context = asRecord(ctx.context);
-  if (context?.sensitive_plugin_read_taint !== true) return null;
-  const action = str(ctx.action);
-  if (context.outward_action !== true && !EGRESS_SENSITIVE_ACTIONS.has(action)) return null;
-  return makeDecision({
-    decision: "deny",
-    message: "This Run has read sensitive plugin data; outward writes are refused for the rest of the Run.",
-    risk_level: "critical",
-    reason_code: "hard_invariant_sensitive_plugin_read_egress",
-    policy_rule_id: "hard_invariant_sensitive_plugin_read_egress",
-    policy_source: "hard_invariant",
-    audit_code: "sensitive_plugin_read_egress_blocked",
-    action,
-    space_id: (ctx.space_id as string | undefined) ?? null,
-  });
-};
-
 const publicTargetBlocksGrantDerived: Invariant = (ctx) => {
   const action = str(ctx.action);
   if (!EGRESS_SENSITIVE_ACTIONS.has(action)) return null;
@@ -275,7 +252,6 @@ const HARD_INVARIANTS: readonly Invariant[] = [
   crossSpaceMemoryRead,
   personalContextBlockNotPersisted,
   rawPrivateMemoryBlocksEgress,
-  sensitivePluginReadBlocksOutward,
   publicTargetBlocksGrantDerived,
   payloadFlagsNotApprovalProof,
   unknownTargetSpaceEgressFailsClosed,
@@ -526,7 +502,10 @@ const ruleAutomation: Rule = (ctx) => {
       audit_code: "automation_allowed",
     });
   }
-  if (ctx.target_type === "agent_run" && ctx.project_writer === true && str(ctx.project_id)) {
+  // A Project-bound Agent task or Workflow is the Project's shared work: a
+  // person who manages it there (`canManageAutomation`, decided by the caller
+  // under the Project's lock) may create, change, run or stop it.
+  if ((ctx.target_type === "agent_run" || ctx.target_type === "workflow") && ctx.project_writer === true && str(ctx.project_id)) {
     return makeDecision({
       decision: "allow",
       message: `${action} allowed for project writer`,
@@ -938,6 +917,9 @@ const ruleUnattendedProjectWrite: Rule = (ctx) => {
   // Absent rather than defaulted: a caller that does not say who wanted the
   // write cannot be assumed to have had a person behind it.
   const triggerOrigin = str(ctx.trigger_origin);
+  // Only the host adapter of a locked, explicitly granted Gmail fact can set this.
+  if (triggerOrigin === 'automation' && ctx.via_plugin_core_port === true && ctx.confirmed_application_item === true
+    && ['task.create','task.status.set','task.content.update'].includes(action)) return null;
   if (triggerOrigin && ATTENDED_TRIGGER_ORIGINS.has(triggerOrigin)) return null;
   // The one named exception, and it is named in both records: ADR 0003 §5 and
   // ADR 0017 §1–§2. An Agent's persona entry has its origin test the other way

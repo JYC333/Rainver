@@ -1,11 +1,18 @@
 import type {SourceGoalDetail} from '@rainver/protocol'
 import {useAppTranslation} from '../../../i18n'
+import {isChannelTopic,topicTitle} from './topicTitle'
 
 /** Live direction is always read from the active version, never a newer draft. */
 export function TopicDirection({detail,draft=false}:{detail:SourceGoalDetail;draft?:boolean}){
  const {t}=useAppTranslation(),goal=detail.goal
  const version=detail.versions.find(v=>v.id===(draft?goal.current_version_id:goal.active_version_id??goal.current_version_id))
  const plan=version?.plan_json
+ const channel=!draft&&!plan&&isChannelTopic(goal)
+ // A Channel topic's stored intent is the scheduler's label, not a direction: say what it actually does.
+ if(channel)return <section aria-label={t('topics.direction')} className="min-w-0 space-y-3 break-words text-sm">
+  <h2 className="font-semibold">{t('topics.direction')}</h2>
+  <p className="whitespace-pre-wrap">{t('topics.channel.direction',{label:topicTitle(goal,t('topics.untitled'))})}</p>
+ </section>
  const intent=plan?.intent_snapshot??(!goal.active_version_id?goal.intent_json:null)
  const includes=plan?.filters?.includes??intent?.includes as string[]|undefined
  const excludes=plan?.filters?.excludes??intent?.excludes as string[]|undefined

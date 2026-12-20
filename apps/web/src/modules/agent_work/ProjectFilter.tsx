@@ -15,7 +15,8 @@ import { useSpaceLabels } from './spaceLabels'
  * same-named Spaces differ too) and the viewer's access, so Projects with the
  * same name stay distinguishable.
  */
-export function ProjectFilter({ spaceId, value, onChange }: {
+export function ProjectFilter({ spaceId, value, onChange, placement }: {
+  placement?: boolean
   spaceId?: string
   value: ProjectChoice | null
   onChange: (choice: ProjectChoice | null) => void
@@ -32,10 +33,11 @@ export function ProjectFilter({ spaceId, value, onChange }: {
   // Active before archived, then by name in the reader's locale (numbers in order); Space keeps same names apart.
   const collator = new Intl.Collator(locale, { numeric: true, sensitivity: 'base' })
   const projects = scope.flatMap(id => bySpace[id]?.projects ?? [])
+    .filter(p => !placement || (!p.archived && p.access !== 'listed'))
     .sort((a, b) => Number(a.archived) - Number(b.archived) || collator.compare(a.name, b.name) || collator.compare(spaceName(a.spaceId), spaceName(b.spaceId)))
   const byId = new Map(projects.map(project => [project.id, project]))
   const options: SearchableSelectOption[] = [
-    { value: '', label: t('agent_work.all_projects') },
+    { value: '', label: t(placement ? 'personal_assistant.unlinked' : 'agent_work.all_projects') },
     ...projects.map(project => ({ value: project.id, label: project.name, description: describe(project), keywords: project.id })),
   ]
   const loading = scope.some(id => bySpace[id]?.status === 'loading')
@@ -52,7 +54,7 @@ export function ProjectFilter({ spaceId, value, onChange }: {
   </>
   return <SearchableSelect ariaLabel={t('agent_work.project_filter')} value={value?.id ?? ''}
     selectedLabel={value ? `${value.name} · ${spaceName(value.spaceId)}` : undefined}
-    placeholder={t('agent_work.all_projects')} searchPlaceholder={t('agent_work.project_search')} emptyMessage={t(loading ? 'agent_work.project_loading' : 'agent_work.project_none')}
+    placeholder={t(placement ? 'personal_assistant.unlinked' : 'agent_work.all_projects')} searchPlaceholder={t('agent_work.project_search')} emptyMessage={t(loading ? 'agent_work.project_loading' : 'agent_work.project_none')}
     clearLabel={t('agent_work.project_clear')} status={status} options={options} onOpenChange={setOpen}
     onChange={id => onChange(id ? byId.get(id) ?? null : null)} />
 }

@@ -1,3 +1,4 @@
+import { interruptedUsage, usageCheckpointSink } from "../src/modules/runs/interruptedUsage.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { Pool } from "pg";
 import { randomUUID } from "node:crypto";
@@ -1565,6 +1566,19 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
     await repository.markRunRunning({ run_id: runId, space_id: SPACE, started_at: old.toISOString() });
     const launchId = randomUUID();
     await repository.bindAttemptLaunch({ space_id: SPACE, run_id: runId, launch_id: launchId });
+    const attempt = { spaceId: SPACE, runId, number: 1 };
+    if (status === "running") {
+      await db.pool.query("UPDATE runs SET runtime_key='claude_code' WHERE id=$1", [runId]);
+      const actor = await repository.resolveRunActorId({space_id:SPACE, instructed_by_user_id:USER}, "job");
+      await repository.createRunStep({run_id:runId,space_id:SPACE,actor_id:actor,step_type:"adapter_started",status:"running"});
+      const save = usageCheckpointSink(db.pool, attempt);
+      await save({launchId:randomUUID(),installation:"own",usage:{total_tokens:500}});
+      expect(await interruptedUsage(db.pool, attempt)).toBeNull();
+      await save({launchId,installation:"own",usage:{input_tokens:10,output_tokens:5,total_tokens:15}});
+      await save({launchId,installation:"own",usage:{input_tokens:15,output_tokens:10,total_tokens:25}});
+      expect(await interruptedUsage(db.pool, attempt)).toMatchObject({result:{usage:{total_tokens:25}}});
+      expect(await interruptedUsage(db.pool, {...attempt,number:2})).toBeNull();
+    }
     if (status === "cancelling") await repository.markRunCancelling({ run_id: runId, space_id: SPACE, requested_at: old.toISOString() });
     const job = await jobs.enqueue({ job_type: "agent_run", space_id: SPACE, user_id: USER,
       agent_id: AGENT, payload: { run_id: runId }, max_attempts: 1 }, old);
@@ -1600,6 +1614,11 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
       error_code: status === "cancelling" ? "run_cancelled" : EXECUTION_CONTROLLER_LOST,
     });
     expect((await repository.getLatestRunAttempt(SPACE, runId))?.status).toBe(status === "cancelling" ? "cancelled" : "orphaned");
+    if (status === "running") {
+      expect(await interruptedUsage(db.pool, attempt)).toBe("recorded");
+      expect((await db.pool.query("SELECT total_tokens,metadata_json FROM token_usage_events WHERE run_id=$1",[runId])).rows)
+        .toEqual([{total_tokens:25,metadata_json:expect.objectContaining({cli_usage:expect.objectContaining({usage_scope:"unknown"})})}]);
+    }
     const finalizer = new PostRunFinalizationService(repository, undefined, undefined, undefined, undefined, new PgRunSupervisor(db.pool));
     await finalizer.finalize(runId, SPACE);
     expect((await repository.getRun(SPACE, runId))?.status).toBe(status === "cancelling" ? "cancelled" : "queued");

@@ -205,7 +205,7 @@ export function ReadingMethodGeneration({
       {withheld ? <p>{t('readingMethod.generation_withheld')}</p> : <>
         {generation.stale && <p role="status">{t('readingMethod.generation_stale')}</p>}
         {['failed', 'degraded', 'blocked', 'orphaned'].includes(generation.status) && <p>{t('readingMethod.generation_failure')}</p>}
-        <p className="text-xs text-muted-foreground">{generation.execution_name}</p><Button variant="ghost" size="sm" asChild><SpaceLink to={`/runs/${generation.id}`}>{t('readingMethod.generation_run')}</SpaceLink></Button>
+        <p className="text-xs text-muted-foreground">{generation.execution_name}</p>
         <p className="text-xs text-muted-foreground">{t('readingMethod.time')}: {generation.seconds == null ? t('readingMethod.unknown') : `${formatNumber(generation.seconds)}s`} · {t('readingMethod.cost')}: {generation.cost_usd == null ? t('readingMethod.unknown') : formatNumber(generation.cost_usd, {
             style: 'currency',
             currency: 'USD'

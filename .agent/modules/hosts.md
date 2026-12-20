@@ -80,8 +80,9 @@ any host's real filesystem paths.
 
 Both kinds run the **same** daemon (`packages/host-daemon`), in one of two
 trust modes chosen at registration (ADR 0016 §2). A paired machine is
-`trusted`: ordinary writes spawn natively; explicit locally verified read-only
-reviews use the namespace described below. The built-in host is `strict`: the
+`trusted`. Ordinary writes run with native access. A path-bound login adds
+a mount namespace to preserve the installation path. Explicit locally
+verified read-only reviews use the restricted namespace described below. The built-in host is `strict`: the
 daemon runs inside the `sandbox-runner` container and wraps every Run in its
 own rootless bubblewrap namespace.
 
@@ -266,7 +267,10 @@ matching `spaces` routes — hosts are user-scoped, not Space-scoped):
   execution-target picker branch on. `host_name` for the built-in host is the
   product string **"Server Runtime"**, substituted in
   `projectFolders/workspaceLocations.ts`; it is presentation and must not be
-  parsed back into authority.
+  parsed back into authority. Each installation also carries `runtime_version`
+  (the version the runtime itself reported, when it differs from the copy's),
+  `logged_in`, `login_unshareable` and `native_model_count`, so the picker, the
+  Agent form and the Space default describe one copy in the same words.
 - `GET /api/v1/hosts/runtime-definitions` — the static ACP runtime catalog the
   frontend reads instead of re-deriving eligibility. Per runtime:
   `runtime_key`, `display_name`, launch `command`, `capability_probe`,
@@ -347,12 +351,22 @@ legacy route had — paired-Host owner, instance admin for the built-in Host,
 Project write, Agent owner, the caller's own account key — freezes every
 parameter the Host frame needs, and commits one `host_command_intents` row
 plus its `host_command` Job, answering 202 with a receipt `{ id, space_id,
-host_id, kind, job_id, status: 'pending' }`. At most one command per Host
-scope (runtime, ordinary tool, account, Agent, Location+runtime) is active;
-a second answers 409 `host_command_busy`, naming the active command only to
-its own issuer. The transport `Idempotency-Key` replays the receipt (and only
-to someone who may still read the command); the active-scope rule is the
-business dedupe, separate from it.
+host_id, kind, job_id, status: 'pending' }`.
+
+Admission allows at most one active command (`pending` or `dispatched`) per
+Host, command `kind` and operation-specific scope. The scope is the workspace
+path, runtime, runtime + installation for usage refresh, ordinary tool,
+user + tool for account logout, Agent for reset, or Location + runtime +
+installation for history import. This rule does not determine daemon execution
+order or parallelism.
+
+A new command matching an active one returns HTTP 409 with
+`error.code = operation_conflict` and `error.metadata.code = host_command_busy`.
+The admission check includes `error.metadata.command_id` only for the active
+command's issuer. A concurrent insert rejected by `uq_host_command_active_scope`
+omits it even for that issuer. Separately, replaying the same request with the
+same `Idempotency-Key` returns the original receipt only to someone who may
+still read the command.
 
 The worker (`executeHostCommand`) holds the intent's session advisory lock and
 its Job lease. Before any frame leaves it rechecks the actor, the authority
@@ -520,11 +534,9 @@ receipt; it does not automatically resubmit refused writes.
   instance that still looks only at `remote_output` can insert a second copy
   or link it to a Task twice (migration 0034 moved the source key of any
   earlier duplicate to `replayed_source_filename`, deleting nothing).
-  Each upload answers a receipt (`HostRunDiffReceipt`, `HostRunOutputsReceipt`):
+  In the output receipt (`HostRunOutputsReceipt`),
   `persisted` names every file kept for the launch (on a replay, what the first
-  delivery kept) and `skipped` the refused ones; `diff_state` says whether the
-  diff was `stored` whole, `truncated`, recorded as a read-only `review_basis`,
-  or `absent`. Each first delivery also writes
+  delivery kept) and `skipped` the refused ones. Each first output delivery also writes
   `output_json.output_delivery` `{launch_id, files, skipped, delivered_at}`
   (kept through finalization), which the preview uses to say why a name has
   no file. The launch nonce is written on
@@ -532,12 +544,21 @@ receipt; it does not automatically resubmit refused writes.
   is sent (`remoteHostCliAdapter.ts`).
   Size-capped server-side (`MAX_DIFF_BYTES`, `MAX_OUTPUT_FILE_BYTES`,
   `MAX_OUTPUT_FILES` in `repository.ts`) regardless of what the daemon sends.
-  The diff body is `HostRunDiffUploadSchema` (`@rainver/protocol`): `launch_id`,
-  `diff` (null when none could be captured) and optional `git_before` / `git_after
-  { branch, head }` — where the Run's checkout stood before and after it (see
-  "Location lease, Task worktrees and `git_after`" below). `recordDiffArtifact`
-  writes `git_after` to the Run's `output_json.workspace_after` (kept through
-  finalization); a body with only git fields records no artifact.
+  <a id="diff-receipts"></a>The diff body (`HostRunDiffUploadSchema`) carries
+  `launch_id`, nullable `diff` and [optional Git observations](#review-diffs).
+  After validating the attempt, `recordDiffArtifact` first checks for an existing
+  `remote_diff` for that launch and returns its receipt if found. Otherwise
+  it records any supplied `git_after` in `output_json.workspace_after`,
+  which survives finalization.
+  On a first valid upload, `required_sandbox_level = 'read_only'` or
+  `contract_snapshot_json.workspace_access = 'read'` triggers the review path
+  even for a null diff. The server merges the starting HEAD, branch and tree
+  (null where missing) into `output_json.review_basis`. It sets
+  `changed_during_review` to null for a null diff, false for empty or
+  whitespace-only text and true otherwise. The `HostRunDiffReceipt` returns
+  `diff_state: "review_basis"` with null artifact ID and digest. No `remote_diff`
+  is created. For other Runs the state is `absent` for null, otherwise `stored`
+  or `truncated`.
 
 User-session authenticated dispatch is owned by the Tasks module, not this
 Host registry:
@@ -587,10 +608,25 @@ The proxy address is resolved in this order (`hostProviderProxyBaseUrl` in
 `runs/hostProviderProxyAddress.ts`): the Host's owner-set
 `provider_proxy_base_url` override, then the in-network listener for the
 built-in host, then `PROVIDER_PROXY_EXTERNAL_BASE_URL` for a paired Host, then
-that Host's control-plane address (`PUBLIC_BASE_URL`) with the proxy port when it
-is `http:`. It never comes from a daemon-reported URL or an untrusted request
-header. `PROVIDER_PROXY_PORT` and any externally published
-port remain deployment settings. Host revocation removes its active leases;
+that Host's control-plane address with `PROVIDER_PROXY_PORT` when the address
+is `http:` and the port is fixed, then the same control-plane origin plus
+`/api/v1/provider-proxy` when the origin is `http:` or `https:` and has no
+extra path. The same-origin path is the API the paired host already uses; the
+lease token authenticates it. That entry forwards only model-protocol request
+headers (content type, accept, user agent, and the Anthropic or OpenAI version
+headers). It does not forward Cookie, Rainver, or reverse-proxy headers.
+Responses copy content type, request id, and rate-limit headers, then set
+`Cache-Control: no-store` and `X-Accel-Buffering: no` so a stream is not cached
+or buffered on the shared origin. Upstream `Set-Cookie` and `X-Accel-*` are
+not written back. A failed fetch returns `502` `provider_proxy_failed` with no
+upstream detail; a stream that fails after headers are sent is destroyed.
+Rainver does not guess a port, does not relabel
+the plaintext listener as HTTPS, and does not derive an address from a
+daemon-reported URL or an untrusted request header. A control-plane URL with a
+non-root path yields no address. Preflight and the Command Center then block
+with `provider_proxy_unreachable` and the same guidance a dispatch refusal
+gives. `PROVIDER_PROXY_PORT` remains a deployment setting for the plaintext
+listener. Host revocation removes its active leases;
 terminal Runs revoke their Run lease. See
 [`AGENT_RUNTIME_AUTHORITY.md`](../architecture/AGENT_RUNTIME_AUTHORITY.md)
 and [`CREDENTIAL_STORAGE.md`](../architecture/CREDENTIAL_STORAGE.md) for the
@@ -600,19 +636,32 @@ Profile and credential boundaries.
 
 An explicit CLI or installation edit to the Profile already bound to a
 Conversation is adopted at the next authorized admission/reinitialization,
-provided its Host and Primary Workspace remain the same and the new installation
-is usable. `conversationRuntimeBindings.ts` reuses the Conversation lock, shared
+provided its Host and Primary Workspace remain the same, the new installation
+is usable, and **who pays does not silently change**. Another installation of
+the same CLI keeps the Conversation's frozen backend snapshot (`runtime_native`
+or `model_provider` + Provider/model) untouched; changing both CLI type and
+backend refuses automatic adoption in both preflight and send until a person
+confirms the switch. Every started Conversation — Room, delegated, and direct
+chat alike — keeps its frozen backend when the Agent's Profile is edited until
+an authorized person explicitly confirms the switch (`adopt_backend` on
+`conversation.session_config.save`, surfaced as `backend_change` on
+`GET /api/v1/agents/:agentId/conversation-backends`, never callable by an
+Agent). `conversationRuntimeBindings.ts` reuses the Conversation lock, shared
 `executionRuntimeAvailability.ts`, canonical Profile snapshot writer and thread
-allocator. It closes the idle old thread, creates a fresh thread with no vendor
-session, and transfers only its execution-workspace reference. Historical Runs,
-old thread evidence, worktrees/files and conversation history remain intact.
-Busy claims/active Runs defer the switch; a late old outcome cannot populate the
-replacement thread. Changing CLI types clears vendor-specific session selections.
-A single execution system event records the transition. Read-only preflight uses
-the current bound Profile's choice and hides incompatible old occupancy, while
-ordinary managed upgrades/rollback keep their existing shared-HOME continuity.
-Unchanged Profile configuration snapshots and unrelated Profile defaults do not
-cause a runtime switch. Ordinary Conversation readers exclude delegated threads.
+allocator. A confirmed switch checks that the Profile still matches the shown
+backend, that the caller may use any bound Provider in that Space, and that no
+Run is active; it resets or replaces the idle thread so no old vendor session
+is resumed, clears the old backend's model choice (or all vendor-specific
+selections on a CLI type change) while preserving non-model options, files and
+history, and records a single execution system event. Historical Runs, old
+thread evidence, worktrees/files and conversation history remain intact.
+Busy claims/active Runs defer or refuse the switch; a late old outcome cannot
+populate the replacement thread. Read-only preflight uses the current bound
+Profile's choice (or the frozen backend when a CLI change awaits confirmation)
+and hides incompatible old occupancy, while ordinary managed upgrades/rollback
+keep their existing shared-HOME continuity. Unchanged Profile configuration
+snapshots and unrelated Profile defaults do not cause a runtime switch.
+Ordinary Conversation readers exclude delegated threads.
 
 Room-authorized reuse of a retained-Project Agent keeps this same Conversation
 boundary: B starts its own managed cwd and Agent × Conversation CLI profile,
@@ -694,47 +743,67 @@ resolves inside it. Nothing brokers a profile from the control
 plane on either host kind (ADR 0016), so environment injection alone would
 leave the machine's own `~/.claude` or `~/.codex` in play.
 
-The frame's `credential_source` tells the daemon which of two environment
-rules applies, and they are deliberately different:
+[Run launch](../../packages/host-daemon/src/execution.ts) uses `credential_source`
+to select a binding’s **base environment**. A binding relocates state if it has
+any `profile_env` entries, files or a non-null `login_link`. Only then does
+the daemon materialize a profile and its binding environment.
 
-- `provider_lease` — B67 in full. The machine contributes nothing to which
-  backend, credential or upstream the runtime reaches, so the ambient
-  environment is rebuilt from `filterAmbientEnv`'s allowlist. A bound run
-  cannot see `~/.gitconfig` or `~/.ssh`.
-- `host_login` — B67's closing rule stands: a run with no binding is not
-  affected. It keeps `HOME` and therefore `~/.gitconfig` and `~/.ssh/config`,
-  the proxy variables, and the language toolchains a paired machine needs.
-  `clearStateRootEnv` drops two closed sets and nothing else: the four XDG
-  **roots** by exact name, and the vendor prefixes **the launched runtime**
-  reads as a credential or a state root — `ANTHROPIC_*`/`CLAUDE_*` for Claude
-  Code, `OPENAI_*`/`CODEX_*` for Codex, `GEMINI_*`/`GOOGLE_*` for Gemini CLI
-  (the `GOOGLE_` family is how it chooses between API-key and Vertex billing),
-  every vendor prefix for OpenCode (it routes to whichever provider it finds a
-  key for) and for a runtime the daemon does not know. Per runtime, not one
-  list for all: `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_PROJECT` are
-  how gcloud and a GCS toolchain authenticate in a Task run, and Claude Code
-  reads neither. The XDG set is named rather than prefixed on purpose:
-  `XDG_RUNTIME_DIR` is how a git credential helper reaches the keyring and how
-  rootless podman finds its socket. Do not drop it. A Task run that pushes or
-  builds would break, the same way moving `HOME` breaks them. The
-  credential set matters as much as the state roots. This run spends
-  the owner's *subscription*, linked into its profile, and a runtime that
-  prefers an ambient `ANTHROPIC_API_KEY` bills an API account instead — B67's
-  own second named failure.
+- `provider_lease` always uses the `filterAmbientEnv` allowlist (B67).
+  The control plane selects the backend via the proxy and lease. The CLI
+  gets no upstream key or Host login link, and a strict namespace does not
+  mount the installation's login HOME: only a frame with a `login_link` does.
+- `host_login` with relocated state uses `clearStateRootEnv`. It strips the
+  runtime's vendor prefixes plus `XDG_{DATA,CONFIG,STATE,CACHE}_HOME`.
+  The daemon removes the adapter's `HOME` override. Native launches can keep
+  the owner's `HOME`, proxies and `XDG_RUNTIME_DIR`. A declared login uses the
+  installation's credential directory selector, file link or read-only file mounts.
+- Non-relocating `host_login` and frames without `provider_binding` use
+  [`clearVendorCredentialEnv`](../../packages/host-daemon/src/providerBinding.ts)
+  for the base, preserving `HOME` and XDG roots subject to adapter overrides.
 
-The daemon's own short-lived **helper** spawns take the same rule through one
-builder, `helperProcessEnv(ambient, runtimeKey, { keepStateRoots? })`: the
-machine's environment minus that runtime's vendor credentials. These are the
-version probe, the installer, the `login --help` capability check, the Codex
-usage probe and the ambient `session/list`. One builder. Do not spread
-`process.env` or delete two named keys at a call site: a new vendor key is
-then picked up by every helper. `keepStateRoots`
-is the one deliberate exception: a helper that reads the machine's *own*
-history must be pointed at where that history is, and `CLAUDE_CONFIG_DIR` /
-`CODEX_HOME` / `OPENCODE_CONFIG` / `GEMINI_CONFIG_DIR` share a prefix with the
-credentials, so clearing by prefix sent `session/list` to the default location
-and reported the machine as having no history at all. Those four are named
-rather than prefix-matched, because that is exactly the distinction.
+The two vendor filters strip prefixes case-insensitively to prevent accidental
+API billing. Claude Code drops `ANTHROPIC_*` and `CLAUDE_*`, keeping `GOOGLE_*`
+for gcloud. Codex drops `OPENAI_*` and `CODEX_*`. Gemini drops `GEMINI_*` and
+`GOOGLE_*`. Antigravity also drops `AGY_*`, `ANTIGRAVITY_*` and
+`RAINVER_ANTIGRAVITY_*`. OpenCode, MiniMax Code and unknown runtimes use
+`ALL_VENDOR_CREDENTIAL_PREFIXES`, including `MINIMAX_*`, `MAVIS_*`, `__MAVIS_*`
+and `MCODE_*`. With no runtime key, a binding falls back
+to the raw command. Without a binding the full list applies in that case.
+
+The daemon clears stale Rainver tool-channel settings before composing
+`derivedEnv` in order of output directory, attached workspaces, adapter,
+binding and work surface. Native launches overlay this on the base.
+Strict Hosts instead start from allowlisted ambient values even without a
+binding, then apply egress, `derivedEnv` and a per-Run `HOME`. Personal
+read-only Runs and mixed Runs with a read-only execution workspace use the
+same namespace plan (`personalNamespace`) but overlay the selected base
+between egress and `derivedEnv`. They reject non-relocating `host_login`
+and mount the declared login file read-only if present. Retaining a
+path variable grants no file access. Ordinary tool settings and time zone
+are applied after launch planning.
+
+<a id="helper-process-env"></a>
+
+[`helperProcessEnv`](../../packages/host-daemon/src/providerBinding.ts) filters
+the environment its caller supplies. It drops undefined values and keys
+matching the runtime’s vendor prefixes, ignoring case.
+OpenCode and missing or unknown runtime keys use `ALL_VENDOR_CREDENTIAL_PREFIXES`.
+[Source capability](../../packages/host-daemon/src/sourceCapability.ts) supplies
+only `PATH`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for its systemctl
+probe. [ACP probes](../../packages/host-daemon/src/acpProbe.ts) filter
+`process.env` and then overlay probe settings.
+
+[Ambient session discovery](../../packages/host-daemon/src/ambientSessions.ts)
+sets `keepStateRoots: true` so `session/list` finds the machine’s history.
+After filtering, the builder restores defined input values only for the exact
+names in `VENDOR_STATE_ROOT_KEYS` — `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+`OPENCODE_CONFIG`, `GEMINI_CONFIG_DIR` and `RAINVER_ANTIGRAVITY_STATE_DIR`.
+
+Prefix filtering cannot detect arbitrary secrets or check later overrides.
+Use the [shared builder](../architecture/POLICY_ENFORCEMENT_INVENTORY.md#shared-authorizers).
+Do not spread raw `process.env` or hand-delete individual keys at call sites.
+Keep provider API keys and managed OAuth tokens out of helper environments
+([ADR 0008](../decisions/0008-credential-channel-isolation.md)).
 
 The daemon's credential-carrying HTTP calls use `redirect: "error"`: the
 control-plane calls in `api.ts`, which carry this host's long-lived bearer
@@ -758,10 +827,10 @@ deferred register.
 Redirecting `HOME` for unbound runs breaks `git commit` (no author identity)
 and `git push` (no ssh config). Do not redirect it. That price is one every
 Task run on a paired machine would pay, and the memory boundary does not need
-it. OpenCode's XDG redirect is the one state root **not
-verified on a real host** — if it ignores `XDG_DATA_HOME`, its state stays
-machine-global. That is not the isolation claimed here. See the deferred
-register.
+it. OpenCode 2.5.1 honours its XDG redirect: the acceptance named under
+[Embedded logins](#embedded-logins-opencode-2x) runs the real binary with
+synthetic data and finds each Agent's sessions in its own profile. It has not
+been repeated on a paired machine in use.
 
 The HostThread's opaque `vendor_session_id` is the one record of which ACP
 session a Conversation × Agent continues; nothing else keeps a copy that could
@@ -797,6 +866,20 @@ logins by Agents × Rooms. So the login stays where it was:
   stays at `.config/cursor/auth.json` under the installation's login HOME,
   selected via `XDG_CONFIG_HOME`. The login reference carries no credential
   bytes.
+- MiniMax Code 0.8.8 uses the `minimax-code-v1` layout. The CLI derives the
+  account identifier from the absolute auth path and rejects file symlinks.
+  On Linux, bubblewrap presents the Agent profile's private `.minimax` at
+  the installation's original data path for this process. Both
+  `MINIMAX_DATA_DIR` and `MAVIS_DATA_DIR` select it. An ephemeral `auth`
+  directory holds locks. Only `auth.json` and `auth-state.json` from one
+  `auth/prod/{cn,en}/mcode-public` directory are mounted read-only. The
+  launcher can reuse its read-only `.minimax-code/acp-releases` cache.
+  The probe checks file presence and permissions only. Missing or ambiguous
+  logins stop dispatch. A renewal must happen at the installation, outside a
+  Run. The strict and personal read-only plans omit the installation HOME.
+  Trusted writes keep native filesystem access with the same state overlay.
+  Run `node test/pathBoundLogin.acceptance.mjs` from the built Host package
+  on Linux to verify two private profiles, read-only files and temporary locks.
 - a runtime that declares **no** state boundary (`credentials.state`) is not
   host-executable. Moving it into an empty profile would break
   authentication, while leaving it in the managed copy's shared home would mix
@@ -810,7 +893,7 @@ logins by Agents × Rooms. So the login stays where it was:
   `RAINVER_ANTIGRAVITY_STATE_DIR` to `agy acp --gemini-dir`; its credential is
   `.gemini/antigravity-cli/antigravity-oauth-token`), logging in through ACP
   Agent Auth. The registry itself carries none of this, and nothing infers it;
-- for runtimes without a separate credential-directory selector, a file link,
+- for runtimes without a separate credential-directory selector or path-bound login, a file link,
   never a copy and never a token in the environment. Passing the
   credential through `CLAUDE_CODE_OAUTH_TOKEN` or its equivalents would mean
   Rainver read a credential and injected it into a subprocess, the shape
@@ -853,8 +936,94 @@ logins by Agents × Rooms. So the login stays where it was:
   credential into a profile that is not using it puts a credential where it
   does not belong.
 
+#### Embedded logins (OpenCode 2.x)
+
+OpenCode 1.x kept accounts in `auth.json`, which a profile can link. From 2.0.0
+they are rows of the `credential` table in `opencode.db`, the same SQLite file
+as every session. Its only selector, `OPENCODE_DB`, moves the whole file. The
+vendor offers no separate credential directory, read-only credential reference
+or login broker for an ordinary account. None of the remaining ways to pass the
+account on is allowed:
+
+| Way | Why not |
+| --- | --- |
+| Share or mount `opencode.db` | Every Agent would read and write every session (B68) |
+| `opencode auth export` / `auth import`, or an `auth.json` the new version imports | A persistent second copy that a logout, switch or revocation does not reach, and a fork of rotating OAuth tokens |
+| Attach Agents to one shared `opencode serve` | That server holds every session with the accounts (B68), and `opencode acp` takes no `--server` |
+| Feed `auth export` to the Run over a pipe, socket or plugin | Rainver code would read the credential and hand it to a subprocess ([ADR 0008](../decisions/0008-credential-channel-isolation.md)) |
+
+So the state boundary declares `login_embedded_since: "2.0.0"`
+(`runtimeAdapters/specs.ts`), and for such a copy the daemon
+(`embeddedLogin.ts`) shares no login and says so:
+
+- the launch links nothing, and no namespace mounts the login home;
+- a leftover `auth.json` is kept from the CLI, which would import it into the
+  profile's new store. A link the daemon made is removed. A private file may
+  hold the only live token, so it is renamed to `auth.json.rainver-withheld-<uuid>`,
+  never over one kept earlier. Going back to 1.x links the login again;
+- the option probe runs in an empty temporary state root rather than the
+  installation's HOME. The picker therefore lists what an Agent session really
+  gets, and the probe writes no session into the person's store. A
+  service-bound OpenCode conversation may offer, beside that service, only the
+  probe entries that copy itself prices at zero (below). Account models,
+  unpriced models and paid models stay out of that list;
+- the copy reports `logged_in: null` and `login_unshareable: true`, with no
+  `accounts`. The Host card explains it and still offers **Remove account**,
+  which runs the vendor's own logout in the installation. The Server Runtime
+  panel (`native_account.login_unshareable`) says the same;
+- a selected model the session does not offer fails the turn. The message names
+  this cause and the remedy. An explicit selection is never replaced by another
+  model.
+
+**Which OpenCode models are free** is the copy's own answer, not a bundled
+catalog's (`opencodeFreeModels.ts`). ACP's model select carries names only.
+After the option probe, the daemon starts the same binary as `opencode serve
+--hostname 127.0.0.1 --port 0` in a second fresh empty state root, with a
+random `OPENCODE_SERVER_PASSWORD` and the probe's helper environment (vendor
+credential variables cleared, `OPENCODE_PASSWORD` removed). Like `opencode
+models`, it waits for the location's plugins, reads `GET /api/model` and stops
+the process group. It sends no prompt and no model request. A model is
+reported in `RuntimeOptions.native_free_models` only when its provider is
+`opencode`, it is an enabled, non-deprecated chat model that takes text, and
+every price tier has numeric zero input, output, cache-read and cache-write
+prices and no other non-zero number. A name containing "free", a missing or
+partial price and another provider's model never qualify. The server offers
+only models that are in both this list and the probe's model select.
+
+The field is null when the copy cannot be asked (a launch other than
+`<binary> acp`, an exit, no answer within 20 s, or a list of another shape), and
+it is absent from an older daemon. Either way no model is free: an
+explicitly free conversation cannot send until the Host reports prices again,
+its menu says `prices_unverified`, and the personal Assistant has no free
+candidate. Verified with OpenCode 2.5.1, whose blank state reports 13 zero-priced
+models (12 of them unknown to the bundled pi-ai catalog). Updating the Host
+daemon and running a version that answers `/api/model` with `cost` tiers restores
+the list on the next option probe.
+
+The daemon decides from the copy's own version, because the server does not
+know which version a launch resolves to. A version that cannot be read counts
+as embedded. An older daemon ignores the field and keeps the 1.x behaviour.
+
+To use such a vendor from an Agent, its owner adds it as a ModelProvider and
+binds the Agent's Runtime Profile to it. The daemon then receives a lease and
+never the key. Profiles that imported an `auth.json` under an earlier daemon
+keep that copy until `POST /api/v1/agents/:agentId/host-state/reset`; rotate the
+key at the vendor if it must stop working everywhere.
+
+`node test/opencodeNativeLogin.acceptance.mjs <opencode 2.x binary>` (from
+`packages/host-daemon`, built; needs `/usr/bin/bwrap`; never skips) checks all of
+this against the real binary: the probe and the launch offer the same models,
+several Agents, both sandbox modes and the machine's own copy with its
+background service running stay separate, the installation's store is
+unreachable, an old `auth.json` is not imported, and a ModelProvider lease
+answers, both on the custom `rainver_provider` and on the built-in `minimax-cn`
+and `minimax` providers an official MiniMax connection selects (those sessions
+offer only that provider's models and send only to the lease). It also checks that the probe reports several zero-priced models, all
+offered by the probe and none from the installation's synthetic account. It has
+no network and uses only synthetic accounts, leases and a loopback endpoint.
+
 The built-in strict Host and the paired Host's protected workspace launch
-mount the Claude login read-only. A native paired Run starts Claude with the
+mount a read-only view of Claude access for network-enabled Runs. A native paired Run starts Claude with the
 installation’s writable credential directory and leaves renewal to the running CLI.
 On Linux a network-enabled Run with a read-only login mount uses Host preparation
 before launch. A fresh login goes
@@ -867,27 +1036,38 @@ Claude owns the refresh request, native lock and canonical write. Rainver uses
 the saved expiry to verify the write, since the status command can report
 `loggedIn: true` even when renewal failed.
 
-The Host binds the current credential only after preparation. A still-valid
-access credential can start while a refresh is temporarily unavailable.
+After preparation the Host exposes only the access token, expiry, scopes,
+subscription type and rate tier through the native storage selector. The
+installation's refresh token and writable login stay outside the namespace.
+The read-only directory lives on Linux tmpfs under `/dev/shm` and lasts until
+the last sandbox using the installation exits. Without network access the
+namespace receives no login mount and starts no renewal.
+While clients are running the Host rechecks the installation at most a minute
+apart and at the five-minute renewal boundary. The same native preparation
+handles concurrent starts and renewals. The Host atomically replaces the access
+file inside the mounted directory so running clients see the new inode.
+A failed renewal is retried while the grant remains renewable.
+
+A still-valid access credential can start while a refresh is temporarily unavailable.
 With no usable access credential, a missing or definitely refused login
 surfaces the existing sign-in action for that exact installation. Explicit
 `invalid_grant` or an invalid refresh token establishes a refusal. A bare
 HTTP 400/401 during renewal leaves an unconfirmed refresh and surfaces retry
 guidance when the local grant can still renew. A short retry delay applies to
 the same credential generation, and a fresh native login is picked up at the
-next launch. A running namespace that pinned the old credential file retains its
-original mount until it exits. Native Claude can still attempt its own
+next launch. Native Claude can still attempt its own
 reactive renewal during execution. Native processes and external CLI sessions
 share Claude's credential lock. The native selector was verified with Claude 2.1.312,
 and non-interactive auth renewal with 2.1.318 and 2.1.332.
 
 The Host service log (for example `journalctl --user -u rainver-host` on a
-paired Linux Host) records three Claude OAuth summaries:
+paired Linux Host) records Claude OAuth summaries:
 
 - `claude_oauth_preflight` on a read-only credential mount records the installation, Run and launch IDs,
   result, elapsed time, remaining access lifetime, whether the check joined
   another launch, whether the credential generation changed, and any
   allowlisted renewal diagnostic.
+- `claude_oauth_renewal` records installation-level renewal results while sandbox clients are active.
 - `claude_oauth_usage` records the installation, probe request ID, result,
   elapsed time, and usage and profile HTTP status when available.
 - `claude_oauth_login` records the installation, terminal session ID,
@@ -919,28 +1099,40 @@ follow, on the same 30-day sweep.
 Runtime profile archives evict only known re-downloadable CLI caches immediately:
 Codex `.codex/cache/{remote_plugin_catalog,codex_apps_tools,codex_apps_server_info}`
 and `.codex/plugins/cache/openai-curated-remote`, under each provider HOME.
+The same policy covers recognized single-link catalog files at
+`.codex/models_cache.json` and `.claude/plugins/plugin-directory-cache-v2.json`
+up to 16 MiB. Unknown JSON, malformed files and symlinks are skipped.
 Unknown caches and local/private plugin payloads are retained: a directory named
 `cache` alone does not prove its contents can be downloaded again. Recent
 existing archives receive the same treatment on connection and hourly while
 connected; overlapping sweeps share one pass. Restoration may require network
 access to download plugins/catalogs again. Sessions, SQLite databases and their
 WAL/SHM, credentials, custom skills and plugin registration remain until the
-30-day expiry. Live profiles and managed user workspaces are never cache-trimmed.
+30-day expiry.
+
+For unarchived isolated `workspace` profiles only, the same sweep can remove
+these downloads after 24 hours of inactivity. It checks the provider directory,
+vendor HOME and target mtimes. Each launch takes a hold before materialization
+in the same queue as eviction. The last release touches the provider directory,
+including after failed launch preparation. Unsettled processes keep their holds.
+The sweep yields between containers. Managed working directories and unarchived
+direct, conversation, agent and Location profiles are outside this idle policy.
 Archive/restore/sweep directory operations serialize locally; cache traversal
 refuses symlinked HOME, cache and intermediate directories. Archive success is
 preserved if eviction fails; the logged background sweep retries it.
 
 Two things move, with different owners:
 
-- the Agent's **runtime profile** is the Agent's alone, so it is archived
-  whenever that Agent leaves — removed from a Room, or its direct session
-  deleted — which is what keeps what it learned there out of the next Room;
+- the **runtime profile** belongs to one Agent in one container (B68).
+  Removing that Agent from a Room schedules its profile for archive even
+  when other Agents remain. For direct chats, see
+  [Direct chat containers and archives](#direct-chat-containers-and-archives).
 - the **workspace** is shared by every Agent in a Conversation, so it follows
   only when the last one leaves. `include_workspace` on the
   `managed_workspace_archive` / `_restore` frames says which of the two the
-  daemon should move. An archive's value is decided once, by
-  `closeConversationAgentForRoom` / `closeDirectAgent` when the intent commits,
-  and stored with its generation (`host_threads.archive_include_workspace`);
+  daemon should move. The closing method (`closeConversationAgentForRoom`,
+  `closeDirectConversationThreads` or `closeDirectAgent`) fixes the archive
+  scope with its generation (`host_threads.archive_include_workspace`);
   every send of that intent (`pendingArchiveIntent`) carries it unchanged,
   whatever membership did since, so a repeat is never an `operation_mismatch`.
   A restore Job fixes its own value when it is enqueued. Before a Run starts in
@@ -1182,12 +1374,34 @@ The capability probe asks each ACP runtime for its modern `configOptions` and
 stores them without projecting special model/effort fields. Select options
 (including groups), boolean options, categories, descriptions, and current
 values remain runtime-owned. The probe opens a throwaway session in a temp
-directory and caches a successful answer for 15 minutes. A failed ask is
-cached for only one minute and is cleared immediately when the daemon receives
-a fresh control-plane `hello_ack`, so one transient probe failure cannot hide
-the composer controls across a server restart. While the runtime cannot
-answer, that installation reports no options; Rainver does not read vendor
-config files or synthesize a fallback catalog.
+directory and caches a successful answer for 15 minutes. For `acp_cursor`, the
+probe advertises `clientCapabilities._meta.parameterizedModelPicker: true`; when
+`session/new` fails for a non-auth reason (such as Cursor 2026.12.15's Workspace
+Trust refusal in the untrusted temp directory, which probes never trust and
+never pass `--trust` for), the probe calls `cursor/list_available_models` on the
+same initialized process to obtain its switchable parameterized model list while
+keeping `session_available: null`. Live Runs for `acp_cursor` also negotiate
+`parameterizedModelPicker: true` so `session/set_config_option` accepts those
+exact model identifiers, omitting it only when a Run explicitly requests a
+legacy bracketed variant value (such as `default[]`) so existing selections stay
+compatible. When a Cursor conversation explicitly switches back to Rainver's
+`default` choice, the controller maps it to `default[]` on older variants-only
+adapters and requires verbatim confirmation (`default` or `default[]`) before
+prompting; no adapter may pass a default reset by echoing an unchanged concrete
+model. A transient or inconclusive probe failure (`null`, empty `config_options` with
+`session_available: null`, or for `acp_cursor` any non-refused answer lacking a
+switchable concrete model — empty, mode-only, empty model options, or
+`default`-only, including when `session_available: true`) is never cached as a
+15-minute success: it backs off briefly (15s → 30s → 60s, deduplicated in
+flight, reset on `hello_ack` / `heartbeat_ack`), retaining the last good option
+list only within the same copy, version, and metadata-only credential scope for
+up to one hour without changing other runtimes.
+Passive login and account state is read once per copy per heartbeat, and copy
+install/upgrade/rollback/removal invalidates only the affected installation
+without clearing sibling copies. Logout, re-login, credential file changes, and
+`session_available: false` immediately invalidate cached and retained options.
+While the runtime cannot answer, Rainver does not read vendor config files or
+synthesize a fallback catalog.
 
 Probe completion closes the adapter's stdin and waits for its `close` event
 before releasing the runtime hold or removing the throwaway directory. This
@@ -1214,6 +1428,15 @@ resolves that argv exactly as it resolves a `launch` frame's
 so adding a runtime is a spec entry and the daemon needs no change. Because
 the first `hello` precedes `hello_ack`, it carries no option lists; the daemon
 sends a heartbeat immediately after the ack rather than an interval later.
+
+A cold daemon sends `runtime_probes_applied: false` until it receives the
+catalog. A probed reconnect or heartbeat sends true even for an empty catalog.
+For older daemons, an empty hello is provisional and a heartbeat is complete.
+During discovery the server keeps only the prior copy identifiers in
+`capabilities_json.last_probed_cli_ids` for plan links. Wire normalization
+drops this server-only field. Dispatch and login readers see only the current
+capabilities. Managed binding updates and generation changes wait for a complete
+inventory, which also clears the provisional identifiers.
 
 ### Installations: own and managed copies (`hosts/runtimeProbes.ts`, daemon `src/tools.ts`)
 
@@ -1258,7 +1481,7 @@ read from memory, never fetched on the hello path; enabled registry agents use
 the same registry-reference resolution, with their approval snapshot retained
 as an offline bootstrap), the state boundary (`state`:
 `credentials.state` in the spec — state-root variables, `home_subdir`,
-`credential_file` — by which a login is recognised and a profile isolated),
+`credential_file` and optional `path_bound_login` — by which a login is recognised and a profile isolated),
 and the CLI login command when the runtime has one (`login`:
 `credentials.login` — command, `managed_command` inside a tree).
 Every
@@ -1272,8 +1495,8 @@ everything about a copy lives on the copy. The capability report is
 `workspace_read_only` (`{ supported, mechanism: "bwrap-v1", reason }`) and
 `tool_bridge_protocols` reports: `installations[runtime_key]` holds
 one `{ id, version, logged_in, options }` per copy. `logged_in` describes
-native account state: the configured credential file for built-ins, or the
-ACP authentication result for an Agent without a login spec. Separately,
+native account state derived from the declared credential store or the
+ACP authentication result for an Agent without a declared store. Separately,
 `options.session_available` records whether `session/new` succeeded. It can
 be true while `logged_in` is false: a CLI can offer anonymous models through
 ACP without a native account. The ACP probe opens a temporary session and
@@ -1310,7 +1533,15 @@ through the machine's `tar`; zips in process with `yauzl`, keeping Unix modes
 and refusing escaping entries, since a stock Linux image has no `unzip`) —
 behind a staging rename, writes `manifest.json` (absolute command, args, env, `home`,
 the rendered `login_command`), answers `tool_result { installation }` and
-heartbeats. `DELETE .../installations/:runtimeKey/:installation` sends
+heartbeats. The ACP install and recovery probes both run the manifest's
+full `args` once. For npm agents, `entry_args` is the script prefix already
+included there and is separately useful for native subcommands. For example,
+MiniMax Code's registry launcher expects `node acp.js acp`. Its first handshake
+can precede the main package download. This verifies launcher health only.
+Agent dispatch also needs the [path-bound login](#login-state-one-per-host--installation)
+on an updated Linux Host with bubblewrap.
+
+`DELETE .../installations/:runtimeKey/:installation` sends
 `uninstall_tool`; only a managed copy can be removed.
 
 `uvx` tools install at the final path because their launchers contain absolute
@@ -1525,10 +1756,14 @@ invalidate the observation. A valid access token within one minute of expiry,
 including an expired token, makes the probe temporarily unavailable. The CLI
 owns refresh and the cache retains the previous reading and its timestamp.
 The response contributes a named billing-cycle meter from `individualUsage.plan`.
+Every successful summary reads the same response's `billingCycleStart` and
+`billingCycleEnd`. A valid current pair adds optional UTC `starts_at` to the
+window alongside its reset. A missing or invalid start leaves the countdown
+alone. Old Host versions continue to work without the field.
 Combined usage and on-demand spending are excluded. A missing plan measurement
 or an already-ended billing cycle yields an unavailable refresh. Quotas remain
-scoped to the installation and support display and refresh. Room admission and
-same-installation refusal handling use a separate runtime capability.
+scoped to the installation and support display and refresh. Cursor's declared
+`admission: "display"` keeps it out of Room admission and refusal handling.
 This reuses the existing Host quota protocol and canonical quota projection
 without adding a dependency.
 
@@ -1544,11 +1779,55 @@ includes independent windows such as Fable alongside account-wide windows;
 unknown model-window keys matching the vendor time-window convention are retained.
 Antigravity aggregate session/week fields take the highest measured usage only
 among explicit matching cadences; model buckets without a cadence stay named-only.
-Other runtimes answer "no subscription quota" rather
-than launching a CLI to learn nothing. The control plane caches the answer in
+Which runtimes have a reader is declared once, in `@rainver/protocol`'s
+`SUBSCRIPTION_USAGE_PROBES` (`packages/protocol/src/subscriptionUsageProbes.ts`),
+shared by the control plane and the daemon. Each entry separates the runtime
+(`runtime_key`), the Host-side probe (`claude_oauth_usage`, `codex_app_server`,
+`antigravity_status_line`, `cursor_usage_summary`; `usageProbe.ts` dispatches
+on it) and the billing account (`billing_product`/`billing_name`, used for pool
+labels). Its `admission` is `readings_and_refusals` for Claude Code and Codex
+(readings and same-login CLI refusals hold Agent-triggered turns),
+`readings` for Antigravity (model-scoped refusals stay with the Run) and
+`display` for Cursor (shown and refreshed, never an admission input). Only
+Claude declares `force_refresh` and `model_windows: "retain"`. The
+`hosts/capabilities.ts` helpers (`hasSubscriptionQuota`,
+`hasSubscriptionQuotaAdmission`, `hasSubscriptionRefusalAdmission`) read only
+this table; there is no second runtime list, and adapter specs carry no probe
+flag. The wire stays keyed by `runtime_key`, so older Hosts and control planes
+keep working for every runtime both know.
+
+A runtime without a declared reader is never probed: the control plane refuses
+`refreshHostUsage` with 422 before asking a Host and writes no cache row, and
+the daemon answers "no subscription quota" without reading the copy's login or
+launching its CLI. `GET /api/v1/hosts/subscription-usage` lists such installed
+copies in `unsupported` under the same Host read gate as the pools; they never
+join a pool, the sweep or a Room admission. The Usage page labels them
+"No CLI quota reader" with a Command Center link and no meter, or, when the
+Host's manager linked the copy to one of their own API plan connections, names
+that source with an anchor to its plan card ([Provider Policy](provider-policy.md#api-subscription-plan-quota),
+"CLI quota sources"). A link never adds a reader, probe, pool or admission input.
+
+MiniMax Code (`acp_minimax_code`, 0.8.8) is reviewed and has no reader. Its
+ACP launcher and protocol expose no quota. The full CLI's own `/usage` reads Token Plan remains
+through undocumented account endpoints (`agent.minimaxi.com` /
+`www.minimaxi.com` `.../coding_plan/remains`) with the managed-login OAuth
+token, after a multi-step workspace/membership/group lookup. That is no stable
+contract. The documented Token Plan endpoint used by
+`providers/planUsage` needs a Token Plan API key, which is a ModelProvider
+credential rather than this CLI login, so it is not borrowed. An installation with only `auth-state.json`
+and no `auth.json` has no managed login at all. Until MiniMax publishes a
+supported quota interface for the CLI login, the copy stays unsupported
+rather than showing guessed or zero usage; its manager may explicitly link it
+to their own Token Plan connection as its stated billing source (read on the
+control plane by `providers/planUsage`, never through the Host; the link holds
+only while the copy's `host_cli_copy_generations` marker is unchanged, which
+`recordHeartbeat` rotates under the Host row lock when a complete report brings
+back a copy the previous complete report lacked, and drops when a complete report omits it; only
+linkable ids — trimmed, 1–64 characters, once per runtime + installation — get
+a marker, and other reported ids never fail the heartbeat). The control plane caches the answer in
 `host_runtime_usage` and folds in the live reading a finished Run carries
 back, and shows it beside the copy on the host card. The scheduler task
-`host_usage_quota_refresh` is the only automatic real-quota probe: every
+`host_usage_quota_refresh` runs the regular sweep. Every
 15 minutes (`HOST_USAGE_REFRESH_INTERVAL_SECONDS`) it asks each logged-in copy
 on each online host once, skipping a copy whose reading is younger than half
 that (`HOST_USAGE_SWEEP_FRESH_MS` — the gate, the Usage page or a Run just read
@@ -1563,6 +1842,11 @@ shares: any number of conversations, discussion headers and cards on that
 login read the same row and never probe, and a pass that meets an explicit
 refresh joins its in-flight request. The same account on two Hosts is two
 copies, each asked once per pass; readings are never copied between Hosts.
+Once per minute `host_claude_quota_reset` checks cached Claude reset boundaries
+crossed since its last pass (up to 15 minutes back on startup). Each eligible
+online installation gets one non-forced check for all newly elapsed windows
+whose measurement predates the boundary. It joins existing in-flight probes and
+respects token backoff. A failure waits for the regular sweep.
 Live Claude readings update that account-wide cache only for the exact
 `five_hour` and `seven_day` windows. Model-specific windows such as
 `seven_day_fable`, and other unrecognised window names, do not overwrite the
@@ -1726,6 +2010,46 @@ closed stream sends `login_close`. This is the only login path there is — the
 server-side login engine that once owned the server host's own profiles is
 gone (ADR 0016 §7), and the built-in host logs in through this same terminal.
 The daemon terminal never reads or copies credential contents.
+
+**Guided sign-in (Codex, Claude Code).** A daemon that declares the
+`guided_login` capability accepts `guided_flow` on the same login stream and,
+instead of a terminal, sends typed prompts (`packages/protocol/src/guidedLogin.ts`).
+Codex runs its own `codex app-server` and calls `account/login/start`:
+`chatgptDeviceCode` always first. `chatgpt`, which ends on a loopback address
+of the Host, starts only when the person says their browser runs on that Host;
+a `localhost` address bar proves nothing, and a version without device codes
+is reported (`unsupported`), never switched over. Claude Code runs its own
+`claude auth login --claudeai` over plain pipes: the link that ends in a code
+is read from its output, and `BROWSER` points at a scratch script that records
+the loopback link instead of opening a window on the Host. On the Host that
+loopback callback finishes it; elsewhere the person enters the one code Claude
+shows. Both run in the copy's login HOME, so the CLI alone receives and stores
+the credential. The daemon, the server's login stream and the browser each
+refuse a link that is not the vendor's official page (`isOfficialLoginPrompt`);
+the server then closes the session and reports `unavailable`.
+
+A pasted return address is delivered only when it is the one this
+authorization named in its `redirect_uri`: the same host as written
+(`127.0.0.1`, `localhost` or `[::1]`), port, path and `state`, with a `code`
+or `error`. The request goes to that host and port, and follows at most three
+redirects within them, because Codex finishes on its own `/success` page. An
+address that does not match, is refused (HTTP 400 and up) or cannot be reached,
+and a code Claude could not read, come back as the same prompt with a `problem`,
+so the person can correct it. After an accepted one the program has 90 seconds
+to finish before the attempt ends as failed. A one-time code crosses the
+existing owner/admin-gated channel once; it, the links and the program's own
+response are never logged, and vendor output is shown only as a classified
+outcome. After the vendor reports success the Host
+re-reads the copy's login state, and only that answer marks it signed in.
+Refusal, expiry, cancel and a lost connection end the attempt; Retry starts a
+new one. A daemon without the capability, or a CLI too old for it, offers the
+terminal above, which stays one press away in every case.
+
+A finished sign-in stays open and offers **New Agent with this**; each
+installed copy's row has the same link. It carries only the Host, runtime and
+copy names to [New Agent](agents.md#creating-an-agent-one-flow), which checks
+them again.
+
 It may **link** one owner's login file into that owner's Agent profiles on the
 same machine (above) — the CLI opens its own file and the daemon never holds
 the bytes.
@@ -1740,7 +2064,8 @@ providers works as the "remove one account" it is. A CLI whose credential
 file holds several accounts declares `accounts_format` in its login spec
 (`json_object_by_provider`, OpenCode's `auth.json`); the daemon reports each
 copy's `accounts` as provider ids and credential kinds (`api`, `oauth`) and
-never reads past the `type` field. The host card shows such a copy as
+never reads past the `type` field. OpenCode 2.x has no such file, so its copies
+report no accounts ([Embedded logins](#embedded-logins-opencode-2x)). The host card shows such a copy as
 `own · 1.18 · 2 providers` for OpenCode, counting distinct provider IDs from
 stored accounts and reported provider/model choices. Opening the badge shows provider
 IDs and CLI account status. The card labels its login as **Add
@@ -1845,7 +2170,12 @@ that is absent from this host offers **Install**. A failed install leaves the
 successfully enabled catalog entry visible and reports the partial outcome;
 the picker never sends an arbitrary registry distribution directly to the
 daemon. A non-admin host owner sees only the entries that need no enabling —
-the builtin CLIs and already-enabled agents. No agent is labelled "built-in": the builtin
+the builtin CLIs and already-enabled agents. For everyone, the picker and its
+search omit the compatibility entry `opencode-v2` (exact registry id) unless
+this Host has it installed, where its upgrade and removal stay available. The
+official `opencode` entry is the one to install; having it, or having
+`opencode-v2` merely enabled or installed on another Host, does not bring the
+compatibility entry back. The admin **ACP registry** panel still lists it. No agent is labelled "built-in": the builtin
 CLIs and registry agents differ only in server-side capability (provider
 binding and usage projections), which is not a Host concern. The Host owns
 ACP launch and process lifecycle; the server owns policy and tool authority.
@@ -1988,25 +2318,43 @@ REST (user session):
     own state comes from the account endpoint below. `sandbox_status` stays
     `not_verified` until the external acceptance in the deferred register
     ("Ordinary CLI tools — external acceptance") has been performed.
-- `POST …/ordinary-tools/:toolId/install` (install or update to the control
-  plane's pinned version), `POST …/:toolId/register` `{ path? }`, and
-  `DELETE …/:toolId?source=managed|registered`. These use `resolveOwnedHost`:
-  instance admin for the built-in Host, owner-only for a paired Host. Only
-  Linux and macOS Hosts are supported, by the Host's reported `platform`.
-  Other platforms get 422, because the catalog names bare POSIX executables
-  and POSIX archives. A `register` path must be POSIX-absolute, contain no NUL
-  and be at most 4096 characters; otherwise the route answers 422 and sends no
-  frame. This is a syntax check only; the daemon resolves and verifies the
-  file (B64). A daemon
-  without the report gets 409 `host_update_required`, and no frame is sent.
-  An offline Host gets 409 `host_offline`, and a daemon refusal gets 502 with
-  `detail`.
+- Management requests are [Host commands](#host-commands-hostshostcommandsts-hostcommandworkerts-daemon-srchostcommandjournalts)
+  and require an `Idempotency-Key`. For all three, `lockManagedHost` requires
+  the instance admin for the built-in Host or the owner for a paired Host
+  (404 otherwise). The tool must be in the catalog and the Host's reported
+  `platform` must be `linux` or `darwin` (macOS).
+  - `POST …/ordinary-tools/:toolId/install` requires a managed recipe and
+    pins the install or update to its catalog version.
+  - `POST …/ordinary-tools/:toolId/register` accepts `{ path? }`. Omit `path`
+    or pass `null` for a PATH lookup. A supplied string must be POSIX-absolute,
+    NUL-free and at most 4096 characters. The control plane checks syntax
+    only. The daemon resolves and verifies the executable (B64).
+  - `DELETE …/ordinary-tools/:toolId?source=managed|registered` removes the
+    managed copy or the registration, respectively.
 
-Old daemons are negotiated by this report, not by `MIN_HOST_DAEMON_VERSION`.
-Their Runtimes keep working, and only ordinary-tool management shows that an
-update is needed. Daemon 0.4.5 is the first to report it. Ordinary-tool
-operations are not recorded in `host_runtime_changes`, because that history
-is keyed by RuntimeKey.
+  Invalid tool IDs, paths or sources, unsupported platforms and missing
+  install recipes return 422 `operation_invalid_input`. A missing
+  `ordinary_tools` report returns 409 `operation_conflict` with
+  `error.metadata.code = host_update_required`. A new command of the same
+  kind for the same Host and tool while one is active returns the same 409
+  with `error.metadata.code = host_command_busy`. These refusals send no frame.
+
+  Admission returns HTTP 202 even for an offline Host that passes the checks.
+  The operation's `status: "succeeded"` means its `data` holds a `pending`
+  command receipt. The client polls `GET /api/v1/hosts/:hostId/commands/:commandId`
+  for the outcome. An unsent command waits while offline. At the ten-minute
+  expiry check it fails with `host_offline` if still offline or
+  `host_command_expired` if online but still unsent. A definitive
+  `ordinary_tool_result` with `ok: false` yields `failed` with
+  `error.code = host_command_failed` and the reason in `error.detail`.
+
+The control plane enforces
+[`MIN_HOST_DAEMON_VERSION`](../../server/src/modules/hosts/daemonCompatibility.ts)
+at `hello`. For an admitted Host, ordinary-tool management checks for the
+`capabilities_json.ordinary_tools` report. An online Host missing the report
+shows `update_required` for ordinary tools. Daemon 0.4.5 first introduced the
+report. Ordinary-tool operations are not recorded in `host_runtime_changes`,
+because that history is keyed by RuntimeKey.
 
 ### Personal ordinary-tool accounts (`hosts/ordinaryToolAccountRoutes.ts`, daemon `src/ordinaryToolAccounts.ts`)
 
@@ -2535,16 +2883,21 @@ transient failure (unreachable, 5xx, 401/403/408/429) is retried twice (1 s,
 A delivered upload is not proof the content is kept: the daemon compares
 every file in the output directory (not just what the collector could send)
 and any payload retained in the recovery receipt against the server's exact
-relative paths and SHA-256 digests of stored bytes. The diff needs the
-`stored` state and a matching digest of the stored text. Replays report the
-digests of what the original upload stored. A filename that cannot be
-represented losslessly in UTF-8 keeps the file or subtree in recovery.
+relative paths and SHA-256 digests of stored bytes. A null or blank diff
+needs no storage confirmation. Any nonblank text, including the personal
+review change marker, requires `stored` and a `diff_sha256` matching the
+entire original text. A `review_basis` receipt leaves such text unconfirmed.
+Replays report the digests of what the original upload stored. A filename
+that cannot be represented losslessly in UTF-8 keeps the file or subtree in recovery.
 A file the collector left out (a non-raster binary, over a limit), one the
 control plane skipped, and content an older control plane cannot confirm
-with digests are moved with the output directory into a
-recovery copy with `verdict.json` `state: "unconfirmed"` at once — replaying
-it would be answered the same way — and the Run is not failed for it; so is
-diff text without a matching stored digest.
+with digests all trigger an attempt to preserve the output directory locally.
+The daemon also tries to keep a local recovery copy of any unconfirmed
+diff payload. If delivery
+otherwise succeeded, it attempts to write `verdict.json` with
+`state: "unconfirmed"` immediately. Lack of confirmation alone neither
+triggers a retry nor fails the Run. Failed delivery sets the Run's exit
+code to 1.
 `deliveryRecovery.ts` delivers kept copies again at each connection
 (`hello_ack`), one pass at a time and at most 100 copies per pass,
 skipping copies under 60 s old. A copy is removed only when every part lands
@@ -2596,9 +2949,11 @@ this for every adapter) — not server-side Runtime Context continuity
 `getForLocation` is scoped by `workspace_location_id` so a thread from one
 physical checkout can never be resumed against another. Managed rows have a
 null Location and `workspace_mode='managed'`; Conversation rows use
-`container_kind='conversation'` with their `session_id`, while direct owner
-chats use `container_kind='direct'` plus `container_user_id`. A row is either
-a Task-shaped thread or an Agent conversation. The partial unique indexes
+`container_kind='conversation'` with their `session_id`, including
+[direct chats with a Session container](#direct-chat-containers-and-archives).
+Shared Agent × person rows use `container_kind='direct'` plus
+`container_user_id`. A row is either a Task-shaped thread or an Agent
+conversation. The partial unique indexes
 permit one active/session-reset Conversation × Agent thread and one
 active/session-reset Agent × direct-owner conversation, releasing each when
 the thread is closed.
@@ -2764,16 +3119,56 @@ from the server-owned `runs.session_id`. No surface displays it. What a
 remote Run produced is read as a turn, from the normalized event log
 below, through `modules/conversation`.
 
-Removing a managed Room specialist or deleting the owner's last active direct
-session of an Agent (the thread is the Agent × person's, shared by all of their
-direct sessions of it) closes its thread and sets `pending_archive_at`. The
-server asks the connected
-daemon to rename the live directory to its timestamped `.removed-*` archive;
-if the daemon is offline, the pending row is replayed on the next hello or
-heartbeat. Re-adding a Room or sending the first direct message can request an
-explicit restore when the heartbeat reports `archived_available`; restore
-never restores the vendor session. Archives older than 30 days are swept by
-the daemon on heartbeat.
+### Direct chat containers and archives
+
+For ordinary Host-bound direct chat, `directContainer` selects the thread's
+logical container at turn admission (B68).
+Project Sessions and non-Project Sessions where `directChatMayReadSensitive`
+returns true each use their own Conversation container. Both cases reject
+`restore_workspace` with 422. Only other non-Project chats share the
+Agent × person `direct` container and can request workspace restore.
+With `session_id`, `agent.chat.reset_context` uses the same selection and
+resets only that Agent's thread.
+Without it, reset targets the shared `direct` thread.
+
+In managed mode, a Conversation uses cwd `conversations/<session_id>` and
+profile `agents/<agent_id>/profiles/conversation/<session_id>/…`. A new Project
+direct Run bound to a Location gets `execution_workspace_version=1` and
+launches in the isolated Session × Location worktree with profile
+`agents/<agent_id>/profiles/workspace/<workspace_id>/…` (see
+[Isolated execution workspaces (ADR 0029)](#isolated-execution-workspaces-adr-0029)).
+
+On ordinary direct sends, `directTurnVisibility` returns `private` outside a
+Project. In a Project it returns `space_shared` unless `directChatMayReadSensitive`
+is true or a prior Run owned by the sender in the same Space and Session has
+`owner_only_conversation=true`. Either condition makes the Run `private`.
+Every retry accepted by ordinary direct chat's `retryTurn` gets a new `private` Run.
+
+`session.delete` archives the caller's active direct Session in the transaction.
+`archiveDirectSession` branches only on the Session's `project_id`.
+
+- Only the Project branch closes the Session's `active` or `session_reset`
+  Conversation threads and sets `pending_archive_at` for each. The first
+  managed thread includes the cwd once. These intents do not archive the
+  Location worktree or its workspace profile.
+- Outside a Project, the Session's backend bindings select only `direct`
+  threads in `active` or `session_reset` for that person. Each closes
+  with a pending archive only if no other active non-Room, non-Project
+  Session of that person binds the same Agent in the Space. Neither query
+  checks sensitivity, so this path does not guarantee archival of a
+  non-Project Session's own Conversation thread.
+
+`afterCommit` only attempts to send existing pending intents for closed
+`direct` threads of the person and closed Conversation threads of the Session.
+
+Removing a managed Room specialist also closes its thread and sets
+`pending_archive_at`. The server asks the connected daemon to rename the
+live directory to its timestamped `.removed-*` archive. If the daemon is
+offline, the pending row is replayed on the next hello or heartbeat.
+When the heartbeat reports `archived_available`, re-adding a Room or sending
+the first message in a shared `direct` container can request explicit restore.
+The vendor session is never restored. The daemon sweeps archives older
+than 30 days on heartbeat.
 
 ## Thread events (`server/src/modules/hosts/threadEventRepository.ts` /
 `threadEventNormalization.ts`)
@@ -2888,7 +3283,7 @@ The Run's identity is a `run_tool_identities` row, issued with the surface and
 revoked on every exit path from the adapter. It is durable rather than
 in-process because a remote CLI keeps running across a server restart, and it
 carries the content hash of the Skill that Run was given, so explaining the
-Run later can name the exact text it saw. Run detail reads it from that row
+Run later can name the exact text it saw. The Run detail API reads it from that row
 as `work_skill.content_hash` (see
 [client-server-protocol.md](client-server-protocol.md)); the adapter result's
 `work_skill_content_hash` metadata is a copy of the same value. The token is not a provider
@@ -2980,38 +3375,41 @@ neither a Location nor one of those has no container at all, and minting a
 per-run one is what B68 forbids — it reaches the adapter registry's fail-closed
 entry instead of executing somewhere undefined.
 
-**Who may dispatch** follows the host's trust mode, per the two safety models
-(ADR 0016 §3, B63). A paired host serves its own owner: `prepareRemoteTaskRun`
-rejects a caller who is not `host_owner_user_id`. The built-in host has no
-owner, so that check does not apply to it and the authorization is the Project
-write access the task-run admission already verified — the per-Run namespace is
-what makes serving every Space safe. The dispatch also states an `isolation`
-policy (`dispatchIsolation`): `sandbox_mode` from the Run's
-`required_sandbox_level`, and `default` egress unless the dispatch asked for
-`install` (`model_override_json.egress_profile`, which the server composes and
-no request body reaches). A *standing* grant on the Agent runtime profile is
-deliberately not read: writing a runtime profile takes only read access to an
-ordinary Agent and `runtime_config_json` is free-form, so a privilege honoured
-from there is one any member who can see the Agent could grant themselves.
-Nothing reads the key, and the two runtime-profile routes refuse it outright
-rather than accepting it silently — a config blob written through another
-route still carries it harmlessly, because there is no reader. Granting `install` through the
-product needs an authorization surface — ADR 0017 puts egress in the Exposure
-row — and that is in the deferred register.
+<a id="who-may-dispatch"></a>**Who may dispatch.** A paired Host serves only
+its registered owner. The ownerless built-in Host serves authorized users
+across Spaces under per-Run isolation (B62/B63, ADR 0016 §§2–3).
+[Project Task admission](../../server/src/modules/tasks/repository.ts) locks
+the active Project and rechecks the caller's write access before branching.
+Only a [Location](../../server/src/modules/projectFolders/workspaceLocations.ts)
+with `execution_host_kind = 'remote'` enters `prepareRemoteTaskRun`. It requires
+a Project and rejects a non-null `host_owner_user_id` that differs from
+`identity.userId` (403). A null owner skips this comparison and grants no
+Host permission. The Host must be online and the Location execution-ready.
 
-**The same ownership fact sets routing's effective trust for a paired Host.**
-A Run whose responsible user is that Host's `owner_user_id` counts as at least
-`medium` (`routing/repository.ts`'s `effectiveTrustLevel`, reading the boolean
-`host_dispatch_permitted` already computed), so the product-default
-`medium`-risk Agent routes to its owner's own machine; a Run there by anyone
-else keeps the runtime baseline and is refused `execution_host_not_permitted`
-first. The built-in host's `medium` is its per-Run namespace, a different
-control for the same level. Neither reaches `high`, so `high`/`critical`-risk
-Agents have no candidate on either host. Owner trust says who bears the risk —
-it is not a containment claim, and a paired host still spawns writable Runs
-natively with no namespace; only an explicit read-only Run on a personal Linux
-Host runs in a bubblewrap read-only namespace (B62, ADR 0016 §3; the
-table is in `architecture/ROUTING.md`, "Effective trust").
+<a id="dispatch-egress"></a>[`dispatchIsolation`](../../server/src/modules/runs/remoteHostCliAdapter.ts)
+sets `sandbox_mode` to `read_only` only when `required_sandbox_level` is
+`read_only`, otherwise to `read_write`. It reads each Run's
+`model_override_json.egress_profile` (`none`, `default` or `install`).
+Missing or unrecognized values fall back to `default`. A provider model
+channel requires a strict Host and forces `none` for both the sensitive
+launch check and the launch frame.
+
+Dispatch recognizes `install`, but the product currently has
+[no authorized way to grant it to a Run](../tasks/deferred-register.md#install-egress).
+[ADR 0017 §1](../decisions/0017-authorization-by-cost-not-authorship.md#1-the-hard-gate-list-is-exhaustive-and-reasoned)
+classifies egress as Exposure and requires a person's approval per instance.
+
+[Runtime Profile operations](../../server/src/modules/agents/operations.ts)
+check [`canWriteRuntimeProfiles`](../../server/src/modules/agents/repository.ts).
+Ordinary Agents require `canChangeAgent` and managed Assistants require
+`canConfigureAssistant`. Read access alone is insufficient. Profile creation
+and update reject `runtime_config_json.egress_install` even when false (422).
+
+**Routing.** Separately, `routeRun` checks candidate Host permission using
+`run.owner_user_id ?? null`. A paired Host requires a matching non-null
+owner even for a pinned Conversation. That match also gives the candidate
+a `medium` [trust floor](../architecture/ROUTING.md#effective-trust).
+It guarantees neither selection nor containment.
 
 **Capacity.** `HostConnectionRegistry.dispatchLaunch` takes the built-in host's
 cap and queues past it, releasing a slot on every path that ends a Run — a
@@ -3022,18 +3420,24 @@ window in which a frame for that run has no dispatch to route to.
 
 ## Run Exchange and sandbox level
 
-Every CLI runtime is dispatched to a host daemon, and isolation is the
-strict-mode namespace documented above.
+Every CLI Run goes through the Host daemon. The built-in Host always uses
+a fresh bubblewrap namespace. Paired Hosts normally launch natively.
 
 **Run Exchange** is not reachable from a CLI run.
 `HostDaemonExecutionAdapter`'s port throws. The Exchange is a directory pair
 the server stages and reads back, and a daemon Run has no such pair. A
 dispatched Run returns its work as a diff and as the files the daemon uploads
 from `$RAINVER_OUTPUT_DIR`, which `recordOutputArtifacts` matches against the
-Task's declared outputs. **`required_sandbox_level`** is a routing and risk
-value on the Run. It does not select an execution mechanism for a CLI run: the
-server escalates nothing it does not provision, and what the Run actually gets
-is the dispatch's `isolation` policy applied by the daemon.
+Task's declared outputs.
+
+**`required_sandbox_level`** affects both routing and launch.
+[`dispatchIsolation`](#dispatch-egress) maps the Run's `read_only` to
+`isolation.sandbox_mode = read_only` and every other level to `read_write`.
+On a paired Host, `read_only` selects `personalRead`. With `read_write`, a read
+attachment carrying `execution_workspace` selects `personalMixed` despite the
+writable main workspace. Both [personal namespace paths](#personal-namespaces)
+require verified read-only mounts and leave the Host's trust mode unchanged.
+
 `projectFolders/sandbox.ts` and its B62 guard stay, because code-patch apply
 and rollback still touch server-host
 Locations.
@@ -3050,25 +3454,36 @@ mode, written with the credential it registered with. A config with no
 
 ### Location lease, Task worktrees and `git_after`
 
-Enforced read-only reviews take shared Location leases; writers take exclusive
-leases. Different Agents in the same Room can review together, while writers
-wait for existing readers and writers. FIFO admission allows a consecutive
-reader prefix and prevents new readers overtaking an already queued writer.
-Ordinary multi-recipient messages and discussions retain their serial policy;
-every new delegation must explicitly choose `workspace_access: "read"` or
-`"write"`; only `read` opts into review admission. Missing/null access is a
-correctable input error, never a silent write fallback. Existing Run contracts
-without a value retain their historical write behavior.
-The Conversation × Agent vendor thread remains exclusive in either mode.
+See [Room delegation admission](rooms.md#isolated-delegated-execution) for
+workspace access, sibling scheduling and Host thread scope. Once admitted,
+each Run still needs the Host leases for its placement.
 
-`src/locationLease.ts` acquires primary and attachment Location ids in sorted
-order before baseline capture. An enforced read-only launch takes shared leases
-for all its Locations and downgrades every workspace attachment to read-only.
-A writer takes exclusive leases for its primary Location and writable
-attachments; a Task worktree takes its own exclusive Task key instead. Preparing an isolated execution workspace only reads the source checkout (baseline capture or idle sync to the target, through a private index and its own branch ref), so it holds the source Location, physical-path and git-directory keys shared: it runs beside readers and waits only for a writer there. Managed workspaces also take canonical physical-path leases. Personal
-read-only launches require verified namespace capability, then share the same
-reader leases; unsupported personal Hosts refuse rather than run natively
-under a read-only label.
+An enforced read-only launch mounts all workspace attachments read-only, even
+with a write grant. Both [personal namespace modes](#personal-namespaces)
+require verified support and refuse native fallback.
+[`launchLeasePlan`](../../packages/host-daemon/src/execution.ts) receives
+`config.trust === "strict" || personalRead`, so `personalMixed` uses writer leases.
+Readers share the primary Location id (when present and no `taskKey`) and
+ordinary attachment ids. Writers take those ids exclusively for the primary
+and write-granted attachments only. A primary
+[`review_commit`](../../packages/host-daemon/src/workspaceReview.ts)
+review on a capable personal Host also shares the existing worktree key, waits
+for active commands and verifies the frozen branch tip, HEAD and clean tree.
+A regular `taskKey` replaces the primary id. It and every `execution_workspace`
+attachment worktree key stay exclusive even on a read-only launch.
+The primary path (including managed roots) and its `workspace-git` key
+are shared for explicit enforced `read_only`, otherwise exclusive. A `taskKey`
+takes the worktree path exclusively and skips the primary Git key. Ordinary
+attachment paths additionally allow sharing for a read grant, but their Git
+keys require explicit `read_only` to share. Launches share the separate
+[repository gate](../../packages/host-daemon/src/repositoryGate.ts) for every
+repository reached. Branch alignment takes it exclusively.
+[Lease acquisition](../../packages/host-daemon/src/locationLease.ts)
+sorts and deduplicates each set of requests, with exclusive taking precedence.
+[Workspace preparation](../../packages/host-daemon/src/executionWorkspace.ts)
+briefly shares the source Location, path and Git keys only when capturing a
+baseline without an existing branch or supplied base, or refreshing an eligible
+idle workspace against its target.
 
 Holders and waiters are launch attempts (`launch_id`), not logical Run ids.
 A waiting attempt emits `waiting_for_workspace`; cancellation removes only that
@@ -3077,16 +3492,29 @@ or on launch failure. A queued attempt counts toward `hasInFlightRuns` but not
 `launchingRuns`; revocation also cancels waiters. Physical-path and git-common keys also serialize configured overlapping
 roots and aliases; these supplement the same attempt-scoped FIFO leases.
 
-A read-only review records `review_basis` (HEAD, branch, captured Git tree and
-whether Git-visible content changed during review). This is an observed Git
-basis, not an immutable snapshot of ignored files or external edits. It uploads
-no code diff artifact, so another writer's edits cannot become its output. Personal
-read-only Git basis capture runs inside its own RO namespace with an ephemeral
-index/object store outside the repository; clean filters cannot write back into
-the workspace. Only the resulting tree hash is retained. If capture is unavailable
-the tree/change fields remain unknown, never a fabricated clean result.
-The namespace keeps Run output, temporary files and runtime profile state
-writable outside the source directory; reports belong in `RAINVER_OUTPUT_DIR`.
+<a id="review-diffs"></a>Read-only reviews observe Git-visible content.
+Ignored files can escape detection and external writers can change the tree.
+When `taskWorktree` exists, its `startCommit` supplies the baseline.
+Otherwise the daemon tries to capture the starting tree.
+
+- On a personal Host, `personalRead` captures tree IDs in a read-only
+  namespace with a disposable index and object store outside the repository.
+  Clean filters cannot write back to the workspace. Comparing the baseline
+  and exit IDs yields `""` for a match, `External workspace change during read-only review`
+  for a mismatch and `null` if either is unavailable.
+- A strict Host can collect actual diff text from the baseline to the exit
+  tree. Without a baseline, `captureWorkspaceDiff` falls back to HEAD or
+  the empty tree if HEAD cannot be verified. This can include pre-existing changes.
+  Capture can return `null`.
+
+At exit the daemon attempts a [diff upload](#diff-receipts) only when
+`(!reviewRef || namespaceReady) && (diff !== null || gitAfter)`.
+It includes `git_before` and `git_after` (branch and HEAD) independently
+when captured, skipping both captures for `hold.worktree` or `hold.resolution`.
+It includes `workspace_tree_before` only without `taskWorktree` and with a
+baseline of 40–64 lowercase hex digits. Run output, temporary files and
+runtime profile state remain writable outside the source directory.
+Review reports go to `RAINVER_OUTPUT_DIR` as ordinary outputs.
 
 `terminate` carries the `launch_id` of the dispatch the server is waiting on:
 the daemon cancels that attempt's wait or signals that attempt's process and
@@ -3563,7 +3991,8 @@ What a Run sees, and nothing else: its workspace (read-only or read-write per
 read-only or read-write from its persisted attachment grant, then capped by the
 Run's isolation policy), its own `runs/<run_id>/` directory — which is also its HOME,
 one per Run — the Agent's runtime profile, the login home the profile links
-its credential out of, a managed copy's versioned executable tree, and the
+its credential out of (a frame with a `login_link` only; a provider-bound Run
+and a verification command get none), a managed copy's versioned executable tree, and the
 daemon's own install root, where the ACP adapter and the `rainver` command
 live. The managed executable tree and its stable login home are separate
 read-only binds. The instance's other authority roots, the daemon's own
@@ -3607,30 +4036,28 @@ The launch frame's `isolation { sandbox_mode, egress_profile }` is the policy
 the control plane owns; everything else about the namespace is derived on the
 host. Three profiles:
 
-- **`none`** — `--unshare-net`. The namespace has loopback and nothing else,
-  and this is the only profile that *confines* a Run's network.
-- **`default`** — the general web, git and the vendor a subscription belongs
-  to, through the host's own egress proxy (`egressProxy.ts`, one CONNECT
-  server on the container's loopback, started once in strict mode). Package
-  registries are refused with a reason the runtime prints.
-- **`install`** — `default` plus package registries.
+- **`none`** — Only this profile confines networking (`--unshare-net`).
+  A strict Host can still relay a bound model channel over loopback.
+- **`default`** — Shares the existing network stack. The built-in Host's
+  proxy refuses listed package registry and download hosts.
+- **`install`** — Shares that stack and lifts only the registry restriction.
 
-`default` and `install` point the Run at the proxy with `HTTP_PROXY` and a
-per-Run credential, so one Run cannot borrow another's policy; the grant is
-revoked when the Run completes, after its log has been read. **Pointing is
-advisory.** Every vendor CLI, git and package manager honours the variable; a
-process that opens its own socket does not, because the namespace still shares
-the container's network stack. So these two are policy and a record, not
-containment — see `SECURITY_AND_ACCESS_BOUNDARIES` §10, and the deferred
-register for what a real boundary would take.
+Only [strict Hosts](../../packages/host-daemon/src/commands/run.ts) start
+the loopback CONNECT proxy, once per daemon.
 
-The one part that holds regardless is the proxy's own refusal: no address
-inside this instance's network — RFC 1918, loopback, link-local, unique-local,
-CGNAT, or the cloud metadata endpoint — is dialled under any profile,
-`install` included, and it is the *resolved* address that is judged, so a
-public name pointing at a private one is refused too. The proxy also speaks
-CONNECT only: a plain proxied GET would put the request's own headers through
-the daemon, which is not something it should ever hold.
+<a id="host-egress-transport"></a>For `default` and `install`, the [strict launch](../../packages/host-daemon/src/execution.ts)
+sets `HTTP_PROXY` and `HTTPS_PROXY` (also lowercase) with a per-Run credential
+before merging the derived environment. `NO_PROXY` and `no_proxy` list loopback
+and hosts extracted from launch environment values, provider files and the
+control-plane URL. Clients that honour those exceptions skip the local proxy.
+Clients can also ignore the variables entirely. See [network isolation and
+event limits](../architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#a-runs-network-reach-on-the-built-in-host).
+
+The [loopback proxy](../../packages/host-daemon/src/egressProxy.ts) accepts
+only authenticated CONNECT tunnels. It refuses plain HTTP forwarding to
+avoid handling application headers. Normal completion reads the bounded log
+before revoking the grant. A superseded attempt clears its log without
+revoking the live attempt's grant.
 
 The built-in Host has one explicit instance-admin-selected transport: `direct`
 (the fail-closed default), `system_tun`, or `http_proxy`. It is stored with the
@@ -3638,38 +4065,47 @@ other instance operations settings and copied into each strict Host launch
 frame and built-in Host install request, so a saved change applies to the next
 Run or install without changing environment variables or restarting containers.
 Paired trusted Hosts ignore the field.
-`system_tun` lets RFC 2544 benchmarking addresses (`198.18.0.0/15`) returned
-for a hostname act as opaque fake-IP handles for the host's TUN. `http_proxy`
-chains through the configured HTTP(S) CONNECT endpoint and supports explicit
-NO_PROXY-style direct exceptions. The Run still sees only Rainver's loopback
-proxy and per-Run credential; it never receives the upstream coordinates.
 
-Rainver applies the Run's name policy and resolved-address guard before opening
-either transport. `direct` never interprets a reserved address as synthetic.
-Under `system_tun`, a literal `198.18/15` target, any real private/internal
-answer, or a synthetic answer mixed with a real private answer remains refused;
-only a hostname with exclusively public/synthetic answers can use the fake-IP
-route. Under `http_proxy`, the original hostname is passed upstream so that
-proxy owns final resolution. These are transport strategies, not vendor-domain
-allowlists.
+The proxy checks the Run's name policy and the literal IP or all local DNS
+answers before dialing. Failed or empty lookups and blocked addresses cause
+refusal. The only [synthetic DNS exception](../../packages/outbound-guard/src/guard.ts)
+requires a hostname with at least one `198.18.0.0/15` answer and no other
+blocked range. A literal in that range or a mixed private answer still fails.
 
-What a Run reached and was refused comes back on the `complete` frame
-(`egress`, bounded at 200 entries) and orchestration turns the *refusals* into
-an `egress_refused` Run event. Only the refusals: an allowed request is the
-ordinary case, and a Run that fetches a hundred URLs would bury its own
-history. The refusal is the thing nobody could otherwise explain, since the
-CLI only saw a 403 from a proxy it did not choose.
+- `direct` dials a checked address with no synthetic exception.
+- `system_tun` prefers the first unblocked address. If all answers are
+  synthetic, it dials the first as an opaque handle for the system TUN.
+- `http_proxy` keeps the upstream settings out of the Run's proxy variables.
+  A match on the daemon's upstream `no_proxy` list skips only the upstream
+  and follows `direct` rules. Otherwise the synthetic exception applies and
+  the daemon sends the original host and port to the HTTP(S) CONNECT proxy,
+  which resolves hostnames independently.
 
-A frame without `isolation` falls closed on both axes — a read-only workspace
-and no network at all. A trusted host ignores the field entirely: it is its
-owner's machine, its Runs use the machine's own network, and it runs no proxy.
+The optional `complete.egress` log covers only proxy traffic. An
+`allowed: false` entry can trigger an `egress_refused` warning even for a
+tunnel setup failure or the truncation marker. The CLI may omit the reason.
 
-`RAINVER_STRICT_SANDBOX=1` is exported into every strict namespace, marking it
-for anything that needs to know it is inside one. Codex does not read it; the
-daemon consumes the same fact (`trust === "strict"`) by writing
-`sandbox_mode = "workspace-write"` into that copy's `config.toml` before spawn
-(`packages/host-daemon/src/codexStrictSandbox.ts`). That switch stops Codex's
-default read-only sandbox from stacking on this namespace. Claude Code has no
+<a id="personal-namespaces"></a>
+When a namespace launch omits `isolation`, the daemon defaults to a read-only
+workspace and `none` egress. Ordinary native launches on personal Hosts use
+the machine's network and take exclusive write leases even without `isolation`.
+Two personal launch paths use the namespace builder instead. An explicit
+`read_only` selects `personalRead`. Otherwise a read attachment with
+`execution_workspace` selects `personalMixed`. Both require verified read-only
+mount support and fail without a native fallback. Both apply `--unshare-net`
+for `none` and share the machine's network for `default` and `install`,
+without the daemon's proxy.
+
+`RAINVER_STRICT_SANDBOX=1` marks all these namespaces, including personal
+ones. Codex does not read it. The [daemon](../../packages/host-daemon/src/execution.ts)
+calls
+[`ensureCodexStrictSandboxConfig`](../../packages/host-daemon/src/codexStrictSandbox.ts)
+before launch only for `codex_cli` on a strict Host and only when
+`derivedEnv.CODEX_HOME ?? (profileDir ? join(profileDir, ".codex") : null)`
+yields a nonempty path. The helper creates the directory if needed and sets
+`sandbox_mode = "workspace-write"` in the Run's profile `config.toml` to avoid
+stacking Codex's default read-only sandbox on the namespace. The shared
+login stays untouched. Claude Code has no
 vendor sandbox to relax.
 
 It sets the **top-level** key and only that one. TOML scopes a key to the table
@@ -3846,8 +4282,9 @@ direct-chat container id. Conversation workspaces are shared at
 `managed_workspace_archive` renames a live directory to a timestamped
 `.removed-…` sibling, `managed_workspace_restore` brings back the newest
 archive when no live directory exists, and heartbeat sweeps archives older
-than 30 days. A direct chat turn sent with `restore_workspace` freezes the
-request on its Run (`chat_turn.restore_managed_workspace`) with an operation
+than 30 days. An accepted [shared direct turn](#direct-chat-containers-and-archives)
+with `restore_workspace` freezes the request on its Run
+(`chat_turn.restore_managed_workspace`) with an operation
 identity and generation taken when the turn commits; the remote dispatch
 settles this Agent's still-pending direct archives on the Host, then performs
 the restore before launch, outside any transaction. A refused turn restores
@@ -3965,8 +4402,9 @@ is opaque. Negotiated additionalDirectories includes the Skill root for
 Claude Code/Codex access. These files grant no extra execution permissions,
 install no hooks/dependencies, and leave with the temporary Run surface.
 Project Folder import can request original bytes over folder-read without
-changing the ordinary text-preview API. These contracts need no daemon newer
-than the admission floor (`MIN_HOST_DAEMON_VERSION`, 0.4.4).
+changing the ordinary text-preview API. These contracts are supported at the
+daemon admission floor defined by
+[`MIN_HOST_DAEMON_VERSION`](../../server/src/modules/hosts/daemonCompatibility.ts).
 
 ## Global CLI Skill acquisition
 
@@ -4028,9 +4466,18 @@ beside their own installation.
 admins only, the built-in Host's quota. Filtering precedes grouping, so another
 person's Host name, connection count and newer reading cannot leak through an
 account match. Removed copies and logged-out identities do not inherit a cached
-account. Unknown/old-daemon identities stay installation-scoped. The Usage card
+account. Unknown/old-daemon identities stay installation-scoped. Installed
+copies of runtimes without a declared reader come back in `unsupported`
+(listed, never probed or pooled). The Usage card
 retains every measured window, original per-window capture times, reset text,
 connection status and manual refresh through an existing authorized online copy.
+The Usage page overlays one elapsed-time tick on the utilization bar for
+known five-hour and weekly windows with a zoned reset instant in range,
+and for Cursor when the current billing boundaries are both known.
+The same `QuotaProgress` timing helper supplies the Room composer and details.
+A billing end alone gives a countdown only. Unzoned vendor text stays literal.
+After reset, an open card marks its cached percentage as previous until the
+cache is read again. The Usage list omits expired windows on a fresh read.
 No quota is inferred from login state. Account matching never changes dispatch,
 Room reserve rules, or credential authority.
 
@@ -4283,6 +4730,59 @@ uses a durable operation journal, expected-ref fencing and the same maintenance
 lease. Uncheckpointed or quarantined work is not reported as cleaned. New Run contracts enable generic Conversation/delegation admission. Old Run
 contracts continue their legacy behavior and are never silently rewritten.
 
+### Workspace trust (`packages/host-daemon/src/workspaceTrust.ts`)
+
+Some CLIs refuse a non-interactive session in a directory they have not been
+told to trust. The Host makes one decision for every Agent and installed
+version, then adapts it per CLI in `handleLaunch`. Trust is never inferred from
+what a process can read. It covers only a directory this Host prepared or
+verified for the Run's `execution_workspace` grant: a new or resumed writable
+worktree, an integration resolution, a Task worktree, or a read-only review
+whose frozen basis was just verified. The grant is the physical (`realpath`)
+launch cwd, which must stay inside the prepared root. A symlinked
+`cwd_subpath` that leaves the root gets no trust. Plain Locations, managed
+workspaces, Run-scoped scratch directories, attachments, extra roots, probes,
+session browsing and login commands get none. The ACP `session/new` cwd is the
+same Host-resolved directory the process is spawned in, also inside a
+namespace.
+
+Only `acp_cursor` has an adapter, and it never adds `--yolo`/`--force`/`-f`.
+In Cursor 2026.12.15, `--trust` writes a persistent marker for every workspace
+root: the launch cwd, `--workspace`, and each `--add-dir`. The marker is
+`$CURSOR_DATA_DIR/projects/<key>/.workspace-trusted`, where `<key>` replaces
+each run of non-alphanumeric characters with one `-` and trims the ends. If
+`CURSOR_DATA_DIR` is blank, the marker falls back to `~/.cursor`. By Cursor's
+own rule, a marker also covers subdirectories. The Host therefore adds
+`--trust` only when all of the following hold:
+
+- The final argv is exactly `cursor-agent acp` (or `agent acp`), so the sole
+  root is the granted launch cwd. An argv that already carries `--trust` is left
+  alone, not duplicated. Any other command, extra root, or option adds nothing.
+- `CURSOR_DATA_DIR` and `CURSOR_CONFIG_DIR` in the starting environment are
+  absolute and strictly inside this Run's Agent × container profile.
+- The profile sits strictly under the Host state root `configDir()`
+  (`agents/<agent>/profiles/<kind>/<container>/…`, or a one-time Run's
+  `runs/<run>/profile/…`). Walking `lstat` from that root, every level down to
+  and including the profile must exist as a real directory, so no ancestor
+  such as `agents/<agent>/profiles` can redirect the write.
+- Below the profile, every existing component on the way to the marker is a
+  real directory, and an existing marker is a regular file with one link.
+  Missing components there are allowed: on a first launch Cursor creates them
+  inside the profile. Symlinks (including dangling ones) at any level, a
+  symlinked profile, hard links, and missing or out-of-root directories all add
+  nothing. Only adapters the Host itself declares count; an unknown runtime
+  key such as `constructor` adds nothing.
+
+The Host checks only and never creates or edits trust files. Markers therefore
+stay in this profile and never reach the installation login HOME, the
+person's `~/.cursor`, or another Agent's profile. They outlive the worktree
+until the profile is reset or archived. Cursor 2026.12.10 accepts the flag and
+ignores it unless `--worktree` is passed, which Rainver never does. Without a
+grant, the launch is unchanged and Cursor 2026.12.15 refuses the session
+itself. Other CLIs have no trust check and are unchanged. Regression:
+`packages/host-daemon/test/workspaceTrust.test.ts` (its review case runs only
+with `PERSONAL_READONLY_OS=1`).
+
 
 ### Generic workspace integration
 
@@ -4458,6 +4958,15 @@ Runtime caches use `agents/<agent>/profiles/workspace/<workspace UUID>/...`;
 repair caches use the attempt UUID. Legacy detached caches are archived by a
 separate manifest resource; retired source and completed repair caches archive
 without changing any source checkout.
+
+An explicit discard closes idle Agent thread bindings and commits profile-only
+archive intents in the retirement transaction. The paged reconciliation scan
+also finds missed intents on previously discarded generations, including
+reclaimed ones. Host, space, Location, workspace ID and generation must match.
+An active binding, review, thread Run or dispatch claim defers the group. The
+existing Host delivery journal and acknowledgements drive recovery. Closing a
+thread records its retired vendor session ID. The 30 days start at the Host
+directory move, even when the original discard happened much earlier.
 
 The existing cleanup Job records per-resource retries, archives profiles and
 checks physical directory, Git registration, task/merge records, branch policy
@@ -4667,11 +5176,13 @@ The new change set records `verification_json.continuation_from_workspace_id`;
 the runtime prompt and workspace card explain the separate retained changes.
 Completion/publication remains scoped to verified results in its own change set.
 
-Run detail reads exactly the change sets bound to that Run. A conversation's
+The Outputs drawer reads exactly the change sets bound to each Run of the work. A conversation's
 unfinished change sets (open/ready/integrating/blocked or cleanup-blocked,
 including delegated child workspaces forked from it) are read once through
 `GET /api/v1/sessions/:sessionId/workspace-changes`, which requires the
-conversation reader and still filters each row by full origin-Run visibility and
+conversation reader. Unfinished reads narrow candidates to the requested
+scope, cursor, unfinished work and possible cleanup anchors before recursive
+contributor checks. Before pagination the reader still checks full origin-Run visibility and
 current remote-Host ownership; mutation controls use current Project write
 authority. Thus a failed latest Run without a workspace binding still reaches the
 previous recovery controls (the conversation's pending-work entry, the original
@@ -4981,6 +5492,17 @@ optional inventory `target_commit` keep periodic source retry and pin backoff.
 A person can still ask `reclaim_now`. Every wake is a request to prove again,
 never deletion authority; target rewrite still has to preserve reachable exact
 source/base/generation evidence.
+
+Confirmed reclamation clears the source refusal and its probe state in the
+same transaction as the final release, including paged ref releases. The
+existing reconciliation pass also removes stale `unmerged_source` waits on
+already reclaimed owners. Independent checkpoint-pin waits remain eligible
+for probes. A retired, reclaimed workspace with a generic reconciliation
+failure stays eligible for inspection even after its parent branch disappears.
+Recovery requires a fresh idle Host report confirming source absence under
+the workspace lock and matching any reported epoch. The cleanup summary is
+then recomputed from the resource records, preserving actual failures.
+
 Older Hosts (no level, or `reclaim = 1`) keep the previous physical-only behaviour (`host_upgrade_required`); level 1 still gets the launch epoch and sequence-floor fences.
 
 **Same identity after a cold reclaim.** The conversation keeps its workspace id
@@ -5444,12 +5966,12 @@ children are uncommon and this is not rebuilt from the parent automatically.
 
 ### Controlled Git publication
 
-Workspace completion and integration retry report a workspace conflict when
-the live sensitive-data egress policy denies an otherwise authorized request.
-The action list exposes the same blocker for a Run with sensitive context.
-The refusal happens before Host work is queued and does not release any
-sensitive data.
-
+What a Run or its conversation has read does not restrict workspace
+completion, publication or integration retry. They need the workspace's own
+visibility, remote-Host and Project write authority, and verification of the
+exact candidate. A change whose frozen Runs hold another person's private
+content, a personal Memory grant or unknown provenance still stops with
+`workspace_egress_review_required` (`workspacePublicationNeedsReview`).
 
 Native publication keeps one canonical path (`workspace.change.complete` →
 Operation Core → `execution_workspace_native_integrate` Job → Host
@@ -5478,6 +6000,14 @@ only the Run the card reads it through. Otherwise the click is refused with
 `run_waiting_for_review`, `run_active` or `checkpoint_pending`. The batch read
 model projects the same rule (`workspaceMergeBlockerSql`) as
 `merge_blocker`, and surfaces hide the merge action while it is set.
+If the target moves during verification or a busy checkout, the Run prepares
+the same saved chain again and verifies the new tip. A matching recorded chain
+on a retried batch is input to preparation only. The server matches the
+requester, Run contract, live integration and separate worktree binding; the
+merge authority covers only that batch and is not available to a chat retry.
+A preparation recorded by an earlier build in a Host journal of its own keeps
+that journal for publication and receipt inspection.
+
 The Agent uses the same native prepare, conflict resolution, exact-candidate
 verification and publication path. The existing target-busy handoff can
 continue publication in the background. After a recoverable execution failure,
@@ -5860,7 +6390,20 @@ conflict resolution may change the landing tree. If the squash used the old
 batch's saved tip on a different base or after an earlier failed attempt,
 the Host verifies the ancestry from the failed input through the saved tip to
 the checked successor. Its full tree must match the landing named by the
-passed verification receipt. The settled predecessor takes the publication's
+passed verification receipt.
+
+For an independently resolved native squash, the checked snapshot must be a
+direct child of the failed batch's saved tip. The submitted commit and the
+landing must both be based on the recorded target tip and have the same tree
+as that verified snapshot. Preparation can create this ancestry even for an
+unrelated submission, so the Host also compares the two patches. They must
+touch exactly the same paths. At least one path must be untouched by upstream
+edits, and all such paths must match the saved version, including file modes.
+Paths edited on both sides may carry the verified resolution. Reverting one
+to the original base, dropping it or changing its file type prevents closure.
+If the bounded Git checks cannot establish coverage, the warning remains.
+
+The settled predecessor takes the publication's
 completion time, so reconciliation does not present it as a new result.
 The stopped notice leaves the conversation. Host release requires its own proof.
 
@@ -6046,7 +6589,11 @@ for the existing 30-day retired sweep.
 `declare-root --prefix <exact-relative-directory> --confirm-rebuildable` records
 continuous owner authority per Location. The root is checked at the registered
 Location checkout, or at a listed workspace's original root when `--key` is given.
-Absolute/traversal/hidden or credential paths and symlinks are refused. Capture
+Absolute, traversal, hidden and credential prefixes and symlinks are refused.
+Inside a declared tree, the only permitted hidden descendants are regular build
+stamps at `dist/.tsbuildinfo`, `dist/.lock-sha256`, `dist/.official-plugins-build.lock`
+and `dist/official-plugins/.build-inputs.json`. A stamp never grants authority
+over its parent. Capture
 rechecks descendants against the shared credential-path policy, no-follow types,
 depth 64 and 100,000 entries; it fsyncs files and directories. A declaration is
 never inferred from a name. Matching roots move on the same filesystem without
@@ -6630,3 +7177,85 @@ CLI readings come from the Host cache. Supported API plans use the same live
 collector and owner checks as the Usage page, including service-reported reset
 times. The action returns no credentials, account IDs, or raw probe errors. Room, delegated and unattended runs cannot read these
 personal account readings.
+
+## Browser connector
+
+The trusted daemon uses Microsoft `@playwright/mcp` 0.0.87 over SDK stdio.
+Connect starts one process for a selected channel. The official extension
+prompts locally. A create/close probe tests the connection, which stays
+available across Runs until disconnect, transport loss or daemon exit.
+The ordinary mode keeps the selected tab as an anchor and opens a separate
+background page for each task, exact origin and audience mode. The owner
+may instead grant one private task or private Run the sole tab they selected
+in the local extension approval. This mode requires an explicit connection
+and one origin. It excludes standing, scheduled, delegated and shared
+grants. A selected page stays open at release, and a second grant cannot
+claim it without a new local connection. The official extension has one real
+controlled group per connection. Rainver isolates Page objects and handles
+inside it. All pages use the approved profile's account and cookies.
+
+A channel admits one execution at a time and at most 16 bound task pages.
+Ownership starts before the first navigation. A failed setup releases a
+known blank, untouched temporary page. Other paused pages remain bound for
+recovery or release. A new launch, resumed page or changed document needs
+a fresh inspection before using controls. Resume checks any live page's
+origin, frames and service worker state. When the responsive Host has no live
+binding, it can restore the grant for reinspection. A detached locally selected
+tab must still pass the original page checks. A successful versioned resume
+clears older disconnect and timeout fences for that grant and permits immediate
+reinspection. Cancelled launches keep their short-lived stop fence. Old
+commands and timeouts remain fenced by the authorization revision.
+After Host restart, a locally
+selected tab requires new local approval. A stale resume, an unsafe page, or
+an unavailable Host leaves the server gate closed.
+
+Only fixed Host programs reach the privileged code tool. Temporary pages
+can start at an approved same-origin path. Explicit navigation fetches
+same-origin HTML and checks each redirect before starting the next GET.
+Fragment links, including a bare `#`, are withheld. Back can restore a recorded
+same-origin SPA fragment through the guarded navigation. Main-frame history
+updates invalidate page observations. A separate owner permission admits
+ordinary main-frame, same-origin GET and URL-encoded POST forms through
+prepared controls. If JavaScript calls `preventDefault()`, or Enter in a
+form textarea inserts a newline, the absence of a verified form navigation
+produces an uncertain effect. A verified text receipt confirms only the
+inserted text before Enter. Downloads, subframes and unexpected navigations
+pause work. Inspection and interaction stay in the main frame, and capture
+refuses embedded surfaces if they cannot be safely excluded. The shared
+profile cannot block service worker installation. Documents with an active
+controller or any registration visible to the page are refused, as are
+navigations that bypass the guarded route. The connector never unregisters
+workers. Site JavaScript and its own network activity remain outside this boundary. See [Playwright routing](https://playwright.dev/docs/api/class-page#page-route).
+
+Trusted input outside the expected action pauses the affected page.
+Actionability checks run before click dispatch. Text insertion and Enter
+have separate pause and focus checks. The text receipt only confirms the
+supplied edit in the target, without revealing either field value.
+An uncertain effect must be inspected before deciding whether to try
+again. The server independently checks owner, launch, scope and operation
+before dispatch and again before release.
+
+Heartbeat reconciliation releases bindings for terminal work and revoked
+grants. The Host may close an untouched blank task page after failed
+setup, or a clean unchanged temporary page after a successful terminal
+outcome when retention is off. A short server socket loss interrupts in-flight
+pages and preserves the approval for the next authorized socket. The Host
+reports content-free task and grant bindings in its authenticated heartbeat
+so a restarted control plane can reconcile them. A real MCP
+disconnect loses page ownership and requires fresh local approval.
+[Upstream extension instructions](https://github.com/microsoft/playwright/blob/main/packages/extension/README.md)
+describe token-based automation. In pinned core 1.66.0-alpha-2026-12-10,
+`openConnectPageInBrowser` adds that value to the connect URL passed to
+`spawn`. Rainver supplies no token and never enables session resumption.
+WSL uses the same Host, Windows Node in Program Files, and `wslpath -w`.
+It stages the official MCP entry and core in the private session directory to
+avoid Linux package symlinks. Windows must allow interop and access to
+that UNC path. See [acceptance](../architecture/PRODUCT_ACCEPTANCE.md#browser-connector).
+
+### Reuse / Dependency Check
+
+Extend the existing authenticated Host socket, operation checks, Launch
+facts, private image file delivery and sensitive-read audit. The installed
+MCP SDK handles stdio. Use Microsoft's official package for browser actions.
+A generic action approval has no browser/site binding, so the connector owns
+this additional restriction. No separate scheduler or model is introduced.

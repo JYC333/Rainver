@@ -1,15 +1,20 @@
 import { useAppTranslation } from '../../i18n'
 import { AutonomousResources, readResourceSelection } from './AutonomousResources'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { useSpaceNavigate as useNavigate, SpaceLink as Link } from '../../core/spaceNav'
 import { ChevronDown, ChevronRight, Loader2, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentRolesApi, agentsApi, projectsApi } from '../../api/client'
+import { createdAgentReceipt } from '../../api/agents'
+import { commandOutcomeUnknown } from '../../api/operations'
+import { refusalCode } from '../../api/transport'
+import { useMountedSession } from '../../hooks/useMountedSession'
+import { SPACE_RUNTIME_DEFAULT_CHANGED, SPACE_RUNTIME_DEFAULT_NOT_READY } from '@rainver/protocol'
 import type {
+  AgentCreateBody,
   AgentRoleOut,
   AgentRoleVersionOut,
-  CreateAgentFromRoleBody,
   Project,
 } from '../../types/api'
 import { useSpace } from '../../contexts/SpaceContext'
@@ -20,8 +25,10 @@ import { Textarea } from '../../components/ui/textarea'
 import { Card, CardTitle } from '../../components/ui/card'
 import { Badge } from '../../components/ui/badge'
 import { errMsg } from '../../lib/utils'
-import { agentCreationReturnPath, withCreatedAgent } from '../projects/agentCreationReturn'
+import { agentCreationReturnPath, agentCreationReturnTo, withCreatedAgent } from '../projects/agentCreationReturn'
 import { SafetyView } from './ConfigCards'
+import NewAgentSourceCard from './NewAgentSourceCard'
+import { useNewAgentSource, type CarriedCopy } from './useNewAgentSource'
 import {
   ScheduleEditorFields,
   scheduleConfigFromEditor,
@@ -45,8 +52,35 @@ import {
   outputTypeLabel,
 } from './policyMap'
 
-const CREATE_NOTE: Record<string, string> = {
-  activity_reflector: 'This agent processes captures / activity records into typed proposals and a reflection summary for review.',
+/** Roles whose result needs a word before creating. */
+const ROLE_NOTES: Record<string, string> = { activity_reflector: 'new_agent.note_activity_reflector' }
+
+/** The runtime copy a Host page link brought: a suggestion, checked against what this person can use. */
+function carriedCopy(params: URLSearchParams): CarriedCopy | null {
+  const [host_id, runtime_key, installation] = ['host', 'runtime', 'installation'].map(key => params.get(key))
+  return host_id && runtime_key && installation ? { host_id, runtime_key, installation } : null
+}
+
+/** Refusals about the Space's default: nothing was created, and the form shows the default as it is now. */
+const DEFAULT_REFUSALS: Record<string, string> = {
+  space_runtime_default_needs_repair: 'new_agent.source_default_broken',
+  [SPACE_RUNTIME_DEFAULT_CHANGED]: 'new_agent.source_default_changed',
+  [SPACE_RUNTIME_DEFAULT_NOT_READY]: 'new_agent.source_default_not_ready',
+}
+
+/**
+ * One creation as it was sent. Sent again it is the same command from the same
+ * Space, so it can only ever make one Agent, and it leads where this one was
+ * to lead, whatever is on screen by then.
+ */
+interface Attempt {
+  roleId: string | undefined
+  body: AgentCreateBody
+  key: string
+  spaceId: string | null
+  then: 'chat' | 'open'
+  /** The page of the chosen Project that waits for the new Agent, if it was opened from one. */
+  back: string | null
 }
 
 function Toggle({ checked, onChange, label, note }: { checked: boolean; onChange: (v: boolean) => void; label: string; note?: string }) {
@@ -63,13 +97,20 @@ export default function AgentFormPage() {
   const { roleId } = useParams()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
-  const { activeSpaceId } = useSpace()
+  const { activeSpaceId, personalSpaceId, spaces, spacesLoading, spacesError, reloadSpaces } = useSpace()
+  const inScope = useMountedSession()
+  const form = useRef<HTMLFormElement>(null)
   const [role, setRole] = useState<AgentRoleOut | null>(null)
   // The Role this path names could not be read (removed, or its plugin turned off).
   const [roleUnavailable, setRoleUnavailable] = useState(false)
   const [version, setVersion] = useState<AgentRoleVersionOut | null>(null)
   const [loading, setLoading] = useState(Boolean(roleId))
-  const [saving, setSaving] = useState(false)
+  // 'sending' until the server answers; 'unknown' when the answer was lost, which only the same command settles.
+  const [creation, setCreation] = useState<{ state: 'sending' | 'unknown'; attempt: Attempt } | null>(null)
+  const [problem, setProblem] = useState<string | null>(null)
+  // A press that met an unfinished source: what is missing is said as it is now, until nothing is.
+  const [sourceAsked, setSourceAsked] = useState(false)
+  const locked = creation !== null
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [projects, setProjects] = useState<Project[]>([])
   // The one "New Agent" flow: start blank, or from an official catalog Role.
@@ -79,7 +120,21 @@ export default function AgentFormPage() {
   // without a Project; this filter keeps that true for any answer).
   const [roles, setRoles] = useState<AgentRoleOut[] | null>(null)
   const carriedQuery = searchParams.toString()
-  const [selectedProjectId, setSelectedProjectId] = useState(searchParams.get('project') ?? '')
+  // A Project belongs to one Space: opened for another one, the form names none rather than the old one.
+  const [project, setProject] = useState({ spaceId: activeSpaceId, id: searchParams.get('project') ?? '' })
+  const selectedProjectId = project.spaceId === activeSpaceId ? project.id : ''
+  const [openedIn] = useState(activeSpaceId)
+  // Where creating leads back to, and where giving up does: the page this was opened from, unless its Space was left.
+  const back = agentCreationReturnTo(searchParams.get('return_to'), selectedProjectId)
+  const cancelTo = openedIn === activeSpaceId ? agentCreationReturnPath(searchParams.get('return_to')) : null
+  // Where the server will place it (`resolveContentCreationContext`): the Project's Space, else the person's own.
+  const placementSpaceId = selectedProjectId ? activeSpaceId : personalSpaceId
+  const placementSpaceName = spaces.find(space => space.id === placementSpaceId)?.name ?? ''
+  const placement = placementSpaceId
+    ? t(selectedProjectId ? 'new_agent.placed_project' : 'new_agent.placed_personal', { space: placementSpaceName })
+    : t(spacesLoading ? 'new_agent.loading' : spacesError ? 'new_agent.placed_unread' : 'new_agent.placed_nowhere')
+  const [carried] = useState(() => carriedCopy(searchParams))
+  const source = useNewAgentSource({ spaceId: placementSpaceId, carried })
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
@@ -177,13 +232,16 @@ export default function AgentFormPage() {
     return buildOutputPolicy(base, enabledOutputs)
   }
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault()
-    if (!activeSpaceId) { toast.error('Select an operational space'); return }
-    setSaving(true)
-    try {
-      const toolPolicy = mergeRetrievalToolDomains(version?.tool_policy_json ?? {}, retrievalToolDomains)
-      const common = {
+  /** Only a press on one of the two buttons creates: Enter in a field does nothing. */
+  function create(then: Attempt['then']) {
+    if (locked || !form.current?.reportValidity()) return
+    if (!placementSpaceId) { setProblem(placement); return }
+    const chosen = source.resolve()
+    setSourceAsked(chosen.problem !== undefined)
+    if (chosen.problem !== undefined) { setProblem(null); return }
+    void send({
+      roleId, then, key: crypto.randomUUID(), spaceId: activeSpaceId, back,
+      body: {
         name: name.trim(),
         description: description.trim() || null,
         // The work guide is kept exactly as written; only a blank one is no guide.
@@ -191,35 +249,55 @@ export default function AgentFormPage() {
         schedule_config_json: scheduleConfigFromEditor(schedule),
         context_policy_json: buildContextConfig(),
         output_policy_json: buildOutputConfig(),
-        tool_policy_json: toolPolicy,
-        execution_constraints: {
-          risk_level: riskLevel,
-        },
+        tool_policy_json: mergeRetrievalToolDomains(version?.tool_policy_json ?? {}, retrievalToolDomains),
+        execution_constraints: { risk_level: riskLevel },
+        project_id: selectedProjectId || null,
+        ...chosen.source,
+      },
+    })
+  }
+
+  async function send(attempt: Attempt) {
+    const sentFrom = { spaceId: attempt.spaceId ?? undefined }
+    setProblem(null)
+    setCreation({ state: 'sending', attempt })
+    let created: { id: string; space_id: string }
+    try {
+      created = attempt.roleId
+        ? await agentRolesApi.createAgent(attempt.roleId, attempt.body, attempt.key, sentFrom)
+        : await agentsApi.create(attempt.body, attempt.key, sentFrom)
+    } catch (error) {
+      // Created, and only reading it back failed: the receipt is enough to go there.
+      const receipt = createdAgentReceipt(error)
+      if (!receipt) {
+        if (!inScope()) return
+        if (commandOutcomeUnknown(error)) { setCreation({ state: 'unknown', attempt }); return }
+        setCreation(null)
+        const code = refusalCode(error)
+        const aboutDefault = code ? DEFAULT_REFUSALS[code] : undefined
+        // What the form shows of the default is out of date: read it again, so the next press is about the real one.
+        if (aboutDefault) source.reload()
+        setProblem(aboutDefault ? t(aboutDefault) : t('new_agent.failed', { detail: errMsg(error) }))
+        return
       }
-      const created = roleId
-        ? await agentRolesApi.createAgent(roleId, {
-            ...common,
-            project_id: selectedProjectId || null,
-          } satisfies CreateAgentFromRoleBody)
-        : await agentsApi.create({
-          ...common,
-            project_id: selectedProjectId || null,
-          })
-      toast.success('Agent created')
-      // Opened from a Project's Agents page or a Room's members: go back there
-      // with the new Agent named, where one explicit confirmation adds it.
-      const back = agentCreationReturnPath(searchParams.get('return_to'))
-      // The new Agent's own Space, which a user-scoped entry (My Agents) need not have in its URL.
-      navigate(back ? withCreatedAgent(back, created.id) : `/spaces/${encodeURIComponent(created.space_id)}/agents/${encodeURIComponent(created.id)}`)
-    } catch (err) {
-      toast.error(errMsg(err))
-    } finally {
-      setSaving(false)
+      created = receipt
     }
+    if (!inScope()) return
+    // Opened from a Project's Agents page or a Room's members: go back there
+    // with the new Agent named, where one explicit confirmation adds it.
+    // The opened conversation says it by itself; a toast would lie over its Send button.
+    if (attempt.back || attempt.then === 'open') toast.success(t('new_agent.created'))
+    // The new Agent's own Space, which a user-scoped entry (My Agents) need not have in its URL.
+    const own = `/spaces/${encodeURIComponent(created.space_id)}`
+    if (attempt.back) { navigate(`${own}${withCreatedAgent(attempt.back, created.id)}`); return }
+    const agent = `/agents/${encodeURIComponent(created.id)}`
+    // A Project's Agent is talked to in that Project: elsewhere the conversation would be placed in the Personal Space.
+    navigate(attempt.then === 'open' ? `${own}${agent}`
+      : `${own}${attempt.body.project_id ? `/projects/${encodeURIComponent(attempt.body.project_id)}` : ''}${agent}/chat`)
   }
 
   if (loading) {
-    return <div className="p-6 flex items-center gap-2 text-muted-foreground"><Loader2 className="size-4 animate-spin" /> Loading…</div>
+    return <div className="p-6 flex items-center gap-2 text-muted-foreground"><Loader2 className="size-4 animate-spin" /> {t('new_agent.loading')}</div>
   }
 
   // Nothing to create from: say so and offer the blank form, instead of a form
@@ -227,15 +305,17 @@ export default function AgentFormPage() {
   if (roleId && roleUnavailable) {
     return (
       <div className="p-6 max-w-2xl space-y-3" data-testid="agent-role-unavailable">
-        <h1 className="text-xl font-semibold">New agent</h1>
+        <h1 className="text-xl font-semibold">{t('new_agent.title')}</h1>
         <p className="text-sm text-muted-foreground">
-          This Role is not available to you here: it may have been removed, or it is a plugin's assistant, which is set up from that plugin's page in a Project.{' '}
-          <Link to={`/agents/new${carriedQuery ? `?${carriedQuery}` : ''}`} className="underline">Start blank instead</Link>.
+          {t('new_agent.role_unavailable')}{' '}
+          <Link to={`/agents/new${carriedQuery ? `?${carriedQuery}` : ''}`} className="underline">{t('new_agent.role_unavailable_link')}</Link>
         </p>
       </div>
     )
   }
 
+  const shownProblem = (sourceAsked ? source.resolve().problem : undefined) ?? problem
+  const creating = <><Loader2 className="size-4 animate-spin" aria-hidden />{t('new_agent.creating')}</>
   const previewVersion = {
     context_policy_json: buildContextConfig(),
     output_policy_json: buildOutputConfig(),
@@ -245,31 +325,33 @@ export default function AgentFormPage() {
   }
 
   return (
-    <div className="p-6 max-w-2xl space-y-6">
+    // Its last buttons scroll clear of the Shell's floating ones, in the corner on every width.
+    <div className="max-w-2xl space-y-6 p-4 pb-40 md:p-6 md:pb-24">
       <div>
-        <h1 className="text-xl font-semibold">{role ? `New agent: ${role.name}` : 'New agent'}</h1>
+        <h1 className="text-xl font-semibold">{role ? t('new_agent.title_role', { role: role.name }) : t('new_agent.title')}</h1>
         <p className="text-sm text-muted-foreground">
           {role
-            ? <>Role defaults are prefilled below. Adjust them before creating the agent, or <Link to={`/agents/new${carriedQuery ? `?${carriedQuery}` : ''}`} className="underline">start blank instead</Link>.</>
-            : 'Start blank, or from an official Role below.'}
+            ? <>{t('new_agent.role_intro')}{!locked && <>{' '}<Link to={`/agents/new${carriedQuery ? `?${carriedQuery}` : ''}`} className="underline">{t('new_agent.role_blank_link')}</Link></>}</>
+            : t('new_agent.intro')}
         </p>
-        {role?.key && CREATE_NOTE[role.key] && (
-          <p className="mt-2 text-sm rounded-md border border-border bg-accent/30 px-3 py-2">{CREATE_NOTE[role.key]}</p>
+        {role?.key && ROLE_NOTES[role.key] && (
+          <p className="mt-2 text-sm rounded-md border border-border bg-accent/30 px-3 py-2">{t(ROLE_NOTES[role.key]!)}</p>
         )}
       </div>
 
       {!roleId && (
         <Card className="p-4 space-y-3" data-testid="agent-start-from">
-          <CardTitle>Start from</CardTitle>
+          <CardTitle>{t('new_agent.start_from')}</CardTitle>
           <div className="grid gap-2 sm:grid-cols-2">
             <Button type="button" variant="secondary" className="h-auto justify-start whitespace-normal py-2 text-left" aria-pressed="true">
-              <span><span className="block font-medium">Blank</span><span className="block text-xs text-muted-foreground">Configure everything yourself.</span></span>
+              <span><span className="block font-medium">{t('new_agent.blank')}</span><span className="block text-xs text-muted-foreground">{t('new_agent.blank_note')}</span></span>
             </Button>
             {(roles ?? []).map(item => (
               <Button
                 key={item.id}
                 type="button"
                 variant="outline"
+                disabled={locked}
                 className="h-auto justify-start whitespace-normal py-2 text-left"
                 onClick={() => navigate(`/agents/roles/${encodeURIComponent(item.id)}/use${carriedQuery ? `?${carriedQuery}` : ''}`)}
               >
@@ -280,78 +362,76 @@ export default function AgentFormPage() {
               </Button>
             ))}
           </div>
-          {roles === null && <p className="text-xs text-muted-foreground">Loading Roles…</p>}
+          {roles === null && <p className="text-xs text-muted-foreground">{t('new_agent.roles_loading')}</p>}
         </Card>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-6">
+      <form ref={form} onSubmit={event => event.preventDefault()}>
+        <fieldset disabled={locked} className="min-w-0 space-y-6">
         <Card className="p-4 space-y-4">
-          <CardTitle>Agent</CardTitle>
+          <CardTitle>{t('new_agent.basics')}</CardTitle>
           <div className="space-y-1.5">
-            <label className="text-[11px] font-medium text-muted-foreground uppercase">Name</label>
-            <Input value={name} onChange={e => setName(e.target.value)} required />
+            <label htmlFor="new-agent-name" className="text-[11px] font-medium text-muted-foreground uppercase">{t('new_agent.name')}</label>
+            <Input id="new-agent-name" value={name} onChange={e => setName(e.target.value)} required />
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Run risk</span>
+              <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('new_agent.risk')}</span>
               <Select
-                ariaLabel="Run risk"
+                ariaLabel={t('new_agent.risk')}
                 value={riskLevel}
                 onChange={value => setRiskLevel(value as typeof riskLevel)}
                 options={[
-                  { value: 'low', label: 'Low' },
-                  { value: 'medium', label: 'Medium' },
+                  { value: 'low', label: t('new_agent.risk_low') },
+                  { value: 'medium', label: t('new_agent.risk_medium') },
                   // Risk requires trust, and no runtime or Host reaches `high`
                   // (ROUTING.md, "Effective trust"), so either of these
                   // leaves the Agent with no eligible candidate anywhere.
-                  { value: 'high', label: 'High · no execution target reaches high trust yet', disabled: true },
-                  { value: 'critical', label: 'Critical · no execution target reaches high trust yet', disabled: true },
+                  { value: 'high', label: t('new_agent.risk_high'), disabled: true },
+                  { value: 'critical', label: t('new_agent.risk_critical'), disabled: true },
                 ]}
               />
               <p className="text-xs text-muted-foreground">
-                High and critical risk require a high-trust execution target. Neither the Server Runtime nor a paired Host provides one yet, so an Agent set to either would never route.
+                {t('new_agent.risk_note')}
               </p>
             </div>
           </div>
           <div className="space-y-1.5">
-            <label className="text-[11px] font-medium text-muted-foreground uppercase">Description</label>
-            <Input value={description} onChange={e => setDescription(e.target.value)} />
+            <label htmlFor="new-agent-description" className="text-[11px] font-medium text-muted-foreground uppercase">{t('new_agent.description')}</label>
+            <Input id="new-agent-description" value={description} onChange={e => setDescription(e.target.value)} />
           </div>
           <div className="space-y-1.5">
-            <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">System prompt</label>
+            <label htmlFor="new-agent-prompt" className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('new_agent.system_prompt')}</label>
             <Textarea
+              id="new-agent-prompt"
               value={systemPrompt}
               onChange={e => setSystemPrompt(e.target.value)}
               rows={4}
-              placeholder="You are a daily news summarizer. Be concise and factual..."
+              placeholder={t('new_agent.system_prompt_placeholder')}
             />
           </div>
-          {(
-            <div className="space-y-1.5">
-              <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Project (optional)</label>
-              <Select
-                ariaLabel="Project (optional)"
-                value={selectedProjectId}
-                onChange={setSelectedProjectId}
-                options={[
-                  { value: '', label: 'No Project — personal Agent' },
-                  ...projects.map(project => ({ value: project.id, label: project.name })),
-                ]}
-              />
-              <p className="text-xs text-muted-foreground">A Project is required for a Project Location. Managed workspaces are Space-level and do not need a Project.</p>
-            </div>
-          )}
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('new_agent.project')}</span>
+            <Select
+              ariaLabel={t('new_agent.project')}
+              value={selectedProjectId}
+              onChange={id => setProject({ spaceId: activeSpaceId, id })}
+              options={[
+                { value: '', label: t('new_agent.project_none') },
+                ...projects.map(item => ({ value: item.id, label: item.name })),
+              ]}
+            />
+            <p className="break-words text-xs text-muted-foreground [overflow-wrap:anywhere]" data-testid="new-agent-placement">
+              {placement}
+            </p>
+            {!placementSpaceId && spacesError && <Button type="button" size="sm" variant="outline" onClick={() => void reloadSpaces()}>{t('model_source.retry')}</Button>}
+          </div>
         </Card>
 
-        <Card className="p-4 space-y-4">
-          <CardTitle>Default execution</CardTitle>
-          <p className="text-sm text-muted-foreground">
-            New Agents receive a Server Runtime Profile for the release-pinned OpenCode installation. Choose a different Host, runtime installation, or ModelProvider after creation in Runtime Profiles. Native account state on the Server Runtime is shared by people authorized to run Agents there.
-          </p>
-        </Card>
+        <NewAgentSourceCard source={source} spaceId={placementSpaceId} spaceName={placementSpaceName} projectId={selectedProjectId || null} disabled={locked} />
 
         <Card className="p-4 space-y-4">
-          <CardTitle>Tools</CardTitle>
+          <CardTitle>{t('new_agent.tools')}</CardTitle>
           <RetrievalToolDomainControls
             value={retrievalToolDomains}
             onChange={setRetrievalToolDomains}
@@ -364,20 +444,20 @@ export default function AgentFormPage() {
         </Card>
 
         <Card className="p-4 space-y-3">
-          <CardTitle>Schedule</CardTitle>
+          <CardTitle>{t('new_agent.schedule')}</CardTitle>
           <ScheduleEditorFields value={schedule} onChange={setSchedule} />
         </Card>
 
         <Card className="p-4">
           <button type="button" onClick={() => setAdvancedOpen(o => !o)} className="flex w-full items-center gap-2 text-sm font-medium">
             {advancedOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
-            Advanced settings
-            <span className="text-xs font-normal text-muted-foreground">inputs, outputs &amp; limits</span>
+            {t('new_agent.advanced')}
+            <span className="text-xs font-normal text-muted-foreground">{t('new_agent.advanced_note')}</span>
           </button>
           {advancedOpen && (
             <div className="mt-4 space-y-5">
               <div>
-                <p className="text-sm font-medium mb-1">Inputs</p>
+                <p className="text-sm font-medium mb-1">{t('new_agent.inputs')}</p>
                 {version && allowedInputContexts(version).length > 0 ? (
                   <div className="divide-y divide-border">
                     {allowedInputContexts(version).map(id => (
@@ -385,26 +465,26 @@ export default function AgentFormPage() {
                     ))}
                   </div>
                 ) : (
-                  <p className="text-xs text-muted-foreground">No durable input contexts are preconfigured.</p>
+                  <p className="text-xs text-muted-foreground">{t('new_agent.inputs_none')}</p>
                 )}
               </div>
 
               <div>
-                <p className="text-sm font-medium mb-1">Allowed outputs</p>
+                <p className="text-sm font-medium mb-1">{t('new_agent.outputs')}</p>
                 {version && allowedOutputTypes(version).length > 0 ? (
                   <div className="divide-y divide-border">
                     {allowedOutputTypes(version).map(id => (
                       <Toggle
                         key={id}
                         label={outputTypeLabel(id)}
-                        note={isMemoryOutput(id) ? 'always review' : undefined}
+                        note={isMemoryOutput(id) ? t('new_agent.always_review') : undefined}
                         checked={Boolean(outputs[id])}
                         onChange={v => setOutputs(s => ({ ...s, [id]: v }))}
                       />
                     ))}
                   </div>
                 ) : (
-                  <p className="text-xs text-muted-foreground">No durable output types are preconfigured.</p>
+                  <p className="text-xs text-muted-foreground">{t('new_agent.outputs_none')}</p>
                 )}
               </div>
 
@@ -412,8 +492,8 @@ export default function AgentFormPage() {
                 <SafetyView version={previewVersion} />
                 {version && (
                   <p className="mt-2 text-xs text-muted-foreground">
-                    <Badge variant="muted">locked</Badge>{' '}
-                    Direct memory write, proposal-only outputs, and tool/shell access stay as the role defines them.
+                    <Badge variant="muted">{t('new_agent.locked')}</Badge>{' '}
+                    {t('new_agent.locked_note')}
                   </p>
                 )}
               </div>
@@ -421,14 +501,30 @@ export default function AgentFormPage() {
           )}
         </Card>
 
-        <div className="flex gap-2">
-          <Button type="submit" disabled={saving}>{saving ? <Loader2 className="size-4 animate-spin" /> : 'Create agent'}</Button>
-          {/* Opened from a Project or Room: Cancel goes back there, as Create does. */}
-          <Button type="button" variant="outline" asChild><Link to={agentCreationReturnPath(searchParams.get('return_to')) ?? (role ? '/agents/roles' : '/my-agents')}>Cancel</Link></Button>
-          {!role && (
-            <Button type="button" variant="ghost" asChild>
-              <Link to="/agents/roles"><Plus className="size-3.5 mr-1" /> Roles</Link>
-            </Button>
+        </fieldset>
+        <div className="mt-6 space-y-3">
+          {shownProblem && <p role="alert" className="break-words text-sm text-destructive [overflow-wrap:anywhere]">{shownProblem}</p>}
+          {creation?.state === 'unknown' ? (
+            <div role="alert" className="space-y-2 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+              <p>{t('new_agent.unknown')}</p>
+              <Button type="button" onClick={() => void send(creation.attempt)}>{t('new_agent.unknown_retry')}</Button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {/* Opened from a Project or Room, creating goes back there; the conversation starts after it is added. */}
+              {!back && <Button type="button" disabled={locked} onClick={() => create('chat')}>
+                {creation?.attempt.then === 'chat' ? creating : t('new_agent.create_chat')}
+              </Button>}
+              <Button type="button" variant={back ? 'default' : 'outline'} disabled={locked} onClick={() => create('open')}>
+                {creation?.attempt.then === 'open' ? creating : t('new_agent.create')}
+              </Button>
+              {!locked && <Button type="button" variant="ghost" asChild><Link to={cancelTo ?? (role ? '/agents/roles' : '/my-agents')}>{t('new_agent.cancel')}</Link></Button>}
+              {!locked && !role && (
+                <Button type="button" variant="ghost" asChild>
+                  <Link to="/agents/roles"><Plus className="size-3.5 mr-1" /> {t('new_agent.roles')}</Link>
+                </Button>
+              )}
+            </div>
           )}
         </div>
       </form>

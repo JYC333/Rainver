@@ -21,7 +21,6 @@ import type {
   UsageExecutionChannel,
   UsageView,
   UsageSessionSummary,
-  UsageSubjectSummary,
   UsageSummaryResponse,
   UsageTimeseriesPoint,
   UsageTimeseriesResponse,
@@ -56,13 +55,11 @@ type SessionFilter =
   | { kind: 'session_id'; value: string }
   | { kind: 'external_session_id'; value: string }
   | { kind: 'session_path'; value: string }
-type SubjectFilter = { kind: 'all' } | { kind: 'subject'; type: string; id: string }
 
 interface DashboardData {
   summary: UsageSummaryResponse | null
   timeseries: UsageTimeseriesResponse | null
   dimensions: UsageDimensionsResponse | null
-  subjects: UsageSubjectSummary[]
   sessions: UsageSessionSummary[]
   /** Sessions matched by the filters; the list above holds at most one page. */
   sessionTotal: number
@@ -90,7 +87,7 @@ const EMPTY_TOTALS: UsageTotals = {
 
 const ACCURACY_VALUES = ['all', 'provider_reported', 'proxy_observed', 'transcript_lower_bound', 'estimated', 'quota_snapshot', 'unknown'] as const
 const CHANNEL_VALUES = ['all', 'managed_api', 'provider_proxy', 'local_cli', 'local_cli_transcript', 'manual_import', 'cross_instance_import', 'unknown'] as const
-const GROUP_VALUES = ['provider', 'model', 'platform', 'session', 'session_path', 'subject', 'agent', 'task', 'custom_dimension'] as const
+const GROUP_VALUES = ['provider', 'model', 'platform', 'session', 'session_path', 'agent', 'task', 'custom_dimension'] as const
 
 // Read at render time, so the labels follow the UI language.
 function accuracyOptions(): SelectOption[] {
@@ -180,14 +177,10 @@ function eventTotalTokens(event: UsageEventDTO): number {
   )
 }
 
-function subjectFilterValue(filter: SubjectFilter): string {
-  return filter.kind === 'all' ? 'all' : `${filter.type}\u001f${filter.id}`
-}
-
-function parseSubjectFilter(value: string): SubjectFilter {
-  if (value === 'all') return { kind: 'all' }
-  const [type, id] = value.split('\u001f')
-  return type && id ? { kind: 'subject', type, id } : { kind: 'all' }
+/** A session without a name or path is told apart by when it was last used, never by an identifier. */
+function sessionLabel(session: UsageSessionSummary): string {
+  return session.session_name ?? session.session_path
+    ?? `${i18n.t('workspace_ui.usage.unknown_session')} · ${formatDateTime(session.last_seen_at)}`
 }
 
 function sessionFilterValue(filter: SessionFilter): string {
@@ -210,6 +203,13 @@ function safeItems<T>(items: T[] | undefined): T[] {
   return items ?? []
 }
 
+const IDENTIFIER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** A group the server could only name by its identifier is shown as unnamed. */
+function groupLabel(label: string): string {
+  return IDENTIFIER.test(label) ? i18n.t('workspace_ui.usage.unnamed_group') : label
+}
+
 function buildTimeseriesBuckets(points: UsageTimeseriesPoint[]): Array<{
   bucket: string
   total: number
@@ -223,7 +223,7 @@ function buildTimeseriesBuckets(points: UsageTimeseriesPoint[]): Array<{
     bucket.total += tokens
     const existing = bucket.segments.get(point.group_key) ?? {
       key: point.group_key,
-      label: point.group_label,
+      label: groupLabel(point.group_label),
       total: 0,
     }
     existing.total += tokens
@@ -355,7 +355,7 @@ export default function UsagePage() {
       <TabsTrigger value="quotas">{t('subscription_usage.title')}</TabsTrigger>
       <TabsTrigger value="history">{t('subscription_usage.history')}</TabsTrigger>
     </TabsList>
-    <TabsContent value="quotas" className="space-y-8 p-6"><QuotaOverview /></TabsContent>
+    <TabsContent value="quotas" data-launcher-clearance="" className="space-y-8 p-6"><QuotaOverview /></TabsContent>
     <TabsContent value="history"><TokenUsageDashboard key={activeSpaceId} /></TabsContent>
   </Tabs>
 }
@@ -374,7 +374,6 @@ function TokenUsageDashboard() {
   const [providerId, setProviderId] = useState('all')
   const [model, setModel] = useState('all')
   const [task, setTask] = useState('all')
-  const [subjectFilter, setSubjectFilter] = useState<SubjectFilter>({ kind: 'all' })
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>({ kind: 'all' })
   const [dimensionFilterKey, setDimensionFilterKey] = useState('')
   const [dimensionFilterValue, setDimensionFilterValue] = useState('')
@@ -388,7 +387,6 @@ function TokenUsageDashboard() {
     summary: null,
     timeseries: null,
     dimensions: null,
-    subjects: [],
     sessions: [],
     sessionTotal: 0,
     sessionTotals: EMPTY_TOTALS,
@@ -407,9 +405,6 @@ function TokenUsageDashboard() {
   const selectedTotals = data.summary?.totals ?? EMPTY_TOTALS
 
   const query = useMemo<UsageApiQuery>(() => {
-    const subject = subjectFilter.kind === 'subject'
-      ? { subject_type: subjectFilter.type, subject_id: subjectFilter.id }
-      : {}
     const session = sessionFilter.kind === 'all'
       ? {}
       : { [sessionFilter.kind]: sessionFilter.value }
@@ -427,7 +422,6 @@ function TokenUsageDashboard() {
       dimension_key: dimensionFilterKey || undefined,
       dimension_value: dimensionFilterKey ? appliedDimensionValue || undefined : undefined,
       limit: 100,
-      ...subject,
       ...session,
     })
   }, [
@@ -442,7 +436,6 @@ function TokenUsageDashboard() {
     resolvedGroupBy,
     view,
     sessionFilter,
-    subjectFilter,
     task,
     toDate,
   ])
@@ -472,7 +465,7 @@ function TokenUsageDashboard() {
     setRefreshing(true)
     if (!data.summary) setLoading(true)
     try {
-      const { summary, timeseries, dimensions, subjects, sessions, events, dimension_summary, budget_preview } =
+      const { summary, timeseries, dimensions, sessions, events, dimension_summary, budget_preview } =
         await usageApi.dashboard({ ...nextQuery, offset: 0, custom_dimension_key: customDimensionKey || undefined },
           { signal: controller.signal, spaceId: activeSpaceId })
       if (controller.signal.aborted) return
@@ -480,7 +473,6 @@ function TokenUsageDashboard() {
         summary: groupRequest.current ? current.summary : summary,
         timeseries,
         dimensions,
-        subjects: safeItems(subjects.items),
         sessions: safeItems(sessions.items),
         sessionTotal: sessions.total,
         sessionTotals: sessions.totals,
@@ -523,26 +515,18 @@ function TokenUsageDashboard() {
     ...safeItems(data.dimensions?.tasks).map(item => ({ value: item.task, label: item.task })),
   ], [data.dimensions?.tasks, t])
 
-  const subjectOptions = useMemo<SelectOption[]>(() => [
-    { value: 'all', label: t('workspace_ui.usage.all_subjects') },
-    ...data.subjects.map(item => ({
-      value: `${item.meter_subject_type}\u001f${item.meter_subject_id}`,
-      label: `${item.meter_subject_type}: ${item.meter_subject_id}`,
-    })),
-  ], [data.subjects, t])
-
   const sessionOptions = useMemo<SelectOption[]>(() => {
     const options: SelectOption[] = [{ value: 'all', label: t('workspace_ui.usage.all_sessions') }]
     for (const session of data.sessions) {
       if (session.session_id) {
         options.push({
           value: `session_id\u001f${session.session_id}`,
-          label: session.session_name ?? session.session_id,
+          label: sessionLabel(session),
         })
       } else if (session.external_session_id) {
         options.push({
           value: `external_session_id\u001f${session.external_session_id}`,
-          label: session.session_name ?? session.external_session_id,
+          label: sessionLabel(session),
         })
       } else if (session.session_path) {
         options.push({
@@ -642,14 +626,6 @@ function TokenUsageDashboard() {
           <Field label={t('workspace_ui.usage.field.task')}>
             <Select ariaLabel={t('workspace_ui.usage.field.task')} options={taskOptions} value={task} onChange={setTask} />
           </Field>
-          <Field label={t('workspace_ui.usage.field.subject')}>
-            <Select
-              ariaLabel={t('workspace_ui.usage.field.subject')}
-              options={subjectOptions}
-              value={subjectFilterValue(subjectFilter)}
-              onChange={value => setSubjectFilter(parseSubjectFilter(value))}
-            />
-          </Field>
           <Field label={t('workspace_ui.usage.field.session')}>
             <Select
               ariaLabel={t('workspace_ui.usage.field.session')}
@@ -742,7 +718,7 @@ function TokenUsageDashboard() {
           </section>
 
           <div className="grid gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(360px,0.95fr)]">
-            <div className="space-y-4">
+            <div className="min-w-0 space-y-4">
               <Card>
                 <div className="mb-4 flex items-center justify-between gap-3">
                   <CardTitle>{t('workspace_ui.usage.timeseries')}</CardTitle>
@@ -795,8 +771,8 @@ function TokenUsageDashboard() {
                       {data.summary.items.map(item => (
                         <TableRow key={`${item.group_key}:${item.group_label}`}>
                           <TableCell>
-                            <div className="max-w-[260px] truncate font-medium">{item.group_label}</div>
-                            <div className="max-w-[260px] truncate font-mono text-[11px] text-muted-foreground">{item.group_key}</div>
+                            <div className="max-w-[260px] truncate font-medium">{groupLabel(item.group_label)}</div>
+                            {item.group_key !== item.group_label && !IDENTIFIER.test(item.group_key) && <div className="max-w-[260px] truncate font-mono text-[11px] text-muted-foreground">{item.group_key}</div>}
                           </TableCell>
                           <TableCell className="text-right font-mono">{formatTokens(item.totals.total_tokens)}</TableCell>
                           <TableCell className="text-right font-mono">{formatCost(item.totals.estimated_cost_usd)}</TableCell>
@@ -827,7 +803,6 @@ function TokenUsageDashboard() {
                         <TableHead>{t('workspace_ui.usage.col.time')}</TableHead>
                         <TableHead>{t('workspace_ui.usage.col.platform')}</TableHead>
                         <TableHead>{t('workspace_ui.usage.col.provider_model')}</TableHead>
-                        <TableHead>{t('workspace_ui.usage.col.subject')}</TableHead>
                         <TableHead className="text-right">{t('workspace_ui.usage.col.tokens')}</TableHead>
                         <TableHead>{t('workspace_ui.usage.col.accuracy')}</TableHead>
                       </TableRow>
@@ -841,10 +816,6 @@ function TokenUsageDashboard() {
                             <div className="max-w-[220px] truncate" title={event.provider_display_name}>{event.provider_display_name ?? event.provider_name_snapshot ?? event.provider_type ?? t('workspace_ui.usage.unknown_provider')}</div>
                             <div className="max-w-[220px] truncate font-mono text-[11px] text-muted-foreground">{event.model ?? t('workspace_ui.usage.unknown_model')}</div>
                           </TableCell>
-                          <TableCell>
-                            <div className="max-w-[180px] truncate">{event.meter_subject_type}</div>
-                            <div className="max-w-[180px] truncate font-mono text-[11px] text-muted-foreground">{event.meter_subject_id}</div>
-                          </TableCell>
                           <TableCell className="text-right font-mono">{formatTokens(eventTotalTokens(event))}</TableCell>
                           <TableCell><Badge variant="outline">{labelForAccuracy(event.usage_accuracy)}</Badge><UsageEventDiagnostics event={event} /></TableCell>
                         </TableRow>
@@ -857,7 +828,7 @@ function TokenUsageDashboard() {
               </Card>
             </div>
 
-            <div className="space-y-4">
+            <div className="min-w-0 space-y-4">
               <Card>
                 <CardTitle className="mb-4">{t('workspace_ui.usage.platform_title')}</CardTitle>
                 <div className="space-y-3">
@@ -894,11 +865,9 @@ function TokenUsageDashboard() {
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
                             <div className="truncate text-sm font-medium">
-                              {session.session_name ?? session.session_path ?? session.session_id ?? session.external_session_id ?? t('workspace_ui.usage.unknown_session')}
+                              {sessionLabel(session)}
                             </div>
-                            <div className="truncate font-mono text-[11px] text-muted-foreground">
-                              {session.session_path ?? session.external_session_id ?? session.session_id ?? t('workspace_ui.usage.no_session_id')}
-                            </div>
+                            {session.session_name && session.session_path && <div className="truncate font-mono text-[11px] text-muted-foreground">{session.session_path}</div>}
                           </div>
                           <div className="text-right font-mono text-xs">{formatTokens(session.totals.total_tokens)}</div>
                         </div>
@@ -954,33 +923,9 @@ function TokenUsageDashboard() {
                   <CardTitle>{t('workspace_ui.usage.budget_preview')}</CardTitle>
                   <Badge variant="outline">{t('workspace_ui.usage.days', { count: data.budgetPreview?.projection_window_days ?? 30 })}</Badge>
                 </div>
-                {data.budgetPreview?.items.length ? (
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>{t('workspace_ui.usage.col.subject')}</TableHead>
-                        <TableHead className="text-right">{t('workspace_ui.usage.col.projected')}</TableHead>
-                        <TableHead className="text-right">{t('workspace_ui.usage.col.costed')}</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {data.budgetPreview.items.slice(0, 6).map(item => (
-                        <TableRow key={`${item.meter_subject_type}:${item.meter_subject_id}`}>
-                          <TableCell>
-                            <div className="max-w-[180px] truncate">{item.meter_subject_type}</div>
-                            <div className="max-w-[180px] truncate font-mono text-[11px] text-muted-foreground">{item.meter_subject_id}</div>
-                          </TableCell>
-                          <TableCell className="text-right font-mono">{formatCost(item.projected_estimated_cost_usd)}</TableCell>
-                          <TableCell className="text-right font-mono">{formatPercent(item.costed_event_percentage)}</TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                ) : (
-                  <EmptyState title={t('workspace_ui.usage.empty.costed')} />
-                )}
+                {!data.budgetPreview?.items.length && <EmptyState title={t('workspace_ui.usage.empty.costed')} />}
                 {data.budgetPreview && data.budgetPreview.total_projected_estimated_cost_usd !== null && (
-                  <div className="mt-3 flex items-center justify-between border-t border-border pt-3 text-sm">
+                  <div className="flex items-center justify-between text-sm">
                     <span className="text-muted-foreground">{t('workspace_ui.usage.projected_total')}</span>
                     <span className="font-mono">{formatCost(data.budgetPreview.total_projected_estimated_cost_usd)}</span>
                   </div>
@@ -1008,7 +953,7 @@ function TokenUsageDashboard() {
                         <TableBody>
                           {dimensionRows.slice(0, 8).map(row => (
                             <TableRow key={row.group_key}>
-                              <TableCell className="max-w-[220px] truncate">{row.group_label}</TableCell>
+                              <TableCell className="max-w-[220px] truncate">{groupLabel(row.group_label)}</TableCell>
                               <TableCell className="text-right font-mono">{formatTokens(row.totals.total_tokens)}</TableCell>
                             </TableRow>
                           ))}
@@ -1017,7 +962,7 @@ function TokenUsageDashboard() {
                     )
                   )}
                   {customDimensionKey && missingDimensionRow && (
-                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                    <div className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
                       {t('workspace_ui.usage.missing_dimension', { key: customDimensionKey, tokens: formatTokens(missingDimensionRow.totals.total_tokens) })}
                     </div>
                   )}

@@ -19,6 +19,13 @@ describe("the bound model in each runtime's identifier space", () => {
     expect(boundAcpModelId("opencode", "MiniMax-M3")).toBe("rainver_provider/MiniMax-M3");
   });
 
+  it("names the built-in provider the binding declared for an official MiniMax connection", () => {
+    expect(boundAcpModelId("opencode", "MiniMax-M4", "minimax-cn")).toBe("minimax-cn/MiniMax-M4");
+    // Only OpenCode's identifier space carries a provider id.
+    expect(boundAcpModelId("codex_cli", "MiniMax-M4", "minimax-cn")).toBe("MiniMax-M4");
+    expect(boundAcpModelId("claude_code", "MiniMax-M4", "minimax-cn")).toBeNull();
+  });
+
   it("uses the provider's own model name for Codex", () => {
     expect(boundAcpModelId("codex_cli", "MiniMax-M3")).toBe("MiniMax-M3");
     // Codex resolves against the catalog the binding writes, and its entries

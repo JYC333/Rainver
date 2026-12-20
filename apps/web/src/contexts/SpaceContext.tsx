@@ -1,7 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react'
 import { useMatch, useNavigate } from 'react-router-dom'
-import { setSpaceContext } from '../api/client'
-import { authApi } from '../api/client'
+import { ApiRequestError, authApi, setSpaceContext } from '../api/client'
 import { useAuth } from './AuthContext'
 import { spacePath } from '../core/spacePath'
 import type { SpaceWithMembership } from '../types/api'
@@ -20,9 +19,12 @@ import type { SpaceWithMembership } from '../types/api'
  */
 const EMPTY_SPACES: SpaceWithMembership[] = []
 
+type MembershipError = 'failed' | 'denied' | null
+
 interface SpaceContextValue {
   spaces: SpaceWithMembership[]
   spacesLoading: boolean
+  spacesError: MembershipError
   userId: string
   personalSpaceId: string | null
 
@@ -47,7 +49,7 @@ export function SpaceProvider({ children }: { children: ReactNode }) {
   const activeSpaceId = spaceMatch?.params.spaceId ?? null
 
   const [lastSpaceId, setLastSpaceId] = useState<string | null>(null)
-  const [membership, setMembership] = useState<{ userId: string; spaces: SpaceWithMembership[] } | null>(null)
+  const [membership, setMembership] = useState<{ userId: string; spaces: SpaceWithMembership[]; error: MembershipError } | null>(null)
   const [ready, setReady] = useState(false)
   const userId = currentUser?.id ?? ''
   const spaces = membership?.userId === userId ? membership.spaces : EMPTY_SPACES
@@ -97,13 +99,16 @@ export function SpaceProvider({ children }: { children: ReactNode }) {
     const request = ++membershipRequest.current
     if (!userId) { setMembership(null); return }
     let list: SpaceWithMembership[]
+    let error: MembershipError = null
     try {
       list = await authApi.mySpaces()
-    } catch {
+    } catch (cause) {
+      // Withhold cached memberships in either case. Only a refusal proves loss of access.
+      error = cause instanceof ApiRequestError && [401, 403, 404, 409].includes(cause.status) ? 'denied' : 'failed'
       list = []
     }
     if (request === membershipRequest.current && userId === currentUserId.current) {
-      setMembership({ userId, spaces: list })
+      setMembership({ userId, spaces: list, error })
     }
   }, [userId])
 
@@ -127,6 +132,7 @@ export function SpaceProvider({ children }: { children: ReactNode }) {
   const value: SpaceContextValue = {
     spaces,
     spacesLoading: membership?.userId !== userId,
+    spacesError: membership?.userId === userId ? membership.error : null,
     userId,
     personalSpaceId,
     activeSpaceId,

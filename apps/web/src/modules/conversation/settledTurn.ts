@@ -1,5 +1,6 @@
 import { TurnOutputRefSchema } from '@rainver/protocol'
 import type { RunTurn } from '../../types/api'
+import { turnFailure } from './runFailureText'
 
 /**
  * The turn a settled message keeps: its work, with the saved reply as prose.
@@ -104,18 +105,23 @@ export function messageOutputRef(metadata: Record<string, unknown> | null | unde
 /**
  * How a message settles when the server ended its turn but refused this
  * reader the saved reply. The server's state stands: a done turn stays done
- * with what streamed, and a failed one stays failed — marked as an error and
- * carrying the turn's own failure reason (or `fallbackNote`), as a failed turn
- * without a saved reply does.
+ * with what streamed, and a failed one settles as `failedSettlement` says.
  */
 export function refusedReplySettlement(
   message: { content: string; turn?: RunTurn | null },
   state: 'done' | 'failed',
-  fallbackNote: string,
+  note: string,
 ): { content: string; error?: true; turn: RunTurn | null } {
   if (state === 'done') return { content: message.content, turn: settledTurn(message.turn, 'done', message.content) }
-  const failure = message.turn?.parts.find(part => part.type === 'diagnostic' && part.level === 'error')
-  const note = failure?.type === 'diagnostic' && failure.text ? failure.text : fallbackNote
-  const content = message.content ? `${message.content}\n\n${note}` : note
-  return { content, error: true, turn: settledTurn(message.turn, 'failed', content) }
+  return failedSettlement(message.turn, message.content, note)
+}
+
+/**
+ * How a failed turn without a saved reply settles: what streamed is kept, and
+ * `note` says why it stopped. A turn that recorded its failure states it
+ * itself, so its prose does not repeat the note.
+ */
+export function failedSettlement(turn: RunTurn | null | undefined, streamed: string, note: string): { content: string; error: true; turn: RunTurn | null } {
+  const content = streamed ? `${streamed}\n\n${note}` : note
+  return { content, error: true, turn: settledTurn(turn, 'failed', turnFailure(turn) ? streamed : content) }
 }

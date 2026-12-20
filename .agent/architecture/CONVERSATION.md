@@ -14,6 +14,53 @@ reconciled against the updated option catalog. A native session that cannot be
 loaded follows the existing explicit session-reset recovery rather than discarding
 Conversation messages. See [Hosts](../modules/hosts.md).
 
+## Opening a Conversation
+
+Execution preflight reuses the participating bindings, visible Agents' Host
+threads and Profiles within the request. An initialized Conversation reads
+the saved selections and checks modes against the pinned Profile's Host
+capabilities. Saved model choices survive a missing catalog entry and receive
+live validation at launch. This summary does not fetch provider model lists.
+
+The direct and Room composers request local capabilities for a bound Session
+on open. Opening model settings fetches the full catalog. Unbound drafts keep
+the full catalog for initial selection. Each request still checks Session,
+Agent, Project and provider access. `conversationConfigOptions` never
+synthesizes a `default` choice onto an empty model select option, and a real
+`default`-only list is never treated as switchable model options. When a native
+`acp_cursor` Host capability probe temporarily reports no switchable concrete
+model options (empty catalog, mode-only, empty model options, or `default`-only),
+display, preflight, and `conversation.session_config.save` may supplement them
+with the bounded model select option observed during the latest completed native
+Run of the same Space, Session, Agent, user, Host, runtime, installation,
+version, copy generation, and hashed account scope (pinned at Run launch time so
+a mid-Run re-login discards the observation, bounded to 24 hours, and
+invalidated by server-only bounded per-copy `copy_auth_changed_at` watermarks
+stripped from Host API responses, copy replacement, or thread closure). When a
+native Cursor conversation already persisted a legacy variant (such as
+`default[]`) and the parameterized model list recovers with concrete choices,
+Conversation settings keeps that saved value with a compatibility note (not a
+retirement warning), allows switching to any advertised model, and
+`conversation.session_config.save` preserves the exact already-persisted legacy
+variant when saving another option (such as `mode`) without relaxing validation
+for any new or changed model value. `mergeSessionConfig` retains a persisted
+model selection even when a partial catalog includes a same-id `model` option
+with empty `options: []` alongside `mode`, so saving a non-model edit before or
+after recovery (including across a transient `503`) submits the stored model
+verbatim without substituting `default` or guessing a model. Display, manual
+Retry, and automatic recovery share one `isModelListTemporarilyUnavailable`
+predicate scoped to native Cursor (leaving bound Model Providers and other
+runtimes unchanged). While settings remain open with a temporarily unavailable
+native model list, both `ChatPanel` and `ConversationSurface` perform bounded
+backoff retries (`1.5s, 3s, 6s, 12s, 15s, 20s`, 57.5s total across 6 attempts,
+leaving headroom past the Host's `15s × 2` capability sampling interval plus
+probe latency and timer drift without increasing polling density or Host
+frequency; plus manual Retry and tab-focus recovery) that ignore late responses,
+keep the same-scope recoverable catalog and unsaved edits across transient
+5xx/network failures (such as `503`), clear state and stop recovery on
+permission/access refusals (`401`/`403`/`404`/`4xx`), and clear/abort on
+identity, Space, Room, or conversation changes.
+
 ## Additional input during a turn
 
 An authorized Room sender can use the ordinary composer to add input to a
@@ -213,6 +260,13 @@ to balance the controls below it. The shared direct-chat textarea uses the
 same padding. Each
 wrapped or explicit line increases its height until it reaches the smaller of
 30% of the dynamic viewport height and 10rem. Deleting text shrinks it again.
+Main and additional private Web chats show the current chair and members in the composer.
+Send and Enter apply a typed [participant instruction](../modules/agents.md#participants-and-waiting-messages-in-private-web-chats)
+directly. Pasted and voice drafts retain their ordinary message treatment across reloads. Waiting messages live in the server queue,
+outside every Agent transcript until release. The owner sees a chronological
+view across the private participant Sessions. Model continuity remains local
+to each individual Session.
+
 The Personal Assistant reads its conversation immediately after a send receipt. A periodic read started before that receipt cannot replace the new transcript or schedule an additional poll.
 
 Direct chat and Personal Assistant share a textarea with the same limit. Its
@@ -395,7 +449,7 @@ derivation needs facts a client does not have:
   not `failed` (nothing went wrong).
 - A queued `waiting_for_quota` hold is also `blocked`, with `blocked_on = quota`.
   Execution-time recovery has persistent automatic/pause controls in the
-  transcript, fixed activity bar and Run detail. It leaves the conversation
+  transcript and fixed activity bar. It leaves the conversation
   turn free for new messages; a new user message pauses the old automatic
   continuation until explicitly renewed. See the recovery contract in
   [Runs and outputs](RUNS_AND_OUTPUTS.md#attempts-cancellation-and-supervision).
@@ -901,9 +955,8 @@ referenced discussion is unknown, running, or has a message newer than the
 record held (a closing reply, a wave after another member added rounds); a
 read never overwrites a newer record from a stop or extend. Messages are
 merged by id, so a message the server revises after sending it — its
-discussion stamp, a delegated child listed on it — is picked up in place. A
-discussion's consecutive messages form one marked segment; when other
-messages intervene, the later stretch is marked again where it happened. While a discussion is active, the shared Room/Project composer offers
+discussion stamp, a delegated child listed on it — is picked up in place.
+While a discussion is active, the shared Room/Project composer offers
 "Current discussion" or "Ordinary message". The former sends the exact
 `discussion_id`; the latter omits it. The server stores that choice through
 the queue and stamps only an explicitly joined message, so release timing
@@ -949,7 +1002,16 @@ again at once when usage rises 5 points above the dismissed reading, crosses
 the reserve line or reaches 100%, and lapses when the window resets or another
 window or account is read; small fluctuation and ordinary refreshes keep it
 hidden. Held turns, their "continue anyway" and an exhausted window are never
-hidden. The dismissal is display-only — it changes no budget, reserve, hold or
+hidden. The Usage control also lists the viewer's own API plan sources from
+the same read (`plan_sources`) as account rows: each connection is read once
+on entry through `provider.plan_usage.refresh` in the conversation's Space, a
+young reading is reused on re-entry and quick refreshes, readings are kept per
+source revision (a new key or restored grant hides the old one and reads
+again), another tab's active read is joined (and, if it ran for the
+connection's earlier revision, followed by one read of the new revision once it
+ends), and late answers after a switch
+are dropped ([Provider Policy](../modules/provider-policy.md#api-subscription-plan-quota),
+"Conversation plan sources"). The dismissal is display-only — it changes no budget, reserve, hold or
 override authority — and lives in `sessionStorage` under a user- and
 Space-scoped key (`scopedUserStorageKey`), so it is per person, never shared,
 and cleared with the session leftovers at logout (`lib/sessionResidue.ts`). The detail's `waves[].run_ids` is
@@ -1039,7 +1101,26 @@ described in [runtime adapters](../modules/runtime-adapters.md).
 `action_preview` parts are deliberately not rendered. Both surfaces show a
 Proposal from the assistant message's own record instead, which is what
 survives a reload and what carries live reconciliation against the Proposal's
-real status.
+real status. The same per-viewer projection carries one entry that is no
+Proposal: when a status read (`monitoring.status.list`,
+`source.gmail.monitoring.status`) in a conversation others read withheld the
+asking person's own kinds, its content-free Run evidence (`owner_view`) becomes
+a completed preview with that person as `decidable_by_user_id`. Only they see
+it (`decidableByViewer`), it is never snapshotted into a shared Room message,
+and it renders `OwnMonitoringStatusPanel`, which reads their own status live
+from `monitoring.status.mine` when opened, pages on request and reads the shown
+pages again after a Gmail monitor is paused, resumed or deleted in it
+([System Actions](SYSTEM_ACTIONS.md#monitoring-and-schedule-status)). "Others
+read" is what the conversation is, not its headcount: a Room or the mainline
+gets the panel even while the person is its only reader, since its history is
+shown to whoever joins later.
+
+An owner-only card shown again by a later reply — the same Gmail monitor asked
+for again in the same conversation while its card is pending — is projected
+under that reply too, from `proposal_card_placements` (owner-only types only,
+for their owner alone): the same Proposal and decision, never a second card,
+and nothing in the later Run's events or shared message names it
+([Sources](../modules/sources.md)).
 
 ## Dispatching to a paired machine
 
@@ -1048,10 +1129,42 @@ synchronously, carrying the thread, the adapter, the installation and the
 vendor session to resume in `model_override_json.host_thread`. There is no
 message queue. Do not add one for a remote Task run.
 
+## Failure and pause notices
+
+When a Room Run ends without a reply, the server saves its own text as the Agent's
+message: the failure (`Room task failed (<code>): …`, marked
+`metadata_json.run_notice = "failed"`) or the pause awaiting a person. That text is
+the record and carries the raw error. `runNotice` in
+`packages/protocol/src/runNotices.ts` is the one rule that recognizes it, from
+server-written metadata and never from prose alone, so a reply quoting the same
+words stays a reply, and a failed Run's useful reply is shown as written. Messages
+stored before the marker are recognized by their recorded code.
+
+- The Turn reader returns no prose for a notice; the turn's diagnostic or
+  `blocked_on` states it. The Project's conversation list returns
+  `last_message_notice` (kind and code) with a null preview.
+- The web app words it with `conversation/runFailureText.ts` in the reader's
+  language. A cause the person can put right (sign-in, quota, model settings, the
+  execution computer, access) has its own sentence; any other code gets the general
+  one. Only the runtime's own titled notice (`runtime_notice`) keeps its text.
+- While a turn goes on, an error a retry may get past is not shown; once it is done,
+  it is in the folded work. Publication retries of the server are not shown.
+- `handledFailures` (`conversation/roomTimeline.ts`): a delegated Run that failed
+  while its parent still has the work, or completed it, is not an alert. With nothing
+  said it has no row; a reply it left folds like any delegated result. If the parent
+  failed, is paused or cannot be read, the failure is shown.
+- A direct chat stores no failure message; its turn states the failure the same way.
+  WeChat keeps the text written for its reader.
+- A notice cannot be carried into another conversation. The transcript offers no
+  selection control on one, and a `messages` reference naming one is refused as a whole
+  with `reference_source_unavailable` (`rooms/threadReferences.ts`, the same `runNotice`
+  rule plus the Run's recorded code for rows stored without metadata), so a mixed pick
+  is never quietly shortened. References attached before this rule keep their copied text.
+
 ## Explicit source Space and reusable Run commands
 
-Failed runtime turns and Run detail share `RuntimeFailureNotice`: localized
-cause/advice, the failing phase when known, and collapsed diagnostic text. Only
+Failed runtime turns use `RuntimeFailureNotice`: localized cause/advice and the
+failing phase when known. Raw diagnostic text stays in the server's records. Only
 server-classified evidence is used; opaque prose does not establish login or
 quota failure. Missing/withheld evidence has no recovery link. A native-login
 failure links to the exact Host/runtime/installation in Command Center; a
@@ -1108,10 +1221,10 @@ when its own accepted send supplies a new Session id; selecting another Session,
 Agent or Space creates a new lifetime. Drafts retain the existing store and destination keys (globally unique Room,
 Agent and Session identities), so previously unsent text remains recoverable.
 
-`runs/useRunActions` is shared by RunDetailPage and ConversationRunControls for
-review resume/abandon and authorization decisions; only ConversationRunControls
-exposes the shared stop command. RunDetailPage mounts the same review controls
-instead of maintaining separate resume/approval buttons. Agent Work places pending
+`runs/useRunActions` backs ConversationRunControls for review resume/abandon,
+authorization decisions and stop. A blocked turn says what it waits for and is
+decided at these controls beside it; there is no separate review page. A direct
+chat whose question is outside the loaded history shows them at the reply. Agent Work places pending
 background decisions inside the Room/direct transcript via a presentation slot,
 so a message-less Run still has an actionable card without squeezing the composer.
 Workspace repair cards reuse these controls and suppress duplicates already
@@ -1391,8 +1504,8 @@ Conflicting permissions on overlapping aliases are rejected. Host `workspace_sco
 performs physical resolution; the server receives Location ids and relative
 subpaths, never remote absolute paths.
 
-Workspace batch rows (`runs/WorkspaceChangeList.tsx`) are shared by Run detail
-(`WorkspaceChangesCard`, every batch bound to that Run), the conversation's turn
+Workspace batch rows (`runs/WorkspaceChangeList.tsx`) are shared by the Outputs
+drawer (`WorkspaceChangesCard`, every batch bound to that Run), the conversation's turn
 summary, its pending-work entry and Files & Code › Agent workspaces. They
 separate saved private work, integration and cleanup, and expose explicit
 complete/retry/keep-without-merging through the three Operation Core commands.
@@ -1421,7 +1534,10 @@ through the same Room read. A confirmed obsolete notice leaves the timeline
 without dropping older messages or requiring the person to reopen it.
 An eligible saved batch shows its merge action using the Run's existing
 workspace facts while the summary refreshes them. The diff is checked
-separately in the expanded section.
+separately in the expanded section. A single eligible failed merge also exposes
+its target action next to the collapsed turn or complete pending-work list.
+The pending reader applies a slow first page before one queued refresh for
+the same conversation and permission scope. Changing scope invalidates it.
 Neither the collapsed nor the expanded merge action is offered while another Run is using the
 batch. This includes any Run of the summary that is still working and a
 later turn's Run the conversation still sees as active or waiting for review
@@ -1468,7 +1584,13 @@ no changes. Approval, stop, resume, retry and quota controls stay with their Run
 and are never folded into this summary. A separate collapsed pending-work line at the end of the transcript, after
 current Run content, lists unfinished batches of the conversation that no mounted summary is
 displaying (older pages, failed turns, retained generations, unadopted
-children). Each summary reports the batches it actually shows. If it has no
+children). Failed native merges and in-progress native integrations of the
+conversation itself stay at the end while listed there. Loaded turns leave
+those batches to the pending line, even if an older reply finishes loading
+later. A busy batch remains held until a post-release session read. When a
+batch leaves the session list, a turn taking it back confirms its current
+state under the same release rule before offering another merge.
+Each summary reports the batches it actually shows. If it has no
 batch facts to display or is not rendered, the batch stays in the pending
 line. The line pages with the server cursor and
 continues past a page that is entirely shown above. Direct-chat Run
@@ -1551,8 +1673,16 @@ bottom dialog groups connection copies by a server-derived opaque account pool s
 unions Agent ids and chooses the freshest reading per window without summing
 percentages. All account cards form one continuous list, with selected recipients
 first and no Other accounts heading, in the same height-bounded internal scroller.
-Each window keeps
-its own reading clock and reset. Display-only `display_windows` reuses
+Each window keeps its own reading clock and reset. The composer and expanded
+readings compare utilization on the outer ring with elapsed time as a solid
+inner sector for a known fixed period or a Cursor cycle with measured boundaries.
+The tooltip and expanded readings include time left when the reset instant
+is known. The shared Usage clock updates locally each minute and on resume.
+Expired percentages are labeled as previous in details and excluded from the
+button and warning summaries. At the first visible clock update at least 75 s
+after a reset, both surfaces reread the server cache once. The Host scheduler
+owns the Claude reset probe. No browser timer issues vendor commands.
+Display-only `display_windows` reuses
 `hosts/subscriptionUsage.quotaWindows`, preserving stable vendor ids, labels,
 nullable readings and per-window clocks. Absent windows are omitted, measured
 zero remains visible. Antigravity `gemini-*` native buckets appear first;
@@ -1657,7 +1787,10 @@ container support; no new positioning engine or dependency.
 subscription. Room and Project sidecar keep their existing ConversationSurface,
 execution preflight, Room permissions, draft scope and file-resource validation.
 The drawer searches only the current Room's conversations and retains existing
-unread/running projections. No second transcript, transport or backend writer is
+unread/running projections. The Room drawer holds the full conversation title,
+audience explanation and Notes actions below navigation. On small screens a
+working or queued Room turn without output, model or delegation metadata can
+share a line with its name and Stop action. No second transcript, transport or backend writer is
 introduced. See [Frontend Layout](../modules/frontend-layout.md) for Shell,
 safe-area and visual-viewport ownership.
 
@@ -1784,3 +1917,177 @@ is accepted, the next successful latest-page read replaces the visible window
 even when a poll or stream refresh wins the race. Superseded failures leave the
 transcript, older messages that fill the page appear at their server positions,
 and responses to older-page requests from before Retry are dropped.
+
+## Notes in conversation
+
+The composer can insert a link to a Note, a revision or a paragraph. The
+picker reads the person's Notes and up to 20 saved revisions. A Project
+limits the picker to that Project. The personal Assistant can select across
+Spaces. The draft carries a Markdown link with a generic localized label and a
+Space-qualified path with the existing version or block fragment. Opening or resolving it still requires current access.
+
+The Sessions directory derives `notebook_chat` from the matching Project,
+person, Session and frozen notebook Run input. A renamed notebook keeps its
+route. The directory and Recent open the original Project Notes page with
+`notebookSession`. That page verifies the Session again before mounting
+NotebookChatPanel. Direct send and retry refuse these Sessions.
+
+Scoped Note reads record the exact input receipts, Source revisions and
+reader grant generations. The server resolves the actual vendor context on
+its Host thread, including a parked launch. An ordinary Room resume defers
+the first check and prompt assembly to the Worker’s locked execution claim.
+The send receipt covers durable acceptance. Other dispatch paths and job
+re-entry retain their checks. Launch bind always checks the actual route.
+Access that still holds keeps the session.
+Missing or revoked authority requires fresh context. A change racing launch
+bind can refuse that attempt. The Web personal Assistant uses its existing
+account source record for automatic passages.
+
+Scoped Note evidence lives in the Session under its write lock.
+`scoped_note_index.proofs` stores each distinct proof once, including a
+refused merge as JSON null. Its `entries` array stores each pair of original
+read receipt and proof index once. Both arrays are append-only. Each Run's
+`scoped_note_dependencies` value holds inclusive, zero-based ranges of entry
+indexes. Consecutive receipts share a range. A later release can extend
+the recipient's ranges without changing an earlier Run's evidence.
+
+Resume reads the Session index once per judgement and unions the requested
+ranges before resolving references. Every distinct proof of a receipt
+participates in the merge. Conflicting grants, invalid references or a missing
+receipt withhold the release. One recipient check locks shared Notes in ID
+order, checks the whole set for each audience member and reuses identical
+reader generations and Source dependencies only within that check. The
+Reader capture policy runs when the provenance index contains a matching
+capture, including one whose linked Source or Artifact is missing.
+
+A history read fetches the markers separately from the candidate proofs.
+The receipts of all returned replies are merged into one Session update.
+During launch bind, the same transaction and launch nonce can record the
+release judged under the Session lock. Repeated prompt fragments share
+one recipient check and per-receipt decisions within that bind. A new bind
+attempt checks again. Recording an unchanged release skips the Session write.
+
+Sibling replies, completed delegation results, previous delegated reports
+and instructions carrying scoped Notes are judged for the receiving Run.
+Queued prompts hold server-side references. The bound launch resolves
+them against the current conversation audience, Source consent and model
+destination. History tools make the same checks. Each successful transfer
+references the original input receipts and the recipient's authority so
+a later turn, a relay or a Note write can check them again. Earlier records
+without sufficient proof remain withheld.
+
+`conversation.search` and `conversation.read` judge only the earlier Runs
+whose replies or Agent text the call could return (`searchCandidateRuns`,
+`readCandidateRuns`); every other scoped Run stays withheld unjudged. Within
+one call the recipient's gate (route, Source egress, current audience, reader
+pins, Room execution) and each receipt with the copy it carries are judged
+once and reused by every producer citing them (`ScopedReleaseMemo`); the next
+call judges again, so a revocation committed between calls is seen. Each call
+runs in one transaction bounded end to end (`CONVERSATION_HISTORY_LIMITS`):
+30 s from before it starts to its last statement, covering the locks it takes
+first, the judgement of every earlier Run (scoped Note producers and their
+receipts, and the personal Assistant's `personal_model_context_runs`), the
+result query and the source record it writes. Its statements are sent one at a
+time; before each the deadline and the caller's abort are checked, and each
+waits for a lock at most 5 s and runs at most 15 s, both cut to what is left
+of the 30 s when it is sent (`boundStatements`). After a bound is hit every
+later statement is refused, the transaction rolls back and the call answers
+the existing retryable `operation_temporarily_unavailable` (503, `HistoryBusy`,
+a fixed message naming no record, Run or Source), so a history read holds the
+Session, Room or Run rows a send or stop waits for at most that long. The
+`COMMIT` itself and pool acquisition (which holds no row) are outside the
+statement bounds. On the Run tool channel this answer is HTTP 503 with
+`retryable: true` (only for `conversation.search` / `conversation.read`,
+`BOUNDED_HISTORY_TOOLS`); the call is still audited as a failed
+`action_completed` with that code, which Run degradation
+(`governedToolDegradation`) does not count as a refused governed tool.
+
+A manual chat with a Note reader can receive one bounded passage. The server
+takes up to three distinctive terms from the assigned question and searches
+up to six candidates per term inside the private Note grant or shared
+Project scope. It checks the current Room audience, Source lineage and
+egress against the actual model launch. A denied, missing or oversized
+candidate is skipped. Generic confirmations and continuation instructions
+supply no search terms on their own.
+
+## Multi-Agent activity strip and Stop All
+
+`ConversationActivity` renders a left-aligned activity bar between the
+transcript and the composer whenever the current conversation has active or
+paused Runs, hiding automatically once all of them settle:
+
+- **Every active Run is a tag**: one or many, each Run is a compact light
+  tag at its name's natural width, laid out in a row that wraps whole tags.
+  The strip follows the visible viewport height (`useActivityStripFit`, which
+  tracks `visualViewport` so an open soft keyboard counts). Tags wrap on
+  phones and desktop alike, with room for up to three rows, two below 640px height and one below 440px. The strip uses at most
+  35% of the visible height. Tags and the notices below them (quota recovery,
+  stop errors) each scroll in their own bounded region with a light fade
+  when more lies below, so the composer and Send stay reachable. The icon
+  carries the ordinary state (spinning while working, paused while queued or
+  waiting); only stopping and states that need a person (approval, decision,
+  quota) add a short orange or muted word, which a strip under 360px wide
+  leaves to the icon and detail. Repeated Runs for the same Agent carry
+  `#1` / `#2` ordinals in their own non-shrinking span, so a long name
+  truncates without hiding which Run it is. The tag is named once as
+  `<name #n> · <full status>`; hovering the name with a mouse, or activating
+  it by keyboard or tap, opens a small `Popover` named by the same full name,
+  with the full status, a view-only note and any error for that Run; it never
+  stops work. There is no summary count or expand menu. On a coarse pointer,
+  tags, their Stop and Stop All share a 30px height below the desktop
+  breakpoint to keep multiple Runs visible above the composer (44px on
+  wider screens). Stop keeps its separate 44px width and divider.
+- **Per-Run Stop**: when the viewer has command standing for that Run, the
+  tag ends in a borderless filled-square button named `Stop <name>` with a
+  tooltip. It reuses `executeRunAction` for that Run only, shows a spinner and
+  `Stopping…` while in flight or after acceptance, and stays inside the tag at
+  any width. Quota recovery controls and stop/refresh errors stay on the strip
+  below the tags.
+- **Confirmed Stop All**: with two or more Runs, a low-emphasis ghost action
+  at the strip's right, outside the tag scroll, opens (when the viewer controls
+  only some Runs it reads `Stop controllable (n)`, which a strip under 480px
+  shows as a stop icon with `n/total`, keeping that full name and a tooltip)
+  the shared `ConfirmDialog` showing the exact confirmed count and affected targets, freezing those targets on open and
+  re-validating current conversation, command standing, terminal/cancelling
+  state, accepted-stop locks and in-flight locks on confirm and again before
+  each stop wave sends so newly arrived, cross-session, duplicate, unauthorized
+  or already-finished Runs are never stopped. Each confirmed Run reuses the
+  canonical `run.stop` command (`executeRunAction` in `useRunActions.ts`),
+  stopping parent/coordinator Runs before their delegated children to prevent
+  `queueWaitingDependencyRunsIfReady` from waking a coordinator that is also
+  being stopped, while keeping any still-active child visible and controllable
+  if its parent ends first. Partial stop failures and reread failures are
+  reported separately as "stop requested" (never claiming a Run already stopped
+  on receipt alone), and an accepted stop stays locked against duplicate sends
+  even when the subsequent state reread fails. Backend `run.stop` stops only
+  the addressed Run (its execution process group and any paired pending
+  automatic handoff summary Run); it does not cascade-cancel delegated children.
+
+## Owner-only organization and transfer
+
+`private_thread_state` is a navigation relation for personal Assistant
+Sessions. Both the global picker and the Project entry use the account's
+directory. The actual Session, messages, queue, Runs and conversation
+execution context remain in their original Space. Room membership never
+follows from this relation. A separate chat has a source pointer only.
+The browser polls the directory every five seconds while mounted.
+Creation cancels any older poll and adds the returned chat until the next
+read replaces the directory. Switching keeps other authorized composers
+mounted so a late receipt clears the correct draft and an uncertain send
+retains its request key. A missing chat hides only its own panel.
+A failed poll hides placement details and offers retry in both entries.
+Only a successful read can establish an unlinked chat. Access refusal
+also removes the open private view until a fresh authorized read. The open
+transcript and its Run status use the existing personal read loop. Selection
+is per browser profile and account. The WeChat primary resolver never reads
+the directory selection.
+
+Reuse / Dependency Check. The existing operation core owns admission,
+transactions, fingerprints and receipts. Room membership, audience and
+participation repositories, personal model history gates, PostgreSQL row
+locks, Node crypto, Zod and the shared Project picker cover the work.
+An external messaging queue would duplicate the Room dispatch transaction
+and could not decide audience or source authority. No dependency was added.
+
+See [the account commands](../modules/client-server-protocol.md#private-placement-and-reviewed-room-messages)
+and [the Room boundary](../modules/rooms.md#personal-assistant-excerpts).

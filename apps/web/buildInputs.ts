@@ -7,7 +7,8 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path'
  *
  * `files` maps each repository file the bundle was built from (every module in
  * Rollup's graph outside node_modules — app and official-plugin sources, the
- * built `packages/*\/dist` it imports — plus the config, HTML, public assets
+ * built `packages/*\/dist` it imports — plus the config, HTML, public assets,
+ * the separately bundled SQLite worker with the response policy that names it,
  * and lockfile) to the sha256 of its bytes. `dirs` maps each directory above
  * those files to the sha256 of its sorted entry names, so a file added where
  * an `import.meta.glob` or a directory import would now find it, or a removed
@@ -50,7 +51,9 @@ export function collectBuildInputs(repoRoot: string, webRoot: string, moduleIds:
   }
   const explicit: string[] = []
   walk(join(webRoot, 'public'), explicit)
-  for (const name of ['index.html', 'vite.config.ts', 'buildInputs.ts', 'release.json', 'package.json', 'tsconfig.json']) explicit.push(join(webRoot, name))
+  for (const name of ['index.html', 'vite.config.ts', 'notesStaticWorker.js', 'buildInputs.ts',
+    'sqliteWorkerAddress.ts', 'security-headers.conf', 'nginx.conf', 'src/modules/knowledge/offline/sqlite.worker.ts',
+    'release.json', 'package.json', 'tsconfig.json']) explicit.push(join(webRoot, name))
   explicit.push(join(repoRoot, 'pnpm-lock.yaml'))
   for (const path of explicit) if (isFile(path)) paths.add(path)
 

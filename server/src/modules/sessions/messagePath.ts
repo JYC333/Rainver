@@ -44,6 +44,37 @@ export const ROOT_BRANCH_PATH = "/";
  * correct: it has no messages yet. (A session that has messages always has a
  * head — they are written in the same statement.)
  */
+/**
+ * Branch-path ancestry predicate against a pre-joined session head row.
+ * Shared by `visibleMessagePathSql` and batched readers that resolve each
+ * session's head once per session instead of repeating the lookup per message.
+ */
+export function visibleMessagePathAgainstHeadSql(input: {
+  alias: string;
+  headDepthExpr: string;
+  headBranchExpr: string;
+}): string {
+  const { alias, headDepthExpr, headBranchExpr } = input;
+  return `(${headDepthExpr} IS NOT NULL
+    AND ${alias}.path_depth <= ${headDepthExpr}
+    -- starts_with, not LIKE: a branch segment is built from a message id,
+    -- and LIKE would read a percent or underscore in one as a wildcard.
+    -- Do not switch to LIKE because ids are UUIDs.
+    AND starts_with(${headBranchExpr}, ${alias}.branch_path)
+    -- The ceiling: where the head's lineage forked away from this
+    -- message's branch. Take the first segment of the head's path beyond
+    -- this message's prefix, of the form depth:id, and its depth is the
+    -- last depth the two shared. On the head's own branch there is no such
+    -- segment and the ceiling is the head itself.
+    AND ${alias}.path_depth <= COALESCE(
+          NULLIF(split_part(
+            split_part(
+              right(${headBranchExpr}, -length(${alias}.branch_path)),
+              '/', 1),
+            ':', 1), '')::int,
+          ${headDepthExpr}))`;
+}
+
 export function visibleMessagePathSql(input: {
   alias: string;
   spaceParam: string;
@@ -59,29 +90,42 @@ export function visibleMessagePathSql(input: {
        AND path_head.session_id = path_session.id
      WHERE path_session.id = ${sessionParam}
        AND path_session.space_id = ${spaceParam}
-       AND ${alias}.path_depth <= path_head.path_depth
-       -- starts_with, not LIKE: a branch segment is built from a message id,
-       -- and LIKE would read a percent or underscore in one as a wildcard.
-       -- Do not switch to LIKE because ids are UUIDs.
-       AND starts_with(path_head.branch_path, ${alias}.branch_path)
-       -- The ceiling: where the head's lineage forked away from this
-       -- message's branch. Take the first segment of the head's path beyond
-       -- this message's prefix, of the form depth:id, and its depth is the
-       -- last depth the two shared. On the head's own branch there is no such
-       -- segment and the ceiling is the head itself.
-       AND ${alias}.path_depth <= COALESCE(
-             NULLIF(split_part(
-               split_part(
-                 right(path_head.branch_path, -length(${alias}.branch_path)),
-                 '/', 1),
-               ':', 1), '')::int,
-             path_head.path_depth)
+       AND ${visibleMessagePathAgainstHeadSql({
+         alias,
+         headDepthExpr: "path_head.path_depth",
+         headBranchExpr: "path_head.branch_path",
+       })}
   )`;
 }
 
 /** A durable message replaced by Retry stays auditable but leaves active conversation reads. */
 export function nonSupersededMessageSql(alias: string): string {
   return `COALESCE(${alias}.metadata_json->>'retry_superseded', 'false') <> 'true'`;
+}
+
+function visibleRoomTranscriptNonPathSql(alias: string): string {
+  return `COALESCE(${alias}.metadata_json->>'room_display', 'conversation') <> 'internal'
+    AND NOT (
+      ${alias}.role='system'
+      AND COALESCE(${alias}.metadata_json->>'room_display','')='system_notice'
+      AND COALESCE(${alias}.metadata_json->>'execution_event','')='workspace_integration'
+      AND COALESCE(${alias}.metadata_json->'execution_details'->>'outcome','') IN ('failed','conflict','verification_failed','repair_started')
+      AND EXISTS (SELECT 1 FROM workspace_change_sets settled_change
+        WHERE settled_change.id=${alias}.metadata_json->'execution_details'->>'change_set_id'
+          AND settled_change.space_id=${alias}.space_id AND settled_change.state='no_changes'
+          AND settled_change.verification_json ? 'adopted_by_change_id')
+    )
+    AND ${nonSupersededMessageSql(alias)}`;
+}
+
+/** Room transcript visibility against a pre-joined session head row. */
+export function visibleRoomTranscriptAgainstHeadSql(input: {
+  alias: string;
+  headDepthExpr: string;
+  headBranchExpr: string;
+}): string {
+  return `${visibleMessagePathAgainstHeadSql(input)}
+    AND ${visibleRoomTranscriptNonPathSql(input.alias)}`;
 }
 
 /**
@@ -98,18 +142,7 @@ export function visibleRoomTranscriptSql(input: {
   sessionParam: string;
 }): string {
   return `${visibleMessagePathSql(input)}
-    AND COALESCE(${input.alias}.metadata_json->>'room_display', 'conversation') <> 'internal'
-    AND NOT (
-      ${input.alias}.role='system'
-      AND COALESCE(${input.alias}.metadata_json->>'room_display','')='system_notice'
-      AND COALESCE(${input.alias}.metadata_json->>'execution_event','')='workspace_integration'
-      AND COALESCE(${input.alias}.metadata_json->'execution_details'->>'outcome','') IN ('failed','conflict','verification_failed','repair_started')
-      AND EXISTS (SELECT 1 FROM workspace_change_sets settled_change
-        WHERE settled_change.id=${input.alias}.metadata_json->'execution_details'->>'change_set_id'
-          AND settled_change.space_id=${input.alias}.space_id AND settled_change.state='no_changes'
-          AND settled_change.verification_json ? 'adopted_by_change_id')
-    )
-    AND ${nonSupersededMessageSql(input.alias)}`;
+    AND ${visibleRoomTranscriptNonPathSql(input.alias)}`;
 }
 
 /**

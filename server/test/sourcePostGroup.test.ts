@@ -140,8 +140,8 @@ describe("sourcePostProcessingRecoveryDb", () => {
     await db.pool.query(
       `INSERT INTO source_post_processing_rules (
          id, space_id, source_channel_id, agent_id, project_id, name, status, trigger_type,
-         trigger_config_json, input_config_json, actions_json, created_by_user_id, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,'Screening rule','active','items_materialized','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,$6,$7,$7)`,
+         trigger_config_json, input_config_json, actions_json, created_by_user_id, responsible_user_id, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,'Screening rule','active','items_materialized','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,$6,$6,$7,$7)`,
       [RULE, SPACE, CHANNEL, AGENT, PROJECT, OWNER, now],
     );
     for (const itemId of [ITEM_1, ITEM_2, ITEM_3]) {
@@ -686,6 +686,7 @@ describe("sourcePostProcessingAuthorityDb", () => {
     const projectRule = await service().createRule(owner, CHANNEL, {
       name: "Project rule", trigger_type: "manual", agent_id: AGENT, input_config_json: { summary_goal: "Project rule settings" },
     });
+    if ("state" in publicRule || "state" in projectRule) throw new Error("rule was requested, not created");
     const cursor = { id: "last-item", created_at: "2026-07-07T00:00:00.000Z" };
     await db.pool.query(
       `UPDATE source_post_processing_rules SET project_id = $2, cursor_json = $3::jsonb WHERE id = $1`,

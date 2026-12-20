@@ -8,6 +8,7 @@
 
 import { z } from "zod";
 import { IdSchema, ISODateTimeSchema, SecretResponseGuards } from "./common.js";
+import { InformationFollowCardSchema } from "./informationAssistant.js";
 
 const JsonObjectSchema = z.record(z.unknown());
 
@@ -90,6 +91,8 @@ export const ProposalOutSchema = z
      * shown (the conversation card, the Proposal detail), never from a list.
      */
     chosen_on_card: z.literal(true).optional(),
+    /** An Information follow card (`information_follow`, owner-only): what it does, by whom, how often and at what cost. */
+    information_follow: InformationFollowCardSchema.optional(),
     code_patch_decision: CodePatchDecisionReceiptSchema.optional(),
     skipped_changes: z.array(JsonObjectSchema).optional(),
     skipped_count: z.number().int().nonnegative().optional(),
@@ -117,6 +120,11 @@ export const ProposalAcceptResultTypeSchema = z.enum([
   "egress_review",
   "follow_up_task",
   "gmail_monitor",
+  "schedule_request",
+  "project_resource_grant",
+  "project_resource_grant_revoke",
+  "project_resource_request",
+  "information_follow",
   "gmail_digest",
   "gmail_setup",
   "gmail_read_delegation",

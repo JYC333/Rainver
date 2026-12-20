@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
-import { resolve } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { extname, resolve, sep } from "node:path";
+import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { expect } from "vitest";
 import { loadConfig } from "../../src/config.js";
@@ -20,13 +22,14 @@ import { projectWorkModule } from "../../src/modules/projectWork/index.js";
 import { frontendSupportModule } from "../../src/modules/frontendSupport/index.js";
 import { readerModule } from "../../src/modules/reader/index.js";
 import { seedProjectMainlineRoom } from "./domainSeeds.js";
+import { frontendHeaders } from "./frontendHeaders.js";
 import { buildModuleServer } from "./moduleServer.js";
 import type { TestDatabase } from "./testDatabase.js";
 
 const webRequire = createRequire(resolve("../apps/web/package.json"));
 const host = "127.0.0.1";
 
-async function findPort() {
+export async function findPort() {
   const socket = createServer();
   await new Promise<void>((done, fail) => socket.once("error", fail).listen(0, host, done));
   const address = socket.address();
@@ -35,15 +38,74 @@ async function findPort() {
   return address.port;
 }
 
-export async function startNotesBrowser(db: TestDatabase) {
-  const apiPort = await findPort();
+export interface NotesFrontend {
+  origin: string;
+  close(): Promise<void>;
+}
+
+/** `vite preview` of the built web app, sending what production nginx sends. */
+async function startPreview(apiPort: number) {
   const { preview } = await import(pathToFileURL(webRequire.resolve("vite")).href);
+  let previous: string | undefined;
+  let blockedAsset: string | undefined;
+  const contentTypes: Record<string, string> = {
+    ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm",
+    ".json": "application/json", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2",
+    ".svg": "image/svg+xml", ".png": "image/png",
+  };
   const frontend = await preview({
     configFile: false,
     root: resolve("../apps/web"),
+    plugins: [{
+      name: "notes-previous-build-fixture",
+      configurePreviewServer(server: import("../../../apps/web/node_modules/vite/dist/node/index.js").PreviewServer) {
+        server.middlewares.use(async (request: IncomingMessage, response: ServerResponse, next: () => void) => {
+          const path = new URL(request.url ?? "/", "http://localhost").pathname;
+          if (path.startsWith("/api/")) return next();
+          for (const [name, value] of Object.entries(frontendHeaders(path))) {
+            // Chromium moves a COOP page to a new process, which loses Playwright's
+            // offline state: it reports online and gets no `online` event later.
+            // notesNginx.browser.ts runs with the header.
+            if (name !== "cross-origin-opener-policy") response.setHeader(name, value);
+          }
+          if (path === blockedAsset) { response.writeHead(503).end(); return; }
+          if (!previous) return next();
+          const filename = resolve(previous, "." + (extname(path) ? path : "/index.html"));
+          if (!filename.startsWith(previous + sep)) { response.writeHead(404).end(); return; }
+          try {
+            const bytes = await readFile(filename);
+            response.writeHead(200, {
+              "content-type": contentTypes[extname(filename)] ?? "application/octet-stream",
+              "cache-control": "no-store",
+            }).end(bytes);
+          } catch {
+            if (path.startsWith("/assets/")) return next();
+            response.writeHead(404).end();
+          }
+        });
+      },
+    }],
     preview: { host, port: 0, proxy: { "/api/v1": `http://${host}:${apiPort}` } },
   });
-  const origin = `http://${host}:${frontend.httpServer.address().port}`;
+  const address = frontend.httpServer.address();
+  if (!address || typeof address === "string") throw new Error("Expected a Notes fixture TCP port");
+  return {
+    origin: `http://${host}:${address.port}`,
+    close: () => new Promise<void>(done => frontend.httpServer.close(() => done())),
+    servePrevious(path?: string) { previous = path ? resolve(path) : undefined; },
+    blockAsset(path?: string) { blockedAsset = path; },
+  };
+}
+
+export async function startNotesBrowser(db: TestDatabase) {
+  const apiPort = await findPort();
+  const { servePrevious, blockAsset, ...frontend } = await startPreview(apiPort);
+  return { ...await startNotesApp(db, apiPort, frontend), servePrevious, blockAsset };
+}
+
+/** The seeded API and a signed-in browser behind any frontend that proxies to `apiPort`. */
+export async function startNotesApp(db: TestDatabase, apiPort: number, frontend: NotesFrontend) {
+  const { origin } = frontend;
   const config = loadConfig({
     SERVER_DATABASE_URL: db.connectionUri,
     BETTER_AUTH_SECRET: "notes-acceptance-test-secret-at-least-thirty-two",
@@ -51,12 +113,16 @@ export async function startNotesBrowser(db: TestDatabase) {
   });
   const app = buildModuleServer(config, [authModule, spacesModule, knowledgeModule, projectsModule, roomsModule, systemActionsModule,
     captureModule, activityModule, captureFilingModule, projectWorkModule, readerModule, frontendSupportModule]);
+  let apiAvailable = true;
+  app.addHook("onRequest", async (_request, reply) => {
+    if (!apiAvailable) return reply.code(503).send({ detail: "Disconnected test fixture" });
+  });
   const { chromium }: typeof import("../../../apps/web/node_modules/playwright-core/index.js") = webRequire("playwright-core");
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   async function close() {
     await browser?.close();
     await app.close();
-    await new Promise<void>(done => frontend.httpServer.close(() => done()));
+    await frontend.close();
   }
   try {
     await app.listen({ host, port: apiPort });
@@ -122,27 +188,32 @@ export async function startNotesBrowser(db: TestDatabase) {
     const activeBrowser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE });
     browser = activeBrowser;
     const sessions = new Map<string, Awaited<ReturnType<typeof activeBrowser.newContext>>>();
-    async function signIn(email: string, path: string, width: number, session = email) {
+    async function submitSignIn(page: import("../../../apps/web/node_modules/playwright-core/index.js").Page, email: string) {
+      await page.locator('input[type="email"]').fill(email);
+      await page.locator('input[type="password"]').fill(password);
+      // All fixture accounts share the real loopback login limit. Retry only
+      // throttling and assert every other result directly.
+      let status = 0;
+      await expect.poll(async () => {
+        const signedIn = page.waitForResponse(response => response.url().endsWith("/api/v1/auth/sign-in/email"));
+        await page.getByRole("button", { name: "Sign in", exact: true }).click();
+        status = (await signedIn).status();
+        return status;
+      }, { interval: 60_000, timeout: 75_000 }).not.toBe(429);
+      expect(status).toBe(200);
+    }
+    async function signIn(email: string, path: string, width: number, session = email, serviceWorkers: "allow" | "block" = "block") {
       const existing = sessions.get(session);
-      const context = existing ?? await activeBrowser.newContext({ serviceWorkers: "block", timezoneId: "Europe/London" });
-      if (!existing) await context.addInitScript(() => localStorage.setItem("rainver:locale", "en"));
+      const context = existing ?? await activeBrowser.newContext({ serviceWorkers, timezoneId: "Europe/London" });
+      if (!existing) await context.addInitScript(() => {
+        if (!localStorage.getItem("rainver:locale")) localStorage.setItem("rainver:locale", "en");
+      });
       const page = await context.newPage();
       await page.setViewportSize({ width, height: 900 });
       page.setDefaultTimeout(15_000);
       await page.goto(origin + path);
       if (!existing) {
-        await page.locator('input[type="email"]').fill(email);
-        await page.locator('input[type="password"]').fill(password);
-        // All fixture accounts share loopback and the real login limiter.
-        // Retry only a throttled login and keep every other rejection visible.
-        let status = 0;
-        await expect.poll(async () => {
-          const signedIn = page.waitForResponse(response => response.url().endsWith("/api/v1/auth/sign-in/email"));
-          await page.getByRole("button", { name: "Sign in", exact: true }).click();
-          status = (await signedIn).status();
-          return status;
-        }, { interval: 60_000, timeout: 75_000 }).not.toBe(429);
-        expect(status).toBe(200);
+        await submitSignIn(page, email);
         sessions.set(session, context);
       }
       await page.waitForURL(origin + path);
@@ -150,7 +221,8 @@ export async function startNotesBrowser(db: TestDatabase) {
     }
 
     return { origin, space, project, owner, repo, identity, folder, projectNotes, globalNotes, createNote, cite,
-      ownerEmail, viewerEmail, signIn, target, inside, outside, otherSpace, password,
+      ownerEmail, viewerEmail, viewer, signIn, submitSignIn, target, inside, outside, otherSpace, password,
+      setApiAvailable(value: boolean) { apiAvailable = value; },
       close,
     };
   } catch (error) {
@@ -158,3 +230,24 @@ export async function startNotesBrowser(db: TestDatabase) {
     throw error;
   }
 }
+
+type Page = import("../../../apps/web/node_modules/playwright-core/index.js").Page;
+export const offlineEditor = "[data-offline-note-editor] .rich-text-editor-surface[contenteditable=true]";
+
+/** A Note the owner can take offline, with a reader for what the server has saved. */
+export function createPrivateNote(fixture: Awaited<ReturnType<typeof startNotesApp>>, title: string, text: string) {
+  const person = { userId: fixture.owner, spaceId: fixture.otherSpace };
+  const content = { type: "doc", content: [{ type: "paragraph", attrs: { blockId: "offline-paragraph" }, content: [{ type: "text", text }] }] };
+  return fixture.repo.createNote(person, { title, content_json: content }).then((note) => ({
+    path: `/spaces/${fixture.otherSpace}/knowledge/notes/${note.id}`,
+    saved: async () => (await fixture.repo.getNote(person, String(note.id)))?.plain_text,
+  }));
+}
+
+export async function openOfflineSettings(page: Page) {
+  await page.getByRole("button", { name: "Offline notes", exact: true }).click();
+  return page.getByRole("dialog", { name: "Offline notes" });
+}
+
+export const trustedDevices = (page: Page) => page.evaluate(() =>
+  Object.values(JSON.parse(localStorage.getItem("rainver:personal-notes-devices")!)) as { instance: string; ready: boolean }[]);

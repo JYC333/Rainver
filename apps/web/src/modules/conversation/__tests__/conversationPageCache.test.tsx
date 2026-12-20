@@ -87,7 +87,9 @@ describe('conversation latest-page cache on the surface', () => {
   it('clears a settled workspace warning and its older notice on a Project update without reopening the conversation', async () => {
     const session = 'merge-live'
     const change = workspaceChange({ state: 'blocked', cleanup_state: 'cleaned' })
-    const blocked = run({ id: 'blocked-run', status: 'succeeded', workspace_changes: [change] })
+    const failed = workspaceChange({ change_set_id: 'failed-merge', native_integration: true,
+      state: 'blocked', integration_id: 'merge', integration_status: 'failed', cleanup_state: 'cleaned' })
+    const blocked = run({ id: 'blocked-run', status: 'succeeded', workspace_changes: [change, failed] })
     const settled = run({ ...blocked, workspace_changes: [{ ...change, state: 'no_changes', revision: change.revision + 1 }] })
     const reply = { ...msg(session, 'reply', 'Changes are saved.'), role: 'assistant' as const, run_id: blocked.id }
     const latest = [...Array.from({ length: 49 }, (_, i) => msg(session, `message-${i}`, `Message ${i}`)), reply]
@@ -107,7 +109,7 @@ describe('conversation latest-page cache on the surface', () => {
     vi.mocked(runsApi.turn).mockResolvedValue(turn({ run_id: blocked.id, state: 'done' }))
     vi.mocked(agentWorkspacesApi.conversationChanges).mockImplementation(async () => ({
       items: merged ? [] : [{
-        change: { ...change, change_set_id: 'other-pending' }, run: { id: 'another-run', status: 'succeeded', agent_id: null },
+        change: failed, run: { id: blocked.id, status: 'succeeded', agent_id: null },
       }], next_cursor: null,
     }))
     vi.mocked(roomsApi.messages).mockImplementation(async (_room, _session, params) => page(session,
@@ -119,6 +121,8 @@ describe('conversation latest-page cache on the surface', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
     expect(await screen.findByTestId('integration-notice-stale-notice')).toBeVisible()
     expect(screen.getByTestId('integration-notice-unrelated-notice')).toBeVisible()
+    expect(screen.getByTestId('conversation-pending-work').parentElement).toContainElement(
+      screen.getByRole('button', { name: 'Merge into dev' }))
     const [project, emit, streamScope] = vi.mocked(projectsApi.streamUpdates).mock.lastCall!
     expect(project).toBe('project-a')
     expect(streamScope?.spaceId).toBe('space-a')

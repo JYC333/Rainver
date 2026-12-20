@@ -15,6 +15,9 @@ export const ReadingQuerySchema = z.object({
   topic_selection: z.enum(['important', 'all']).default('all'),
   /** `newest`: most recently arrived in the queue first; `oldest`: longest waiting first. */
   sort: z.enum(['newest', 'oldest']).default('newest'),
+  /** Project lists only: why an item is there — a Project topic, Project material (including the reader's own private
+   * link), or a same-Space supply. Omitted = all of them, merged by address. */
+  origin: z.enum(['following', 'material', 'supply']).optional(),
 }).strict().refine(v => v.topic !== undefined || v.topic_selection === 'all', 'topic_selection requires topic');
 export const ReadingTopicSelectionSchema = z.enum(['unjudged', 'important', 'not_selected', 'judgment_failed']);
 /** A goal the viewer may see that recorded this material; reason is the
@@ -45,7 +48,8 @@ export const ReadingStateRequestSchema = z.object({
 export const ReadingContributionSchema = z.object({
   delivery_id: z.string(),
   source_item_id: IdSchema,
-  kind: z.enum(['personal_digest', 'project_digest', 'project_initial']),
+  /** `project_supply`: a member's follow supplies this Project (`information_supply_grants`); title, address and time only. */
+  kind: z.enum(['personal_digest', 'project_digest', 'project_initial', 'project_supply']),
   project_id: IdSchema.nullable(),
   project_name: z.string().nullable(),
   digest_id: IdSchema.nullable(),
@@ -56,6 +60,8 @@ export const ReadingContributionSchema = z.object({
   section: z.string().nullable(),
   summary: z.string().nullable(),
   rationale: z.string().nullable(),
+  /** For `project_supply`: the supplier's display name (never the topic, its Sources or reasons). */
+  supplied_by: z.string().nullable().optional(),
 });
 export const ReadingItemSchema = z.object({
   key: z.string(),
@@ -79,7 +85,7 @@ export const ReadingItemSchema = z.object({
   /** The viewer's own reading progress in this material (0–1), from their private Reader position; null if none. */
   reading_progress: z.object({ current: z.number().min(0).max(1), furthest: z.number().min(0).max(1) }).strict().nullable().optional(),
   material_links: z.array(z.object({
-    kind: z.enum(['saved', 'source_link', 'corpus']), reference_id: IdSchema, source_item_id: IdSchema, project_id: IdSchema,
+    kind: z.enum(['saved', 'source_link', 'corpus', 'private_link']), reference_id: IdSchema, source_item_id: IdSchema, project_id: IdSchema,
   })),
 });
 export const ReadingPageSchema = z.object({

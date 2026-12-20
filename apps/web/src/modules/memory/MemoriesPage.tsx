@@ -699,7 +699,7 @@ function ScopedMemoriesPage() {
                   .filter(([, value]) => value)
                   .map(([key, value]) => (
                     <Badge key={key} variant="warning" className="gap-1">
-                      {key === 'session' ? t('workspace_ui.memories.session_chip', { id: value.slice(0, 8) }) : t('workspace_ui.memories.turn_chip', { id: value.slice(0, 8) })}
+                      {key === 'session' ? t('workspace_ui.memories.session_chip') : t('workspace_ui.memories.turn_chip')}
                       <button
                         type="button"
                         onClick={() => setFilter(key, null)}

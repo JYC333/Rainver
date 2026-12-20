@@ -13,7 +13,8 @@ import {createProviderFromPreset} from './commands/fromPreset.js';
 import {providersDbPortIn} from './dbReader.js';
 import {disconnectManagedSubscriptionIn} from './subscriptionOAuth.js';
 import {writeSubscriptionQuotaPolicyIn} from './subscriptionQuotaPolicy.js';
-import {assertPlanUsageProviderIn} from './planUsage/service.js';
+import {assertPlanUsageProviderIn,listApiPlanUsageProvidersIn} from './planUsage/service.js';
+import {assertCliPlanLinkAuthorityIn,setCliPlanLinkIn} from './planUsage/links.js';
 import {holdNetworkProfileReferences} from '../networkProfiles/index.js';
 
 /**
@@ -197,7 +198,38 @@ export function providerOperationRegistrations(definitions:ReadonlyMap<string,Re
     },
     classifyError:classify,
   }));
-  return [...direct,...commands];
+  // A person's own record of which plan connection a CLI copy they manage bills to
+  // (`planUsage/links.ts`): rechecked at admission, every same-key replay and result release.
+  const links=(['provider.plan_usage.link.set','provider.plan_usage.link.delete'] as const).map((id):OperationRegistration=>{
+    const copy=(i:Input)=>({host_id:String(i.host_id),runtime_key:String(i.runtime_key),installation:String(i.installation)});
+    const check=(db:Queryable,i:Input,a:OperationActor)=>assertCliPlanLinkAuthorityIn(db,config,a.space_id,user(a),copy(i),
+      id==='provider.plan_usage.link.set'?String(i.provider_id):null,tx=>listApiPlanUsageProvidersIn(tx,a.space_id,user(a)));
+    return {
+      definition:definitions.get(id)!,
+      async resolve(_db,raw,a){
+        const i=raw as Input;
+        return {authority:`space:${a.space_id}`,targets:{space_id:a.space_id,user_id:user(a),host_id:i.host_id??null,runtime_key:i.runtime_key??null,installation:i.installation??null,provider_id:i.provider_id??null},resourceType:'model_provider',resourceId:typeof i.provider_id==='string'?i.provider_id:null};
+      },
+      async authorize(db,raw,a){await check(db,raw as Input,a);},
+      async authorizeResult(db,raw,a){
+        const out=raw as Input;
+        if(out.space_id!==a.space_id)throw hidden();
+        await check(db,out,a);
+      },
+      policyContext:settingsPolicyContext,
+      async execute(db,raw,a){
+        const i=raw as Input,target=copy(i);
+        if(id==='provider.plan_usage.link.set'){
+          await setCliPlanLinkIn(db,config,a.space_id,user(a),target,String(i.provider_id));
+          return {...target,provider_id:String(i.provider_id),space_id:a.space_id,linked:true};
+        }
+        await setCliPlanLinkIn(db,config,a.space_id,user(a),target,null);
+        return {...target,space_id:a.space_id,unlinked:true};
+      },
+      classifyError:classify,
+    };
+  });
+  return [...direct,...commands,...links];
 }
 
 /** The authority each Provider system command is admitted and rechecked under. */

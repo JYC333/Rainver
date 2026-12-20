@@ -100,16 +100,16 @@ Mail is untrusted data. Reading records merge-only taint that follows later
 turns, retries, and permitted same-Project references and excerpts. It keeps the
 actual mailbox owner and Project across hops. Unknown or malformed provenance
 fails closed, with no assumption that the read belonged to a later speaker.
-Memory, materialization, and outward writes stay constrained by the recorded
-reads. An ordinary tainted turn cannot write Memory or produce work products
-from mail. Each Project conversation uses its own Host container and execution
+The recorded reads keep mail out of Memory and keep work products made from it
+private. They do not restrict the turn's other writes, which are decided by the
+target's own authority ([ADR 0030](0030-plugin-agent-data-access.md) decision 7). Each Project conversation uses its own Host container and execution
 history.
 
 Only the mailbox owner can approve same-Project disclosure of their own mail
 beyond its source audience. The owner previews and edits the excerpt before
 posting it as themselves. The command rechecks the source and destination
 audience, records provenance, and starts no Agent Run. The owning guide
-documents the bounded Project-write exceptions and the reference rules.
+documents the reference rules.
 
 ### 7. Retired consent scopes
 
@@ -153,13 +153,9 @@ Every send and release requires both people,
 the current connection, the delegation, and all readers to remain eligible.
 
 Results retain the mailbox owner's taint and audit attribution, including in
-later turns. An individual delegated read cannot qualify for a consent-based write exception.
-A read made under a live Project-wide share qualifies a Project editor's same-Project
-Applications, contact and bounded Task writes; coverage uses only provenance recorded
-at release. A later share does not cover reads made under another grant: the owner
-agreed to share future reads, not to requalify earlier ones, so the recovery is a new
-conversation that reads again under the share. The owner's other private content in
-that context is never covered by the share.
+later turns. The delegation decides what the member may read. What they then
+write is decided by their own authority over the target, for an individual
+delegation and a Project-wide share alike.
 The owner's audit shows the delegate's actor, use count, and last
 use. Revocation, connection endings, departure of either person from the
 Project, or account disablement stop future sends and withhold any result

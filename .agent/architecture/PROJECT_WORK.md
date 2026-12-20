@@ -244,7 +244,7 @@ the protocol so the chain, the Board badge and the Board filter cannot drift —
 it steps past the Agent to the person behind it. Those two states are *defined*
 as needing a person. Do not stop at an Agent. The Task would have nobody to
 interrupt and it would wait forever: no attention item, no Board `needs me`, and a
-Pulse that listed it as "In progress". There is no separate release step,
+Overview that listed it as "In progress". There is no separate release step,
 because review/blocked states have multiple producers, including explicit
 `task.set_status` requests. Handback is a property of status, not a release
 that each writer must remember. “Person-only” names the responsible party,
@@ -336,8 +336,9 @@ model: the same stream filtered to `task.reported`, `project.reported`,
 so the acceptance is rendered as itself), `task.merged` and
 `task.merge_blocked` (whether a done Task's change landed), the seven
 `thread.*` kinds, the three
-`memory.*` kinds and the two `agent.persona_*` kinds, newest first. A persona
-revision is the one row that carries `previous_summary` — what it replaced,
+`memory.*` kinds, the two `agent.persona_*` kinds and `opportunity.matched`,
+newest first. A persona revision is the one row that carries
+`previous_summary` — what it replaced,
 because deciding whether to put that back needs both sides in front of the
 person, not one side and a link — and the one whose undo is `restore_memory`
 rather than an archive. Task lifecycle kinds stay out — Board state is not a readable
@@ -347,12 +348,19 @@ Returning from a Task to its Project updates history entry re-reads the pages
 the reader had opened, following the current server cursors. The tab remembers
 only the page count for that entry, Project, Space, user and session.
 
+On the ordinary Updates page, a failed first-page read shows “Could not load
+this Project's updates.” with **Try again** in place of the list. That button
+requests only the first page, using the server default page size and no cursor.
+“Nothing reported yet” is shown when the read succeeds with no items. If an
+append request fails, the page shows an error toast and keeps the displayed
+entries. **Load more** becomes available again and retries the same cursor.
+
 Replacing the first page invalidates pending history reads and their cursors.
 Only one history request runs at a time for the current feed.
 Reads and write feedback from a previous Project or session are discarded.
 The composer preserves edits made while posting. Undo runs one at a time.
 
-Each row names its `subject` (`task`, `inquiry_thread` or `memory_entry` —
+Each row names its `subject` (`task`, `inquiry_thread`, `memory_entry` or `activity` —
 `project.reported`
 carries none, since no read model joins `projects` and an unreachable third
 member would be speculative) and, where the
@@ -373,6 +381,14 @@ storage stays one row per event. It is a filter and not a table, because a separ
 with no way afterwards to say which was right. An update whose subject Task the
 reader cannot see contributes no row — the title is the part worth reading, so
 dropping the row is the only honest option.
+
+Scheduled PhD search matches use the existing `opportunity.matched` event and
+its linked `activity` notice. The feed requires current Project read access
+and shows the event only to the notice owner, with a matching internal-system
+PhD batch alert in the same Space and Project. The event returns `undo: null`.
+The shared operational-alert resolver supplies a `target_path` to the batch
+when current plugin and batch access permit it. Updates offers the link only
+when that path is present.
 
 Its cursor carries **both** ordering columns (`occurred_at|seq`), because
 neither alone is a key: a keyset predicate on time alone re-serves or skips
@@ -446,6 +462,43 @@ and having advanced it.
 **`task.request_review` is what makes "a person is involved only at the points
 that are theirs" true rather than aspirational.** Without a deliberate way to
 hand a decision back, the only signals a person gets are failures.
+
+### Closing work done in a conversation
+
+Work done inside a conversation has no execution Run, so section 4 never
+settles its Task. `task.report outcome=done` states that the work is delivered;
+it does not itself close the card. Two things do:
+
+1. The Agent calls `task.complete` before its final reply. The shared prompt
+   rule is `TASK_CLOSE_OUT_POLICY`, and the `task.report` result says what will
+   happen next (`task_status`, `close_out`).
+2. If it did not, `closeReportedTasks` (`runCloseOut.ts`) closes the Task when
+   that turn's Run is finalized, through the same `completeTask` and the same
+   `task.complete` policy action. It runs in the existing `project_work`
+   finalization step, so earlier Runs are not finalized again and no historical
+   card is closed in bulk.
+
+The close needs all of these, each checked again at that moment under the Task
+lock:
+
+- The Run `succeeded`, is live and not delegated, comes from a person's direct
+  turn or the coordinator's continuation of one, and was granted
+  `task.complete`. The person, the Agent and the person's Project write
+  authority are current.
+- The Task's latest report is this turn's own `done`, or one from an earlier
+  successful Run of the same coordinator that this Run continues. Nobody has
+  moved, reassigned, edited or settled the Task since.
+- The Task is `inbox`, `ready` or `in_progress`, with no execution Run,
+  delegated worker or sub-task unfinished.
+
+A successful Run alone, a progress report, a similar title, or a worker's own
+report closes nothing. `waiting_for_review` and `blocked` stay for a person.
+
+A missing declared output or a policy refusal is written once to the Task as a
+`stuck` report that says why it stayed open. Every open Task whose latest report
+is `done` is shown by `task.list` as `reported_done: true`. The completion cites
+the report as its cause, so replaying the finalization writes nothing new.
+Tests: `server/test/taskCloseOutDb.test.ts`.
 
 ### The origin gate
 
@@ -740,39 +793,14 @@ accepted input/fingerprint field, not a persisted ProjectWork event reason,
 matching the pre-migration human writer. The existing Agent event reason is
 still recorded. No new human attribution or event mechanism is introduced.
 
-When a person explicitly asks to cancel a duplicate, their Agent may use
-`task.set_status` with `status: "cancelled"` and the exact reason `Duplicate task`.
-The request supplies the cancellation intent and the existing Project-writer
-check supplies authority. The reason only limits event text. The server has no
-Task-specific cancellation intent to verify and performs no duplicate check.
-
-For a manual Run holding verified on-demand Gmail reads, including a peer's
-read inherited in the same conversation, the egress exception requires a
-`space_shared` Task in that same Project. The lifecycle registration holds
-the Task row lock from authorization through the status write. It allows
-`inbox` or `ready` only, with no completion or cancellation timestamp, recorded
-prior work, Task Run, Task Artifact, execution workspace, merge or outstanding
-branch cleanup, settlement or merge job. Run admission and status writes use
-the same Task lock. Moving a worked Task back to
-`inbox` or `ready` therefore does not make it eligible. The core also rechecks
-every original mailbox owner's live Project consent. Other plugin reads,
-unresolved provenance and unrelated restricted context keep the outward gate.
-When that gate refuses an Agent status change after full Task access and
-Project write authority have been verified, the response is a nonretryable
-409 with fixed guidance for the applicable blocker. It distinguishes the
-requested status or reason, private visibility, current lifecycle state,
-and prior work or execution dependencies. If those Task checks pass but the
-context remains restricted, it directs the person to the Board without
-identifying any source, mailbox or consent. Unknown and inaccessible Tasks
-retain the uniform status-change 404.
-
-The Task writer records `task.flow_changed` with the fixed reason, status
-values and normal Agent/Run attribution. The eligibility checks exclude the
-existing dependencies that could trigger branch deletion or merge withdrawal.
-The command adds no recipient, attachment, content link or visibility grant.
-A replay after the Task is cancelled fails the current-state egress check.
-Free-form reasons, completion, review requests and other statuses retain the
-sensitive-read gate.
+What the Run or its conversation has read is not part of any of these decisions
+([ADR 0030](../decisions/0030-plugin-agent-data-access.md) decision 7). A Task
+status change, completion, report or edit needs full Task access, Project write
+authority, the tool grant and the policy decision for that action. Unknown and
+inaccessible Tasks, and Tasks the caller may not write, return the uniform 404.
+When those checks pass and a policy rule still refuses, the answer is
+`operation_policy_denied` (403) naming the rule, so an Agent can tell the person
+the card exists and why it did not move.
 
 ## Live Project read invalidation
 
@@ -840,7 +868,10 @@ Task fields, operation executor, policy registry and repository transaction.
 
 ## Weekly review on Pulse
 
-**This week’s review** opens from the Project overview. The browser’s local
+**This week’s review** opens beside Latest updates on the Project Overview
+(`ProjectPulse`). Its button is there whatever the overview's own reads return:
+in an empty Project, in one with only Notes, while they load and after the
+updates read failed. The browser’s local
 week runs from Monday at midnight through the next Monday at midnight. The
 review reads the authorized Board for Tasks currently done whose completion
 falls in that interval. It pages the authorized Updates feed for evidence in
@@ -848,6 +879,14 @@ the same interval and excludes reversed entries. Each evidence link opens
 Updates at the originating page and highlights the event when it remains
 readable and present. Task links and the existing Note backlinks can return
 to the Task and its citing Note blocks.
+
+The review shows a loading state on the initial read and when retrying after a
+failure. Once the Board, Notes Query and weekly Updates reads all succeed, it
+presents their results as one review snapshot. If the open review already has a
+successful snapshot, that snapshot stays visible while a refresh is pending.
+If any read fails, the review clears that snapshot and shows an error with
+**Try again**. The button rereads the Board and Notes Query and starts the weekly
+Updates read again from the first page.
 
 The **Key project notes** section includes notes from any date. It evaluates the existing Notes Query without a host Note. That
 form requires a Project, no collection, and the same current Project access,

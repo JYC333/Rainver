@@ -2,6 +2,7 @@ import { NOTE_QUERY_NODE } from '@rainver/protocol'
 import { defaultNoteQuery } from './NoteQuery'
 import type { Editor, JSONContent } from '@tiptap/core'
 import { Selection } from '@tiptap/pm/state'
+import { CodeXml, CornerDownLeft, FileSearch, Heading2, Lightbulb, List, ListOrdered, Minus, Quote, Search, Users } from 'lucide-react'
 import { Button } from '../ui/button'
 import { useAppTranslation } from '../../i18n'
 
@@ -11,6 +12,10 @@ const templates = {
   research: ['question', 'evidence', 'findings', 'next_steps'],
   meeting: ['agenda', 'discussion', 'decisions', 'actions'],
 } as const
+const icons = {
+  heading: Heading2, bullet: List, ordered: ListOrdered, quote: Quote, code: CodeXml, divider: Minus,
+  query: Search, concept: Lightbulb, research: FileSearch, meeting: Users,
+}
 
 export function noteSlashQuery(editor: Editor) {
   const { $from, empty } = editor.state.selection
@@ -41,9 +46,9 @@ export function NoteInsertMenu({ editor, slash, onClose }: {
   }
   const choices = [
     ...blockChoices.map(key => ({ key, content: [blocks[key]] })),
-    ...Object.entries(templates).map(([key, sections]) => ({
+    ...(Object.keys(templates) as (keyof typeof templates)[]).map(key => ({
       key,
-      content: sections.flatMap(section => [heading(t(`knowledge_ui.note_input.section.${section}`)), paragraph]),
+      content: templates[key].flatMap(section => [heading(t(`knowledge_ui.note_input.section.${section}`)), paragraph]),
     })),
   ].map(choice => ({ ...choice, label: t(`knowledge_ui.note_input.${choice.key}`) }))
     .filter(({ key, label }) => !slash || [key, label].some(value => value.toLowerCase().includes(slash.query.toLowerCase())))
@@ -72,10 +77,21 @@ export function NoteInsertMenu({ editor, slash, onClose }: {
     onClose()
   }
 
-  return <div aria-label={t('knowledge_ui.note_input.insert')} role="group" data-note-insert-options
-    className="flex max-h-52 w-full flex-wrap gap-1 overflow-auto border-t border-border pt-2">
-    {choices.map(({ key, label, content }) => <Button key={key} type="button" variant="outline" size="sm"
-      className="min-h-9" onMouseDown={event => event.preventDefault()} onClick={() => insert(content)}>{label}</Button>)}
-    {!choices.length && <p className="px-2 py-1 text-sm text-muted-foreground">{t('knowledge_ui.note_input.empty')}</p>}
-  </div>
+  return <ul aria-label={t('knowledge_ui.note_input.insert')} data-note-insert-options
+    className="reading-touch m-0 w-full list-none p-0">
+    {choices.map(({ key, label, content }, index) => {
+      const Icon = icons[key]
+      const startsTemplates = index > 0 && key in templates && !(choices[index - 1].key in templates)
+      return <li key={key} className={startsTemplates ? 'mt-1 border-t border-border pt-1' : undefined}>
+        <Button type="button" variant="ghost" data-default={slash && index === 0 ? '' : undefined}
+          className="w-full justify-start gap-3 px-3 text-left font-normal text-popover-foreground focus-visible:bg-accent focus-visible:outline-none"
+          onMouseDown={event => event.preventDefault()} onClick={() => insert(content)}>
+          <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          <span className="truncate">{label}</span>
+          {slash && <CornerDownLeft aria-hidden className="ml-auto size-3.5 shrink-0 text-muted-foreground" />}
+        </Button>
+      </li>
+    })}
+    {!choices.length && <li className="px-3 py-2 text-sm text-muted-foreground">{t('knowledge_ui.note_input.empty')}</li>}
+  </ul>
 }

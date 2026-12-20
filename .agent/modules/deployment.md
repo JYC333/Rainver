@@ -54,7 +54,9 @@ On a new instance the installer invokes `start.sh --prod --detach`;
 and writes the production `.env`. The installer starts the verified candidate
 with its immutable image tag and activates the bundle and CLI after startup
 succeeds. By default the `.env` stays on the stable channel for later in-app
-updates. The `--sha` option pins it.
+updates. With `--sha`, the installer pins a new instance. An existing
+`prod/.env` must already specify `RAINVER_IMAGE_TAG=sha-<commit>` for that
+same full commit or the installer stops.
 Existing valid database passwords are preserved. An old placeholder is
 replaced only when PostgreSQL data is absent or the data directory is empty.
 An initialized PostgreSQL data directory without its original credential blocks
@@ -68,8 +70,11 @@ change ownership recursively. It installs a user-owned `~/.local/bin/rainver`
 launcher that records the selected data and install roots. The host-only CLI
 uses the shared Compose resolver for `start`, `stop`, `restart`, `status`, and
 `logs`; those commands manage installed containers without pulling images or
-migrating. `rainver update` invokes the bundled verified installer and the
-production start path, including the pre-migration backup. The CLI has no
+migrating. Neither `start` nor `restart` applies edits to `prod/.env`.
+Follow the [host redeployment instructions](../../README.md#production-browser-origin)
+to regenerate `.server.env` and `.deployer.env` and recreate affected containers.
+`rainver update` defaults to the latest stable bundle and runs the production
+start path, including a backup before pending migrations. The CLI has no
 deployer socket or product API entry point.
 
 Startup, container lifecycle commands, migrations, offline backups and restores,
@@ -419,9 +424,29 @@ block every later update.
   input are never compressed. The image's own `nginx.conf` leaves gzip off;
   before this, every JS and CSS response, including the service worker's
   precache, went out uncompressed (`apps/web/nginx.conf`).
-- Nginx accepts any Host name (`server_name _`); `PUBLIC_BASE_URL` controls auth
-  redirects, not a Host allowlist. Domain deployments therefore enforce the
-  public hostname and TLS at their reverse-proxy edge.
+- A `map` in `apps/web/nginx.conf` adds `'wasm-unsafe-eval'` to the CSP of the
+  offline Notes SQLite worker script only. It matches the request path, so the
+  current build and the retained previous build are covered alike. A proxy in
+  front of this nginx must pass the header through. Replacing the CSP there, or
+  applying one page-wide policy, stops offline Notes from starting. The build
+  hashes both nginx files into that script's name. Deploy the frontend image as
+  a whole instead of editing headers in a running container: installed apps keep
+  an immutable script with the headers it first arrived with. Rolling back to an
+  image from before this policy is safe. Offline Notes cannot start on a device that
+  first fetches the worker during the rollback, and recovers when the newer image
+  returns, even if it is the same one.
+- A sign-in proxy in front of this nginx may protect every path, `/assets/`
+  included. Installed apps fetch offline Notes files with the proxy's same-origin
+  cookie, so static files need no exemption. After its session ends, those downloads
+  fail without marking the device ready. Sign in to the proxy again and retry.
+  Opening Rainver does not show the proxy's sign-in page once the service worker
+  controls the browser: it answers navigations outside `/api/` with the cached shell.
+- Nginx accepts any Host name (`server_name _`). `PUBLIC_BASE_URL` sets the
+  origin for auth redirects and the gateway's browser write checks. The prod
+  template comments it out, so the server falls back to `http://localhost:5173`
+  even when Compose publishes port 28400. Set the browser origin explicitly
+  in `prod/.env`. Non-loopback origins require HTTPS. Enforce the hostname
+  and TLS at the private reverse proxy.
 - The dev, test, and production env templates contain deployment inputs only. Backup
   capability/root/database access stay in env; backup schedule/retention and
   content-access-log retention are instance-scoped product settings managed by

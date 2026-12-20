@@ -1,9 +1,11 @@
 import { ReadingPreview } from '../library/ReadingWorkspace'
 import { AttentionBadge } from '../agent_work/AttentionIndicators'
+import { useWorkSummary } from '../agent_work/useWorkSummary'
+import { WorkSummaryList } from '../agent_work/WorkSummaryList'
 import { useEffect, useMemo, useState, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
-  ChevronRight, Inbox, ListTodo, AlertTriangle, Cpu, Clock,
+  Bot, ChevronRight, Inbox, ListTodo, Cpu, Clock,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { meApi, spacesApi } from '../../api/client'
@@ -15,7 +17,6 @@ import type {
   MeSummaryOut, MeTimelineEntry, MeTaskItem, MePendingProposalItem, MeSpaceRollup,
 } from '../../types/api'
 import { Button } from '../../components/ui/button'
-import { Card } from '../../components/ui/card'
 import { Badge, StatusBadge } from '../../components/ui/badge'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
@@ -30,7 +31,6 @@ function fmt(dt: string | null | undefined, locale: Locale) {
 function objectPath(type: string | null | undefined, id: string | null | undefined): string | null {
   if (!type || !id) return null
   if (type === 'task') return `/tasks/${id}`
-  if (type === 'run') return `/runs/${id}`
   if (type === 'proposal') return `/proposals/${id}`
   if (type === 'activity') return `/activity/${id}`
   if (type === 'artifact') return `/artifacts/${id}`
@@ -40,11 +40,11 @@ function objectPath(type: string | null | undefined, id: string | null | undefin
 function Eyebrow({ children, count }: { children: React.ReactNode; count?: number }) {
   return (
     <div className="flex items-baseline gap-2 mb-2.5">
-      <span className="text-[10px] font-bold tracking-[.1em] uppercase" style={{ color: 'color-mix(in oklch, var(--muted-foreground) 70%, transparent)' }}>
+      <span className="text-lg font-semibold">
         {children}
       </span>
       {count !== undefined && (
-        <span className="text-[11px] text-muted-foreground" style={{ fontFamily: 'var(--font-mono)' }}>
+        <span className="text-sm text-muted-foreground" style={{ fontFamily: 'var(--font-mono)' }}>
           {String(count).padStart(2, '0')}
         </span>
       )}
@@ -54,22 +54,22 @@ function Eyebrow({ children, count }: { children: React.ReactNode; count?: numbe
 
 /* ── Needs Attention (cross-space aggregate) ─────────────────────────────────── */
 function NeedsAttention({
-  summary, failedRunCount, onGo,
+  summary, needsYou, onGo,
 }: {
   summary: MeSummaryOut
-  failedRunCount: number
+  needsYou: number
   onGo: (path: string) => void
 }) {
   const { t } = useAppTranslation()
   const rows = [
     { key: 'proposals', icon: Inbox, label: t('home.proposals_waiting'), value: summary.pending_proposals_count, warn: summary.pending_proposals_count > 0, to: '/proposals' },
     { key: 'tasks', icon: ListTodo, label: t('home.tasks_assigned_to_you'), value: summary.assigned_tasks_count, warn: false, to: '/tasks' },
-    { key: 'failed', icon: AlertTriangle, label: t('home.failed_runs_recent'), value: failedRunCount, warn: failedRunCount > 0, to: '/runs' },
+    { key: 'work', icon: Bot, label: t('home.work_needs_you'), value: needsYou, warn: needsYou > 0, to: '/agent-work' },
   ]
   return (
     <div>
       <Eyebrow>{t('home.needs_attention')}</Eyebrow>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 12 }}>
+      <div className="grid rounded-lg bg-muted p-1 sm:grid-cols-3">
         {rows.map(r => {
           const Icon = r.icon
           return (
@@ -77,10 +77,10 @@ function NeedsAttention({
               key={r.key}
               type="button"
               onClick={() => onGo(r.to)}
-              className="text-left bg-card border border-border rounded-lg p-3.5 hover:bg-accent transition-colors"
+              className="flex min-w-0 items-center justify-between gap-2 rounded-md px-3 py-3 text-left transition-colors hover:bg-accent sm:flex-col sm:items-start sm:p-4"
             >
-              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground"><Icon className="size-3.5" /> {r.label}</div>
-              <div className="text-[22px] font-semibold leading-none mt-2" style={{ fontFamily: 'var(--font-mono)', color: r.warn ? 'var(--warning)' : 'var(--foreground)' }}>
+              <div className="flex items-center gap-1.5 text-base text-muted-foreground"><Icon className="size-4 shrink-0" /> {r.label}</div>
+              <div className="text-lg font-semibold leading-none sm:text-2xl" style={{ fontFamily: 'var(--font-mono)', color: r.warn ? 'var(--warning)' : 'var(--foreground)' }}>
                 {r.value}
               </div>
             </button>
@@ -92,48 +92,53 @@ function NeedsAttention({
 }
 
 /* ── By space (per-space attention rollup) ───────────────────────────────────── */
-function BySpace({ spaces, onOpen }: { spaces?: MeSpaceRollup[]; onOpen: (spaceId: string, path: string) => void }) {
+/**
+ * Every Space with something for the person, each kind opening its own list
+ * there. Waiting work is counted from the loaded work rows, which list it
+ * first; what they do not cover is said, never guessed from a shorter list.
+ */
+function BySpace({ spaces, work, onOpen }: { spaces?: MeSpaceRollup[]; work: ReturnType<typeof useWorkSummary>; onOpen: (spaceId: string, path: string) => void }) {
   const { t } = useAppTranslation()
+  const known = new Set((spaces ?? []).map(s => s.space_id))
+  const rows = [
+    ...(spaces ?? []).map(s => ({ id: s.space_id, type: s.type as string | null, proposals: s.pending_proposals_count, tasks: s.assigned_tasks_count })),
+    ...[...(work.needsYouBySpace?.keys() ?? [])].filter(id => !known.has(id)).map(id => ({ id, type: null, proposals: 0, tasks: 0 })),
+  ].map(row => ({ ...row, work: work.needsYouBySpace?.get(row.id) ?? 0 }))
   // Only surface spaces that actually need attention; an all-zero list is noise on Home.
-  const active = (spaces ?? []).filter(
-    s => s.pending_proposals_count > 0 || s.assigned_tasks_count > 0 || s.recent_failed_runs_count > 0,
-  )
-  if (active.length === 0) return null
-  // Pending proposals are the primary review action; fall back to tasks, then runs.
-  const targetFor = (s: MeSpaceRollup) =>
-    s.pending_proposals_count > 0 ? '/proposals' : s.assigned_tasks_count > 0 ? '/tasks' : '/runs'
+  const active = rows.filter(row => row.proposals > 0 || row.work > 0 || row.tasks > 0)
+  const unknown = !work.needsYouBySpace && !work.loading
+  if (active.length === 0 && !unknown && work.needsYouUnlocated === 0) return null
   return (
     <div>
       <Eyebrow count={active.length}>{t('home.by_space')}</Eyebrow>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-        {active.map(s => (
-          <button
-            key={s.space_id}
-            type="button"
-            onClick={() => onOpen(s.space_id, targetFor(s))}
-            className="text-left bg-card border border-border rounded-lg p-3.5 hover:bg-accent transition-colors"
-          >
+      {active.length > 0 && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: 12 }}>
+        {active.map(row => (
+          <div key={row.id} data-space-rollup={row.id} className="rounded-lg px-2 py-3">
             <div className="flex items-center gap-2 min-w-0">
-              <SpaceBadge spaceId={s.space_id} />
-              <span className="text-[10px] uppercase tracking-wide text-muted-foreground">{t(`space.${s.type}`, { defaultValue: s.type })}</span>
+              <SpaceBadge spaceId={row.id} />
+              {row.type && <span className="text-xs uppercase tracking-wide text-muted-foreground">{t(`space.${row.type}`, { defaultValue: row.type })}</span>}
             </div>
-            <div className="flex items-center gap-4 mt-2.5" style={{ fontFamily: 'var(--font-mono)' }}>
-              <span className="flex items-center gap-1 text-[12px]" title={t('home.pending_proposals')}>
-                <Inbox className="size-3.5 text-muted-foreground" />
-                <span style={{ color: s.pending_proposals_count > 0 ? 'var(--warning)' : 'var(--foreground)' }}>{s.pending_proposals_count}</span>
-              </span>
-              <span className="flex items-center gap-1 text-[12px]" title={t('home.tasks_for_you')}>
-                <ListTodo className="size-3.5 text-muted-foreground" />
-                <span>{s.assigned_tasks_count}</span>
-              </span>
-              <span className="flex items-center gap-1 text-[12px]" title={t('home.failed_runs_7d')}>
-                <AlertTriangle className="size-3.5 text-muted-foreground" />
-                <span style={{ color: s.recent_failed_runs_count > 0 ? 'var(--warning)' : 'var(--foreground)' }}>{s.recent_failed_runs_count}</span>
-              </span>
+            <div className="mt-1.5 flex flex-col">
+              {[
+                { key: 'work', icon: Bot, label: t('home.work_needs_you'), count: row.work, warn: true, to: `/agent-work?space=${encodeURIComponent(row.id)}` },
+                { key: 'proposals', icon: Inbox, label: t('home.pending_proposals'), count: row.proposals, warn: true, to: '/proposals' },
+                { key: 'tasks', icon: ListTodo, label: t('home.tasks_for_you'), count: row.tasks, warn: false, to: '/tasks' },
+              ].filter(entry => entry.count > 0).map(entry => (
+                <button key={entry.key} type="button" onClick={() => onOpen(row.id, entry.to)}
+                  className="flex min-w-0 items-center gap-1.5 rounded-md px-1 py-1.5 text-left text-sm transition-colors hover:bg-muted">
+                  <entry.icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate text-muted-foreground">{entry.label}</span>
+                  <span className="text-base" style={{ fontFamily: 'var(--font-mono)', color: entry.warn ? 'var(--warning)' : 'var(--foreground)' }}>{entry.count}</span>
+                </button>
+              ))}
             </div>
-          </button>
+          </div>
         ))}
-      </div>
+      </div>}
+      {unknown && <p role="status" className="px-2 text-sm text-muted-foreground">{t('home.space_work_unknown')}</p>}
+      {work.needsYouUnlocated > 0 && <button type="button" onClick={() => onOpen('', '/agent-work')} className="px-2 text-left text-sm text-accent-foreground hover:underline">
+        {t('home.space_work_more', { total: work.needsYouUnlocated })}
+      </button>}
     </div>
   )
 }
@@ -144,7 +149,7 @@ function ReviewPackets({ pending, onOpen }: { pending: MePendingProposalItem[]; 
   return (
     <div>
       <Eyebrow count={pending.length}>{t('home.review_packets')}</Eyebrow>
-      <Card className="p-0 overflow-hidden">
+      <div className="overflow-hidden rounded-lg">
         {pending.length === 0 ? (
           <EmptyState title={t('home.nothing_waiting_for_review')} description={t('home.proposals_collect_here')} />
         ) : (
@@ -154,10 +159,10 @@ function ReviewPackets({ pending, onOpen }: { pending: MePendingProposalItem[]; 
                 <button
                   type="button"
                   onClick={() => onOpen(p.space_id, `/proposals/${p.id}`)}
-                  className="w-full text-left px-4 py-3 hover:bg-accent transition-colors flex items-center gap-3"
+                  className="w-full text-left px-4 py-3 hover:bg-muted transition-colors flex items-center gap-3"
                 >
                   <div className="flex-1 min-w-0">
-                    <div className="text-[13px] text-foreground truncate">{p.title}</div>
+                    <div className="text-base text-foreground truncate">{p.title}</div>
                     <div className="flex flex-wrap items-center gap-1.5 mt-1">
                       <Badge variant="outline">{p.proposal_type}</Badge>
                       <StatusBadge status={p.status} />
@@ -170,48 +175,36 @@ function ReviewPackets({ pending, onOpen }: { pending: MePendingProposalItem[]; 
             ))}
           </ul>
         )}
-      </Card>
+      </div>
     </div>
   )
 }
 
 /* ── Continue Working (recent work across spaces) ────────────────────────────── */
 function ContinueWorking({
-  summary, onOpen,
+  summary, work, spaceName, onOpen,
 }: {
   summary: MeSummaryOut
+  work: ReturnType<typeof useWorkSummary>
+  spaceName: (spaceId: string) => string | undefined
   onOpen: (spaceId: string, path: string) => void
 }) {
   const { t, locale } = useAppTranslation()
-  const hasContent = summary.recent_runs.length > 0 || summary.recent_participation.length > 0
+  // An execution somebody touched is already part of the works listed first.
+  const participation = summary.recent_participation.filter(entry => entry.source_object_type !== 'run')
+  const items = work.items ?? []
+  const hasContent = items.length > 0 || participation.length > 0
   return (
     <div>
       <Eyebrow>{t('home.continue_working')}</Eyebrow>
-      <Card className="p-0 overflow-hidden">
-        {!hasContent ? (
+      <div className="overflow-hidden rounded-lg">
+        {!work.items && <p role="status" className="px-1 py-2 text-base text-muted-foreground">{t(work.loading ? 'agent_work.loading' : 'work_ui.unavailable')}</p>}
+        {items.length > 0 && <WorkSummaryList items={items} empty="" spaceName={spaceName} onOpen={onOpen} />}
+        {!hasContent ? work.items && (
           <EmptyState title={t('home.no_recent_work_yet')} description={t('home.recent_work_description')} />
         ) : (
           <ul className="m-0 p-0 list-none divide-y divide-border">
-            {summary.recent_runs.slice(0, 4).map(r => (
-              <li key={r.id}>
-                <button
-                  type="button"
-                  onClick={() => onOpen(r.space_id, `/runs/${r.id}`)}
-                  className="w-full text-left px-4 py-2.5 hover:bg-accent transition-colors flex items-center gap-3"
-                >
-                  <Cpu className="size-3.5 text-muted-foreground shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-[13px] text-foreground truncate">{t('home.run_label', { mode: r.mode })}</div>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                      <StatusBadge status={r.status} />
-                      <SpaceBadge spaceId={r.space_id} />
-                      <span className="text-[10px] text-muted-foreground" style={{ fontFamily: 'var(--font-mono)' }}>{fmt(r.created_at, locale)}</span>
-                    </div>
-                  </div>
-                </button>
-              </li>
-            ))}
-            {summary.recent_participation.slice(0, 4).map(pt => {
+            {participation.slice(0, 4).map(pt => {
               const path = objectPath(pt.source_object_type, pt.source_object_id)
               return (
                 <li key={pt.id}>
@@ -219,14 +212,14 @@ function ContinueWorking({
                     type="button"
                     disabled={!path}
                     onClick={() => path && onOpen(pt.source_space_id, path)}
-                    className="w-full text-left px-4 py-2.5 hover:bg-accent transition-colors flex items-center gap-3 disabled:hover:bg-transparent"
+                    className="w-full text-left px-4 py-2.5 hover:bg-muted transition-colors flex items-center gap-3 disabled:hover:bg-transparent"
                   >
                     <Clock className="size-3.5 text-muted-foreground shrink-0" />
                     <div className="flex-1 min-w-0">
-                      <div className="text-[13px] text-foreground truncate">{t('home.participation_label', { role: pt.role, type: pt.source_object_type })}</div>
+                      <div className="text-base text-foreground truncate">{t('home.participation_label', { role: pt.role, type: pt.source_object_type })}</div>
                       <div className="flex flex-wrap items-center gap-1.5 mt-1">
                         <SpaceBadge spaceId={pt.source_space_id} />
-                        <span className="text-[10px] text-muted-foreground" style={{ fontFamily: 'var(--font-mono)' }}>{fmt(pt.occurred_at, locale)}</span>
+                        <span className="text-xs text-muted-foreground" style={{ fontFamily: 'var(--font-mono)' }}>{fmt(pt.occurred_at, locale)}</span>
                       </div>
                     </div>
                   </button>
@@ -235,19 +228,20 @@ function ContinueWorking({
             })}
           </ul>
         )}
-      </Card>
+      </div>
     </div>
   )
 }
 
 /* ── Recent Timeline (cross-space pointers) ──────────────────────────────────── */
-function RecentTimeline({ timeline, onOpen }: { timeline: MeTimelineEntry[]; onOpen: (spaceId: string, path: string) => void }) {
+function RecentTimeline({ timeline: entries, onOpen }: { timeline: MeTimelineEntry[]; onOpen: (spaceId: string, path: string) => void }) {
   const { t, locale } = useAppTranslation()
+  const timeline = entries.filter(entry => entry.source_object_type !== 'run')
   if (timeline.length === 0) return null
   return (
     <div>
       <Eyebrow count={timeline.length}>{t('home.recent_timeline')}</Eyebrow>
-      <Card className="p-4">
+      <div>
         <ul className="m-0 p-0 list-none flex flex-col gap-2.5">
           {timeline.slice(0, 12).map(entry => {
             const path = objectPath(entry.source_object_type, entry.source_object_id)
@@ -257,20 +251,20 @@ function RecentTimeline({ timeline, onOpen }: { timeline: MeTimelineEntry[]; onO
                 <div className="min-w-0 flex items-center gap-2">
                   <span className="size-1.5 rounded-full bg-muted-foreground/40 shrink-0" />
                   {path && entry.source_space_id ? (
-                    <button type="button" onClick={() => onOpen(entry.source_space_id!, path)} className="text-[13px] text-accent-foreground hover:underline truncate">
+                    <button type="button" onClick={() => onOpen(entry.source_space_id!, path)} className="text-base text-accent-foreground hover:underline truncate">
                       {label}
                     </button>
                   ) : (
-                    <span className="text-[13px] text-foreground truncate">{label}</span>
+                    <span className="text-base text-foreground truncate">{label}</span>
                   )}
                   <SpaceBadge spaceId={entry.source_space_id} />
                 </div>
-                <span className="text-[10px] text-muted-foreground shrink-0" style={{ fontFamily: 'var(--font-mono)' }}>{fmt(entry.occurred_at, locale)}</span>
+                <span className="text-xs text-muted-foreground shrink-0" style={{ fontFamily: 'var(--font-mono)' }}>{fmt(entry.occurred_at, locale)}</span>
               </li>
             )
           })}
         </ul>
-      </Card>
+      </div>
     </div>
   )
 }
@@ -284,16 +278,16 @@ function SuggestedActions({ suggestions, onGo }: { suggestions: Suggestion[]; on
   return (
     <div>
       <Eyebrow>{t('home.suggested')}</Eyebrow>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: 12 }}>
         {suggestions.map(s => (
           <button
             key={s.id}
             type="button"
             onClick={() => onGo(s.to)}
-            className="text-left bg-card border border-border rounded-lg p-3.5 hover:bg-accent transition-colors"
+            className="text-left rounded-lg px-2 py-3 hover:bg-muted transition-colors"
           >
-            <div className="text-[13px] font-medium text-foreground">{s.label}</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">{s.reason}</div>
+            <div className="text-base font-medium text-foreground">{s.label}</div>
+            <div className="text-sm text-muted-foreground mt-0.5">{s.reason}</div>
           </button>
         ))}
       </div>
@@ -303,9 +297,8 @@ function SuggestedActions({ suggestions, onGo }: { suggestions: Suggestion[]; on
 
 /* ── Right panel ─────────────────────────────────────────────────────────────── */
 function RightPanel({
-  summary, pending, tasks, onOpen, onGo, canUseContextOps,
+  pending, tasks, onOpen, onGo, canUseContextOps,
 }: {
-  summary: MeSummaryOut
   pending: MePendingProposalItem[]
   tasks: MeTaskItem[]
   onOpen: (spaceId: string, path: string) => void
@@ -313,7 +306,6 @@ function RightPanel({
   canUseContextOps: boolean
 }) {
   const { t } = useAppTranslation()
-  const activeRuns = summary.recent_runs.filter(r => r.status === 'running' || r.status === 'queued')
   const contextLayerItems = [
     ...(canUseContextOps ? [{ label: t('home.context_health'), path: '/context-ops' }] : []),
     { label: t('home.maintenance_scans'), path: '/automations' },
@@ -322,61 +314,49 @@ function RightPanel({
     { label: t('home.retrieval_settings'), path: '/retrieval-settings' },
   ]
   return (
-    <div className="flex flex-col gap-3 min-w-0">
-      <Card className="p-4 flex flex-col gap-2.5">
+    <div className="flex flex-col gap-7 min-w-0">
+      <div className="flex flex-col gap-3">
         <div className="flex items-baseline justify-between">
-          <span className="text-[11px] font-bold tracking-[.1em] uppercase text-muted-foreground">{t('home.pending_review')}</span>
-          <button onClick={() => onGo('/proposals')} className="text-[11px] text-accent-foreground flex items-center gap-1 hover:underline">
+          <span className="text-lg font-semibold">{t('home.pending_review')}</span>
+          <button onClick={() => onGo('/proposals')} className="text-sm text-accent-foreground flex items-center gap-1 hover:underline">
             {t('home.all')} <ChevronRight className="size-3" />
           </button>
         </div>
         {pending.length === 0 ? (
-          <p className="text-[12px] text-muted-foreground">{t('home.no_pending_proposals')}</p>
+          <p className="text-base text-muted-foreground">{t('home.no_pending_proposals')}</p>
         ) : pending.slice(0, 4).map(p => (
-          <button key={p.id} onClick={() => onOpen(p.space_id, `/proposals/${p.id}`)} className="text-left rounded-md -mx-1 px-1 py-1 hover:bg-accent transition-colors">
-            <div className="text-[12px] text-foreground truncate">{p.title}</div>
+          <button key={p.id} onClick={() => onOpen(p.space_id, `/proposals/${p.id}`)} className="text-left rounded-md -mx-1 px-1 py-1 hover:bg-muted transition-colors">
+            <div className="text-base text-foreground truncate">{p.title}</div>
             <div className="mt-0.5"><SpaceBadge spaceId={p.space_id} /></div>
           </button>
         ))}
-      </Card>
+      </div>
 
-      <Card className="p-4 flex flex-col gap-2.5">
-        <span className="text-[11px] font-bold tracking-[.1em] uppercase text-muted-foreground">{t('home.active_runs')}</span>
-        {activeRuns.length === 0 ? (
-          <p className="text-[12px] text-muted-foreground">{t('home.no_active_runs')}</p>
-        ) : activeRuns.slice(0, 5).map(r => (
-          <button key={r.id} onClick={() => onOpen(r.space_id, `/runs/${r.id}`)} className="text-left rounded-md -mx-1 px-1 py-1 hover:bg-accent transition-colors flex items-center gap-2">
-            <StatusBadge status={r.status} />
-            <SpaceBadge spaceId={r.space_id} />
-          </button>
-        ))}
-      </Card>
-
-      <Card className="p-4 flex flex-col gap-2.5">
-        <span className="text-[11px] font-bold tracking-[.1em] uppercase text-muted-foreground">{t('home.your_tasks')}</span>
+      <div className="flex flex-col gap-3">
+        <span className="text-lg font-semibold">{t('home.your_tasks')}</span>
         {tasks.length === 0 ? (
-          <p className="text-[12px] text-muted-foreground">{t('home.no_tasks_assigned')}</p>
+          <p className="text-base text-muted-foreground">{t('home.no_tasks_assigned')}</p>
         ) : tasks.slice(0, 5).map(t => (
-          <button key={t.id} onClick={() => onOpen(t.space_id, `/tasks/${t.id}`)} className="text-left rounded-md -mx-1 px-1 py-1 hover:bg-accent transition-colors">
-            <div className="text-[12px] text-foreground truncate">{t.title}</div>
+          <button key={t.id} onClick={() => onOpen(t.space_id, `/tasks/${t.id}`)} className="text-left rounded-md -mx-1 px-1 py-1 hover:bg-muted transition-colors">
+            <div className="text-base text-foreground truncate">{t.title}</div>
             <div className="flex items-center gap-1.5 mt-0.5"><StatusBadge status={t.status} /><SpaceBadge spaceId={t.space_id} /></div>
           </button>
         ))}
-      </Card>
+      </div>
 
-      <Card className="p-4 flex flex-col gap-2.5">
-        <span className="text-[11px] font-bold tracking-[.1em] uppercase text-muted-foreground">{t('home.context_layer')}</span>
+      <div className="flex flex-col gap-3">
+        <span className="text-lg font-semibold">{t('home.context_layer')}</span>
         {contextLayerItems.map(item => (
           <button
             key={item.path}
             onClick={() => onGo(item.path)}
-            className="text-left rounded-md -mx-1 px-1 py-1 hover:bg-accent transition-colors flex items-center gap-2"
+            className="text-left rounded-md -mx-1 px-1 py-1 hover:bg-muted transition-colors flex items-center gap-2"
           >
             <Cpu className="size-3.5 text-muted-foreground" />
-            <span className="text-[12px] text-foreground">{item.label}</span>
+            <span className="text-base text-foreground">{item.label}</span>
           </button>
         ))}
-      </Card>
+      </div>
     </div>
   )
 }
@@ -407,7 +387,7 @@ export default function HomePage() {
       setLoading(true)
       try {
         const [s, tl, t, p] = await Promise.all([
-          meApi.summary({ recent_runs_limit: '8', recent_participation_limit: '6' }),
+          meApi.summary({ recent_runs_limit: '1', recent_participation_limit: '6' }),
           meApi.timeline({ limit: '20' }),
           meApi.tasks({ limit: '20' }),
           meApi.pending({ limit: '20' }),
@@ -469,41 +449,53 @@ export default function HomePage() {
     && (preferredContextOpsReviewMode === 'members' || preferredContextOpsScanMode === 'members')
   )
 
-  // Runs that failed in the last 7 days across the person's Spaces: the same
-  // count By Space shows per Space, not the failures among the few recent
-  // runs listed below.
-  const failedRunCount = (s?.spaces ?? []).reduce((total, space) => total + space.recent_failed_runs_count, 0)
+  const work = useWorkSummary()
+  const { needsYou } = work
+  const spaceName = useCallback((id: string) => spaces.find(space => space.id === id)?.name, [spaces])
 
   const suggestions: Suggestion[] = useMemo(() => {
     if (!s) return []
     const out: Suggestion[] = []
     if (s.pending_proposals_count > 0) out.push({ id: 'review', label: t('home.review_pending_proposals'), reason: t('home.proposals_waiting_across_spaces', { total: s.pending_proposals_count }), to: '/proposals' })
-    if (failedRunCount > 0) out.push({ id: 'failed', label: t('home.inspect_failed_runs'), reason: t('home.recent_runs_failed_reason'), to: '/runs' })
+    if (needsYou > 0) out.push({ id: 'work', label: t('home.continue_waiting_work'), reason: t('home.work_waiting_reason', { total: needsYou }), to: '/agent-work' })
     if (s.assigned_tasks_count > 0) out.push({ id: 'tasks', label: t('home.pick_up_your_tasks'), reason: t('home.tasks_assigned_count', { total: s.assigned_tasks_count }), to: '/tasks' })
     out.push({ id: 'review-artifacts', label: t('home.review_analysis_artifacts'), reason: t('home.artifacts_reason'), to: '/artifacts' })
     out.push({ id: 'capture', label: t('home.process_your_captures'), reason: t('home.captures_reason'), to: '/activity' })
     return out
-  }, [s, t, locale, failedRunCount])
+  }, [s, t, locale, needsYou])
 
 
   return (
     <div className="page-dashboard">
-      {/* main */}
-      <div className="flex flex-col gap-5 min-w-0">
-        <div className="flex flex-col gap-1">
-          <div className="text-[10px] font-bold tracking-[.1em] uppercase" style={{ color: 'color-mix(in oklch, var(--muted-foreground) 70%, transparent)' }}>
+      <section className="home-greeting relative isolate col-span-full min-w-0 overflow-hidden rounded-xl p-5 sm:p-7">
+        <svg aria-hidden="true" className="home-landscape pointer-events-none -z-10 text-primary" viewBox="0 0 600 170" preserveAspectRatio="xMaxYMax meet">
+          <circle cx="452" cy="51" r="24" fill="var(--sun)" />
+          <defs>
+            <linearGradient id="home-ridge">
+              <stop stopColor="currentColor" stopOpacity="0" />
+              <stop offset="55%" stopColor="currentColor" />
+            </linearGradient>
+          </defs>
+          <g fill="url(#home-ridge)">
+            <path opacity=".09" d="M0 138 Q80 95 185 119 T415 95 T600 86 V170 H0Z" />
+            <path opacity=".13" d="M0 147 Q100 120 210 138 T436 124 T600 78 V170 H0Z" />
+            <path opacity=".14" d="M0 166 Q80 134 175 155 T383 141 T600 109 V170 H0Z" />
+          </g>
+        </svg>
+        <div className="flex flex-col items-start gap-2 [overflow-wrap:anywhere] sm:max-w-[65%]">
+          <div className="text-sm font-medium text-muted-foreground">
             {t((spaces.length || s?.accessible_spaces_count) === 1 ? 'home.across_one' : 'home.across_many', { total: spaces.length || (s?.accessible_spaces_count ?? 0) })}
           </div>
-          <h1 className="text-2xl font-semibold tracking-tight m-0">
+          <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight m-0">
             {t(`home.greeting_${greeting}`)}{t('home.greeting_separator')}<span className="text-accent-foreground">{displayName}</span>{t('home.greeting_end')}
           </h1>
           <Button variant="outline" size="sm" className="self-start" onClick={() => navigate('/agent-work')}>{t('agent_work.title')}<AttentionBadge /></Button>
-          <p className="text-[13px] text-muted-foreground">
+          <p className="text-base text-muted-foreground">
             {t('home.command_center_description')}
           </p>
         </div>
-
-
+      </section>
+      <div className="flex flex-col gap-6 min-w-0">
         {loading || !s ? (
           <div className="flex flex-col gap-3">
             <Skeleton className="h-24 w-full" />
@@ -511,11 +503,11 @@ export default function HomePage() {
           </div>
         ) : (
           <>
-            <NeedsAttention summary={s} failedRunCount={failedRunCount} onGo={goList} />
-            <BySpace spaces={s.spaces} onOpen={openInSpace} />
+            <NeedsAttention summary={s} needsYou={needsYou} onGo={goList} />
+            <BySpace spaces={s.spaces} work={work} onOpen={openInSpace} />
             <ReadingPreview />
             <ReviewPackets pending={pending} onOpen={openInSpace} />
-            <ContinueWorking summary={s} onOpen={openInSpace} />
+            <ContinueWorking summary={s} work={work} spaceName={spaceName} onOpen={openInSpace} />
             <SuggestedActions suggestions={suggestions} onGo={goList} />
             <RecentTimeline timeline={timeline} onOpen={openInSpace} />
           </>
@@ -527,7 +519,6 @@ export default function HomePage() {
         <Skeleton className="h-72 w-full" />
       ) : (
         <RightPanel
-          summary={s}
           pending={pending}
           tasks={tasks}
           onOpen={openInSpace}

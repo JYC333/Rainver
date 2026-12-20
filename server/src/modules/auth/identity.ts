@@ -3,7 +3,7 @@ import { getCookies } from "better-auth/cookies";
 import type { ServerConfig } from "../../config.js";
 import type { AuthenticatedIdentity } from "../../gateway/requestContext.js";
 import { getDbPool, type Pool } from "../../db/pool.js";
-import { createBetterAuth } from "./betterAuth.js";
+import { createBetterAuth, sessionReadFailure } from "./betterAuth.js";
 import { hashOpaqueToken } from "./securityPolicy.js";
 import { activeBrowserSession, refreshCookiesForBrowser } from "./browserAccounts.js";
 import type { Queryable } from "../routeUtils/common.js";
@@ -184,19 +184,18 @@ export class PgAuthRepository implements AuthRepository {
       // was obtained. It is also the only writer of a session: when the
       // sliding window (`session.updateAge`) has it refresh the session, the
       // refreshed cookie comes back in `headers` and the route forwards it.
-      try {
-        const result = await this.auth.api.getSession({
-          headers: new Headers({ cookie: `${getCookies(this.auth.options).sessionToken.name}=${encodeURIComponent(token)}` }),
-          returnHeaders: true,
-        });
-        const session = result.response;
-        if (session?.session?.userId) {
-          return {
-            row: { id: session.session.id, user_id: session.session.userId, expires_at: session.session.expiresAt },
-            setCookies: setCookiesOf(result.headers),
-          };
-        }
-      } catch { /* an unreadable cookie is no session */ }
+      const result = await this.auth.api.getSession({
+        headers: new Headers({ cookie: `${getCookies(this.auth.options).sessionToken.name}=${encodeURIComponent(token)}` }),
+        returnHeaders: true,
+      }).catch(sessionReadFailure);
+      if (!result) return null;
+      const session = result.response;
+      if (session?.session?.userId) {
+        return {
+          row: { id: session.session.id, user_id: session.session.userId, expires_at: session.session.expiresAt },
+          setCookies: setCookiesOf(result.headers),
+        };
+      }
       return null;
     }
     const result = await this.pool.query<SessionRow>("SELECT id, user_id, expires_at FROM user_sessions WHERE token_hash = $1 LIMIT 1", [hashOpaqueToken(logicalSessionToken(token))]);

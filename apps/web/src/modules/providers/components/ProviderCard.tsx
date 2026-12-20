@@ -226,7 +226,7 @@ export default function ProviderCard({
         <p className="text-xs text-muted-foreground mb-3">{modelCopy.help}</p>
       )}
       {testResult && (
-        <div className={`text-xs mb-3 p-2 rounded-md ${testResult.success ? 'bg-green-500/10 text-green-600' : 'bg-red-500/10 text-red-500'}`}>
+        <div className={`text-xs mb-3 p-2 rounded-md ${testResult.success ? 'bg-success/10 text-success' : 'bg-destructive/10 text-destructive'}`}>
           {testResult.success ? <CheckCircle className="size-3 inline mr-1" /> : <AlertCircle className="size-3 inline mr-1" />}
           {testResult.message}
         </div>
@@ -238,7 +238,7 @@ export default function ProviderCard({
         {config.manageable !== false && (
           <>
             <Button size="sm" variant="outline" onClick={openEditor}>{t('workspace_ui.providers.card.edit')}</Button>
-            <Button size="sm" variant="outline" onClick={async () => { setDeleting(true); try { await onDelete(config.id) } catch (error) { toast.error(errMsg(error)) } finally { setDeleting(false) } }} disabled={deleting} className="text-red-500" aria-label={t('workspace_ui.providers.card.delete')}>
+            <Button size="sm" variant="outline" onClick={async () => { setDeleting(true); try { await onDelete(config.id) } catch (error) { toast.error(errMsg(error)) } finally { setDeleting(false) } }} disabled={deleting} className="text-destructive" aria-label={t('workspace_ui.providers.card.delete')}>
               {deleting ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
             </Button>
           </>

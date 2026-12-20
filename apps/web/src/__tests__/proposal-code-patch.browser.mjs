@@ -28,11 +28,11 @@ for(const [locale,theme,width] of [['en','dark',1280],['zh-CN','light',390]])tes
  else return route.fulfill({status:404,json:{detail:'Unavailable in visual fixture'}});
  return route.fulfill({status:path.endsWith('/accept')?202:200,json:data});
  });
- try{await page.goto(`${url}/spaces/${space}/proposals`);await page.getByRole('button',{name:'Accept',exact:true}).click();await page.getByText(locale==='en'?'Code patch decision recorded. File execution is queued; inspect Job Queue before continuing.':'代码补丁决定已记录，文件操作已入队；请在任务队列查看结果后继续。').waitFor();await page.getByRole('link',{name:proposal.proposed_title}).click();
- await page.getByText(locale==='en'?'File execution is queued. The proposal remains pending.':'文件执行已排队，提案仍待处理。').waitFor();assert.equal(await page.getByRole('button',{name:'Accept',exact:true}).count(),0);
- const destination=page.getByRole('link',{name:locale==='en'?'Open Job Queue':'打开任务队列'});assert.match(await destination.getAttribute('href'),/\/jobs$/);
+ try{await page.goto(`${url}/spaces/${space}/proposals`);await page.getByRole('button',{name:'Accept',exact:true}).click();await page.getByText(locale==='en'?'Code patch decision recorded. The files are being updated; open the proposal to see when it is done.':'代码补丁决定已记录，正在更新文件；可打开提案查看是否完成。').waitFor();await page.getByRole('link',{name:proposal.proposed_title}).click();
+ await page.getByText(locale==='en'?'The file update is queued. The proposal remains pending.':'文件更新已排队，提案仍待处理。').waitFor();assert.equal(await page.getByRole('button',{name:'Accept',exact:true}).count(),0);
+ assert.equal(await page.locator('a[href*="/jobs"],a[href*="/runs"]').count(),0);
  await page.screenshot({path:`/tmp/code-patch-shots/${locale}-pending.png`,fullPage:true});
- state='compensation_failed';await page.getByRole('button',{name:locale==='en'?'Refresh decision':'刷新决定'}).click();await page.getByText(locale==='en'?'File restoration needs attention. Inspect Job Queue and resolve the files before continuing.':'文件恢复需要处理。请查看任务队列并解决文件问题后再继续。').waitFor();await page.screenshot({path:`/tmp/code-patch-shots/${locale}-restoration.png`,fullPage:true});
- state='succeeded';await page.getByRole('button',{name:locale==='en'?'Refresh decision':'刷新决定'}).click();await page.getByText(locale==='en'?'File execution and the decision receipt are complete.':'文件执行和决定回执已完成。').waitFor();assert.equal(accepted,1);assert.deepEqual(errors,[]);
+ state='compensation_failed';await page.getByRole('button',{name:locale==='en'?'Refresh decision':'刷新决定'}).click();await page.getByText(locale==='en'?'File restoration needs attention. Resolve the files in the Project Folder, then refresh this decision before continuing.':'文件恢复需要处理。请先在项目文件夹中解决文件问题，再刷新决定后继续。').waitFor();await page.screenshot({path:`/tmp/code-patch-shots/${locale}-restoration.png`,fullPage:true});
+ state='succeeded';await page.getByRole('button',{name:locale==='en'?'Refresh decision':'刷新决定'}).click();await page.getByText(locale==='en'?'The files are updated and the decision is complete.':'文件已更新，决定已完成。').waitFor();assert.equal(accepted,1);assert.deepEqual(errors,[]);
  }catch(e){console.error('Fixture page',page.url(),(await page.locator('body').innerText()).slice(-2500));await page.screenshot({path:`/tmp/code-patch-shots/${locale}-failure.png`,fullPage:true});throw e;}finally{await context.close()}
 })

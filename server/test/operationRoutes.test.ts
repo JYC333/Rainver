@@ -1,10 +1,11 @@
 import {sourcesModule} from '../src/modules/sources/index.js';
+import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {PluginHost} from '../src/modules/plugins/host/index.js';
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
 import { SYSTEM_ACTION_REGISTRY } from "@rainver/protocol";
 import { readFileSync, writeFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createServerApp, registerGatewayConventions } from '../src/gateway/appShell.js';
 import { SERVER_MODULES } from '../src/gateway/routeRegistry.js';
 import { createConfigSnapshot, loadConfig } from '../src/config.js';
@@ -69,6 +70,10 @@ const SOURCES_TRANSPORT_EXEMPTIONS: ReadonlyArray<{ method: string; path: string
 // cannot authorize an exemption. Pending media deletion only discards unclaimed
 // upload staging; it never deletes a message or its attached media.
 const BASELINE_TRANSPORT_EXEMPTIONS: ReadonlyArray<{ method: string; path: string; reason: string }> = [
+  { method: "POST", path: "/api/v1/agents/:agentId/runtime-trials", reason: "Person-triggered trial of a model source, kept in memory only; no product record is written and an Agent must never start one" },
+  { method: "DELETE", path: "/api/v1/agents/:agentId/runtime-trials/:trialId", reason: "Stops the caller's own in-memory trial; no product record is changed" },
+  { method: "DELETE", path: "/api/v1/agents/new/runtime-trials/:trialId", reason: "Stops the caller's own in-memory trial; no product record is changed" },
+  { method: "POST", path: "/api/v1/agents/new/runtime-trials", reason: "Person-triggered trial of a model source, kept in memory only; no product record is written and an Agent must never start one" },
   { method: "POST", path: "/api/v1/auth/admin/invitations", reason: "Existing authentication/session protocol owned by auth" },
   { method: "POST", path: "/api/v1/auth/admin/users/:userId/reset-link", reason: "Existing authentication/session protocol owned by auth" },
   { method: "POST", path: "/api/v1/auth/browser-accounts/switch", reason: "Existing authentication/session protocol owned by auth" },
@@ -91,10 +96,7 @@ const BASELINE_TRANSPORT_EXEMPTIONS: ReadonlyArray<{ method: string; path: strin
   { method: "POST", path: "/api/v1/auth/sessions/:sessionId/revoke", reason: "Existing authentication/session protocol owned by auth" },
   { method: "POST", path: "/api/v1/auth/sessions/revoke-others", reason: "Existing authentication/session protocol owned by auth" },
   { method: "POST", path: "/api/v1/auth/sign-in/email", reason: "Existing authentication/session protocol owned by auth" },
-  { method: "POST", path: "/api/v1/me/connectors/browser/binding", reason: "Authenticated account pairing issues a one-time credential with no replayable result" },
-  { method: "DELETE", path: "/api/v1/me/connectors/browser", reason: "Authenticated account revocation of its browser credential and active tab" },
-  { method: "POST", path: "/api/v1/me/connectors/browser/page", reason: "Authenticated account browser relay with transient commands and page results" },
-  { method: "POST", path: "/api/v1/browser-page/exchange", reason: "Same-origin browser connector pairing and transient relay scoped to the signed-in account" },
+  { method: "POST", path: "/api/v1/me/connectors/browser", reason: "Authenticated management of personal browser permissions and Host detection" },
   { method: "POST", path: "/api/v1/conversation-inputs/voice", reason: "Authenticated multipart transcription with transient audio and response; no durable command result" },
   { method: "POST", path: "/api/v1/conversation-inputs/media", reason: "Existing binary/multipart transport; owning authorization remains required" },
   { method: "DELETE", path: "/api/v1/conversation-inputs/media/:mediaId", reason: "Owner-only disposal of pending, unclaimed binary upload staging; claimed message media cannot be deleted here" },
@@ -187,6 +189,29 @@ describe('operation route migration contract', () => {
 });
 
 describe('live Source Channel and connection-scoped routes', () => {
+  afterEach(() => __setAuthIdentityForTests(null));
+
+  it.each([
+    ['/api/v1/sources/channels/channel/subscription', { status: 'muted' }],
+    ['/api/v1/sources/recommendations/channel/decision', { decision: 'dismissed' }],
+  ] as const)('rejects a body-supplied channel ID at %s', async (url, preference) => {
+    const app = buildModuleServer(loadConfig({}), [sourcesModule]);
+    __setAuthIdentityForTests({ spaceId: 'space', userId: 'user' });
+    try {
+      for (const source_channel_id of ['channel', 'other-channel']) {
+        const reply = await app.inject({
+          method: 'POST',
+          url,
+          payload: { ...preference, source_channel_id },
+        });
+        expect(reply.statusCode).toBe(422);
+        expect(reply.json().error.code).toBe('operation_invalid_input');
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it('registers live Channel and connection-scoped Recipe / custom Source routes', async () => {
     const app = buildModuleServer(loadConfig({}), [sourcesModule]);
     try {

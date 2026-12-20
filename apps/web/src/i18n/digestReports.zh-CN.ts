@@ -42,5 +42,7 @@ export const digestReportsZhCN = {
   daily_recent_reports: '最近日报',
   daily_reports_load_failed: '无法加载最近日报。',
   daily_run_title: '生成最近一个完整日的报告',
+  daily_run_ready: '报告已生成，见下方列表。',
+  daily_run_requested: '正在生成报告，完成后会出现在下方。',
   daily_run_hint: '报告覆盖 {{timezone}} 时区中的一整天；尚未结束的一天不能生成报告。',
 } satisfies Shape<typeof digestReportsEn>

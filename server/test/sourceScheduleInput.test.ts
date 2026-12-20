@@ -2,8 +2,10 @@ import { resolveChannelSchedule } from "../src/modules/sources/channels/sourceCh
 import { describe, expect, it } from "vitest";
 import {
   computeNextRunAtFromScheduleRule,
+  parseSourceScheduleRule,
   resolveRequestedSourceSchedule,
 } from "../src/modules/sources/sourceScheduleInput.js";
+import { computeNextCheckAt } from "../src/modules/sources/sourceScanCadence.js";
 
 describe("resolveRequestedSourceSchedule", () => {
   const now = new Date("2026-07-03T10:20:00.000Z");
@@ -81,5 +83,23 @@ describe("resolveChannelSchedule", () => {
     expect(resolveChannelSchedule({}, "daily", "paused", daily).rule).toEqual(daily);
     expect(() => resolveChannelSchedule({ schedule_rule: daily }, "weekly", "paused", daily))
       .toThrow("schedule_rule.frequency must match fetch_frequency");
+  });
+});
+
+describe("a one-time or ended Source rule", () => {
+  it("stays readable after its last slot and leaves nothing due, never the label's interval", () => {
+    const stored = { frequency: "weekly", schedule: { kind: "once", at: "2020-01-01T09:00:00.000Z", timezone: "UTC" } };
+    const parsed = parseSourceScheduleRule(stored);
+    expect(parsed).toEqual(stored);
+    expect(computeNextRunAtFromScheduleRule(parsed!, new Date("2026-07-03T10:20:00.000Z"))).toBeNull();
+    expect(computeNextCheckAt("weekly", "2026-07-03T10:20:00.000Z", { scheduleRule: stored })).toBeNull();
+    // A status change keeps it as it is (never re-validated as a new request).
+    expect(resolveChannelSchedule({}, "weekly", "active", stored)).toEqual({ nextRunAt: null, rule: stored });
+    // As a new request, a time already passed is refused with its reason; a later one is taken.
+    expect(() => resolveChannelSchedule({ schedule_rule: stored }, "weekly", "active")).toThrow(/already passed/);
+    const first = new Date(Math.ceil(Date.now() / 60_000) * 60_000 + 86_400_000);
+    const ending = { kind: "interval", every_minutes: 30, anchor_at: first.toISOString(), ends_at: new Date(first.getTime() + 7_200_000).toISOString() };
+    expect(resolveChannelSchedule({ schedule_rule: { frequency: "hourly", schedule: ending } }, "hourly", "active").nextRunAt).toBe(first.toISOString());
+    expect(computeNextRunAtFromScheduleRule({ frequency: "hourly", schedule: ending as never }, new Date(first.getTime() + 7_200_000))).toBeNull();
   });
 });

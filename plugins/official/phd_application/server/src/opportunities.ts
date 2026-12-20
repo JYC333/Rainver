@@ -77,7 +77,14 @@ function mergeObservation(current: SavedCandidate, incoming: SavedCandidate): Sa
       merged.unconfirmed_conflict = true;
     }
   }
-  if (!changed) return current;
+  // Keep an earlier evidenced warning separately from the accepted deadline.
+  if (verification.conflicts.length || merged.unconfirmed_conflict) {
+    const candidates = [current.review_by,previous.deadline?.kind==='fixed' ? previous.deadline.at : undefined,
+      next.deadline?.kind==='fixed' && nextTime>=previousTime ? next.deadline.at : undefined]
+      .filter((value): value is string=>!!value).sort((a,b)=>Date.parse(a)-Date.parse(b));
+    merged.review_by = candidates[0];
+  } else delete merged.review_by;
+  if (!changed && merged.review_by===current.review_by) return current;
   if (nextTime > previousTime) verification.checked_at = next.checked_at;
   for (const field of evidenceFields) {
     if (times[field] === verification.checked_at) delete times[field];
@@ -171,8 +178,11 @@ export const opportunityHandlers = {
     const search = new URLSearchParams({search_plan: JSON.stringify(direction)});
     return {href: `/spaces/${encodeURIComponent(ctx.actor.space_id)}/projects/${encodeURIComponent(project_id)}/plugins/phd_application/opportunities?${search}`};
   },
-  async 'opportunity_schedule.get'(input: {project_id: string}, ctx: PluginOperationContext) {
-    const schedule = await ctx.phdSearchSchedule!.read();
+  async 'opportunity_schedule.list'(_input: {project_id: string}, ctx: PluginOperationContext) {
+    return {items: await ctx.phdSearchSchedule!.list()};
+  },
+  async 'opportunity_schedule.get'(input: {project_id: string; search_id?: string}, ctx: PluginOperationContext) {
+    const schedule = await ctx.phdSearchSchedule!.read({search_id: input.search_id});
     const last = schedule?.last_success;
     // Older scheduler rows recorded only the batch ID. Keep the historical
     // timestamp and gaps available through the same Project-scoped batch query.
@@ -191,19 +201,20 @@ export const opportunityHandlers = {
     return phdSearchPreset;
   },
   async 'opportunity_schedule.confirm'(input: typeof inputs['opportunity_schedule.confirm']['_output'], ctx: PluginOperationContext) {
-    const {project_id: _project, expected_revision, ...selection} = input;
-    return ctx.phdSearchSchedule!.configure({...selection, batch_id: null, sources: [...phdSearchPreset.sources]}, expected_revision);
+    const {project_id: _project, expected_revision, search_id, create_new, ...selection} = input;
+    return ctx.phdSearchSchedule!.configure({...selection, batch_id: null, sources: [...phdSearchPreset.sources]}, expected_revision, {search_id, create_new});
   },
   async 'opportunity_schedule.control'(input: typeof inputs['opportunity_schedule.control']['_output'], ctx: PluginOperationContext) {
-    return ctx.phdSearchSchedule!.control(input.action, input.expected_revision);
+    return ctx.phdSearchSchedule!.control(input.action, input.expected_revision, {search_id: input.search_id});
   },
   async 'opportunity_schedule.configure'(input: typeof inputs['opportunity_schedule.configure']['_output'], ctx: PluginOperationContext) {
-    if (!input.schedule) return ctx.phdSearchSchedule!.configure(null);
+    const target = {search_id: input.search_id, create_new: input.create_new};
+    if (!input.schedule) return ctx.phdSearchSchedule!.configure(null, undefined, target);
     const result = await ctx.db.query<{evidence: SearchBatch}>(
       `SELECT evidence FROM opportunity_searches WHERE ${scope} AND id=$2`, [input.project_id, input.schedule.batch_id]);
     const batch = result.rows[0]?.evidence;
     if (!batch) throw new PluginOperationRefusal('invalid', 'search_not_found');
-    return ctx.phdSearchSchedule!.configure({...input.schedule, criteria: batch.criteria, sources: batch.sources});
+    return ctx.phdSearchSchedule!.configure({...input.schedule, criteria: batch.criteria, sources: batch.sources}, undefined, target);
   },
   async 'opportunity_search.save'(input: typeof inputs['opportunity_search.save']['_output'], ctx: PluginOperationContext) {
     const {project_id, results, source_evidence_refs = [], ...search} = input;
@@ -253,12 +264,20 @@ export const opportunityHandlers = {
         const closure = current?.status?.state === 'closed' && previous?.status?.state !== 'closed' ? current.status.evidence : null;
         const moved = oldAt && newAt && Date.parse(oldAt) !== Date.parse(newAt) && !current?.conflicts.length ? current?.deadline?.evidence : null;
         const change = closure ?? moved;
-        if (change && current) {
-          const linked = await ctx.db.query<{id: string; user_id: string}>(
-            `SELECT id,user_id FROM applications WHERE ${scope} AND opportunity_id=$2
+        const conflict = current && ((current.conflicts.length && !isDeepStrictEqual(current.conflicts,previous?.conflicts))
+          || (evidence.review_by && evidence.review_by!==row.evidence.review_by)
+          || (evidence.unconfirmed_conflict && !row.evidence.unconfirmed_conflict));
+        if ((change || conflict) && current) {
+          const linked = await ctx.db.query<{id: string; user_id: string; item_id:string|null}>(
+            `SELECT id,user_id,(SELECT i.id FROM application_items i WHERE i.space_id=applications.space_id
+              AND i.project_id=applications.project_id AND i.application_id=applications.id
+              AND i.identity_key='submission' AND i.duplicate_of IS NULL) AS item_id
+              FROM applications WHERE ${scope} AND opportunity_id=$2
               AND project_shared AND archived_at IS NULL AND status=ANY($3::text[])`,
             [project_id, row.id, IN_PROGRESS_STATUSES]);
           for (const application of linked.rows) {
+            ctx.phdSearchNotices.investigate?.(application.id,application.item_id);
+            if (!change) continue;
             await ctx.phdSearchNotices.changed({application_id: application.id, recipient: application.user_id, opportunity_id: row.id,
               title: evidence.title, old_at: oldAt, new_at: newAt, source: change.url, closed: !!closure,
               checked_at: evidence.evidence_times?.[closure ? 'status' : 'deadline'] ?? current.checked_at});

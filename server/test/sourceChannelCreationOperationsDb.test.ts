@@ -140,7 +140,7 @@ it('retains the old source_channel/null policy scope and denial on both entries 
  const {vi}=await import('vitest');const registryModule=await import('../src/modules/policy/actionRegistry.js');const original=registryModule.loadActionRegistry;
  const deny=vi.spyOn(registryModule,'loadActionRegistry').mockImplementation(async(...args)=>{const registry=new Map(await original(...args));registry.set('source.connection.manage',{...registry.get('source.connection.manage')!,default_decision:'deny'});return registry;});
  try{
-  const before=await counts();for(const generic of [false,true]){const result=await create(body,randomUUID(),generic);expect(result.statusCode,result.body).toBe(404);}
+  const before=await counts();for(const generic of [false,true]){const result=await create(body,randomUUID(),generic);expect(result.statusCode,result.body).toBe(403);expect(result.body).toContain('operation_policy_denied');}
   expect(await counts()).toEqual(before);const records=(await db.pool.query("SELECT resource_type,resource_id,decision,metadata_json FROM policy_decision_records WHERE action='source.connection.manage' AND space_id=$1",[space])).rows;
   expect(records).toHaveLength(2);for(const record of records)expect(record).toMatchObject({resource_type:'source_channel',resource_id:null,decision:'deny',metadata_json:{operation_outcome:'failed'}});
  }finally{deny.mockRestore();}

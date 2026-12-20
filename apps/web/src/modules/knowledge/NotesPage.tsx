@@ -1,3 +1,5 @@
+import { useNoteDock } from '../../components/editor/NoteDock'
+import { PanelRight, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { useSpaceNavigate as useNavigate } from '../../core/spaceNav'
@@ -400,6 +402,12 @@ export default function NotesPage({ scope }: NotesPageProps) {
   // Written under the same per-hoist key they are read from above; a reload
   // or a trip in and out of a hoist reads this key back.
   useEffect(() => { writeTabs(tabsScopeKey, openIds) }, [tabsScopeKey, openIds])
+
+  const onRestricted = useCallback((id: string) => {
+    setResolvedTitles(prev => ({ ...prev, [id]: '' }))
+    setNotes(prev => prev.filter(row => row.id !== id))
+    setAllNotes(prev => prev.filter(row => row.id !== id))
+  }, [])
 
   const onNoteResolved = useCallback((n: Note) => {
     setResolvedTitles(prev => (prev[n.id] === n.title ? prev : { ...prev, [n.id]: n.title }))
@@ -959,6 +967,8 @@ export default function NotesPage({ scope }: NotesPageProps) {
     </div>
   )
 
+  const dock = useNoteDock()
+  const assistant = dock?.panel === 'assistant'
   const headerActions = (
     <div className="flex flex-wrap items-center gap-2">
       <Button size="icon" variant="outline" className="md:hidden"
@@ -976,22 +986,25 @@ export default function NotesPage({ scope }: NotesPageProps) {
           className="h-8 w-44 pl-8"
         />
       </div>
+      {aside && <Button size="icon" variant="ghost" aria-label={t('knowledge_ui.desk.assistant')}
+        title={t('knowledge_ui.desk.assistant')} aria-pressed={assistant}
+        onClick={() => dock?.show(assistant ? null : 'assistant')}><PanelRight className="size-4" /></Button>}
       <Button size="sm" variant="outline" onClick={openCreateRoot} disabled={!activeSpaceId}>
-        <FolderPlus className="size-4 mr-1" /> New folder
+        <FolderPlus className="size-4 mr-1" /> {t('knowledge_ui.desk.folder')}
       </Button>
       <Button size="sm" onClick={createNote} disabled={!canCreateNote || creating}>
-        <Plus className="size-4 mr-1" /> {creating ? 'Creating...' : 'New note'}
+        <Plus className="size-4 mr-1" /> {t(creating ? 'knowledge_ui.desk.creating' : 'knowledge_ui.desk.create')}
       </Button>
     </div>
   )
 
   return (
-    <div className="flex flex-col h-full min-h-0">
-      <div className="px-6 pt-5 shrink-0">
+    <div data-notes-workspace="" data-writing={noteId ? "true" : undefined} className="flex flex-col h-full min-h-0">
+      <div className="notes-heading px-3 pt-2 md:px-6 md:pt-4 shrink-0">
         {scope.renderHeader(headerActions)}
       </div>
 
-      <div className="flex-1 min-h-0 flex">
+      <div className="notes-columns relative flex-1 min-h-0 flex">
         <aside
           aria-label="Notes organization"
           className={cn(
@@ -1041,12 +1054,12 @@ export default function NotesPage({ scope }: NotesPageProps) {
             />
           )}
           <Button size="sm" variant="outline" className="mt-2 justify-start" onClick={openCreateRoot} disabled={!activeSpaceId}>
-            <FolderPlus className="size-4 mr-1" /> New folder
+            <FolderPlus className="size-4 mr-1" /> {t('knowledge_ui.desk.folder')}
           </Button>
         </aside>
 
         <div className="flex-1 min-w-0 flex flex-col min-h-0">
-          <div className="md:hidden flex gap-1.5 overflow-x-auto border-b border-border px-3 py-2 shrink-0">
+          <div className="note-folders md:hidden flex gap-1.5 overflow-x-auto border-b border-border px-3 py-2 shrink-0">
             {scopedCollections.map(c => (
               <button
                 key={c.id}
@@ -1074,8 +1087,8 @@ export default function NotesPage({ scope }: NotesPageProps) {
                 type="button"
                 onClick={createNote}
                 disabled={!canCreateNote || creating}
-                aria-label="New note"
-                title="New note"
+                aria-label={t('knowledge_ui.desk.create')}
+                title={t('knowledge_ui.desk.create')}
                 className="ml-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background hover:text-foreground disabled:opacity-40"
               >
                 <Plus className="size-4" />
@@ -1085,14 +1098,14 @@ export default function NotesPage({ scope }: NotesPageProps) {
 
           <div className="relative flex flex-1 min-h-0">
             {noteId && searchQuery && (
-              <section aria-label={t('knowledge_ui.notes_edit.results')}
+              <section data-desktop-results="" aria-label={t('knowledge_ui.notes_edit.results')}
                 className="hidden w-64 shrink-0 border-r border-border bg-card/40 md:block">
                 {listPane}
               </section>
             )}
             {mobileSearch && (
               <section aria-label={t('knowledge_ui.notes_edit.results')}
-                className="absolute inset-0 z-10 flex flex-col bg-background md:hidden">
+                className="absolute inset-0 z-40 flex flex-col bg-background md:hidden">
                 <div className="shrink-0 border-b border-border p-3">
                   <Input autoFocus value={query} onChange={e => setQuery(e.target.value)}
                     onKeyDown={e => { if (e.key === 'Escape') closeMobileSearch() }}
@@ -1112,6 +1125,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
                     .map(id => ({ id, title: titleFor(id) }))}
                   routeHash={location.hash}
                   resolveRelatedPath={resolveRelatedPath}
+                  onRestricted={onRestricted}
                   onNoteResolved={onNoteResolved}
                 />
               ) : (
@@ -1125,10 +1139,12 @@ export default function NotesPage({ scope }: NotesPageProps) {
           <aside
             aria-label="Notes assistant"
             className={cn(
-              'hidden w-[22rem] shrink-0 flex-col border-l border-border bg-card/40 p-3',
-              noteId && searchQuery ? '2xl:flex' : 'xl:flex',
+              'notes-assistant w-[22rem] max-w-full shrink-0 flex-col border-l border-border bg-card p-3',
+              assistant ? 'flex' : 'hidden',
             )}
           >
+            <Button size="icon" variant="ghost" className="self-end" aria-label={t('knowledge_ui.desk.close')}
+              onClick={() => dock?.show(null)}><X className="size-4" /></Button>
             {aside}
           </aside>
         )}

@@ -1,3 +1,4 @@
+import { useAppTranslation } from '../../i18n'
 import { ConversationTextEditor } from './ConversationTextEditor'
 import { useVoiceContinuation, VoiceDestinationContext, type VoiceDestination } from './VoiceContinuation'
 import { ConversationFilePreview } from "./ConversationFilePreview"
@@ -70,7 +71,6 @@ export function ConversationView({
   inputDisabled,
   composerNote,
   composerControls,
-  runHref,
   inputParts = [],
   onInputPartsChange,
   inputAttachmentsEnabled,
@@ -102,7 +102,6 @@ export function ConversationView({
   /** Why the composer is disabled, when there is something worth saying. */
   composerNote?: ReactNode
   composerControls?: ReactNode
-  runHref?: (entry: ConversationEntry) => string | undefined
   inputParts?: ConversationInputPart[]
   inputAttachmentsEnabled?: boolean
   onInputPartsChange?: (parts: ConversationInputPart[]) => void
@@ -148,7 +147,7 @@ export function ConversationView({
         ) : (
           <div className="flex flex-col gap-4">
             {entries.map(entry => (
-              <ConversationEntryView key={entry.id} entry={entry} runHref={runHref?.(entry)} />
+              <ConversationEntryView key={entry.id} entry={entry} />
             ))}
             {pendingControls}
             {/*
@@ -215,11 +214,12 @@ export function ConversationView({
   )
 }
 
-function ConversationEntryView({ entry, runHref }: { entry: ConversationEntry; runHref?: string }) {
+function ConversationEntryView({ entry }: { entry: ConversationEntry }) {
+  const { t } = useAppTranslation()
   if (entry.role === 'assistant' && entry.turn) {
     return (
       <div className="min-w-0" data-message-id={entry.id}>
-        <ConversationTurn turn={entry.turn} runHref={runHref} />
+        <ConversationTurn turn={entry.turn} />
         {entry.extra}
         {entry.runControls && <div className="w-fit min-w-0 max-w-[95%]">{entry.runControls}</div>}
       </div>
@@ -232,7 +232,7 @@ function ConversationEntryView({ entry, runHref }: { entry: ConversationEntry; r
         <MessageContent>
           {entry.error && (
             <span className="flex items-center gap-1.5 text-xs text-destructive">
-              <AlertTriangle className="size-3" /> Could not complete
+              <AlertTriangle className="size-3" /> {t('conversation_ui.turn.failed')}
             </span>
           )}
           <ConversationInputPartsView parts={entry.inputParts} text={entry.content} />

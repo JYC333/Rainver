@@ -55,6 +55,7 @@ import {
   mapPoolMember,
   modelList,
   normalizeBaseUrl,
+  storedBaseUrl,
   optionalTrimmedString,
   orderPoolMembers,
   providerInfoFromRow,
@@ -632,9 +633,10 @@ class PgProviderCommandStore implements ProviderCommandStore {
         "OpenAI Codex providers must be connected through managed subscription OAuth",
       );
     }
+    const previousBase = storedBaseUrl(current.provider_type, current.base_url);
     const baseUrl =
       input.base_url === undefined
-        ? normalizeBaseUrl(providerType, current.base_url)
+        ? normalizeBaseUrl(providerType, previousBase)
         : normalizeBaseUrl(providerType, input.base_url);
     validateBaseUrl(providerType, baseUrl);
     const networkProfileId =
@@ -673,7 +675,7 @@ class PgProviderCommandStore implements ProviderCommandStore {
       // Declared, kept declared under a changed vendor, or pointed at another
       // endpoint: each time the actor is vouching anew that the service it
       // reaches is local, on the Space's behalf.
-      const endpointChanged = baseUrl !== normalizeBaseUrl(current.provider_type, current.base_url)
+      const endpointChanged = baseUrl !== normalizeBaseUrl(current.provider_type, previousBase)
         || (input.claude_compatible_base_url !== undefined
           && (optionalTrimmedString(input.claude_compatible_base_url) ?? null) !== (stringConfig(currentConfig.claude_compatible_base_url) ?? null))
         || (input.openai_compatible_base_url !== undefined

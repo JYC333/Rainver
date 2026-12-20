@@ -5,7 +5,7 @@ import { helperProcessEnv } from "./providerBinding.js";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { HostUsageQuota, RuntimeLoginSpec, RuntimeStateBoundary } from "@rainver/protocol";
+import { subscriptionUsageProbe, type HostUsageQuota, type RuntimeLoginSpec, type RuntimeStateBoundary } from "@rainver/protocol";
 import { OWN_INSTALLATION, readToolManifestSync, type ToolManifest } from "./tools.js";
 import { sanitizeFailure } from "./ambientRedaction.js";
 import { claudeSubscriptionIdentity, codexRpcSubscriptionIdentity, claudeSubscriptionDisplay, codexSubscriptionDisplay, loginFileFingerprint } from "./subscriptionIdentity.js";
@@ -573,6 +573,12 @@ function probeCodex(home: string, manifest: ToolManifest | null, timeoutSeconds:
 
 const CURSOR_USAGE_URL = "https://cursor.com/api/usage-summary";
 
+// Billing boundaries are absolute instants. Never interpret a local clock in the Host timezone.
+function cursorBillingTime(value: unknown): number {
+  return typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/i.test(value)
+    ? Date.parse(value) : NaN;
+}
+
 function cursorSession(value: unknown): { cookie: string; expires: number } | null {
   const token = asRecord(value)?.accessToken;
   if (typeof token !== "string" || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) return null;
@@ -626,7 +632,8 @@ async function probeCursor(home: string, state: RuntimeStateBoundary | null, tim
     const individual = asRecord(summary?.individualUsage);
     const used = cursorPlanPercent(individual?.plan);
     if (used === null) return failed("Cursor usage API did not report a measured individual plan quota.");
-    const reset = typeof summary?.billingCycleEnd === "string" ? Date.parse(summary.billingCycleEnd) : NaN;
+    const start = cursorBillingTime(summary?.billingCycleStart);
+    const reset = cursorBillingTime(summary?.billingCycleEnd);
     if (Number.isFinite(reset) && reset <= Date.now()) return failed("Cursor usage API reported a billing cycle that has already ended.");
     return {
       ...emptyQuota(),
@@ -636,6 +643,7 @@ async function probeCursor(home: string, state: RuntimeStateBoundary | null, tim
         scope: "account",
         label: "Billing cycle",
         used_pct: pct(used),
+        ...(start <= Date.now() && start < reset ? { starts_at: new Date(start).toISOString() } : {}),
         resets: Number.isFinite(reset) ? `Resets ${new Date(reset).toISOString()}` : null,
       }],
     };
@@ -662,36 +670,41 @@ export async function probeUsage(
   reportClaude?: (check: ClaudeQuotaCheck & { elapsed_ms: number }) => void,
 ): Promise<HostUsageQuota> {
   const started = performance.now();
+  // The shared declaration decides which reader, if any, a runtime has. A
+  // runtime without one (OpenCode bills through whichever provider it is
+  // pointed at; MiniMax Code's login exposes no documented quota) is answered
+  // without launching its CLI or reading its login.
+  const reader = subscriptionUsageProbe(frame.runtime_key);
+  if (!reader) return { ...emptyQuota(), error: `${frame.runtime_key} reports no subscription quota.` };
   const copy = copyHome(frame.runtime_key, frame.installation);
   if (!copy) {
-    if (frame.runtime_key === "claude_code") reportClaude?.({ outcome: "copy_missing", elapsed_ms: Math.round(performance.now() - started) });
+    if (reader.probe === "claude_oauth_usage") reportClaude?.({ outcome: "copy_missing", elapsed_ms: Math.round(performance.now() - started) });
     return failed(`This host does not have ${frame.runtime_key} ${frame.installation} installed.`);
   }
-  if (frame.runtime_key === "acp_cursor") return probeCursor(copy.home, frame.state ?? null, frame.timeout_seconds);
-  if (frame.runtime_key === "acp_antigravity_acp") return probeAntigravity(copy.home, frame.state ?? null, frame.timeout_seconds, copy.manifest?.command ?? "agy", copy.manifest?.entry_args ?? []);
-  if (frame.runtime_key === "claude_code") {
-    const path = join(copy.home, frame.state?.home_subdir ?? ".claude", frame.state?.credential_file ?? ".credentials.json");
-    const before = await loginFileFingerprint(path);
-    const check: ClaudeQuotaCheck = { outcome: "measured" };
-    const quota = await probeClaude(path, frame.timeout_seconds, check, frame.force === true);
-    const changed = before !== await loginFileFingerprint(path);
-    if (changed) check.outcome = "credentials_changed";
-    reportClaude?.({ ...check, elapsed_ms: Math.round(performance.now() - started) });
-    if (changed) return { ...failed("The Claude login changed during this check. Refresh usage again."), account: null };
-    return quota;
+  switch (reader.probe) {
+    case "cursor_usage_summary":
+      return probeCursor(copy.home, frame.state ?? null, frame.timeout_seconds);
+    case "antigravity_status_line":
+      return probeAntigravity(copy.home, frame.state ?? null, frame.timeout_seconds, copy.manifest?.command ?? "agy", copy.manifest?.entry_args ?? []);
+    case "claude_oauth_usage": {
+      const path = join(copy.home, frame.state?.home_subdir ?? ".claude", frame.state?.credential_file ?? ".credentials.json");
+      const before = await loginFileFingerprint(path);
+      const check: ClaudeQuotaCheck = { outcome: "measured" };
+      const quota = await probeClaude(path, frame.timeout_seconds, check, frame.force === true && reader.force_refresh === true);
+      const changed = before !== await loginFileFingerprint(path);
+      if (changed) check.outcome = "credentials_changed";
+      reportClaude?.({ ...check, elapsed_ms: Math.round(performance.now() - started) });
+      if (changed) return { ...failed("The Claude login changed during this check. Refresh usage again."), account: null };
+      return quota;
+    }
+    case "codex_app_server": {
+      const path = join(copy.home, ".codex", "auth.json");
+      const before = await loginFileFingerprint(path);
+      const quota = await probeCodex(copy.home, copy.manifest, frame.timeout_seconds);
+      const after = await loginFileFingerprint(path);
+      // A login/token replacement during the RPC makes its account ambiguous.
+      if (before !== after) return { ...failed("The Codex login changed during this check. Refresh usage again."), account: null };
+      return quota;
+    }
   }
-  if (frame.runtime_key === "codex_cli") {
-    const path = join(copy.home, ".codex", "auth.json");
-    const before = await loginFileFingerprint(path);
-    const quota = await probeCodex(copy.home, copy.manifest, frame.timeout_seconds);
-    const after = await loginFileFingerprint(path);
-    // A login/token replacement during the RPC makes its account ambiguous.
-    if (before !== after) return { ...failed("The Codex login changed during this check. Refresh usage again."), account: null };
-    return quota;
-  }
-  // OpenCode bills through whichever provider it is pointed at, and a registry
-  // Agent's limits are its own product's business. Neither has a subscription
-  // quota this host could read; saying so beats an empty panel that reads as a
-  // failure.
-  return { ...emptyQuota(), error: `${frame.runtime_key} reports no subscription quota.` };
 }

@@ -157,8 +157,8 @@ export const ThreadReferenceProvenanceSchema = z.object({
    * Sensitive reads the source conversation held (ADR 0030/0033 §6, e.g. the
    * person's Gmail): whose data it is and which read. Every later Run of the
    * conversation this copy lands in inherits them as its own read taint, so
-   * the copy keeps the source's constraints there — no Memory, nothing
-   * materialized, no outward writes.
+   * the copy keeps the source's constraints there — no Memory, private
+   * outputs.
    */
   sensitive_reads: SensitiveReadProvenanceSchema.optional(),
   /**

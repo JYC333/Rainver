@@ -25,3 +25,6 @@ export {
 } from "./repository.js";
 
 export { STOPPED_MERGE_STATUSES } from "./taskMerges.js";
+// Read by the API plan usage links (`providers/planUsage/links.ts`): the same
+// Host management gate as the subscription quota read, never a second one.
+export { readManagedCliCopies, lockManagedCliCopyIn, type ManagedCliCopy } from "./managedCliCopies.js";

@@ -92,7 +92,7 @@ Reuse / Dependency Check：复用 Inquiry 命令/事务、`task_entity_links`、
 
 | 已核对调用方 | 目标是否收尾、Step 归属、下一步 |
 | --- | --- |
-| `inquiry/routes.ts:89` HTTP Iteration | 新合同必须给 `round_intent=position_only|close_round`；position_only 仅记当前轮认知输入，不结束/搬移任何 Step；close_round 才原子收尾并归属本轮已结束 Steps/当前 primary。下一步默认不开，仅显式 start_next_primary 可开 |
+| `inquiry/routes.ts:89` HTTP Iteration | 新合同必须给 `round_intent=position_only\|close_round`；position_only 仅记当前轮认知输入，不结束/搬移任何 Step；close_round 才原子收尾并归属本轮已结束 Steps/当前 primary。下一步默认不开，仅显式 start_next_primary 可开 |
 | `inquiry/inquirySystemActionExecutors.ts:119` Agent `inquiry.record_conclusion` | 同样必须显式 round_intent；结论文本不代表收尾意图，规则与 HTTP 相同，保留 Run/actor 来源 |
 | `inquiry/signalService.ts:504` Candidate accept | 固定 position_only；服务端不能让 proposed/edits/body 注入收尾或下一步副作用。Candidate 与 Iteration 同事务，Iteration 属采纳时当前轮；原证据保留来源轮/快照，现有 Steps 不结束、不重归属、不开下一步 |
 | `projectWork/updateUndo.ts:153` revert_iteration | 固定 position_only；补偿认知 Iteration 记入当前轮并引用原事件/Iteration，原历史与 Step 归属不动，不收尾、不开下一步。当前立场已被后续修改时拒绝盲目恢复，要求显式重新判断 |
@@ -162,7 +162,7 @@ Task 页与问题页分别通过所属读边界读取另一端可见摘要和回
 | 旧 Iteration/conclusion 写入 | P2：原有实质变化约束保留，HTTP/Agent 旧版本适配按 §4.1 将一次旧结论原子关联一次收尾；Candidate/undo 固定不收尾；新无变化收尾用新合同 | 不放宽认知 guard，不双计轮次 |
 | 旧 Research 调用/记录 | P3：保留 Workflow/Operation/报告身份与 snapshot；由适配边界接入能力合同 | 不新造问题、不重写旧评估或下一步历史 |
 | `/research?research=new&thread=…`、`?tab=focus` | P5：选定问题工作区的研究调用区；缺 Thread 时选择问题，保留设置；无权/不存在按规范提示 | 不仅打开页面就创建问题/调用 |
-| `?tab=reports|runs|reading|checklist` | P5：保留目标 ID、筛选、Thread/Workflow 参数到问题内记录；跨问题走项目级记录 | 不丢查询条件，不猜 Thread |
+| `?tab=reports\|runs\|reading\|checklist` | P5：保留目标 ID、筛选、Thread/Workflow 参数到问题内记录；跨问题走项目级记录 | 不丢查询条件，不猜 Thread |
 | `/research/reports/:reportId` | 保留可直达报告与返回上下文；报告无 Thread 仍项目级可读 | 不强行重定向到任意问题 |
 | `?tab=standing`、`/operations` | standing→问题列表汇总；operations→项目研究运行记录，保留过滤条件 | 不维持第二份问题下一步控制 |
 | 无关联历史记录/无法解析链接 | 项目级只读入口或恰当不可访问提示，保留原 ID；浏览器后退可用 | 不删数据、不以默认问题掩盖错误 |

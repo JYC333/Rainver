@@ -9,6 +9,9 @@ import { MonitoringReadingView } from './MonitoringReadingView'
 export default function MonitoringPanel({ projectId }: { projectId: string }) {
   const { t } = useAppTranslation()
   const [state, setState] = useState<ProjectMonitoringState | null>(null)
+  // A Project may keep several monitorings (ADR 0039 §3); null reads its oldest one.
+  const [monitoringId, setMonitoringId] = useState<string | null>(null)
+  const selected = useRef<string | null>(null)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [paging, setPaging] = useState(false)
@@ -20,12 +23,14 @@ export default function MonitoringPanel({ projectId }: { projectId: string }) {
     const version = ++generation.current
     const epoch = sessionEpoch()
     const isCurrent = () => version === generation.current && epoch === sessionEpoch()
-    void projectMonitoringApi.state(projectId).then(
-      next => { if (isCurrent()) setState(next) },
+    selected.current = monitoringId
+    void projectMonitoringApi.state(projectId, 0, monitoringId).then(
+      // Later refreshes keep reading the monitoring shown, never whichever is oldest then.
+      next => { if (isCurrent()) { selected.current = next.monitoring_id ?? monitoringId; setState(next) } },
       () => { if (isCurrent()) setFailed(true) },
     )
     return () => { generation.current += 1 }
-  }, [projectId])
+  }, [projectId, monitoringId])
 
   async function action(write?: () => Promise<unknown>) {
     const version = ++generation.current
@@ -39,7 +44,7 @@ export default function MonitoringPanel({ projectId }: { projectId: string }) {
     try {
       await write?.()
       if (!isCurrent()) return
-      const next = await projectMonitoringApi.state(projectId)
+      const next = await projectMonitoringApi.state(projectId, 0, selected.current)
       if (isCurrent()) setState(next)
     } catch {
       if (isCurrent()) setFailed(true)
@@ -58,7 +63,7 @@ export default function MonitoringPanel({ projectId }: { projectId: string }) {
     setPaging(true)
     setPageFailed(false)
     try {
-      const next = await projectMonitoringApi.state(projectId, offset)
+      const next = await projectMonitoringApi.state(projectId, offset, selected.current)
       if (!isCurrent()) return
       setState(current => current && {
         ...current,
@@ -77,5 +82,6 @@ export default function MonitoringPanel({ projectId }: { projectId: string }) {
 
   if (failed) return <div role="alert">{t('sourceGoals.errorHint')}<Button onClick={() => void action()}>{t('sourceGoals.retry')}</Button></div>
   if (!state) return <p role="status">{t('sourceGoals.loading')}</p>
-  return <MonitoringReadingView state={state} busy={busy} action={action} more={more} paging={paging} pageFailed={pageFailed} />
+  return <MonitoringReadingView state={state} busy={busy} action={action} more={more} paging={paging} pageFailed={pageFailed}
+    select={id => { if (id !== state.monitoring_id) { setState(null); setMonitoringId(id) } }} />
 }

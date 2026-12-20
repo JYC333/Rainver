@@ -3,24 +3,27 @@ import { Field, k, Notice, touch, type Ctx } from './viewKit';
 import { OriginalDocuments } from './originalDocuments';
 import { ProjectNoteBrowser } from './projectNoteBrowser';
 import { LibraryTab } from './libraryTab';
+import { ReadingTab } from './readingTab';
 import type { Open } from './records';
 
 export function MaterialBrowser({ ctx, onOpen }: { ctx: Ctx; onOpen: Open }) {
   const { Tabs, TabsList, TabsTrigger, TabsContent, t } = ctx.ui;
   const params = new URLSearchParams(ctx.ui.entrySearch);
   const view = params.get('view');
-  const tab = view === 'files' || view === 'originals' || view === 'library' ? view : 'notes';
+  const tab = view === 'files' || view === 'originals' || view === 'library' || view === 'reading' ? view : 'notes';
   return <Tabs value={tab} onValueChange={value => ctx.ui.setEntrySearch(value === 'notes' ? '' : `?view=${value}`)} className="space-y-3">
     <TabsList aria-label={t(k('materials'))} className="h-auto max-w-full flex-wrap justify-start">
       <TabsTrigger value="notes" className={touch}>{t(k('browse_notes'))}</TabsTrigger>
       <TabsTrigger value="files" className={touch}>{t(k('browse_files'))}</TabsTrigger>
       <TabsTrigger value="originals" className={touch}>{t(k('browse_originals'))}</TabsTrigger>
       <TabsTrigger value="library" className={touch}>{t(k('tab.library'))}</TabsTrigger>
+      <TabsTrigger value="reading" className={touch}>{t(k('reading.tab'))}</TabsTrigger>
     </TabsList>
     <TabsContent value="notes"><ProjectNoteBrowser ctx={ctx} /></TabsContent>
     <TabsContent value="files"><ProjectFileBrowser ctx={ctx} /></TabsContent>
     <TabsContent value="originals"><OriginalDocuments ctx={ctx} /></TabsContent>
     <TabsContent value="library"><LibraryTab ctx={ctx} onOpen={onOpen} /></TabsContent>
+    <TabsContent value="reading"><ReadingTab ctx={ctx} /></TabsContent>
   </Tabs>;
 }
 

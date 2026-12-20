@@ -21,7 +21,7 @@
  * need a server→client stream, which this deliberately is not.
  */
 
-type NoteChangedReason = 'capture'
+type NoteChangedReason = 'capture' | 'status' | 'edit'
 
 interface NoteChangedDetail {
   /** The note that changed, when the write landed in one. */

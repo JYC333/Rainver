@@ -1,16 +1,16 @@
 import { monitoringRelevanceInstruction } from './repository.js';
 import { MonitoringAdmissionError, checkMonitoringPermission } from './admission.js';
-import { assertSourceConnectionManageable } from '../../sources/sourceConnectionAccess.js';
+import { admitSourceWorkRun } from '../../projectResources/sourceWork.js';
 import { fingerprintOf } from '../projectOperationIdempotency.js';
 import { assertProjectWriter } from '../access.js';
 import { randomUUID } from 'node:crypto';
-import { ProjectMonitoringConfigSchema } from '@rainver/protocol';
+import { PROJECT_MONITORING_OUTPUTS, ProjectMonitoringConfigSchema } from '@rainver/protocol';
 import { withQueryableTransaction, type Queryable } from '../../routeUtils/common.js';
 import { digestPeriod } from '../../informationDigest/digestPeriod.js';
 export type MonitoringDimension = 'candidates' | 'pages' | 'source_requests' | 'model_runs';
 /** A pending/declined draft must not take control of an existing manual Source. */
 export function monitoringChannelControlClause(spaceExpr: string, channelExpr: string): string {
-  return `EXISTS(SELECT 1 FROM project_information_monitoring_versions mv JOIN projects mp ON mp.id=mv.project_id AND mp.space_id=mv.space_id LEFT JOIN proposals approval ON approval.id=mv.proposal_id AND approval.space_id=mv.space_id WHERE mv.space_id=${spaceExpr} AND mv.source_channel_id=${channelExpr} AND (approval.status='accepted' OR mp.active_information_monitoring_version_id=mv.id))`;
+  return `EXISTS(SELECT 1 FROM project_information_monitoring_versions mv LEFT JOIN project_information_monitorings mm ON mm.id=mv.monitoring_id AND mm.space_id=mv.space_id LEFT JOIN proposals approval ON approval.id=mv.proposal_id AND approval.space_id=mv.space_id WHERE mv.space_id=${spaceExpr} AND mv.source_channel_id=${channelExpr} AND (approval.status='accepted' OR mm.active_version_id=mv.id))`;
 }
 export async function monitoringChannel(db: Queryable, spaceId: string, channelId: string): Promise<boolean> {
   const rows = await db.query(`SELECT 1 WHERE ${monitoringChannelControlClause('$1', '$2')}`, [spaceId, channelId]);
@@ -34,6 +34,18 @@ export function localMonitoringDate(timezone: string, now = new Date()): string 
   const value = (type: string) => parts.find(p => p.type === type)!.value;
   return `${value('year')}-${value('month')}-${value('day')}`;
 }
+const DIMENSIONS: readonly MonitoringDimension[] = ['candidates', 'pages', 'source_requests', 'model_runs'];
+/**
+ * The Project's daily total (ADR 0039 §3): one allowance per Project and local day, shared by all of its monitorings
+ * and never multiplied by adding one. It is the lowest daily limit any confirmed monitoring of the Project carries, so
+ * a new monitoring (approved with its own limits) can only keep or lower what the Project spends in a day.
+ */
+export async function projectDailyLimits(db: Queryable, spaceId: string, projectId: string): Promise<Record<MonitoringDimension, number> | null> {
+  const rows = await db.query<{ config_json: unknown }>(`SELECT v.config_json FROM project_information_monitorings m JOIN project_information_monitoring_versions v ON v.id=m.active_version_id AND v.space_id=m.space_id WHERE m.space_id=$1 AND m.project_id=$2`, [spaceId, projectId]);
+  if (!rows.rows.length) return null;
+  const configs = rows.rows.map(row => ProjectMonitoringConfigSchema.parse(row.config_json));
+  return Object.fromEntries(DIMENSIONS.map(key => [key, Math.min(...configs.map(cfg => cfg.daily[key]))])) as Record<MonitoringDimension, number>;
+}
 /** Short atomic admission; the ordinary operation and work rows remain the audit. Unknown sends stay charged. */
 export async function consumeMonitoringBudget(db: Queryable, spaceId: string, operationId: string, dimension: MonitoringDimension, amount: number): Promise<void> {
   return consumeMonitoringBudgets(db, spaceId, operationId, {
@@ -49,12 +61,15 @@ export async function consumeMonitoringBudgets(db: Queryable, spaceId: string, o
     }>(`SELECT project_id FROM project_operations WHERE id=$1 AND space_id=$2 AND progress_json->>'purpose'='information_monitoring'`, [operationId, spaceId]);
     const projectId = found.rows[0]?.project_id;
     if (!projectId) throw new MonitoringAdmissionError('operation_missing');
-    const p = await tx.query<{
-      information_monitoring_paused: number;
-      active_information_monitoring_version_id: string;
-    }>(`SELECT information_monitoring_paused,active_information_monitoring_version_id FROM projects WHERE id=$1 AND space_id=$2 AND status='active' FOR UPDATE`, [projectId, spaceId]);
+    const p = await tx.query(`SELECT id FROM projects WHERE id=$1 AND space_id=$2 AND status='active' FOR UPDATE`, [projectId, spaceId]);
     if (!p.rows[0]) throw new MonitoringAdmissionError('project_inactive');
-    if (p.rows[0].information_monitoring_paused) throw new MonitoringAdmissionError('paused');
+    // Paused, revoked or changed is read live per monitoring: the Project's other monitorings keep collecting.
+    const m = await tx.query<{
+      paused: number;
+      active_version_id: string | null;
+    }>(`SELECT m.paused,m.active_version_id FROM project_operations o JOIN project_information_monitorings m ON m.id=o.progress_json->>'monitoring_id' AND m.space_id=o.space_id WHERE o.id=$1 AND o.space_id=$2`, [operationId, spaceId]);
+    if (!m.rows[0]?.active_version_id) throw new MonitoringAdmissionError('operation_inactive');
+    if (m.rows[0].paused) throw new MonitoringAdmissionError('paused');
     const r = await tx.query<{
       progress_json: Record<string, unknown>;
       status: string;
@@ -67,17 +82,18 @@ export async function consumeMonitoringBudgets(db: Queryable, spaceId: string, o
     await checkMonitoringPermission(() => assertProjectWriter(tx, spaceId, projectId, op.created_by_user_id));
     const frozen = await tx.query<{
       source_connection_id: string;
-    }>(`SELECT sc.id AS source_connection_id FROM project_information_monitoring_versions v LEFT JOIN source_search_specs ss ON ss.source_channel_id=v.source_channel_id AND ss.space_id=v.space_id JOIN source_channels ch ON ch.id=v.source_channel_id AND ch.space_id=v.space_id JOIN source_connections sc ON sc.id=ch.source_connection_id AND sc.space_id=ch.space_id WHERE v.id=$1 AND v.space_id=$2 AND COALESCE(ss.query_fingerprint,ch.query_fingerprint)=v.query_fingerprint AND ss.research_query_attempt_id IS NULL AND ch.status='active' AND ch.fetch_frequency='manual' AND sc.status='active' AND sc.capture_policy='reference_only' AND (COALESCE(v.config_json->>'incremental_strategy','new_items')<>'page_changes' OR sc.policy_json->>'retention_policy' IN ('full_text','full_snapshot')) AND EXISTS(SELECT 1 FROM project_source_bindings b WHERE b.project_id=v.project_id AND b.space_id=v.space_id AND b.source_channel_id=v.source_channel_id AND b.status='active' AND b.standing_comparison_enabled=false)`, [op.progress_json.version_id, spaceId]);
+      source_channel_id: string;
+    }>(`SELECT sc.id AS source_connection_id,v.source_channel_id FROM project_information_monitoring_versions v LEFT JOIN source_search_specs ss ON ss.source_channel_id=v.source_channel_id AND ss.space_id=v.space_id JOIN source_channels ch ON ch.id=v.source_channel_id AND ch.space_id=v.space_id JOIN source_connections sc ON sc.id=ch.source_connection_id AND sc.space_id=ch.space_id WHERE v.id=$1 AND v.space_id=$2 AND COALESCE(ss.query_fingerprint,ch.query_fingerprint)=v.query_fingerprint AND ss.research_query_attempt_id IS NULL AND ch.status='active' AND ch.fetch_frequency='manual' AND sc.status='active' AND sc.capture_policy='reference_only' AND (COALESCE(v.config_json->>'incremental_strategy','new_items')<>'page_changes' OR sc.policy_json->>'retention_policy' IN ('full_text','full_snapshot')) AND EXISTS(SELECT 1 FROM project_source_bindings b WHERE b.project_id=v.project_id AND b.space_id=v.space_id AND b.source_channel_id=v.source_channel_id AND b.status='active' AND b.standing_comparison_enabled=false)`, [op.progress_json.version_id, spaceId]);
     if (!frozen.rows[0]) throw new MonitoringAdmissionError('source_changed');
-    await checkMonitoringPermission(() => assertSourceConnectionManageable(tx, {
-      spaceId,
-      userId: op.created_by_user_id
-    }, frozen.rows[0]!.source_connection_id));
+    // Every dispatch reads the Source as the person this collection runs as: its manager, or within its owner's offer.
+    await checkMonitoringPermission(() => admitSourceWorkRun(tx, { spaceId, userId: op.created_by_user_id }, {
+      channelId: frozen.rows[0]!.source_channel_id, projectId, purpose: 'project_monitoring', subjectId: String(op.progress_json.monitoring_id), outputs: PROJECT_MONITORING_OUTPUTS }));
     const cfg = ProjectMonitoringConfigSchema.parse(op.progress_json.config);
     const latest = await tx.query<{
       config_json: unknown;
-    }>(`SELECT config_json FROM project_information_monitoring_versions WHERE id=$1 AND space_id=$2`, [p.rows[0].active_information_monitoring_version_id, spaceId]);
+    }>(`SELECT config_json FROM project_information_monitoring_versions WHERE id=$1 AND space_id=$2`, [m.rows[0].active_version_id, spaceId]);
     const current = latest.rows[0] ? ProjectMonitoringConfigSchema.parse(latest.rows[0].config_json) : cfg;
+    const projectDaily = await projectDailyLimits(tx, spaceId, projectId);
     const day = localMonitoringDate(cfg.timezone);
     const period = digestPeriod(day, cfg.timezone);
     await tx.query(`SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, [`monitoring-budget:${spaceId}:${projectId}`]);
@@ -112,7 +128,7 @@ export async function consumeMonitoringBudgets(db: Queryable, spaceId: string, o
     const used = (op.progress_json.used ?? {}) as Record<string, number>;
     for (const [key, amount] of Object.entries(amounts)) {
       const dimension = key as MonitoringDimension;
-      if (!Number.isInteger(amount) || amount < 1 || (daily[dimension] ?? 0) + amount > Math.min(cfg.daily[dimension], current.daily[dimension]) || (used[dimension] ?? 0) + amount > Math.min(cfg.batch[dimension], current.batch[dimension])) throw new MonitoringAdmissionError('budget');
+      if (!Number.isInteger(amount) || amount < 1 || (daily[dimension] ?? 0) + amount > Math.min(cfg.daily[dimension], current.daily[dimension], projectDaily?.[dimension] ?? Infinity) || (used[dimension] ?? 0) + amount > Math.min(cfg.batch[dimension], current.batch[dimension])) throw new MonitoringAdmissionError('budget');
     }
     for (const [key, amount] of Object.entries(amounts)) {
       const dimension = key as MonitoringDimension;

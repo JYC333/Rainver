@@ -1,5 +1,5 @@
 import { DOMSerializer, type Schema } from '@tiptap/pm/model'
-import { NOTE_BLOCK_REFERENCE_NODE, NOTE_QUERY_NODE } from '@rainver/protocol'
+import { NOTE_BLOCK_REFERENCE_NODE, NOTE_POINTER_NODE, NOTE_QUERY_NODE } from '@rainver/protocol'
 import { safeAppPath, safeHttpUrl } from '../../lib/safeHttpUrl'
 import type { Note } from '../../types/api'
 import { normalizeNoteDocument } from './document'
@@ -33,6 +33,7 @@ export function manuscript(notes: ManuscriptSource[], schema: Schema, title: str
   // Use authored blocks only. Live previews and query matches have separate readers.
   const serializer = new DOMSerializer({
     ...base.nodes,
+    [NOTE_POINTER_NODE]: () => ['i', labels.reference],
     [NOTE_BLOCK_REFERENCE_NODE]: () => ['p', ['i', labels.reference]],
     [NOTE_QUERY_NODE]: () => ['p', ['i', labels.query]],
   }, {

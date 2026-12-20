@@ -10,8 +10,8 @@ import {
   type HandlerVersionRow,
 } from "./customSourceHandlerRepository.js";
 import {
-  getSourceChannelScanTask,
-  upsertSourceChannelScanTask,
+  getChannelCollectionTask,
+  syncChannelCollectionSchedule,
 } from "../sourceConnectionScheduler.js";
 import { resolveRequestedSourceSchedule } from "../sourceScheduleInput.js";
 import { assertDeclarativeHandlerVersion } from "./customSourceCreateFlowService.js";
@@ -289,7 +289,7 @@ async function activateHandlerVersion(
       RETURNING ${HANDLER_VERSION_COLUMNS}`,
     [version.id, context.proposal.space_id, now],
   );
-  const existingScheduleTask = await getSourceChannelScanTask(context.db, connection.channel_id);
+  const existingScheduleTask = await getChannelCollectionTask(context.db, connection.channel_id);
   const schedule = resolveRequestedSourceSchedule({
     body: { next_check_at: payload.next_check_at, schedule_rule: payload.schedule_rule },
     status: "active",
@@ -314,17 +314,7 @@ async function activateHandlerVersion(
       `UPDATE source_channels SET status='active', schedule_rule_json=$3::jsonb, updated_at=$4 WHERE id=$1 AND space_id=$2`,
       [connection.channel_id, context.proposal.space_id, JSON.stringify(schedule.scheduleRule ?? null), now],
     );
-    await upsertSourceChannelScanTask(context.db, {
-      channel: {
-        id: connection.channel_id,
-        space_id: context.proposal.space_id,
-        owner_user_id: connection.owner_user_id,
-        status: "active",
-        fetch_frequency: connection.fetch_frequency,
-      },
-      nextRunAt: schedule.nextRunAt,
-      updatedAt: now,
-    });
+    await syncChannelCollectionSchedule(context.db, connection.channel_id, { nextRunAt: schedule.nextRunAt, resume: true });
   }
   return updated.rows[0]!;
 }

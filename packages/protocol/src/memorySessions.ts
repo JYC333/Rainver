@@ -33,6 +33,7 @@ export const SessionOutSchema = z
     project_folder_id: IdSchema.nullish(),
     project_id: IdSchema.nullish(),
     room_id: IdSchema.nullish(),
+    notebook_chat: z.literal(true).optional(),
     /** Direct-conversation list only: the Agent that conversation is held with, if any. */
     agent_id: IdSchema.nullish(),
     title: z.string().nullish(),
@@ -125,6 +126,7 @@ const CommonMessageMetadata = {
   /** Notebook chat: the reply reports a failed Run rather than an answer. */
   error: z.boolean().nullish(),
   /** Notebook chat: the note this reply edited, and whether it conflicted. */
+  notebook_review: z.literal(true).optional(),
   notebook_edit: z.object({
     note_id: IdSchema,
     version: z.number().int(),
@@ -134,9 +136,11 @@ const CommonMessageMetadata = {
 
 /** A person speaking, or an Agent replying. The default. */
 export const ConversationMessageMetadataSchema = z.object({
+  /** The server's own record of a failed turn, not a reply (RUN_NOTICE_KEY in runNotices.ts). */
+  run_notice: z.literal("failed").optional(),
   gmail_result: z.literal(true).optional(),
   gmail_digest: z.object({ digest_id: IdSchema, delivery_id: IdSchema, kind: z.enum(["daily", "rule", "application"]) }).strict().optional(),
-  shared_from: z.literal("private_gmail_summary").optional(),
+  shared_from: z.enum(["private_gmail_summary", "private_assistant_excerpt"]).optional(),
   /** Shared Gmail text: the source Project and the source Run's sensitive reads, which this conversation's later Runs inherit. */
   source_project_id: IdSchema.optional(),
   sensitive_reads: SensitiveReadProvenanceSchema.optional(),
@@ -349,6 +353,54 @@ export type ConversationBackendBinding = z.infer<
   typeof ConversationBackendBindingSchema
 >;
 
+const ConversationModelChoiceSchema = z.object({
+  value: z.string().trim().min(1),
+  name: z.string().trim().min(1),
+}).strict();
+
+/**
+ * The two model sources an OpenCode conversation can show side by side.
+ * `service` is the authorized model service. `native_free` is the installation's
+ * probed list intersected with the models that copy's own model list prices at
+ * zero, not every native-account model. `prices_unverified` means the Host did
+ * not report that list (an older daemon, or the copy could not answer), so no
+ * model is offered as free.
+ */
+export const ConversationModelSourcesSchema = z.object({
+  current: z.enum(["service", "native_free"]),
+  service: z.object({
+    /** The service shown beside this conversation. Confirmation must send this id back. */
+    provider_id: IdSchema.nullable(),
+    provider_name: z.string().nullable(),
+    models: z.array(ConversationModelChoiceSchema),
+    unavailable: z.enum(["provider_unavailable"]).nullable(),
+  }).strict().nullable(),
+  native_free: z.object({
+    models: z.array(ConversationModelChoiceSchema),
+    unavailable: z.enum(["none_listed", "prices_unverified"]).nullable(),
+  }).strict().nullable(),
+}).strict();
+export type ConversationModelSources = z.infer<typeof ConversationModelSourcesSchema>;
+
+/**
+ * A person's confirmed move of this conversation between those two sources.
+ * A service confirmation names the provider that was shown. A later profile
+ * edit does not retarget that confirmation.
+ */
+export const ConversationModelSourceSwitchSchema = z.object({
+  source: z.enum(["native_free", "service"]),
+  model: z.string().trim().min(1).max(200),
+  provider_id: IdSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.source === "service" && !value.provider_id) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Confirm the model service that was shown", path: ["provider_id"] });
+  }
+  if (value.source === "native_free" && value.provider_id !== undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "A free-model confirmation does not name a model service", path: ["provider_id"] });
+  }
+});
+export type ConversationModelSourceSwitch = z.infer<typeof ConversationModelSourceSwitchSchema>;
+
 export const ConversationBackendOptionSchema = z.object({
   runtime_profile_id: IdSchema,
   name: z.string().trim().min(1),
@@ -370,6 +422,12 @@ export const ConversationBackendOptionSchema = z.object({
   host_online: z.boolean().nullish().optional(),
   host_owner_is_me: z.boolean().nullish().optional(),
   session_config_options: z.array(RuntimeSessionConfigOptionSchema).optional(),
+  /**
+   * Present only for an OpenCode conversation that is on a model service, or
+   * that this person moved to OpenCode's free models. The service select stays
+   * in `session_config_options`; free models are not appended to it.
+   */
+  model_sources: ConversationModelSourcesSchema.optional(),
   prompt_capabilities: z.object({
     image: z.boolean().nullable(),
     embedded_context: z.boolean().nullable(),
@@ -380,14 +438,42 @@ export type ConversationBackendOption = z.infer<
   typeof ConversationBackendOptionSchema
 >;
 
+/** A model backend by identity: whose account or Provider answers, and with which model. */
+const ConversationBackendIdentitySchema = z.object({
+  backend_mode: z.enum(["runtime_native", "model_provider"]),
+  model_provider_id: IdSchema.nullable(),
+  model_name: z.string().nullable(),
+}).strict();
+export type ConversationBackendIdentity = z.infer<typeof ConversationBackendIdentitySchema>;
+
 export const ConversationSessionConfigSaveSchema = z.object({
   allow_quota_model_switch: z.boolean().optional(),
   session_id: IdSchema,
   runtime_profile_id: IdSchema,
   session_config: z.array(RuntimeSessionConfigSelectionSchema).max(32),
+  /**
+   * Switch this conversation to the backend the Agent's Profile names now. The
+   * value is the one the person confirmed; a Profile edited since is refused.
+   */
+  adopt_backend: ConversationBackendIdentitySchema.optional(),
+  /** Move this conversation between its model service and OpenCode's free models. */
+  model_source: ConversationModelSourceSwitchSchema.optional(),
 }).strict();
 
+/**
+ * A started conversation keeps the backend it froze when the Agent's Profile is
+ * edited. This names both, so a person can switch it on purpose.
+ */
+export const ConversationBackendChangeSchema = z.object({
+  pinned: ConversationBackendIdentitySchema.extend({ provider_name: z.string().nullable() }).strict(),
+  current: ConversationBackendIdentitySchema.extend({ provider_name: z.string().nullable() }).strict(),
+  /** Why the switch is not offered now, or null. */
+  blocked: z.enum(["provider_unavailable", "runtime_unavailable"]).nullable(),
+}).strict();
+export type ConversationBackendChange = z.infer<typeof ConversationBackendChangeSchema>;
+
 export const ConversationBackendCatalogSchema = z.object({
+  backend_change: ConversationBackendChangeSchema.optional(),
   allow_quota_model_switch: z.boolean().optional(),
   allow_quota_auto_continue: z.boolean().optional(),
   project_draft: z.literal(true).optional(),

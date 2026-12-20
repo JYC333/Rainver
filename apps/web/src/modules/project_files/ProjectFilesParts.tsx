@@ -6,20 +6,20 @@ import { useAppTranslation } from '../../i18n'
 import { formatBytes } from '../../i18n/format'
 
 export const STATUS_VARIANT: Record<string, string> = {
-  modified:  'bg-amber-500/15 text-amber-600',
-  added:     'bg-emerald-500/15 text-emerald-600',
-  deleted:   'bg-red-500/15 text-red-600',
-  untracked: 'bg-blue-500/15 text-blue-600',
-  renamed:   'bg-purple-500/15 text-purple-600',
+  modified:  'bg-warning/5 text-warning',
+  added:     'bg-success/5 text-success',
+  deleted:   'bg-destructive/5 text-destructive',
+  untracked: 'bg-success/5 text-success',
+  renamed:   'bg-accent text-accent-foreground',
 }
 
 /** Text colour and one-letter marker per Git status, the way an editor's explorer tints changed files. */
 const STATUS_TEXT: Record<string, { className: string; letter: string }> = {
-  modified:  { className: 'text-amber-600 dark:text-amber-400', letter: 'M' },
-  added:     { className: 'text-emerald-600 dark:text-emerald-400', letter: 'A' },
-  untracked: { className: 'text-emerald-600 dark:text-emerald-400', letter: 'U' },
-  deleted:   { className: 'text-red-600 dark:text-red-400', letter: 'D' },
-  renamed:   { className: 'text-purple-600 dark:text-purple-400', letter: 'R' },
+  modified:  { className: 'text-warning', letter: 'M' },
+  added:     { className: 'text-success', letter: 'A' },
+  untracked: { className: 'text-success', letter: 'U' },
+  deleted:   { className: 'text-destructive', letter: 'D' },
+  renamed:   { className: 'text-accent-foreground', letter: 'R' },
 }
 
 /** `git status` paths keyed for tree lookup; an untracked directory (`dir/`) covers everything beneath it. */
@@ -129,9 +129,9 @@ export function FileTreeNode({
       >
         <FileCode className="size-3 shrink-0 opacity-60" />
         <span className="truncate">{node.name}</span>
-        <span className="ml-auto pr-2 flex items-center gap-1.5 text-[10px]">
+        <span className="ml-auto pr-2 flex items-center gap-1.5 text-xs">
           {node.size !== undefined && (
-            <span className="opacity-40">
+            <span className="text-muted-foreground">
               {formatBytes(node.size)}
             </span>
           )}

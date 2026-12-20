@@ -1691,6 +1691,126 @@ describe('Project chat sidecar', () => {
     expect(localStorage.getItem(`project.sidecar.${PROJECT}.open`)).toBe('true')
   })
 
+  it('waits behind its button between phone and wide, and remembers only what this person chose', async () => {
+    const key = `project.sidecar.${PROJECT}.open`
+    window.matchMedia = ((query: string) => ({
+      matches: query === '(max-width: 1279px)', media: query, onchange: null,
+      addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+    })) as typeof window.matchMedia
+    const first = renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+    const open = await screen.findByRole('button', { name: 'Open Project chat' })
+    expect(screen.queryByTestId('project-chat-sidecar')).not.toBeInTheDocument()
+    // The default is not a choice: a wide window later still opens it.
+    expect(localStorage.getItem(key)).toBeNull()
+    fireEvent.click(open)
+    expect(await screen.findByTestId('project-chat-sidecar')).toBeInTheDocument()
+    expect(localStorage.getItem(key)).toBe('true')
+    first.unmount()
+    renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+    expect(await screen.findByTestId('project-chat-sidecar')).toBeInTheDocument()
+  })
+
+  describe('while the window changes width', () => {
+    const open = `project.sidecar.${PROJECT}.open`
+    const panel = () => screen.queryByTestId('project-chat-sidecar')
+    const opener = () => screen.queryByRole('button', { name: 'Open Project chat' })
+    let resizeTo: (width: number) => void
+    beforeEach(() => {
+      let width = 1440
+      const lists = new Set<() => void>()
+      window.matchMedia = ((query: string) => ({
+        get matches() {
+          const max = /max-width:\s*(\d+)/.exec(query), min = /min-width:\s*(\d+)/.exec(query)
+          return (!max || width <= Number(max[1])) && (!min || width >= Number(min[1]))
+        },
+        media: query, onchange: null, addListener: () => {}, removeListener: () => {},
+        addEventListener: (_: string, changed: () => void) => lists.add(changed), removeEventListener: (_: string, changed: () => void) => lists.delete(changed), dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia
+      resizeTo = next => act(() => { width = next; for (const changed of [...lists]) changed() })
+    })
+
+    it('follows the width until the person chooses, keeps the draft and records no choice of its own', async () => {
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      const composer = await screen.findByRole('textbox', { name: 'Room message' })
+      fireEvent.change(composer, { target: { value: 'Half a thought' } })
+      composer.focus()
+      const reads = vi.mocked(projectsApi.mainlineRoom).mock.calls.length
+      resizeTo(1100)
+      expect(panel()).not.toBeInTheDocument()
+      expect(composer).not.toBeVisible()
+      expect(opener()).toHaveFocus()
+      resizeTo(1440)
+      expect(panel()).toBeInTheDocument()
+      expect(screen.getByRole('textbox', { name: 'Room message' })).toBe(composer)
+      expect(composer).toBeVisible()
+      expect(composer).toHaveValue('Half a thought')
+      expect(vi.mocked(projectsApi.mainlineRoom).mock.calls.length).toBe(reads)
+      expect(localStorage.getItem(open)).toBeNull()
+    })
+
+    it.each([['open', true], ['closed', false]])('leaves a panel the person left %s alone at every width', async (_case, chosen) => {
+      localStorage.setItem(open, String(chosen))
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      await waitFor(() => expect(Boolean(panel())).toBe(chosen))
+      for (const width of [1100, 1024, 1300, 1440]) {
+        resizeTo(width)
+        expect(Boolean(panel()), `${width}px`).toBe(chosen)
+        expect(localStorage.getItem(open)).toBe(String(chosen))
+      }
+    })
+
+    it('opens a panel the width put away on request, with the draft still in it', async () => {
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      fireEvent.change(await screen.findByRole('textbox', { name: 'Room message' }), { target: { value: 'Half a thought' } })
+      resizeTo(1100)
+      fireEvent.click(opener()!)
+      expect(panel()).toBeInTheDocument()
+      expect(screen.getByRole('textbox', { name: 'Room message' })).toHaveValue('Half a thought')
+      expect(localStorage.getItem(open)).toBe('true')
+    })
+
+    it('is drawn no wider than the page beside it allows, and keeps the width the person set', async () => {
+      localStorage.setItem('project.sidecar.width', '640')
+      let row = 900
+      const measured = new Set<() => void>()
+      const entry = { contentRect: { width: 0, height: 0 } }
+      vi.stubGlobal('ResizeObserver', class { constructor(changed: (entries: unknown[]) => void) { measured.add(() => changed([entry])) } observe() {} unobserve() {} disconnect() {} })
+      const clientWidth = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) { return this.dataset.projectRow !== undefined ? row : 0 })
+      try {
+        render(<MemoryRouter initialEntries={[`/spaces/space-1/projects/${PROJECT}/board`]}><Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/*" element={<div data-project-row><ProjectChatSidecar /></div>} />
+        </Routes></MemoryRouter>)
+        const handle = await screen.findByRole('separator', { name: 'Resize Project chat' })
+        const now = () => handle.getAttribute('aria-valuenow')
+        // jsdom's PointerEvent carries no position.
+        const pointer = (target: Node, type: string, clientX: number) => fireEvent(target, new MouseEvent(type, { bubbles: true, cancelable: true, clientX }))
+        expect([now(), handle.getAttribute('aria-valuemax')]).toEqual(['480', '480'])
+        fireEvent.keyDown(handle, { key: 'ArrowLeft' })
+        expect(localStorage.getItem('project.sidecar.width')).toBe('640')
+        // A drag against the limit likewise; one that comes back to where it began ends there.
+        pointer(handle, 'pointerdown', 500)
+        pointer(document, 'pointermove', 200)
+        expect([now(), localStorage.getItem('project.sidecar.width')]).toEqual(['480', '640'])
+        pointer(document, 'pointerup', 0)
+        const to = (next: number) => act(() => { row = next; for (const changed of measured) changed() })
+        to(1200)
+        expect(now()).toBe('640')
+        to(600)
+        expect(now()).toBe('288')
+        to(900)
+        expect(localStorage.getItem('project.sidecar.width')).toBe('640')
+        fireEvent.keyDown(handle, { key: 'ArrowRight' })
+        expect([now(), localStorage.getItem('project.sidecar.width')]).toEqual(['464', '464'])
+        pointer(handle, 'pointerdown', 500)
+        pointer(document, 'pointermove', 520)
+        expect(now()).toBe('444')
+        pointer(document, 'pointermove', 500)
+        pointer(document, 'pointerup', 0)
+        expect([now(), localStorage.getItem('project.sidecar.width')]).toEqual(['464', '464'])
+      } finally { clientWidth.mockRestore(); vi.unstubAllGlobals() }
+    })
+  })
+
   it('stays out of the Rooms Area, which is already the Room', async () => {
     renderAt(`/spaces/space-1/projects/${PROJECT}/rooms`)
     expect(screen.queryByTestId('project-chat-sidecar')).not.toBeInTheDocument()

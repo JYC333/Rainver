@@ -81,6 +81,7 @@ succeeded runs. It returns one space-scoped aggregate containing:
 - execution kind and selected `runtime_key`/Profile summary (Agent Runs only)
 - `ModelProvider` summary without secrets
 - safe Invocation Snapshot metadata, hashes, source refs, acknowledgements, and redaction metadata without raw rendered context text
+- `context_trace` (`run_context_trace.v1`): live-reauthorized per-attempt context diagnostics separating `planned` context & window trimming, `actual` Note recall & ACP dispatch stage evidence (`last_confirmed_stage`), and `unobservable` model/vendor boundaries — without raw bodies, titles, search terms, prompts, or secrets; withheld (`withheld: true`) for `summary` viewers and backward-compatible with historical Runs
 - ordered `RunStep`
 - ordered `RunEvent`
 - linked artifact summaries without artifact content
@@ -107,8 +108,8 @@ its selector key, an HMAC of the selector before evidence redaction); the
 stored event keeps them. An account read's stored selector is served as a
 reader may see it (`publicAccountSelection`): only the path params its route
 names, and a credential-shaped query name an older receipt kept redacted.
-Run Detail renders this view separately from phase audit data.
-It opens on logical I/O, with routing/model/profile provenance, verification,
+Run Detail opens on the **Input / output** tab for this view.
+The page keeps routing/model/profile provenance, verification,
 attempt/fallback evidence, Artifacts, Proposals, and actionable review recovery
 available without exposing physical Exchange paths or hidden rendered context.
 
@@ -447,6 +448,12 @@ themselves waiting, directly or through others, for the caller is refused
 message is parked behind the first at creation, so the first waiting on
 `current_turn` would otherwise never wake.
 
+The default `own_delegations` result feed is incremental across immediate
+reads and parked resumes. Per-Run delivery records serialize competing
+immediate readers after authorization. A mixed batch returns pending IDs
+and delivers the results together on wake. Explicit `run_ids` can reread a
+result. See [handoff budgets](../modules/agents.md).
+
 Product UI room messages create one manager/root run for an initialized
 Conversation, not at Room creation. Conversation setup is an explicit draft
 action that pins execution before the first message. The room `goal` is optional, can be edited after creation, and
@@ -588,58 +595,73 @@ unknown. A vendor reset timestamp or declared relative delay is preferred to a
 clock; an unzoned clock requires the executing Host's timezone. Missing timezone
 does not fall back to the application server's clock.
 
-An execution-time `subscription_quota_exhausted` refusal can park a bounded
-successor attempt through `rooms/quotaRecovery.ts` and the existing
-`waiting_for_quota` gate. The failed attempt and its usage remain intact; the
-Run stays queued without a new job, releases its dispatch lock and conversation
-turn, and is not projected as terminal to its parent. A task contract or an
-explicit task-scoped collaboration defaults to automatic continuation; ordinary
-chat defaults to a paused choice unless the instructing person enabled automatic
-continuation in Conversation settings. The user's conversation preference is
-rechecked before admission when it is the source of continuation consent.
-Managed fail-fast work retains its own failure
-surface. The existing attempt and cost caps still apply, and quota recovery
-always uses the same route, without a model/funding fallback or a new
-collaboration budget.
+<a id="quota-recovery"></a>
+On `subscription_quota_exhausted`, the Supervisor can park a native-login Agent
+Run in `waiting_for_quota` within its attempt and cost caps. Managed fail-fast
+work keeps its own failure path. The failed attempt and usage remain intact.
+The Run stays queued without a successor Job, releases its dispatch lock and
+conversation turn, and remains nonterminal to its parent. Recovery grants no
+new collaboration budget. Despite the `retry_same_route` label,
+[routing](ROUTING.md#scoring-and-retry) can select another Profile.
 
-The marker's typed `recovery` records the choice, refusal/intent times, next
-check, seven-day expiry and pause reason. The existing minute pass reads due,
-enabled recoveries only. A known vendor reset permits one bounded attempt;
-newer telemetry or a later CLI refusal showing a full window postpones it.
-Refusal-derived readings retain the refusal's timestamp. Admission considers
-the fullest window that has not reset; equal percentages use the later or
-unknown reset, so one reset cannot bypass another exhausted window. Cached
-usage displays retain the original reading. Without a reset, only a
-new readable quota below the Space's reserve line can release it. Unresolved checks back off at
-least fifteen minutes. Recovery admissions serialize per login and wait behind
-active work on that account. New user messages, closed/blocked tasks, lost
-membership/Project write authority, edits to the task or a cancelled collaboration pause recovery;
-dispatch still performs normal policy, Profile and fresh context authorization.
-Expiry pauses the choice rather than starting old work later.
+Matching [advance switch consent](../modules/runtime-adapters.md#quota-model-switch)
+enables `auto_continue` even without an eligible alternative. Otherwise a Task
+contract or explicit Task-scoped collaboration supplies continuation intent.
+Other chats default to paused unless the instructing user (or owner in their
+absence) enabled Conversation auto-continue. Admission rechecks a setting only
+while it supplies consent and pauses recovery if it no longer applies.
 
-Recovery admission creates a job for the successor physical attempt while
-holding the Run row lock. It never reuses the failed attempt's still-finishing
-job; clearing the waiting marker and enqueueing the successor commit together.
+`PATCH /api/v1/runs/:runId/quota-recovery` requires Run visibility and owner or
+instructing-user authority. The body requires boolean `auto_continue` and accepts
+optional boolean `switch_model`. A one-time `switch_model: true` requires
+`auto_continue: true` (otherwise 422). The server rechecks the alternative and
+returns 409 if none qualifies or this retry already has a switch selection.
+`auto_continue: false` pauses without losing progress or the selected model.
+Explicit `auto_continue: true` replaces settings-based consent for this retry,
+clears the pause and renews intent and the seven-day expiry. The next check
+is due now unless an unswitched retry has a future reset. The Run row lock
+serializes edits with admission. After admission the command returns 409 and
+directs the person to stop the active Run.
 
-`PATCH /api/v1/runs/:runId/quota-recovery` accepts only `auto_continue` and uses
-the existing owner/instructing-user command rule. Its row lock serializes with
-admission: disabling persists without discarding progress; enabling renews the
-person's intent. After admission it returns 409 and directs the person to stop
-the active Run. Generic execution, FIFO and reserve overrides cannot erase or
-bypass an interrupted Run's choice. Normal Stop cancels the Run altogether.
-The same scoped controls appear in the transcript, its fixed bottom activity
-bar, and Run detail. A queued quota hold is a blocked Turn with `blocked_on =
+The minute pass checks only enabled, due recoveries. `recovery` records refusal
+and intent times, next check, expiry and pause reason. Admission uses the fullest
+unreset window, preferring later or unknown resets on ties. Cached displays keep
+the original reading and refusal-derived windows retain the refusal timestamp.
+
+- With `switched_model`, the first check is due immediately. The quota check
+  passes only for a missing window, a refusal-derived reading or utilization
+  below the Space reserve line. A measured window at or above it still blocks.
+- Otherwise recovery needs a below-reserve reading newer than the refusal or
+  a recorded reset that has passed. A newer window at or above reserve
+  (including a later CLI refusal) with a future or unknown reset postpones
+  that bounded attempt.
+
+Unresolved quota checks back off at least fifteen minutes. Recovery pauses on
+expiry, new user messages, Task edits, closure, blocks or review holds, paused,
+cancelled or failed groups, or loss of membership, Task read or Project write
+access. Admission rechecks retained-session eligibility for a switch, serializes by
+login and waits for a free account, conversation turn and dispatch lock. Only
+then does it clear the marker and enqueue a fresh successor Job atomically
+under the Run lock. Dispatch still checks policy, Profile and fresh context
+authority. Generic execution, FIFO and reserve overrides cannot bypass the
+choice. Normal Stop cancels the Run altogether.
+The same scoped controls appear in the transcript and its fixed bottom activity
+bar. A queued quota hold is a blocked Turn with `blocked_on =
 quota`, not active model work. The retry context requires inspecting completed
 actions/current files before continuing; external CLI side effects still have
 no universal exactly-once guarantee, and uncertain outcomes need the person.
 
-`runs` is the logical execution record; `run_attempts` is the physical
-execution record. The first dispatch claims a pre-created queued attempt when
-available. A Run with no attempt row is recorded as attempt 1. A retry never creates
-a second logical Run: it records the completed attempt, writes an idempotent
-`run_supervisor_decisions` row, and queues the next attempt. When C2 has a
-persisted fallback chain, the next untried eligible profile is selected and
-stamped for that attempt; an explicit profile remains a hard pin.
+A logical Run owns physical `run_attempts`. First dispatch claims queued
+attempt 1 when available. The [Supervisor](../../server/src/modules/runs/supervisor.ts)
+backfills a missing first attempt and records at most one decision per attempt.
+It labels a retry `retry_fallback_route` if the latest route decision has a
+selection and an untried chain member. Otherwise it uses `retry_same_route`.
+Orphaned controller loss and prepared quota recovery skip that check and
+use `retry_same_route`.
+[Routing](ROUTING.md#scoring-and-retry) selects and stamps the Profile.
+Both retry decisions queue a new attempt on the same Run and supersede prior
+Jobs. The Supervisor ensures an `agent_run` Job immediately except for quota
+recovery, which holds the queued Run until admission creates the Job.
 
 The supervisor retries classified transient failures plus explicit
 semantic rejection, deterministic verification failure, and required Run
@@ -655,12 +677,20 @@ superseded it, the earlier finalization leaves domain reconciliation to the
 successor's own finalization, even if another worker has already finished it.
 The superseded finalization closes its own completion gate without running
 reconcilers, because it owes no further domain settlement.
-It respects the `max_attempts` cap and aggregate run cost cap. A retry receives
-the original task plus bounded prior-attempt reason context; a grouped/Room Run
-is not projected terminal while the Supervisor has requeued it. Exhaustion,
-non-retryable failures, missing retry identity, and budget exhaustion move the
-logical Run to `waiting_for_review`. Cost is read from the append-only usage
-ledger.
+
+Retries retain the task and bounded failure context. A requeued grouped or
+Room Run stays nonterminal. Only `failed`, `degraded` or `orphaned` Runs can
+reach a Supervisor decision. Early exits create no review hold.
+`canRetry` requires a [retryable code](../../server/src/modules/runs/retryPolicy.ts)
+or prepared quota recovery, within `max_attempts`, controller recovery and cost caps.
+If `!canRetry`, either [managed fail-fast](../../server/src/modules/policy/managedExecutionPolicy.ts)
+or interactive chat (`chat_turn.v1`) suffices to leave the Run terminal.
+
+For Runs reaching the decision, a known estimated cost across all attempts
+(`token_usage_events`) at or above `max_cost` takes precedence
+(`budget_exceeded`). Otherwise, `!canRetry`
+or missing retry identity (neither owner nor instructing user) yields
+`human_review`. Both decisions hold the Run in `waiting_for_review`.
 
 Pre-materialization checks run before proposal, artifact, delegation, or code
 patch side effects. Output-dependent checks run after passive outputs have been
@@ -769,6 +799,11 @@ or missing confirmation defers the job without consuming its retry budget;
 even an exhausted job retains a reconciliation claim to stop its old process.
 Recovery failure events carry the interrupted attempt number, so a delayed
 recovery cannot add its error evidence to a successor attempt.
+For native Claude, confirmed exit allows recovery to record an unmetered
+attempt's last matching numeric usage checkpoint. The failure event records
+`interrupted_usage` as `partial`, `recorded` or `unknown` when accounting is
+available. The [adapter](../modules/runtime-adapters.md) keeps the checkpoint
+separate from final usage and excludes provider-bound launches.
 Confirmed controller loss uses `execution_controller_lost`, rather than the
 generic `orphaned` reason. The existing Supervisor grants up to three such
 recoveries when no explicit `max_attempts` is configured; these interruptions
@@ -896,36 +931,33 @@ Provider API keys are write-only on the API. Storage uses `Credential.secret_ref
 
 ## Shared web Run actions
 
-`apps/web/src/modules/runs/useRunActions.ts` owns the web command adapter shared
-by RunDetailPage and ConversationRunControls: resume, abandon, and exact
-pending authorization decisions. ConversationRunControls also uses its stop
-command; RunDetailPage renders its review-only controls and does not add a stop
-button. It accepts the source Space and abort signal,
+The web app has no page or list of single Runs: `/runs/:id` locates the owning
+work ([product surface](../modules/agent-attention.md#product-surface-whole-work-not-executions)).
+`apps/web/src/modules/runs/useRunActions.ts` owns the web command adapter behind
+ConversationRunControls: resume, abandon, stop and exact pending authorization
+decisions. It accepts the source Space and abort signal,
 serializes a component's in-flight commands, discards responses after a Run/Space
 change, and rereads the canonical Run before refreshing its caller. If only that
 reread (or the caller refresh) fails, the command still reports success and
 exposes a separate `refreshError` note, so an applied command is not retried. Authorization
 reconciliation remains server-owned and is never followed by a duplicate resume.
 `hasRunAuthorizationPause` is the shared UI distinction between that hold and a
-Run review; server command authorization remains authoritative. `useRun` keeps
-its existing status polling with an optional explicit Space and cancels reads
-when that scope changes. Reloading the same Run keeps the loaded page visible
-while refetching; only Run/Space changes clear it. Combined request signals use
+Run review; server command authorization remains authoritative. Combined request signals use
 the listener-based `lib/mergeAbortSignals.ts` for older browser targets. There is no new Run state classifier or polling engine.
 
 Completed Run commands abort their local controller after delivering the canonical
 Run and clearing busy state; this releases listeners on the shared panel signal.
 
-Known scope limit: RunDetailPage's ContentAccessControl and PersonalContextPanel
-subtrees, plus evolutionApi.previewWorkflowFromRun/saveWorkflowFromRun, still use
-the API's global Space default. The current page's scope is the URL's current
-Space, so those calls agree today. Embedding this detail subtree for a Run from
-a different Space would first require scoping these consumers. This is a
-prerequisite for any such stage 4 integration, not an implemented embedded view.
+`runs/WorkOptions.tsx` holds the occasional choices about a work: sharing,
+personal context and Save as workflow. ContentAccessControl (`spaceId`) and
+evolutionApi.previewWorkflowFromRun/saveWorkflowFromRun take the Run's own Space,
+so they act there from any page, and the saved draft or Proposal opens under
+`/spaces/:spaceId`. A reader who may not manage access, or whose work has not
+finished successfully, is told so instead of seeing no entry. The server still
+authorizes every command.
 
-Agent Work embeds only scoped ConversationTurn/ConversationRunControls, not the
-standalone RunDetailPage subtree described above. Expanded members read their
-canonical Run and Turn in the source Space, and shared useRunActions handles
+Agent Work embeds scoped ConversationTurn/ConversationRunControls. The displayed
+work reads its canonical Run and Turn in the source Space, and shared useRunActions handles
 stop/resume/abandon and authorization decisions followed by a canonical reread.
 Workbench controls filter UI eligibility by source membership and Run standing;
 Task/Proposal lifecycle changes remain linked to their existing owning pages.

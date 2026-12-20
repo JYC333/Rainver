@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ServerConfig } from "../../config.js";
 import type { AuthRuntime } from "./identity.js";
+import { sessionReadFailure } from "./betterAuth.js";
 import { sessionCookieName } from "./identity.js";
 import {
   ACCOUNT_ADD_COOKIE, ACCOUNT_JAR_PREFIX, ACCOUNT_SELECTOR_COOKIE, BROWSER_ACCOUNT_LIMIT, activeBrowserSession, clearJarCookie, clearSelectorCookie,
@@ -25,11 +26,7 @@ async function inspectSession(runtime: Runtime, config: ServerConfig, token: str
   const result = await runtime.auth.api.getSession({
     headers: new Headers({ cookie: `${sessionCookieName(config)}=${encodeURIComponent(token)}` }),
     query: { disableRefresh: true },
-  }).catch((error: unknown) => {
-    // A signature or token Better Auth rejects is no session; anything else is an outage.
-    if (error && typeof error === "object" && "status" in error && (error as { status?: unknown }).status !== "INTERNAL_SERVER_ERROR") return null;
-    throw error;
-  });
+  }).catch(sessionReadFailure);
   if (!result?.session?.id || !result.session.userId) return null;
   return { sessionId: result.session.id, userId: result.session.userId, updatedAt: new Date(result.session.updatedAt).getTime() };
 }

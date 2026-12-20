@@ -98,7 +98,10 @@ export function NoteManuscriptExport({ schema, openNotes = [] }: { schema: Schem
         </DialogHeader>
         <Label htmlFor="note-manuscript-title">{t('knowledge_ui.note_input.title_label')}</Label>
         <Input id="note-manuscript-title" value={bookTitle} disabled={pending} onChange={e => setBookTitle(e.target.value)} />
-        <div className="mt-3 grid gap-1">
+        <div className="mt-3 flex justify-between text-xs text-muted-foreground">
+          <span>{t('knowledge_ui.desk.saved')}</span><span>{selected.length} / {openNotes.length}</span>
+        </div>
+        <div className="mt-2 grid gap-1">
           {chapterOptions.map(note => {
             const position = order.get(note.id)
             return <Button key={note.id} type="button" variant={position ? 'outline' : 'ghost'} size="sm"

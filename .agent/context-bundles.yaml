@@ -252,7 +252,6 @@ conversation:
     - apps/web/src/lib/conversationPageCache.test.ts
     - apps/web/src/modules/projects/sidecar/ProjectChatSidecar.tsx
     - apps/web/src/modules/runs
-    - apps/web/src/hooks/useRun.ts
     - apps/web/src/api/client.ts
     - apps/web/src/__tests__/conversation-scope-api.test.ts
 
@@ -539,6 +538,23 @@ reading-method:
     - apps/web/src/modules/library
     - apps/web/src/modules/projects/reading
     - packages/protocol/src/readingMethod.ts
+
+information-center:
+  docs:
+    - .agent/modules/information-center.md
+    - .agent/architecture/SOURCE_GOALS.md
+    - .agent/modules/library.md
+    - .agent/architecture/SECURITY_AND_ACCESS_BOUNDARIES.md
+    - .agent/architecture/SYSTEM_ACTIONS.md
+    - .agent/BOUNDARIES.md
+    - .agent/architecture/UI_STYLE_GUIDE.md
+    - .agent/architecture/TESTING_STRATEGY.md
+    - .agent/COMMANDS.md
+  code_roots:
+    - server/src/modules/informationCenter
+    - server/src/modules/sources/goals
+    - apps/web/src/modules/information_center
+    - packages/protocol/src/informationCenter.ts
 
 inquiry:
   docs:

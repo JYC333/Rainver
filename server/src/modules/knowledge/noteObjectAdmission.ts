@@ -11,6 +11,9 @@ export async function discoverNoteMutation(db: Queryable, person: SpaceUserIdent
     notes = new Set<string>(),
     projects = new Set<string>();
   if (input.note_id) notes.add(input.note_id);
+  // Cross-citations must take both roots in the same order. The linked
+  // Note stays a read target, never a second writable endpoint.
+  if (changes.paragraph?.cite_note_id) notes.add(changes.paragraph.cite_note_id);
   if (input.collection_id) folders.add(input.collection_id);
   if (changes.collection_id) folders.add(changes.collection_id);
   if (changes.parent_id) folders.add(changes.parent_id);

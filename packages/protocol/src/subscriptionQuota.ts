@@ -92,6 +92,7 @@ export const ConversationQuotaDisplayWindowSchema = z.object({
   label: z.string().min(1).max(256),
   group: z.enum(["account", "native", "third_party", "other"]),
   utilization: z.number().min(0).max(100).nullable(),
+  starts_at: z.string().datetime().optional(),
   resets: z.string().max(512).nullable(),
   checked_at: ISODateTimeSchema.nullable(),
 }).strict();
@@ -117,6 +118,32 @@ export const ConversationSubscriptionLoginSchema = z.object({
 export type ConversationSubscriptionLogin = z.infer<typeof ConversationSubscriptionLoginSchema>;
 
 /**
+ * An API plan quota source of the conversation's Agents, resolved for the
+ * viewer only (`providers/planUsage/conversationSources.ts`). `available`
+ * names one of the viewer's own usable plan connections in this Space —
+ * the connection the Agents' latest Run actually used (`via: model_provider`),
+ * or the one the viewer linked to the native CLI copy it ran on
+ * (`via: cli_link`). `unavailable`: the viewer's link points at a connection
+ * no longer usable (its id withheld). `unlinked`: a copy the viewer manages
+ * whose login has no quota reader and no link — a manual-link hint only.
+ * Never derived from another person's connection or link. Display-only: no
+ * admission, dispatch or login reads it. `revision` (available only): an
+ * opaque digest of the connection's key, Provider, grant and network profile
+ * row revisions — never of a key — so a reading taken with another key or
+ * grant is not shown for this one. Absent from older servers.
+ */
+export const ConversationPlanSourceSchema = z.object({
+  key: z.string().min(1).max(128),
+  state: z.enum(["available", "unavailable", "unlinked"]),
+  provider_id: IdSchema.nullable(),
+  label: z.string().max(512),
+  agent_ids: z.array(IdSchema).max(200),
+  via: z.array(z.enum(["model_provider", "cli_link"])).max(2),
+  revision: z.string().min(1).max(80).optional(),
+}).strict();
+export type ConversationPlanSource = z.infer<typeof ConversationPlanSourceSchema>;
+
+/**
  * `GET /api/v1/rooms/:roomId/conversations/:sessionId/quota`: the Space's
  * lines, the logins the conversation's Agents use, and what is held.
  */
@@ -125,6 +152,7 @@ export const RoomConversationQuotaSchema = z.object({
   reserve_pct: z.number().int(),
   logins: z.array(ConversationSubscriptionLoginSchema),
   holds: z.array(SubscriptionQuotaHoldSchema),
+  plan_sources: z.array(ConversationPlanSourceSchema).max(64).optional(),
   ...SecretResponseGuards,
 }).strict();
 export type RoomConversationQuota = z.infer<typeof RoomConversationQuotaSchema>;

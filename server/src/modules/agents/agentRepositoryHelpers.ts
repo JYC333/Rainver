@@ -18,6 +18,7 @@ export function agentOut(row: WithAccessLevel<AgentRecord>): AgentOut {
     row.provider_type !== null ||
     row.model_name !== null;
   return {
+    ...(row.note_grant && { note_grant: row.note_grant }),
     id: row.id,
     space_id: row.space_id,
     project_id: row.project_id,

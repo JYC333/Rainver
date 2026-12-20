@@ -1,3 +1,4 @@
+import {classifyRoomRefusal} from './classifyRefusal.js';
 import {assertDirectInstructionActor} from '../systemActions/operations/actor.js';
 import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
@@ -6,20 +7,12 @@ import type {ServerConfig} from '../../config.js';
 import {getDbPool} from '../../db/pool.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
-import {assertProjectWriter,canWriteProject,ProjectArchivedMutationError} from '../projects/access.js';
-import {AgentGroupRefusal,HostDispatchRefusal} from '../agentGroups/hostDispatchErrors.js';
-import {ConversationExecutionContextError} from '../sessions/executionContextService.js';
-import {ConversationTurnInProgressError} from '../sessions/conversationRuntimeSessionRepository.js';
-import {ConversationInputError} from '../sessions/conversationInputService.js';
-import {ConversationBackendError} from '../sessions/conversationBackendRepository.js';
-import {ConversationSessionConfigError} from '../sessions/sessionConfig.js';
-import {RunCreateValidationError} from '../runs/repository.js';
+import {hidden} from '../systemActions/operations/errors.js';
+import {assertProjectWriter,canWriteProject} from '../projects/access.js';
 import {PgRoomRepository} from './repository.js';
 import {RoomService} from './service.js';
 import {RoomRosterService,archiveManagedConversationWorkspaces,hasRoomCommandStanding} from './rosterService.js';
 import {RoomDiscussionService,heldClosingRunRefs} from './discussionService.js';
-import {RoomMutationError} from './roomMutationError.js';
 import {lockRoomConversationWriter} from './conversationWriter.js';
 import {continueHeldRuns} from './quotaGate.js';
 import {RoomMessageQueue} from './messageQueue.js';
@@ -126,7 +119,7 @@ export function roomOperationRegistrations(definitions:ReadonlyMap<string,Regist
      const room=await visibleRoom(db,a,i.room_id!),agents: {agent_id:string;agent_name:string;role:'manager'|'member';options:import('@rainver/protocol').ConversationBackendOption[]}[]=[];
      const roster=await new PgRoomRepository(db).listAgentMembers(a.space_id,room.id,p.userId);
      const access=new PgConversationExecutionContextRepository(db);
-     for(const member of roster) if(await access.canAgentParticipate({id:'',space_id:a.space_id,room_id:room.id,project_id:room.project_id,project_folder_id:room.project_folder_id},member.agent_id,p.userId)) agents.push({agent_id:member.agent_id,agent_name:member.agent_name,role:member.role,options:await new PgConversationBackendRepository(db).listOptions(a.space_id,p.userId,member.agent_id,room.project_id,"room-runtime")});
+     for(const member of roster) if(await access.canAgentParticipate({id:'',space_id:a.space_id,room_id:room.id,project_id:room.project_id,project_folder_id:room.project_folder_id},member.agent_id,p.userId)) agents.push({agent_id:member.agent_id,agent_name:member.agent_name,role:member.role,options:await new PgConversationBackendRepository(db, config).listOptions(a.space_id,p.userId,member.agent_id,room.project_id,"room-runtime")});
      const sessionId=a.run_id?(await db.query<{session_id:string|null}>('SELECT session_id FROM runs WHERE id=$1 AND space_id=$2',[a.run_id,a.space_id])).rows[0]?.session_id??null:null;
      return {room_id:i.room_id!,session_id:sessionId,revision:room.roster_revision,defaults:(room.conversation_defaults_json??[]).filter(item=>agents.some(agent=>agent.agent_id===item.agent_id)),agents};
     }
@@ -162,6 +155,7 @@ export function roomOperationRegistrations(definitions:ReadonlyMap<string,Regist
     }
     case 'room.message.send':{
      const {queue,...send}=strip(raw,'room_id','session_id') as {queue?:boolean;live_target?:RoomLiveTarget|null}&Record<string,unknown>;
+     if(a.principal.kind!=='user')delete send.text_origin;
      // An ordinary send the person's route already aims at one active Run goes into that Run; otherwise as before.
      const live=send.live_target?await service.sendIntoActiveRun(p,i.room_id!,i.session_id!,send as never):null;
      if(live)return {...base,id:live.message_id,session_id:i.session_id!,status:'live_input' as const,run_id:live.run_id,message_id:live.message_id,binding_id:live.binding_id,delivery_state:live.delivery_state};
@@ -211,10 +205,6 @@ export function roomOperationRegistrations(definitions:ReadonlyMap<string,Regist
         AND thread.status='closed' AND thread.pending_archive_at IS NOT NULL AND thread.execution_host_id IS NOT NULL`,[a.space_id,out.agent_id,out.room_id]);
    await archiveManagedConversationWorkspaces(pool,pending.rows.map(row=>({threadId:row.id,hostId:row.execution_host_id,agentId:out.agent_id,conversationId:row.session_id})));
   }}:{}),
-  classifyError(e){
-   if(e instanceof ProjectArchivedMutationError||e instanceof RoomMutationError||e instanceof HostDispatchRefusal||e instanceof AgentGroupRefusal||e instanceof ConversationTurnInProgressError||e instanceof ConversationInputError||e instanceof ConversationBackendError||e instanceof ConversationSessionConfigError||e instanceof RunCreateValidationError||e instanceof ConversationExecutionContextError)
-    return markedRefusal(e as Error&{statusCode:number;responseBody?:unknown},'rooms');
-   return undefined;
-  },
+  classifyError: classifyRoomRefusal,
  }));
 }

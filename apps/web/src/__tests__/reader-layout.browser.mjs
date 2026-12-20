@@ -165,7 +165,7 @@ test('Reader navigation and tools stay usable with Project return and sequence i
       await page.addInitScript(({ locale, theme, returnTo, spaceId, projectId }) => {
         localStorage.setItem('rainver:locale', locale); localStorage.setItem('rainver:theme', theme)
         sessionStorage.setItem('rainver:reading-sequence', JSON.stringify({
-          spaceId, projectId, returnTo, query: { view: 'all' }, next_cursor: null,
+          userId: 'user-reader', spaceId, projectId, returnTo, query: { view: 'all' }, next_cursor: null,
           entries: ['item-0', 'item-1', 'item-2'].map(source_item_id => ({ source_item_id, key: source_item_id, reader_origin: 'project', full: true, unread: true, topic_change_id: null })),
         }))
       }, { locale, theme, returnTo, spaceId, projectId })
@@ -607,7 +607,9 @@ test('paragraph selection can be dismissed by repeating the click, blank space, 
       await press(page.locator('.reader-document-shell'), { position: { x: 4, y: 20 } })
       await cleared()
       await clickParagraph()
-      await press(page.locator('[data-shell-chrome] header').first(), { position: { x: 2, y: 2 } })
+      // The header's blank left padding at mid-height: its top corners are rounded and clipped by the shell panel.
+      const header = page.locator('[data-shell-chrome] header').first()
+      await press(header, { position: { x: 2, y: Math.round((await header.boundingBox()).height / 2) } })
       await cleared()
       await clickParagraph()
       await paragraph.evaluate(el => {

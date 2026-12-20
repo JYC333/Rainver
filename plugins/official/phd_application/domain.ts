@@ -42,7 +42,7 @@ export const EXTERNAL_RESULT_RANK: Readonly<Record<string, number>> = {
 export const PERSON_DECIDED_STATUSES: readonly ApplicationStatus[] = ['accepted', 'declined', 'withdrawn'];
 /** What a recorded mail fact did: written, already so, or left for the person. */
 export const MAIL_FACT_OUTCOMES = ['recorded', 'unchanged', 'conflict'] as const;
-export const MAIL_FACT_CONFLICTS = ['application_archived', 'revision_conflict', 'status_decided', 'newer_status', 'status_regression', 'no_submission', 'newer_deadline', 'ambiguous_deadline', 'ambiguous_contact'] as const;
+export const MAIL_FACT_CONFLICTS = ['application_archived', 'revision_conflict', 'status_decided', 'newer_status', 'status_regression', 'no_submission', 'newer_deadline', 'ambiguous_deadline', 'ambiguous_contact', 'item_review'] as const;
 
 /** Statuses after which the application needs no more preparation. */
 export const CLOSED_STATUSES: readonly ApplicationStatus[] = ['rejected', 'accepted', 'declined', 'withdrawn'];
@@ -51,7 +51,7 @@ export const IN_PROGRESS_STATUSES = APPLICATION_STATUSES.filter(status => !CLOSE
 export function isMeetingKind(kind: string) {
   return kind === 'meeting' || kind === 'interview';
 }
-export const DEADLINE_FORM_KINDS = ['application', 'funding', 'references', 'supervisor_contact', 'meeting', 'decision', 'other'] as const;
+export const DEADLINE_FORM_KINDS = ['application', 'funding', 'references', 'supervisor_contact', 'meeting', 'decision', 'supplement', 'offer_reply', 'other'] as const;
 // Keep the formal interview kind for existing Gmail facts and their rescheduling and replay rules.
 export const DEADLINE_KINDS = [...DEADLINE_FORM_KINDS, 'interview'] as const;
 export const MATERIAL_KINDS = ['cv', 'statement', 'research_proposal', 'transcript', 'reference', 'writing_sample', 'language_test', 'portfolio', 'outreach_email', 'other'] as const;
@@ -89,3 +89,6 @@ export const TRACK_CONFIG: Record<ApplicationTrack, {materials: ReadonlyArray<{k
     ],
   },
 };
+
+export const APPLICATION_ITEM_STATES = ['action', 'waiting', 'event', 'done', 'cancelled', 'review'] as const;
+export type ApplicationItemState = typeof APPLICATION_ITEM_STATES[number];

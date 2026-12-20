@@ -9,7 +9,7 @@ const operation = (status: ProjectOperation['status'], createdAt: string, progre
 })
 
 describe('research failure presentation', () => {
-  it('maps structured-output failures to a plain-language action and keeps diagnostics', () => {
+  it('maps structured-output failures to a plain-language action without codes or diagnostics', () => {
     const failed = operation('failed', '2026-07-18T10:00:00Z', {
       failed_stage: 'synthesis',
       error: { code: 'synthesis_output_invalid', message: 'strict JSON schema mismatch', diagnostics: { path: '$.findings' } },
@@ -17,10 +17,10 @@ describe('research failure presentation', () => {
     const presentation = researchFailurePresentation(failed)
     expect(presentation.conclusion).toContain('unusable structured research result')
     expect(presentation.suggestion).toContain('strict JSON')
-    expect(presentation.technical).toContain('$.findings')
+    expect(JSON.stringify(presentation)).not.toMatch(/findings|synthesis_output_invalid/)
   })
 
-  it('explains exhausted source backfill retries and preserves the actionable diagnostics', () => {
+  it('explains exhausted source backfill retries in words', () => {
     const failed = operation('failed', '2026-07-30T20:25:55Z', {
       failed_stage: 'backfill',
       error: {
@@ -41,7 +41,7 @@ describe('research failure presentation', () => {
     expect(presentation.conclusion).toBe('History import from arXiv did not complete.')
     expect(presentation.suggestion).toContain('already retried automatically')
     expect(presentation.suggestion).toContain('completed material and results will be kept')
-    expect(presentation.technical).toContain('"upstream_status": 500')
+    expect(presentation.detail).toBeNull()
   })
 
   it('treats a legacy source 429 as transient even when its stored retryable flag is false', () => {
@@ -63,7 +63,7 @@ describe('research failure presentation', () => {
     expect(presentation.suggestion).not.toContain('correct the source setup')
   })
 
-  it('explains exhausted model-provider retries without hiding the underlying run diagnostics', () => {
+  it('explains exhausted model-provider retries without naming internal records', () => {
     const failed = operation('failed', '2026-07-30T21:28:13Z', {
       failed_stage: 'synthesis',
       error: {
@@ -81,7 +81,13 @@ describe('research failure presentation', () => {
     const presentation = researchFailurePresentation(failed)
     expect(presentation.conclusion).toContain('automatic retries were exhausted')
     expect(presentation.suggestion).toContain('completed research data was kept')
-    expect(presentation.technical).toContain('"stage": "synthesis_critique"')
-    expect(presentation.technical).toContain('"run_id": "run-1"')
+    expect(JSON.stringify(presentation)).not.toMatch(/run-1|execution-1|synthesis_critique|provider_network_error/)
+  })
+
+  it('passes on the provider sentence only when nothing else explains the failure', () => {
+    const failed = operation('failed', '2026-07-30T21:28:13Z', { failed_stage: 'comparison', error: { code: 'unexpected_x', message: 'The comparison stopped early.' } })
+    const presentation = researchFailurePresentation(failed)
+    expect(presentation.conclusion).toBe('The comparison step did not complete.')
+    expect(presentation.detail).toBe('The comparison stopped early.')
   })
 })

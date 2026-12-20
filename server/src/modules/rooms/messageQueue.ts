@@ -209,7 +209,7 @@ export class RoomMessageQueue {
       coordination_target_agent_ids: request.coordination_target_agent_ids ?? null,
       focus_refs: request.focus_refs ?? null,
       backends: request.backends as never ?? [],
-      ...(request.external_input ? { preserve_content: true as const } : {}),
+      ...(request.external_input ? { external_input: true as const } : {}),
       ...(!request.external_input && (request.text_origin === "typed" || request.text_origin === "appended")
         ? { text_origin: request.text_origin } : {}),
     });

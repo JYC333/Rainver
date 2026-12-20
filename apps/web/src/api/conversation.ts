@@ -22,7 +22,7 @@ import type {
 import { commandReceipt, queryOperation } from './operations'
 import { readServerSentEvents } from './streams'
 import type { RequestOptions } from './transport'
-import { _spaceId, accountFetch, accountHeaders, ApiRequestError, BASE, del, formatApiErrorMessage, get, noteAccountSwitched, signalAuthRequired, streamRefusal } from './transport'
+import { _spaceId, accountFetch, accountHeaders, ApiRequestError, BASE, del, formatApiErrorMessage, get, noteAccountSwitched, requestSessionCheck, streamRefusal } from './transport'
 import type { ConversationInputFileSearchResponse, ConversationInputMediaOut, OperationInput } from '@rainver/protocol'
 import { ATTENTION_READING_RECEIPTS_HEADER, ConversationInputMediaOutSchema, TurnOutputRefSchema, TurnStreamErrorSchema } from '@rainver/protocol'
 
@@ -44,7 +44,7 @@ export const conversationInputApi = {
       xhr.onerror = () => reject(new ApiRequestError('Image upload failed', 0))
       xhr.onabort = () => reject(new ApiRequestError('Image upload cancelled', 0))
       xhr.onload = () => {
-        if (xhr.status === 401 && !options.signal?.aborted) signalAuthRequired(startedIn)
+        if (xhr.status === 401 && !options.signal?.aborted) requestSessionCheck(startedIn)
         noteAccountSwitched(xhr.status, xhr.getResponseHeader('x-rainver-account-switched'), startedIn, options.signal)
         let payload: unknown = null
         try { payload = xhr.responseText ? JSON.parse(xhr.responseText) : null } catch { /* use status text */ }
@@ -85,14 +85,14 @@ export const conversationInputApi = {
 /**
  * A `server.error` frame, as the failure it reports. A 401 inside an opened
  * turn stream is the server finding the session gone mid-stream (logout,
- * revocation), so it signs out exactly like a refused response; a 404 is the
+ * revocation), so it requests the same check as a refused response; a 404 is the
  * Run no longer being readable in full and leaves the session alone.
  */
 function turnStreamFailure(data: string, startedIn: number): ApiRequestError {
   const parsed = TurnStreamErrorSchema.safeParse(JSON.parse(data))
   const failure = parsed.success ? parsed.data : null
-  if (failure?.status === 401) signalAuthRequired(startedIn)
-  return new ApiRequestError(failure?.message ?? 'Run turn stream failed', failure?.status ?? 502, failure?.error)
+  if (failure?.status === 401) requestSessionCheck(startedIn)
+  return new ApiRequestError(failure?.message ?? 'Live progress could not be read.', failure?.status ?? 502, failure?.error)
 }
 
 function turnStreamUrl(runId: string): string {
@@ -187,7 +187,7 @@ async function readTurnStream(url: string, options: TurnStreamOptions): Promise<
     headers: streamHeaders(options.spaceId),
     signal: options.signal,
   })
-  if (!response.ok || !response.body) throw await streamRefusal(response, 'Run turn stream failed', startedIn, options.signal)
+  if (!response.ok || !response.body) throw await streamRefusal(response, 'Live progress could not be read.', startedIn, options.signal)
   let turn: RunTurn | null = null
   for await (const { event, data } of readServerSentEvents(response)) {
     if (event === 'server.error') throw turnStreamFailure(data, startedIn)
@@ -227,7 +227,7 @@ export async function streamTurnParts(runId: string, options: TurnStreamOptions)
   // A stream that closed without one frame — an empty 200 from a proxy —
   // ended the same way: nothing says the turn settled.
   if (!turn || turn.state === 'working') {
-    throw new ApiRequestError('Run turn stream ended before the turn settled', 502, TURN_STREAM_INTERRUPTED)
+    throw new ApiRequestError('Live progress stopped before the reply was finished.', 502, TURN_STREAM_INTERRUPTED)
   }
 }
 

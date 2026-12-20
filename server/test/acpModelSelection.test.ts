@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { acpSessionConfigFromRunOverride, createCliConversationController } from "../src/modules/runs/cliConversationProtocol.js";
+import { setDynamicRuntimeAdapterSpecs } from "../src/modules/runtimeAdapters/dynamicSpecs.js";
+import { getRuntimeAdapterSpec } from "../src/modules/runtimeAdapters/specs.js";
 
 import { conversationConfigOptions, resolveSessionConfig } from "../src/modules/sessions/sessionConfig.js";
 
@@ -21,6 +23,7 @@ function open(input: {
   current?: string;
   choices?: string[];
   saved?: boolean;
+  version?: string;
   onModel?: (model: string | null) => void;
 } = {}) {
   const sent: Record<string, unknown>[] = [];
@@ -41,7 +44,7 @@ function open(input: {
   })!;
   const receive = (message: Record<string, unknown>) => controller.receive(message, send, close);
   controller.start(send);
-  receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+  receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, ...(input.version ? { agentInfo: { name: "Agent", version: input.version } } : {}) } });
   receive({ jsonrpc: "2.0", id: 2, result: {
     sessionId: "session-1", configOptions: input.omitModelOption ? [] : [modelOption(input.current ?? canonicalModel, input.choices)],
   } });
@@ -131,6 +134,15 @@ describe("ACP model selection", () => {
     const saved = [{ id: "model", category: "model", type: "select", value: "claude-retired" }];
     await expect(resolveSessionConfig(undefined, async () => saved, options, "claude_code"))
       .resolves.toEqual({ selections: saved, dropped: [], source: "saved" });
+  });
+
+  it("does not synthesize a default choice onto an empty model select option", () => {
+    const emptyModel = [{
+      id: "model", category: "model", name: "Model", description: null, type: "select" as const,
+      current_value: "",
+      options: [],
+    }];
+    expect(conversationConfigOptions(emptyModel)).toEqual(emptyModel);
   });
 
   it("reports the resolved model only after its selection is acknowledged", () => {
@@ -257,6 +269,16 @@ describe("ACP model selection", () => {
     expect(sent.some((message) => message.method === "session/set_config_option")).toBe(false);
   });
 
+  it.each([
+    ["opencode", "2.5.1", true], ["opencode", "1.18.31", false], ["opencode", undefined, false], ["codex_cli", "2.5.1", false],
+  ] as const)("explains a missing native-login model only where the login cannot be shared: %s %s", (runtime, version, explained) => {
+    const { controller, sent } = open({ runtime, version, value: "minimax-cn-coding-plan/MiniMax-M4", current: "opencode/free", choices: ["opencode/free"] });
+    const error = controller.result().error;
+    expect(error).toContain("did not advertise value 'minimax-cn-coding-plan/MiniMax-M4'");
+    expect(/Model Provider/.test(error ?? "")).toBe(explained);
+    expect(sent.some((message) => message.method === "session/set_config_option" || message.method === "session/prompt")).toBe(false);
+  });
+
   it("preserves an already-current model even when it is outside the picker", () => {
     const { controller, sent } = open({ value: canonicalModel, choices: ["opus"] });
     expect(controller.result().error).toBeNull();
@@ -373,5 +395,186 @@ describe("ACP model selection", () => {
     expect(acpSessionConfigFromRunOverride({ acp_session_config: [selection] })).toEqual([selection]);
     expect(acpSessionConfigFromRunOverride({ acp_session_config: [selection], acp_session_config_source: "saved" }))
       .toEqual([{ ...selection, fallback_to_default: true }]);
+  });
+});
+
+describe("Cursor parameterized vs legacy variant model compatibility", () => {
+  beforeAll(() => setDynamicRuntimeAdapterSpecs([{ ...getRuntimeAdapterSpec("codex_cli")!, runtime_key: "acp_cursor", display_name: "Cursor" }]));
+  afterAll(() => setDynamicRuntimeAdapterSpecs([]));
+  const parameterizedOptions = [
+    { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "agent", options: [{ value: "agent", name: "Agent" }] },
+    {
+      id: "model", name: "Model", category: "model", type: "select", currentValue: "default",
+      options: [
+        { value: "default", name: "Auto" },
+        { value: "claude-4.5-sonnet", name: "Claude 4.5 Sonnet" },
+        { value: "gpt-5.2", name: "GPT-5.2" },
+      ],
+    },
+  ];
+  const variantOptions = [
+    {
+      id: "model", name: "Model", category: "model", type: "select", currentValue: "default[]",
+      options: [
+        { value: "default[]", name: "Auto" },
+        { value: "sonnet-4[thinking=high]", name: "Sonnet 4 Thinking" },
+      ],
+    },
+  ];
+
+  it("negotiates parameterizedModelPicker for Cursor, confirms set_config_option receipt, and records canonical observed options on completion", () => {
+    const sent: Record<string, unknown>[] = [];
+    const observed: Array<string | null> = [];
+    const send = (message: Record<string, unknown>) => { sent.push(message); };
+    const controller = createCliConversationController({
+      runtime_key: "acp_cursor",
+      cwd: "/workspace",
+      prompt: "switch model",
+      conversation_managed_model: true,
+      session_config: [{ id: "model", category: "model", type: "select", value: "gpt-5.2" }],
+      on_model_selected: (model) => { observed.push(model); },
+    })!;
+    controller.start(send);
+    expect(sent[0]).toMatchObject({
+      method: "initialize",
+      params: { clientCapabilities: { _meta: { parameterizedModelPicker: true } } },
+    });
+    controller.receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }, send, () => {});
+    controller.receive({ jsonrpc: "2.0", id: 2, result: { sessionId: "cur-1", configOptions: parameterizedOptions } }, send, () => {});
+    expect(sent.at(-1)).toMatchObject({
+      method: "session/set_config_option",
+      params: { sessionId: "cur-1", configId: "model", value: "gpt-5.2" },
+    });
+    const updatedOptions = parameterizedOptions.map((opt) => opt.id === "model" ? { ...opt, currentValue: "gpt-5.2" } : opt);
+    controller.receive({ jsonrpc: "2.0", id: 3, result: { configOptions: updatedOptions } }, send, () => {});
+    expect(sent.at(-1)).toMatchObject({ method: "session/prompt" });
+    controller.receive({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } }, send, () => {});
+    const res = controller.result();
+    expect(res.completed).toBe(true);
+    expect(res.error).toBeNull();
+    expect(observed).toContain("gpt-5.2");
+    expect(res.observed_session_config_options).toEqual([
+      expect.objectContaining({ id: "mode", category: "mode", current_value: "agent" }),
+      expect.objectContaining({
+        id: "model",
+        category: "model",
+        current_value: "gpt-5.2",
+        options: expect.arrayContaining([expect.objectContaining({ value: "gpt-5.2" })]),
+      }),
+    ]);
+  });
+
+  it("keeps legacy variants mode when a saved Cursor conversation still selects default[]", () => {
+    const sent: Record<string, unknown>[] = [];
+    const send = (message: Record<string, unknown>) => { sent.push(message); };
+    const controller = createCliConversationController({
+      runtime_key: "acp_cursor",
+      cwd: "/workspace",
+      prompt: "keep saved variant",
+      conversation_managed_model: true,
+      session_config: [{ id: "model", category: "model", type: "select", value: "default[]" }],
+    })!;
+    controller.start(send);
+    const meta = ((sent[0] as { params?: { clientCapabilities?: { _meta?: Record<string, unknown> } } }).params?.clientCapabilities?._meta) ?? {};
+    expect(meta.parameterizedModelPicker).toBeUndefined();
+    controller.receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }, send, () => {});
+    controller.receive({ jsonrpc: "2.0", id: 2, result: { sessionId: "cur-v1", configOptions: variantOptions } }, send, () => {});
+    expect(sent.some((m) => m.method === "session/set_config_option")).toBe(false);
+    expect(sent.at(-1)).toMatchObject({ method: "session/prompt" });
+  });
+
+  it("preserves retained session handoff protection when a resumed Cursor session cannot switch models in place", () => {
+    const sent: Record<string, unknown>[] = [];
+    const send = (message: Record<string, unknown>) => { sent.push(message); };
+    const controller = createCliConversationController({
+      runtime_key: "acp_cursor",
+      cwd: "/workspace",
+      prompt: "switch on full session",
+      runtime_session_id: "cur-resumed",
+      allow_resumed_model_change: false,
+      conversation_managed_model: true,
+      session_config: [{ id: "model", category: "model", type: "select", value: "gpt-5.2" }],
+    })!;
+    controller.start(send);
+    controller.receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }, send, () => {});
+    controller.receive({ jsonrpc: "2.0", id: 2, result: { sessionId: "cur-resumed", configOptions: parameterizedOptions } }, send, () => {});
+    const res = controller.result();
+    expect(res.retained_model_handoff_required).toBe(true);
+    expect(res.observed_session_config_options).toBeUndefined();
+    expect(sent.some((m) => m.method === "session/set_config_option" || m.method === "session/prompt")).toBe(false);
+  });
+
+  it("handles explicit Cursor switch back to default on both new (default) and legacy (default[]) protocols, rejecting refusals and unapplied concrete echoes", () => {
+    const runSwitch = (
+      mode: "new" | "legacy",
+      receipt: "ok" | "error" | "unchanged" | "other_concrete",
+    ) => {
+      const sent: Record<string, unknown>[] = [];
+      const send = (message: Record<string, unknown>) => { sent.push(message); };
+      const initialOptions = mode === "new"
+        ? parameterizedOptions.map((opt) => opt.id === "model" ? { ...opt, currentValue: "gpt-5.2" } : opt)
+        : variantOptions.map((opt) => opt.id === "model" ? { ...opt, currentValue: "claude-4.5-sonnet[thinking=high]" } : opt);
+      const expectedValue = mode === "new" ? "default" : "default[]";
+      const unchangedValue = mode === "new" ? "gpt-5.2" : "claude-4.5-sonnet[thinking=high]";
+      const otherValue = mode === "new" ? "claude-4.5-sonnet" : "gpt-5.2[]";
+      const controller = createCliConversationController({
+        runtime_key: "acp_cursor",
+        cwd: "/workspace",
+        prompt: "back to default",
+        runtime_session_id: "cur-resumed",
+        conversation_managed_model: true,
+        session_config: [{ id: "model", category: "model", type: "select", value: "default" }],
+      })!;
+      controller.start(send);
+      controller.receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }, send, () => {});
+      controller.receive({ jsonrpc: "2.0", id: 2, result: { sessionId: "cur-resumed", configOptions: initialOptions } }, send, () => {});
+      const setReq = sent.at(-1);
+      expect(setReq).toMatchObject({
+        method: "session/set_config_option",
+        params: { sessionId: "cur-resumed", configId: "model", value: expectedValue },
+      });
+      if (receipt === "error") {
+        controller.receive({ jsonrpc: "2.0", id: setReq!.id, error: { code: -32602, message: "Cannot switch to default" } }, send, () => {});
+      } else {
+        const echoed = receipt === "ok" ? expectedValue : receipt === "unchanged" ? unchangedValue : otherValue;
+        controller.receive({
+          jsonrpc: "2.0",
+          id: setReq!.id,
+          result: { configOptions: initialOptions.map((opt) => opt.id === "model" ? { ...opt, currentValue: echoed } : opt) },
+        }, send, () => {});
+      }
+      return { controller, sent };
+    };
+
+    for (const mode of ["new", "legacy"] as const) {
+      const ok = runSwitch(mode, "ok");
+      expect(ok.controller.result().error).toBeNull();
+      expect(ok.sent.at(-1)).toMatchObject({ method: "session/prompt" });
+
+      const refused = runSwitch(mode, "error");
+      expect(refused.controller.result().error).toContain("Cannot switch to default");
+      expect(refused.sent.some((m) => m.method === "session/prompt")).toBe(false);
+
+      const unchanged = runSwitch(mode, "unchanged");
+      expect(unchanged.controller.result().error).toContain("did not apply session option 'model'");
+      expect(unchanged.sent.some((m) => m.method === "session/prompt")).toBe(false);
+
+      const other = runSwitch(mode, "other_concrete");
+      expect(other.controller.result().error).toContain("did not apply session option 'model'");
+      expect(other.sent.some((m) => m.method === "session/prompt")).toBe(false);
+    }
+  });
+
+  it("refuses a non-Cursor adapter that echoes the unchanged concrete model on a default reset", () => {
+    const { controller, receive, sent } = open({
+      runtime: "claude_code", managed: true, value: "default", current: "previous-model",
+      choices: ["default", "previous-model"],
+    });
+    expect(sent.at(-1)).toMatchObject({ method: "session/set_config_option", params: { value: "default" } });
+    receive({ jsonrpc: "2.0", id: sent.at(-1)!.id, result: {
+      configOptions: [modelOption("previous-model", ["default", "previous-model"])],
+    } });
+    expect(controller.result().error).toContain("did not apply session option 'model'");
+    expect(sent.some((m) => m.method === "session/prompt")).toBe(false);
   });
 });

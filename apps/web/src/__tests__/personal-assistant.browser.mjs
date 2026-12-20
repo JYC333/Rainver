@@ -67,6 +67,7 @@ for (const width of [1280, 390]) {
       title: 'Project conversation', status: 'active', is_mainline: true, created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-01T00:00:00.000Z' }
     const handoffAgent = (id, name, role) => ({ id: `member-${id}`, space_id: space.id, room_id: handoffRoom.id, agent_id: id, agent_name: name,
       agent_kind: 'standard', role, status: 'active', trigger_policy: 'owner_only', created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-01T00:00:00.000Z' })
+    let voiceTranscript = 'Voice transcript'
     let selection = { mode: 'automatic' }
     const messages = [
       { id: 'old', role: 'assistant', content: 'Earlier conversation' },
@@ -113,7 +114,7 @@ for (const width of [1280, 390]) {
           case '/api/v1/me/keyboard-shortcuts/voice_record': return json({ binding: 'default' })
           case '/api/v1/conversation-inputs/voice':
             assert.equal(route.request().headers()['x-rainver-space-id'], 'personal-space')
-            return json(route.request().method() === 'GET' ? { available: true } : { text: 'Voice transcript' })
+            return json(route.request().method() === 'GET' ? { available: true } : { text: voiceTranscript })
           case '/api/v1/plugins/effective': return json({ plugins: {} })
           case assistant: {
             if (delayPoll && attempts.length === 1) {
@@ -123,6 +124,7 @@ for (const width of [1280, 390]) {
             }
             const asked = url.searchParams.get('request_id')
             return json({ messages, busy, failed, has_older: false, model_sources: modelSources,
+              participants: { members: ['Assistant', 'Ada'], chair: 'Assistant', revision: 'joined' },
               ...(asked && requestOutcomes.has(asked) && { request: { request_id: asked, failed: requestOutcomes.get(asked) } }),
               ...(busy && { latest_run: { id: 'same-turn', space_id: 'personal-space', stoppable: true, status: runStatus } }),
               ...(!busy && failed && { latest_run: { id: 'failed-turn', space_id: 'personal-space', stoppable: false, awaiting_review: false,
@@ -483,7 +485,7 @@ for (const width of [1280, 390]) {
       const trigger = browserPage.getByRole('button', { name: 'Personal assistant' })
       await trigger.waitFor()
       const panelChunks = () => browserPage.evaluate(() => performance.getEntriesByType('resource')
-        .filter(entry => /\/PersonalAssistant-[^/]+\.js$/.test(new URL(entry.name).pathname)).length)
+        .filter(entry => /\/AssistantThreads-[^/]+\.js$/.test(new URL(entry.name).pathname)).length)
       assert.equal(await panelChunks(), 0)
       const launcher = await trigger.boundingBox()
       assert(launcher && launcher.x >= 0 && launcher.y >= 0 && launcher.x + launcher.width <= width)
@@ -558,8 +560,8 @@ for (const width of [1280, 390]) {
         'Which launch week works? · active', 'Compared three weeks · done',
         'Round 2 closed: Narrowed to two weeks', 'Round 1 closed: its summary is not visible to you',
         'Task outputs and documents', 'Launch checklist', 'Score 0.8 · Recommends accepting',
-        'Task progress', 'Prepare the launch · in_progress', 'Drafted the press note', 'task.created', 'Task runs', 'primary · succeeded',
-        'Runs', 'agent · succeeded', 'planning · running',
+        'Task progress', 'Prepare the launch · in_progress', 'Drafted the press note', 'task.created', 'Agent work on the task', 'primary · succeeded',
+        'Agent work', 'agent · succeeded', 'planning · running',
         'Room details', 'Kitchen renovation · active', 'Home planner',
         'Problem work', 'Who approves the venue? · active', 'Linked Task result', 'review_ready', 'evidence',
         // Account summaries say what the model did not receive too.
@@ -1253,14 +1255,14 @@ for (const width of [1280, 390]) {
       const staleResponse = browserPage.waitForResponse(response => response.url().includes(assistant + '?offset=0'))
       releasePoll()
       await staleResponse
-      await dialog.getByRole('textbox', { name: 'Write a message' }).fill('Next message')
+      await dialog.getByRole('textbox', { name: 'Write a message' }).fill('@Ada Next message')
       assert(await dialog.getByRole('button', { name: 'Send', exact: true }).isDisabled())
       await dialog.getByRole('status').getByText('Waiting to start…').waitFor()
       runStatus = 'running'
       await dialog.getByRole('status').getByText('Reply in progress…').waitFor()
       const stop = dialog.getByRole('button', { name: 'Stop', exact: true })
       await stop.waitFor()
-      assert.equal(await dialog.getByRole('link', { name: 'Run details' }).getAttribute('href'), '/spaces/personal-space/runs/same-turn')
+      assert.equal(await dialog.locator('a[href*="/runs/"]').count(), 0)
       await stop.click()
       await dialog.getByText('Reply in progress…').waitFor({ state: 'hidden' })
       await dialog.getByText('Shared reply').waitFor()
@@ -1271,9 +1273,19 @@ for (const width of [1280, 390]) {
       await editor.focus()
       await browserPage.keyboard.press('Alt+Shift+KeyV')
       await dialog.getByRole('button', { name: 'Stop recording and transcribe' }).click()
-      await browserPage.waitForFunction(() => document.querySelector('textarea[aria-label="Write a message"]')?.value === 'Next message\n\nVoice transcript')
+      await browserPage.waitForFunction(() => document.querySelector('textarea[aria-label="Write a message"]')?.value === '@Ada Next message\n\nVoice transcript')
       assert.equal(attempts.length, 2)
-      await editor.fill('Voice draft')
+      await dialog.getByText('To Ada', { exact: true }).waitFor()
+      await editor.fill('')
+      voiceTranscript = '@Ada dictated'
+      await editor.focus()
+      await browserPage.keyboard.press('Alt+Shift+KeyV')
+      await dialog.getByRole('button', { name: 'Stop recording and transcribe' }).click()
+      await browserPage.waitForFunction(() => document.querySelector('textarea[aria-label="Write a message"]')?.value === '@Ada dictated')
+      await dialog.getByText('To Assistant', { exact: true }).waitFor()
+      await editor.fill('')
+      voiceTranscript = 'Voice transcript'
+      await editor.fill('@Ada Voice draft')
       await editor.evaluate(element => {
         window.voiceDraftSeen = false
         const value = Object.getOwnPropertyDescriptor(element, 'value')
@@ -1299,7 +1311,10 @@ for (const width of [1280, 390]) {
         await dialog.getByRole('button', { name: 'Stop recording and send' }).click()
       }
       await dialog.getByText('Reply in progress…').waitFor()
-      assert.equal(attempts[2]?.text, 'Voice draft\n\nVoice transcript')
+      assert.equal(attempts[2]?.literal, true)
+      assert.equal(attempts[2]?.typed_end, '@Ada Voice draft'.length)
+      assert.equal(attempts[2]?.participant_revision, undefined)
+      assert.equal(attempts[2]?.text, '@Ada Voice draft\n\nVoice transcript')
       assert.equal(await browserPage.evaluate(() => window.voiceDraftSeen), false)
       await dialog.getByRole('button', { name: 'Tasks', exact: true }).click()
       await dialog.getByRole('button', { name: 'Search', exact: true }).click()
@@ -1382,7 +1397,7 @@ for (const width of [1280, 390]) {
       failed = true
       await turnStatus.getByText(genericFailure, { exact: true }).waitFor()
       assert.equal(await dialog.getByText(routeHint).count(), 0)
-      assert.equal(await dialog.getByRole('link', { name: 'Run details' }).getAttribute('href'), '/spaces/personal-space/runs/failed-turn')
+      assert.equal(await dialog.locator('a[href*="/runs/"]').count(), 0)
       failureCode = 'model_route_unsettled'
       await turnStatus.getByText(routeHint, { exact: true }).waitFor()
       assert.equal(await dialog.getByText(genericFailure).count(), 0)

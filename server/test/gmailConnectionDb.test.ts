@@ -884,3 +884,190 @@ it("consumption records the actual time after the lock wait, not the transaction
   const { later } = (await db.pool.query("SELECT consumed_at >= $1::timestamptz AS later FROM gmail_oauth_attempts", [released])).rows[0];
   expect(later).toBe(true);
 });
+
+// --- Fault history (gmail_connection_faults): kept across restarts, retries and reconnects, never a guessed cause. ---
+const faults = async () => (await db.pool.query(
+  `SELECT fault_class,code,source,occurrences,resolution,(resolved_at IS NOT NULL) AS resolved,impact FROM gmail_connection_faults ORDER BY first_at,id`)).rows;
+const listed = async (userId = owner) => {
+  as(userId);
+  const res = await app.inject({ method: "GET", url: "/api/v1/sources/gmail/connections" });
+  expect(res.statusCode, res.body).toBe(200);
+  return res.json().connections as Array<{ id: string; faults?: Array<Record<string, unknown>>; last_error_class: string | null; application_updates_need_new_card?: number }>;
+};
+
+it("keeps one deduplicated fault history across a transient outage, a server restart, a rejected OAuth client, invalid_grant and a reconnect", async () => {
+  await connect("8118");
+  const [row] = await connections();
+  const snapshot = { connectionId: row.id, ownerUserId: owner, spaceId: space, generation: row.generation };
+  // Google unavailable twice (after the backoff): one open transient entry, counted twice, credential kept.
+  __setGmailRefreshClockForTests(() => Date.now() + 2 * 3600_000);
+  google.token = () => new Response("busy", { status: 503 });
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toMatchObject({ code: "gmail_refresh_unavailable" });
+  __setGmailRefreshClockForTests(() => Date.now() + 3 * 3600_000);
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toMatchObject({ code: "gmail_refresh_unavailable" });
+  expect(await faults()).toEqual([expect.objectContaining({ fault_class: "transient", code: "gmail_google_unavailable", occurrences: 2, resolved: false })]);
+  expect((await listed())[0]!.faults).toEqual([expect.objectContaining({ fault_class: "transient", next_step: "wait", resolved_at: null })]);
+  // A restart (a new server over the same database) keeps it; the next success closes it as automatic, not deleted.
+  await app.close();
+  app = buildModuleServer(config, [sourcesModule, systemActionsModule]);
+  __setGmailRefreshClockForTests(() => Date.now() + 4 * 3600_000);
+  google.token = () => new Response(JSON.stringify({ access_token: "ya29.back", expires_in: 3599, token_type: "Bearer", scope: `openid ${READONLY}` }), { status: 200 });
+  expect(await resolveGmailAccessToken(config, db.pool, snapshot)).toBe("ya29.back");
+  expect(await faults()).toEqual([expect.objectContaining({ fault_class: "transient", resolution: "automatic", resolved: true })]);
+  // Google refuses this instance's OAuth client: a configuration fault for the operator, not a 30-second retry and not the mailbox.
+  __setGmailRefreshClockForTests(() => Date.now() + 6 * 3600_000);
+  google.calls = [];
+  google.token = () => new Response(JSON.stringify({ error: "invalid_client" }), { status: 401 });
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toBeInstanceOf(Error);
+  __setGmailRefreshClockForTests(() => Date.now() + 6 * 3600_000 + 60_000);
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toBeInstanceOf(Error);
+  expect(google.calls.filter((c) => c.method === "POST")).toHaveLength(1);
+  expect((await connections())[0]).toMatchObject({ status: "active", last_error_class: "configuration" });
+  expect((await connections())[0]!.credential_id).not.toBeNull();
+  expect((await listed())[0]!.faults![0]).toMatchObject({ fault_class: "configuration_unavailable", code: "gmail_oauth_client_rejected", next_step: "operator", resolved_at: null });
+  __setGmailRefreshClockForTests(() => Date.now() + 7 * 3600_000);
+  google.token = () => new Response(JSON.stringify({ access_token: "ya29.again", expires_in: 3599, token_type: "Bearer", scope: `openid ${READONLY}` }), { status: 200 });
+  expect(await resolveGmailAccessToken(config, db.pool, snapshot)).toBe("ya29.again");
+  // invalid_grant: the credential is removed and the entry says so; reconnecting closes it as reconnected and keeps every entry.
+  __setGmailRefreshClockForTests(() => Date.now() + 9 * 3600_000);
+  google.token = () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toMatchObject({ code: "gmail_reauth_required" });
+  const revoked = (await listed())[0]!.faults!;
+  expect(revoked[0]).toMatchObject({ fault_class: "authorization_revoked", code: "gmail_invalid_grant", next_step: "reconnect", impact: expect.objectContaining({ credential_removed: true }) });
+  __setGmailRefreshClockForTests(null);
+  await connect("8118", { reconnect: row.id });
+  expect((await connections())[0]).toMatchObject({ status: "active", last_error_class: null });
+  expect((await faults()).map((f) => [f.fault_class, f.resolution])).toEqual([
+    ["transient", "automatic"], ["configuration_unavailable", "automatic"], ["authorization_revoked", "reconnected"]]);
+  expect((await listed())[0]!.faults!.map((f) => f.next_step)).toEqual(["none", "none", "none"]);
+  // Nothing about the history reaches another member, and nothing is revoked at Google.
+  expect(await listed(peer)).toEqual([]);
+  expect(revokeCalls()).toEqual([]);
+});
+
+it("an unreadable stored credential after a key restore is the operator's fault: no Google request, nothing deleted, recorded once", async () => {
+  await connect("9119");
+  const [row] = await connections();
+  const snapshot = { connectionId: row.id, ownerUserId: owner, spaceId: space, generation: row.generation };
+  // A restore or update without the key file: a new key is created, and the stored credential no longer opens.
+  const { rm } = await import("node:fs/promises");
+  await rm(join(config.rainverHome, "secrets", "provider_keys.key"));
+  google.calls = [];
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toMatchObject({ code: "gmail_credential_unreadable" });
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toMatchObject({ code: "gmail_credential_unreadable" });
+  expect(google.calls).toEqual([]);
+  expect((await connections())[0]).toMatchObject({ status: "active", generation: row.generation });
+  expect(await gmailCredentials()).toHaveLength(1);
+  expect(await faults()).toEqual([expect.objectContaining({ fault_class: "configuration_unavailable", code: "gmail_credential_unreadable", occurrences: 2, resolved: false })]);
+  expect((await listed())[0]!.faults![0]).toMatchObject({ next_step: "operator", impact: expect.objectContaining({ credential_removed: false }) });
+});
+
+it("bounds the history per connection, prunes old resolved entries, and removes it with the connection", async () => {
+  await connect("1221");
+  const [row] = await connections();
+  const { recordGmailConnectionFault, resolveGmailConnectionFaults, GMAIL_FAULT_RETENTION } = await import("../src/modules/sources/gmail/gmailConnectionFaults.js");
+  for (let i = 0; i < GMAIL_FAULT_RETENTION.perConnection + 5; i++) {
+    await recordGmailConnectionFault(db.pool, [row.id], { faultClass: "transient", code: "gmail_google_unavailable", source: "token_refresh" });
+    await resolveGmailConnectionFaults(db.pool, [row.id], "automatic");
+  }
+  // Each new entry prunes what is beyond the bound; the open one is never pruned.
+  await recordGmailConnectionFault(db.pool, [row.id], { faultClass: "transient", code: "gmail_google_unavailable", source: "token_refresh" });
+  const kept = (await db.pool.query(`SELECT count(*)::int AS n, count(*) FILTER (WHERE resolved_at IS NULL)::int AS open FROM gmail_connection_faults`)).rows[0];
+  expect(kept.open).toBe(1);
+  expect(kept.n).toBeLessThanOrEqual(GMAIL_FAULT_RETENTION.perConnection);
+  expect((await listed())[0]!.faults).toHaveLength(20);
+  // A resolved entry older than the retention window goes on the next write.
+  await resolveGmailConnectionFaults(db.pool, [row.id], "automatic");
+  await db.pool.query(`UPDATE gmail_connection_faults SET first_at=now()-interval '400 days',last_at=now()-interval '400 days',resolved_at=now()-interval '399 days'`);
+  await recordGmailConnectionFault(db.pool, [row.id], { faultClass: "authorization_revoked", code: "gmail_invalid_grant", source: "token_refresh" });
+  expect(await faults()).toEqual([expect.objectContaining({ fault_class: "authorization_revoked", resolved: false })]);
+  // Disconnect closes it as disconnected; forgetting the connection removes the history with it.
+  expect((await op("POST", row.id)).statusCode).toBe(200);
+  expect(await faults()).toEqual([expect.objectContaining({ resolution: "disconnected" })]);
+  expect((await op("DELETE", row.id)).statusCode).toBe(200);
+  expect(await faults()).toEqual([]);
+});
+
+it("a restored key closes the unreadable credential on the next cached read; a refused OAuth client stays open until Google accepts a refresh", async () => {
+  await connect("9339");
+  const [row] = await connections();
+  const snapshot = { connectionId: row.id, ownerUserId: owner, spaceId: space, generation: row.generation };
+  const { readFile, rm, writeFile } = await import("node:fs/promises");
+  const keyFile = join(config.rainverHome, "secrets", "provider_keys.key");
+  const saved = await readFile(keyFile);
+  await rm(keyFile);
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toMatchObject({ code: "gmail_credential_unreadable" });
+  // The operator restores the key file: the stored token opens again from cache, with no Google request, and that proves the fault over.
+  await writeFile(keyFile, saved);
+  google.calls = [];
+  expect(await resolveGmailAccessToken(config, db.pool, snapshot)).toMatch(/^ya29\./);
+  expect(google.calls).toEqual([]);
+  expect(await faults()).toEqual([expect.objectContaining({ fault_class: "configuration_unavailable", code: "gmail_credential_unreadable", resolution: "automatic", resolved: true })]);
+
+  // Google refuses this instance's client at a refresh: every later attempt within the wait says so, never "unavailable".
+  __setGmailRefreshClockForTests(() => Date.now() + 2 * 3600_000);
+  google.token = () => new Response(JSON.stringify({ error: "invalid_client" }), { status: 401 });
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toMatchObject({ code: "gmail_oauth_client_rejected" });
+  await expect(resolveGmailAccessToken(config, db.pool, snapshot)).rejects.toMatchObject({ code: "gmail_oauth_client_rejected" });
+  expect(google.calls.filter((c) => c.url.endsWith("/token"))).toHaveLength(1);
+  // A token Google issued before still opens from cache: that proves the key, not the client, so the refusal stays open for the operator.
+  __setGmailRefreshClockForTests(null);
+  expect(await resolveGmailAccessToken(config, db.pool, snapshot)).toMatch(/^ya29\./);
+  expect((await listed())[0]!.faults![0]).toMatchObject({ fault_class: "configuration_unavailable", code: "gmail_oauth_client_rejected", next_step: "operator", resolved_at: null });
+  // Only a refresh Google answers closes it.
+  __setGmailRefreshClockForTests(() => Date.now() + 3 * 3600_000);
+  google.token = () => new Response(JSON.stringify({ access_token: "ya29.accepted", expires_in: 3599, token_type: "Bearer", scope: `openid ${READONLY}` }), { status: 200 });
+  expect(await resolveGmailAccessToken(config, db.pool, snapshot)).toBe("ya29.accepted");
+  expect((await faults()).map((f) => [f.code, f.resolution])).toEqual([["gmail_credential_unreadable", "automatic"], ["gmail_oauth_client_rejected", "automatic"]]);
+});
+
+it("the account connector shows one mailbox's faults and owed updates only over the Spaces its owner still belongs to, deduplicated, and keeps it manageable", async () => {
+  const { recordGmailConnectionFault } = await import("../src/modules/sources/gmail/gmailConnectionFaults.js");
+  const { seedAgentWithVersion } = await import("./support/domainSeeds.js");
+  const otherSpace = randomUUID(), otherOwner = randomUUID(), otherProject = randomUUID();
+  await seedSpaceOwnerProject(db.pool, { space: otherSpace, owner: otherOwner, project: otherProject, spaceType: "team" });
+  await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'member','active',now(),now())`, [randomUUID(), otherSpace, owner]);
+  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), otherSpace, otherProject, owner]);
+  expect((await connect("4114", { account: true })).result).toBe("connected");
+  const original = (await connections())[0]!;
+  const endpoint = "/api/v1/me/connectors/gmail";
+  expect((await app.inject({ method: "PUT", url: `${endpoint}/${original.id}/projects`,
+    payload: { connected_at: new Date(original.connected_at).toISOString(), share_with_project_members: true, allow: [otherProject], revoke: [] } })).statusCode).toBe(204);
+  const alias = (await connections()).find((row) => row.space_id === otherSpace)!;
+  // One refusal of the shared credential is recorded on both rows; another fault happened only in the other Space.
+  await recordGmailConnectionFault(db.pool, [original.id, alias.id], { faultClass: "transient", code: "gmail_google_unavailable", source: "token_refresh" });
+  await recordGmailConnectionFault(db.pool, [alias.id], { faultClass: "configuration_unavailable", code: "gmail_credential_unreadable", source: "token_refresh" });
+  // An application update a lost authorization ended in the other Space, still owed by its owner.
+  const agent = randomUUID(), session = randomUUID();
+  await seedAgentWithVersion(db.pool, { agent, version: randomUUID(), space: otherSpace, owner, name: "Updates Agent", now: new Date().toISOString() });
+  await db.pool.query(`INSERT INTO sessions (id,space_id,user_id,project_id,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'active',now(),now())`, [session, otherSpace, owner, otherProject]);
+  await db.pool.query(`INSERT INTO gmail_digests (id,space_id,owner_user_id,gmail_connection_id,project_id,session_id,agent_id,proposal_id,kind,status,covered_until,last_error_code,ended_at,effects,runtime_binding,created_at,updated_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'application','ended',now(),'gmail_reauth_required',now()-interval '1 day','["offer"]','{"agent_name":"A","model_label":"m"}',now()-interval '3 days',now())`,
+    [randomUUID(), otherSpace, owner, alias.id, otherProject, session, agent, randomUUID()]);
+  const state = async () => (await app.inject(endpoint)).json().mailboxes as Array<{ connection: { id: string; faults: Array<Record<string, unknown>>; application_updates_need_new_card: number } }>;
+  const both = await state();
+  expect(both).toHaveLength(1);
+  expect(both[0]!.connection.application_updates_need_new_card).toBe(1);
+  // The shared refusal is one entry, not one per Space; the other Space's own fault is not lost.
+  expect(both[0]!.connection.faults.map((f) => [f.code, f.next_step]).sort()).toEqual([["gmail_credential_unreadable", "operator"], ["gmail_google_unavailable", "wait"]]);
+
+  // The owner leaves the other Space: nothing from there is counted or shown, but the mailbox stays listed to manage.
+  await db.pool.query(`UPDATE space_memberships SET status='revoked' WHERE space_id=$1 AND user_id=$2`, [otherSpace, owner]);
+  const left = await state();
+  expect(left).toHaveLength(1);
+  expect(left[0]!.connection).toMatchObject({ id: original.id, application_updates_need_new_card: 0 });
+  expect(left[0]!.connection.faults.map((f) => f.code)).toEqual(["gmail_google_unavailable"]);
+  expect(JSON.stringify(left)).not.toContain("gmail_credential_unreadable");
+
+  // Back in the other Space but out of this one: that Space's row stands for the mailbox, still disconnectable.
+  await db.pool.query(`UPDATE space_memberships SET status='active' WHERE space_id=$1 AND user_id=$2`, [otherSpace, owner]);
+  await db.pool.query(`UPDATE space_memberships SET status='revoked' WHERE space_id=$1 AND user_id=$2`, [space, owner]);
+  __setAuthIdentityForTests({ spaceId: otherSpace, userId: owner });
+  const moved = await state();
+  expect(moved[0]!.connection).toMatchObject({ id: alias.id, application_updates_need_new_card: 1 });
+  expect(moved[0]!.connection.faults.map((f) => f.code).sort()).toEqual(["gmail_credential_unreadable", "gmail_google_unavailable"]);
+  const disconnected = await app.inject({ method: "POST", url: `${endpoint}/${alias.id}/disconnect`, payload: { connected_at: new Date(alias.connected_at).toISOString() } });
+  expect(disconnected.json()).toMatchObject(DISCONNECTED);
+  // A deliberate disconnect owes nothing any more.
+  expect((await state())[0]!.connection.application_updates_need_new_card).toBe(0);
+});

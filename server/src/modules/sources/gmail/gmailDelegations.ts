@@ -24,13 +24,14 @@ import {
 import type { ServerConfig } from "../../../config.js";
 import { getDbPool } from "../../../db/pool.js";
 import { lockActivePeople, lockActivePerson } from "../../access/activePerson.js";
-import { assertProjectReadableLocked, canReadProject, projectReaderIds } from "../../projects/access.js";
+import { assertProjectReadableLocked, canReadProject, canWriteProject, projectReaderIds } from "../../projects/access.js";
 import type { ProposalApplierRegistry } from "../../proposals/applierRegistry.js";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import type { RunRecord } from "../../runs/repository.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
 import { hidden, OperationError } from "../../systemActions/operations/errors.js";
+import { liveGrantOf, projectWriterIds, saveGrant } from "../../projectResources/grants.js";
 import { lockGmailOwner } from "./gmailConnections.js";
 import { ownerOnlyConversation, ownerTurn } from "./gmailApplicationUpdates.js";
 import { gmailCardAudience, gmailCardAudienceText } from "./gmailApplicationSharedConversation.js";
@@ -65,9 +66,11 @@ async function projectMember(db: Queryable, input: { spaceId: string; projectId:
   return readers;
 }
 
-async function projectAudienceHash(db: Queryable, spaceId: string, projectId: string) {
+async function projectAudienceHash(db: Queryable, spaceId: string, projectId: string, automationOwner?: string) {
   const readers = await projectReaderIds(db, spaceId, projectId);
-  return createHash("sha256").update(JSON.stringify(readers.sort())).digest("hex");
+  // Preserve existing read-only cards. A combined card also freezes who can start unattended work.
+  const audience = automationOwner ? [readers.sort(), await projectWriterIds(db, spaceId, projectId, automationOwner)] : readers.sort();
+  return createHash("sha256").update(JSON.stringify(audience)).digest("hex");
 }
 
 export async function proposeGmailDelegation(db: Queryable, runId: string, spaceId: string, input: GmailDelegationProposeInput, idempotencyKey: string | null) {
@@ -94,6 +97,8 @@ export async function proposeGmailDelegation(db: Queryable, runId: string, space
     let granteeId: string | null = null;
     let granteeName = "All Project members";
     let scope: string | null = null;
+    const future = "project_wide" in input && input.include_future_members === true;
+    if ("project_wide" in input) granteeName = future ? "Current and future Project members" : "Project members now";
     if ("member" in input) {
       const members = await projectMember(tx, { spaceId, projectId, owner, member: input.member });
       if (!members.length) return refusal(PROPOSE, "gmail_delegation_member_unknown", "No active member of this Project matches that name or email.");
@@ -102,31 +107,46 @@ export async function proposeGmailDelegation(db: Queryable, runId: string, space
       granteeName = members[0]!.display_name;
       scope = input.query_scope.trim();
     }
-    const current = (await tx.query<{ query_scope: string | null }>(`SELECT query_scope FROM gmail_read_delegations WHERE gmail_connection_id=$1 AND project_id=$2 AND grantee_user_id IS NOT DISTINCT FROM $3 AND status='active' AND connection_generation=$4`,
+    const current = (await tx.query<{ query_scope: string | null; member_user_ids: string[] | null }>(`SELECT query_scope,member_user_ids FROM gmail_read_delegations WHERE gmail_connection_id=$1 AND project_id=$2 AND grantee_user_id IS NOT DISTINCT FROM $3 AND status='active' AND connection_generation=$4`,
       [connection.id, projectId, granteeId, connection.generation])).rows[0];
-    if (current?.query_scope === scope) return result(PROPOSE, { ok: true, already_allowed: true, next_step: `${granteeName} already has this read access in this Project.` });
+    // A Project-wide grant is the same only for the same audience: later members included, or exactly today's readers.
+    const sameAudience = granteeId !== null || !current || (future ? current.member_user_ids === null
+      : current.member_user_ids !== null && JSON.stringify([...current.member_user_ids].sort())
+        === JSON.stringify((await projectReaderIds(tx, spaceId, projectId)).filter((id) => id !== owner).sort()));
+    const automation = "project_wide" in input && input.include_application_updates === true;
+    if (automation) {
+      if (!await canWriteProject(tx, spaceId, projectId, owner))
+        return refusal(PROPOSE, "gmail_digest_project_edit_required", "Offering Gmail for application updates requires Project edit access.");
+      if (await liveGrantOf(tx, { spaceId, projectId, kind: "gmail_mailbox", resourceId: connection.id }))
+        return refusal(PROPOSE, "project_resource_grant_exists", "This mailbox already has a Project offer. Check project.resource_grant.list and use project.resource_grant.propose to renew or change it. For reading alone omit include_application_updates.");
+    }
+    if (!automation && current?.query_scope === scope && sameAudience) return result(PROPOSE, { ok: true, already_allowed: true, next_step: `${granteeName} already has this read access in this Project.` });
     const audience = shared ? await gmailCardAudience(tx, { spaceId, sessionId: run.session_id!, readers: turn.conversation.readers, isMainline: turn.conversation.isMainline }) : null;
     const summary = [
       scope === null
-        ? `Lets current members of this Project read and search ${connection.mailbox_email} without a required search filter. Project editors can save application facts in that Project. You will be asked to approve new invitations made by others before those members can join.`
+        ? future
+          ? `Lets current members of this Project, and anyone who joins it later, read and search ${connection.mailbox_email} without a required search filter. Project editors can save application facts in that Project. Joining needs nothing from you, so new members can read it at once.`
+          : `Lets the people who read this Project now read and search ${connection.mailbox_email} without a required search filter. Project editors can save application facts in that Project. Someone who joins later cannot read it unless you grant them or allow future members.`
         : `Lets ${granteeName} read and search ${connection.mailbox_email} in this Project, only mail matching “${scope}”.`,
+      ...(automation ? [`Also lets ${future ? "current and future" : "current"} Project editors create and recover any number of automatic application updates without further approval. Your default Agent and model run privately on incoming and sent mail and post standard application facts to shared Project conversations. This separate authorization has no time or run limit. Revoke it under Project → Shared resources. Revoking just the read delegation leaves it in place. Turning off Gmail for the Project ends both.`] : []),
       "Read-only: nothing is sent, labelled, archived or deleted.",
       `Their answers are visible to whoever reads the conversation they ask in (everyone in it works in this Project), including people who join later and can read its history.`,
       `You see how often and when they read under Connectors → Gmail and can end it at once; ${granteeId === null ? "members lose access when they leave the Project, and this grant ends when you leave the Project" : "it ends by itself when either of you leaves the Project"}, or this mailbox is disconnected, reconnected or Agent reads are turned off.`,
-      ...(current ? [`This replaces their current scope “${current.query_scope}”.`] : []),
+      ...(current ? [current.query_scope ? `This replaces their current scope “${current.query_scope}”.` : "This replaces the current Project read permission."] : []),
       ...(audience ? [gmailCardAudienceText(audience).replace("Posted in", "This card was drafted in")] : []),
     ].join(" ");
     const payload = GmailDelegationProposalPayloadSchema.parse({
       proposal_type: "gmail_read_delegation", action_id: PROPOSE, connection_id: connection.id, connection_generation: connection.generation,
       mailbox_email: connection.mailbox_email, project_id: projectId, session_id: run.session_id, grantee_user_id: granteeId,
       grantee_name: granteeName.slice(0, 200), query_scope: scope,
-      ...(scope === null ? {project_audience_hash: await projectAudienceHash(tx, spaceId, projectId)} : {}),
+      ...(scope === null ? {project_audience_hash: await projectAudienceHash(tx, spaceId, projectId, automation ? owner : undefined), include_future_members: future} : {}),
+      ...(automation ? { include_application_updates: true } : {}),
     });
     const proposal = await insertProposalRow(tx, {
       spaceId, proposalType: "gmail_read_delegation",
-      title: `Let ${granteeName} read Gmail · ${connection.mailbox_email}`,
+      title: automation ? `Share Gmail reads and automatic application updates · ${connection.mailbox_email}` : `Let ${granteeName} read Gmail · ${connection.mailbox_email}`,
       summary,
-      rationale: "Drafted from the mailbox owner's request. Accepting gives the stated audience standing read-only access; it is checked on every read.",
+      rationale: automation ? "Accepting authorizes both Project reading and unattended application updates. Each can be revoked separately." : "Drafted from the mailbox owner's request. Accepting gives the stated audience standing read-only access; it is checked on every read.",
       payload,
       createdByUserId: null, createdByAgentId: run.agent_id, createdByRunId: run.id, ownerUserId: owner,
       visibility: "private", riskLevel: "high", projectId: null, actionIdempotencyKey: idempotencyKey,
@@ -147,7 +167,9 @@ export function registerGmailDelegationProposalApplier(registry: ProposalApplier
     if ((payload.grantee_user_id === null) !== (payload.query_scope === null) || payload.grantee_user_id === userId || (payload.query_scope !== null && !gmailDelegationScopeValid(payload.query_scope))) throw new OperationError("operation_conflict", 409);
     const spaceId = proposal.space_id;
     try { await assertProjectReadableLocked(db, spaceId, payload.project_id, userId); } catch { throw new OperationError("operation_conflict", 409); }
-    if (payload.grantee_user_id === null && payload.project_audience_hash !== await projectAudienceHash(db, spaceId, payload.project_id))
+    if (payload.include_application_updates && (payload.grantee_user_id !== null || !await canWriteProject(db, spaceId, payload.project_id, userId)))
+      throw new OperationError("operation_conflict", 409);
+    if (payload.grantee_user_id === null && payload.project_audience_hash !== await projectAudienceHash(db, spaceId, payload.project_id, payload.include_application_updates ? userId : undefined))
       throw new OperationError("operation_conflict", 409);
     try { await lockActivePeople(db, spaceId, payload.grantee_user_id ? [userId, payload.grantee_user_id] : [userId]); } catch { throw new OperationError("operation_conflict", 409); }
     if (payload.grantee_user_id && !await canReadProject(db, spaceId, payload.project_id, payload.grantee_user_id)) throw new OperationError("operation_conflict", 409);
@@ -157,9 +179,25 @@ export function registerGmailDelegationProposalApplier(registry: ProposalApplier
       [payload.connection_id, spaceId, userId])).rows[0];
     if (!connection) throw hidden();
     if (connection.status !== "active" || !connection.agent_read_enabled || connection.generation !== payload.connection_generation) throw new OperationError("operation_conflict", 409);
+    if (payload.include_application_updates) {
+      const { grantExecutionFor } = await import("../../projectResources/operations.js");
+      const { asOperationRefusal } = await import("../../projectResources/requests.js");
+      const scope = { spaceId, ownerUserId: userId, projectId: payload.project_id, kind: "gmail_mailbox" as const };
+      try {
+        await saveGrant(db, {
+          spaceId, ownerUserId: userId, proposalId: proposal.id, expectedGeneration: payload.connection_generation,
+          draft: { projectId: scope.projectId, kind: scope.kind, resourceId: payload.connection_id, purposes: ["application_update"],
+            member_scope: payload.include_future_members ? "future" : "current", read_scope: {} },
+          execution: (state) => grantExecutionFor(db, scope, state),
+        });
+      } catch (error) { throw asOperationRefusal(error); }
+    }
     const id = await grantGmailReadDelegation(db, { spaceId, userId, connectionId: payload.connection_id,
       generation: payload.connection_generation, projectId: payload.project_id,
-      grant: { granteeUserId: payload.grantee_user_id, queryScope: payload.query_scope, proposalId: proposal.id } });
+      grant: { granteeUserId: payload.grantee_user_id, queryScope: payload.query_scope, proposalId: proposal.id,
+        // The audience the card named: the Project's readers now (its audience hash was just rechecked), or explicitly also later members.
+        memberUserIds: payload.grantee_user_id === null && payload.include_future_members !== true
+          ? (await projectReaderIds(db, spaceId, payload.project_id)).filter((id) => id !== userId) : null } });
     return { result_type: "gmail_read_delegation" as const, result: { delegation_id: id, connection_id: payload.connection_id } };
   });
 }
@@ -167,11 +205,13 @@ export function registerGmailDelegationProposalApplier(registry: ProposalApplier
 /** Caller has verified the owner's direct consent and holds the Project and connection locks. */
 export async function grantGmailReadDelegation(db: Queryable, input: {
   spaceId: string; userId: string; connectionId: string; generation: number; projectId: string;
-  grant: { proposalId: string; granteeUserId: string | null; queryScope: string | null }
-    | { proposalId: null; granteeUserId: null; queryScope: null };
+  grant: { proposalId: string; granteeUserId: string | null; queryScope: string | null; memberUserIds: string[] | null }
+    | { proposalId: null; granteeUserId: null; queryScope: null; memberUserIds: string[] | null };
 }): Promise<string> {
   const { spaceId, userId, connectionId, generation, projectId, grant } = input;
   const { granteeUserId, queryScope, proposalId } = grant;
+  // A member's own grant names them; only a Project-wide one carries an audience.
+  const memberUserIds = granteeUserId === null ? grant.memberUserIds : null;
   if (proposalId === null) {
     // Re-saving settings keeps the existing grant and its read audit history.
     const existing = (await db.query<{ id: string }>(`SELECT id FROM gmail_read_delegations
@@ -183,9 +223,9 @@ export async function grantGmailReadDelegation(db: Queryable, input: {
     WHERE gmail_connection_id=$1 AND project_id=$2 AND grantee_user_id IS NOT DISTINCT FROM $3 AND status='active'`,
     [connectionId, projectId, granteeUserId, userId]);
   const id = randomUUID();
-  await db.query(`INSERT INTO gmail_read_delegations (id,space_id,owner_user_id,gmail_connection_id,connection_generation,project_id,grantee_user_id,query_scope,proposal_id,status,created_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',now())`,
-    [id, spaceId, userId, connectionId, generation, projectId, granteeUserId, queryScope, proposalId]);
+  await db.query(`INSERT INTO gmail_read_delegations (id,space_id,owner_user_id,gmail_connection_id,connection_generation,project_id,grantee_user_id,query_scope,proposal_id,status,created_at,member_user_ids)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',now(),$10::varchar[])`,
+    [id, spaceId, userId, connectionId, generation, projectId, granteeUserId, queryScope, proposalId, memberUserIds ? [...new Set(memberUserIds)].sort() : null]);
   return id;
 }
 
@@ -225,7 +265,7 @@ const iso = (value: Date | string) => new Date(value).toISOString();
 /** The owner's delegations (optionally of one Project), content-free. */
 export async function listGmailDelegations(db: Queryable, identity: { spaceId: string; userId: string }, projectId?: string) {
   const rows = (await db.query<DelegationRow>(
-    `SELECT d.id,d.status,d.project_id,d.grantee_user_id,COALESCE(u.display_name, 'All Project members') AS grantee_name,c.mailbox_email,d.query_scope,d.read_count,d.last_used_at,d.created_at,d.end_reason
+    `SELECT d.id,d.status,d.project_id,d.grantee_user_id,COALESCE(u.display_name, CASE WHEN d.member_user_ids IS NULL THEN 'Current and future Project members' ELSE 'Project members when shared' END) AS grantee_name,c.mailbox_email,d.query_scope,d.read_count,d.last_used_at,d.created_at,d.end_reason
        FROM gmail_read_delegations d LEFT JOIN users u ON u.id=d.grantee_user_id JOIN gmail_connections c ON c.id=d.gmail_connection_id
       WHERE d.space_id=$1 AND d.owner_user_id=$2 AND ($3::varchar IS NULL OR d.project_id=$3)
       ORDER BY (d.status='active') DESC,d.created_at DESC,d.id LIMIT 100`, [identity.spaceId, identity.userId, projectId ?? null])).rows;

@@ -6,8 +6,7 @@ import type {Artifact,Run} from '../../types/api'
 import {Button} from '../../components/ui/button'
 import {useAppTranslation} from '../../i18n'
 import {ConversationLink as Link,useConversationScope} from './ConversationScope'
-import {TERMINAL_CHANGE_STATES,WorkspaceChangeList,canRequestNativeIntegration,workspaceIntegrationAttentionKey,workspaceIntegrationProgressKey,type WorkspaceChangeEntryView} from '../runs/WorkspaceChangeList'
-import {WorkspaceVerificationAction} from '../runs/WorkspaceVerificationAction'
+import {TERMINAL_CHANGE_STATES,WorkspaceChangeList,primaryMergeChange,WorkspaceMergeAction,workspaceIntegrationAttentionKey,workspaceIntegrationProgressKey,type WorkspaceChangeEntryView} from '../runs/WorkspaceChangeList'
 import {useRunWorkspaceChanges,type WorkspaceAwaitingConfirmation} from '../runs/useRunWorkspaceChanges'
 import type {MergeHolds} from './turnWorkspacePresentation'
 
@@ -106,7 +105,8 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
  },[liveRevision,canChange,workspace.error,workspace.loaded,revalidate])
  // This summary's reading predates a later Run taking the batch or ending:
  // read the batch's merge facts again when that changes.
- const busyKey=shown.filter(e=>busy?.has(e.change.change_set_id)).map(e=>e.change.change_set_id).join(',')
+ // A batch held by the session is excluded from shown until it returns.
+ const busyKey=workspace.entries.filter(e=>busy?.has(e.change.change_set_id)).map(e=>e.change.change_set_id).join(',')
  const lastBusy=useRef(busyKey),reload=workspace.reload
  useEffect(()=>{if(lastBusy.current!==busyKey){lastBusy.current=busyKey;reload()}},[busyKey,reload])
  const entries:WorkspaceChangeEntryView[]=shown
@@ -129,11 +129,7 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
  if(workspace.error)phrases.unshift(t('agent_workspaces_ui.turn_summary.status.read_failed'))
  if(!phrases.length)phrases.push(t(unavailable.length&&!recorded.length?'agent_workspaces_ui.turn_summary.status.diff_unavailable':'agent_workspaces_ui.turn_summary.status.recorded'))
  const tone:Tone=workspace.error||statuses[0]?.tone==='attention'?'attention':statuses[0]?.tone??'neutral'
- // A collapsed action must identify exactly one saved batch and its target.
- const primary=entries.length===1&&entries[0].change.state==='open'&&!entries[0].runActive
-  &&entries[0].change.source_commit&&entries[0].change.source_commit!==entries[0].change.base_commit
-  &&canRequestNativeIntegration(entries[0].change)?entries[0].change:undefined
- const primaryTarget=primary?.target_ref?.replace(/^refs\/heads\//,'')
+ const primary=primaryMergeChange(entries)
  return <div className="flex min-w-0 flex-wrap items-center has-[>details[open]]:items-start gap-x-3 gap-y-1 rounded-md border border-border bg-muted/20 px-2.5 py-1.5 text-xs">
  <details className="min-w-0 flex-1 basis-48" data-testid="turn-workspace-summary">
   <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-1.5 [&::-webkit-details-marker]:hidden">
@@ -144,7 +140,7 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
   </summary>
   <div className="mt-2 space-y-3 border-t border-border pt-2">
    {workspace.error&&<div role="alert" className="flex flex-wrap items-center gap-2 text-destructive">{t('agent_workspaces_ui.turn_summary.read_failed_detail')}<Button size="sm" variant="outline" onClick={workspace.reload}>{t('workspace_ui.execution.refresh')}</Button></div>}
-   {entries.length>0&&<WorkspaceChangeList entries={entries} onChanged={workspace.reload} primaryChangeId={primary?.change_set_id} showClosure={false} showRunLink/>}
+   {entries.length>0&&<WorkspaceChangeList entries={entries} onChanged={workspace.reload} primaryChangeId={primary?.change_set_id} showClosure={false}/>}
    {checkingDiff&&<p role="status" className="text-muted-foreground">{t('conversation_ui.changes.checking')}</p>}
    {diffList.filter(d=>d.state!=='checking'&&d.state!=='no-change').map(d=><div key={d.run.id} className="min-w-0 space-y-1" data-testid={`changes-${d.run.id}`}>
     <p className="text-muted-foreground">{multipleAgents&&agentName?.(d.run)?`${agentName(d.run)} · `:''}{d.state==='unavailable'?t(d.run.status==='failed'?'conversation_ui.changes.unavailable_failed':'conversation_ui.changes.unavailable'):d.state==='truncated'?t('conversation_ui.changes.truncated'):t('conversation_ui.changes.recorded')}</p>
@@ -160,7 +156,6 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
    </div>}
   </div>
  </details>
- {primary&&<WorkspaceVerificationAction changeSetId={primary.change_set_id} onRetried={workspace.reload}
-  label={primaryTarget&&!primary.parent_workspace_id?t('agent_workspaces_ui.turn_summary.merge_target',{target:primaryTarget}):t('agent_workspaces_ui.turn_summary.merge')}/>}
+ {primary&&<WorkspaceMergeAction change={primary} onChanged={workspace.reload}/>}
  </div>
 }

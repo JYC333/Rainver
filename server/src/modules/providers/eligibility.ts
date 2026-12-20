@@ -18,6 +18,31 @@ export interface ProviderEligibilityRow {
   provider_has_eligible_credential: boolean | null;
 }
 
+export async function loadProviderEligibility(
+  db: { query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: T[] }> },
+  spaceId: string,
+  providerId: string,
+): Promise<ProviderEligibilityRow | null> {
+  const result = await db.query<ProviderEligibilityRow>(
+    `SELECT provider.provider_type,
+            provider.enabled AS provider_enabled,
+            provider_grant.enabled AS provider_grant_enabled,
+            provider.owner_user_id AS provider_owner_user_id,
+            provider_credential.credential_type AS provider_credential_type,
+            ${providerCredentialEligibilitySql("provider.id", "provider.credential_id", "provider_credential")}
+              AS provider_has_eligible_credential
+       FROM model_providers provider
+       LEFT JOIN model_provider_space_grants provider_grant
+         ON provider_grant.provider_id = provider.id
+        AND provider_grant.space_id = $1
+       LEFT JOIN credentials provider_credential
+         ON provider_credential.id = provider.credential_id
+      WHERE provider.id = $2`,
+    [spaceId, providerId],
+  );
+  return result.rows[0] ?? null;
+}
+
 export function isProviderEligibleForUser(
   row: ProviderEligibilityRow,
   userId: string | null,

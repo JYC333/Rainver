@@ -161,7 +161,7 @@ function ProjectUpdates({ projectId, entryKey, eventId, evidenceCursor }: {
   return (
     <div className="space-y-4 p-6">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">Updates</h1>
+        <h1 className="text-xl font-semibold tracking-tight">{t('project_ui.nav.updates')}</h1>
         <p className="text-sm text-muted-foreground">
           What has been done and concluded, newest first.
         </p>

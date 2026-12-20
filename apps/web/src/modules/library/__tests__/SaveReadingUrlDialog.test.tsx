@@ -75,7 +75,7 @@ it.each([false, true])('retains a saved personal link after preparation settles 
   if (fail) expect(screen.getByRole('alert')).toHaveTextContent('Cannot prepare this article')
   else {
     expect(await screen.findByText('Queued')).toBeInTheDocument()
-    expect(screen.getByRole('link',{name:'View execution'})).toHaveAttribute('href','/spaces/personal/runs/r')
+    expect(document.querySelector('a[href*="/runs"]')).toBeNull()
   }
   expect(order.slice(0,2)).toEqual(['prepare','read'])
   expect(screen.getByRole('link',{name:'Open Reader'})).toBeInTheDocument()

@@ -9,18 +9,23 @@ import {
   type RuntimeSessionConfigOption,
   type RuntimeAccount,
   type RuntimePromptCapabilities,
+  subscriptionUsageProbe,
 } from "@rainver/protocol";
 
-/** Runtimes whose subscription readings and refusals participate in Room admission. */
-const QUOTA_ADMISSION_RUNTIMES = new Set(["claude_code", "codex_cli", "acp_antigravity_acp"]);
-
-export function hasSubscriptionQuotaAdmission(runtimeKey: string): boolean {
-  return QUOTA_ADMISSION_RUNTIMES.has(runtimeKey);
+/** Runtimes with a declared quota reader (`SUBSCRIPTION_USAGE_PROBES`), for display and refresh. */
+export function hasSubscriptionQuota(runtimeKey: string): boolean {
+  return subscriptionUsageProbe(runtimeKey) !== null;
 }
 
-/** Runtimes with an implemented quota reader for display and refresh. */
-export function hasSubscriptionQuota(runtimeKey: string): boolean {
-  return hasSubscriptionQuotaAdmission(runtimeKey) || runtimeKey === "acp_cursor";
+/** Runtimes whose readings participate in Room admission; display-only readers do not. */
+export function hasSubscriptionQuotaAdmission(runtimeKey: string): boolean {
+  const admission = subscriptionUsageProbe(runtimeKey)?.admission;
+  return admission === "readings_and_refusals" || admission === "readings";
+}
+
+/** Runtimes whose own CLI refusals stand in for a full window at admission. */
+export function hasSubscriptionRefusalAdmission(runtimeKey: string): boolean {
+  return subscriptionUsageProbe(runtimeKey)?.admission === "readings_and_refusals";
 }
 
 /**
@@ -136,8 +141,14 @@ function options(value: unknown): RuntimeOptions | null {
         cli_login_available: entry.cli_login_available === true,
         session_available: typeof entry.session_available === "boolean" ? entry.session_available : null,
         prompt_capabilities: promptCapabilities(entry.prompt_capabilities),
+        ...(Array.isArray(entry.native_free_models) ? { native_free_models: nativeFreeModels(entry.native_free_models) } : {}),
       }
     : null;
+}
+
+/** Ids outside the wire's limits are dropped, never shortened into another id. */
+function nativeFreeModels(value: unknown[]): string[] {
+  return [...new Set(value.filter((item): item is string => typeof item === "string" && item.length > 0 && item.length <= 256))].slice(0, 500);
 }
 
 function promptCapabilities(value: unknown): RuntimePromptCapabilities | null {
@@ -174,6 +185,7 @@ function installation(value: unknown, reportsSubscriptionQuota: boolean): Runtim
     logged_in: typeof entry.logged_in === "boolean" ? entry.logged_in : null,
     options: options(entry.options),
     ...(held ? { accounts: held } : {}),
+    ...(entry.login_unshareable === true ? { login_unshareable: true as const } : {}),
     // The version kept behind this one, so the host card can offer a rollback.
     // Normalization runs before the row is written, so a field dropped here is
     // a field the product never sees.
@@ -216,6 +228,7 @@ export function normalizeHostCapabilities(raw: unknown): HostCapabilities {
     ...(source.legacy_archive_drain === 1 ? { legacy_archive_drain: 1 as const } : {}),
     ...(source.host_command_receipts === 1 ? { host_command_receipts: 1 as const } : {}),
     ...(source.model_channel === 1 ? { model_channel: 1 as const } : {}),
+    ...(source.guided_login === 1 ? { guided_login: 1 as const } : {}),
   });
 }
 
@@ -231,6 +244,19 @@ export function hostInstallationOptions(
 ): RuntimeSessionConfigOption[] {
   return normalizeHostCapabilities(capabilities).installations[runtimeKey]
     ?.find((copy) => copy.id === installationId)?.options?.config_options ?? [];
+}
+
+/**
+ * The models this copy itself priced at zero without an account, or null when
+ * its Host did not report them (an older daemon, a failed read, another runtime).
+ */
+export function hostInstallationFreeModels(
+  capabilities: unknown,
+  runtimeKey: string,
+  installationId: string,
+): string[] | null {
+  return normalizeHostCapabilities(capabilities).installations[runtimeKey]
+    ?.find((copy) => copy.id === installationId)?.options?.native_free_models ?? null;
 }
 
 export function hostInstallationAuthMethods(

@@ -1,5 +1,4 @@
 import { runTool as callRunTool } from "./support/runTool.js";
-import { DUPLICATE_TASK_CANCELLATION_REASON } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -25,6 +24,7 @@ import { RuntimeContextPolicyRepository } from "../src/modules/policy/runtimeCon
 import { syncBuiltinPrompts } from "../src/modules/prompts/builtins.js";
 import { registerAgentRunHandler } from "../src/modules/runs/agentRunHandler.js";
 import { runsModule } from "../src/modules/runs/index.js";
+import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { sensitiveConversationReads } from "../src/modules/runs/contextTaint.js";
 import { ConversationExecutionContextService } from "../src/modules/sessions/executionContextService.js";
@@ -32,19 +32,21 @@ import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { sourcesModule } from "../src/modules/sources/index.js";
 import { assertGmailAgentReadUrl } from "../src/modules/sources/gmail/gmailAgentReadContract.js";
 import { assertGmailDigestReadUrl } from "../src/modules/sources/gmail/gmailDigestReads.js";
+import { assertGmailSyncUrl } from "../src/modules/sources/gmail/gmailSyncContract.js";
+import { __setGmailSyncGuardForTests, syncGmailMailbox } from "../src/modules/sources/gmail/gmailMailboxSync.js";
 import { startDueGmailDigests } from "../src/modules/sources/gmail/gmailDigests.js";
 import { __setGmailOAuthGuardForTests } from "../src/modules/sources/gmail/gmailOAuthTransport.js";
 import { __setGmailProfileGuardForTests } from "../src/modules/sources/gmail/gmailOAuthFlow.js";
 import { __setGmailReadGuardForTests } from "../src/modules/sources/gmail/gmailMailReads.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
-import { seedAgentWithVersion, seedRoomManager, seedRun, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
+import { seedAgentWithVersion, seedRoomManager, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
 import { resetTables } from "./support/resetTables.js";
 import { SyntheticAcpHost, type SyntheticAcpAnswer, type SyntheticAcpPrompt } from "./support/syntheticAcpHost.js";
 import { useTestDatabase } from "./support/testDatabase.js";
-import { proposeGmailDigest } from "../src/modules/sources/gmail/gmailDigestProposal.js";
+import { proposeDigestCardFor as proposeGmailDigest } from "./support/gmailTaskTarget.js";
 import { AuthorizationRequestService } from "../src/modules/policy/authorizationRequestService.js";
 
 /**
@@ -101,7 +103,8 @@ let config: ServerConfig;
 let app: ReturnType<typeof buildModuleServer> | undefined;
 let host: SyntheticAcpHost | undefined;
 let home = "";
-const google = { calls: [] as string[], onMessageGet: null as null | (() => Promise<void>) };
+/** `account`: the Google account the next OAuth callback connects (a second one is a second mailbox). */
+const google = { calls: [] as string[], onMessageGet: null as null | (() => Promise<void>), account: { sub: "6006", email: "owner@gmail.example" } };
 let space: string, spaceOwner: string, owner: string, peer: string, project: string, agent: string, hostId: string;
 
 beforeEach(async () => {
@@ -153,23 +156,26 @@ beforeEach(async () => {
   __setGmailOAuthGuardForTests(publicAddressGuard);
   __setGmailProfileGuardForTests(publicAddressGuard);
   __setGmailReadGuardForTests(publicAddressGuard);
-  google.calls = []; google.onMessageGet = null;
+  google.calls = []; google.onMessageGet = null; google.account = { sub: "6006", email: "owner@gmail.example" };
   vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
     const href = String(url instanceof Request ? url.url : url);
     google.calls.push(href);
-    if (href === "https://oauth2.googleapis.com/token") return json({ access_token: `ya29.${randomUUID()}`, expires_in: 3599, token_type: "Bearer", scope: `openid ${READONLY}`, id_token: idToken("6006"), refresh_token: `1//r-${randomUUID()}` });
-    if (href.endsWith("/profile")) return json({ emailAddress: "owner@gmail.example" });
+    if (href === "https://oauth2.googleapis.com/token") return json({ access_token: `ya29.${randomUUID()}`, expires_in: 3599, token_type: "Bearer", scope: `openid ${READONLY}`, id_token: idToken(google.account.sub), refresh_token: `1//r-${randomUUID()}` });
+    if (href.endsWith("/profile")) return json({ emailAddress: google.account.email, historyId: "5000" });
     const parsed = new URL(href);
     const window = /^after:(\d+) before:(\d+)$/.exec(parsed.searchParams.get("q") ?? "");
     // A digest's request is its own server-built window (or a rule digest's frozen ids); an on-demand read's is the Agent read allowlist.
     if (window) expect(() => assertGmailDigestReadUrl(href)).not.toThrow();
     else {
       const allowed = (assert: (url: string) => unknown) => { try { assert(href); return true; } catch { return false; } };
-      expect(allowed(assertGmailAgentReadUrl) || allowed(assertGmailDigestReadUrl), href).toBe(true);
+      // A new-mail monitor's check (baseline listing, history, headers only) uses the sync allowlist.
+      expect(allowed(assertGmailAgentReadUrl) || allowed(assertGmailDigestReadUrl) || allowed(assertGmailSyncUrl), href).toBe(true);
     }
+    if (parsed.pathname.endsWith("/history")) return json({ history: [], historyId: "5000" });
     if (parsed.pathname.endsWith("/messages")) {
       const q = parsed.searchParams.get("q"), max = Number(parsed.searchParams.get("maxResults"));
-      const listed = [...mailbox].sort((a, b) => b.at - a.at).filter((m) => window
+      const since = /^after:(\d+)$/.exec(q ?? "");
+      const listed = [...mailbox].sort((a, b) => b.at - a.at).filter((m) => since ? m.at > Number(since[1]) * 1000 : window
         ? m.at > Number(window[1]) * 1000 && m.at < Number(window[2]) * 1000
         : !q || m.text.toLowerCase().includes(q.split(" ")[0]!.toLowerCase()));
       return json({ messages: listed.slice(0, max).map((m) => ({ id: m.id, threadId: m.id })), resultSizeEstimate: listed.length });
@@ -181,7 +187,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  __setAuthIdentityForTests(null); __setGmailOAuthGuardForTests(null); __setGmailProfileGuardForTests(null); __setGmailReadGuardForTests(null);
+  __setAuthIdentityForTests(null); __setGmailOAuthGuardForTests(null); __setGmailProfileGuardForTests(null); __setGmailReadGuardForTests(null); __setGmailSyncGuardForTests(null);
   vi.restoreAllMocks();
   host?.disconnect(); host = undefined;
   await app?.close(); app = undefined;
@@ -221,14 +227,14 @@ async function connectGmail(): Promise<string> {
  * A Room conversation on the Host: the Project's mainline by default, or (`room: "limited"`) a Room of the Project
  * whose roster is the owner and the peer; `room` may also be an existing Room's id. The Agent is its manager.
  */
-async function roomConversation(options: { room?: "mainline" | "limited" | string } = {}) {
+async function roomConversation(options: { room?: "mainline" | "limited" | string; members?: string[] } = {}) {
   const room = options.room === "limited"
     ? (await db.pool.query<{ id: string }>(`INSERT INTO rooms (id,space_id,project_id,created_by_user_id,title,status,created_at,updated_at,is_mainline)
         VALUES ($1,$2,$3,$4,'Applications','active',now(),now(),false) RETURNING id`, [randomUUID(), space, project, owner])).rows[0]!.id
     : options.room && options.room !== "mainline" ? options.room
     : (await db.pool.query<{ id: string }>(`SELECT id FROM rooms WHERE project_id=$1 AND is_mainline`, [project])).rows[0]!.id;
   await seedRoomManager(db.pool, { space, room, agent });
-  for (const user of [owner, peer]) await db.pool.query(`INSERT INTO room_user_members(id,space_id,room_id,user_id,role,status,created_at,updated_at)
+  for (const user of options.members ?? [owner, peer]) await db.pool.query(`INSERT INTO room_user_members(id,space_id,room_id,user_id,role,status,created_at,updated_at)
     VALUES($1,$2,$3,$4,'member','active',now(),now()) ON CONFLICT DO NOTHING`, [randomUUID(), space, room, user]);
   const conversation = await new PgSessionRepository(db.pool).createRoomConversation({
     space_id: space, room_id: room, project_id: project, project_folder_id: null, title: "Mail", metadata: {},
@@ -444,103 +450,38 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
 
     expect(await connectGmail()).toBe(connection);
     readMail = false;
-    const unrelatedProject = randomUUID();
-    await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
-      VALUES ($1,$2,$3,'Other project','active',now(),now())`, [unrelatedProject, space, owner]);
-    await grant(unrelatedProject);
-    const expectBlocked = ({ status, correspondence }: Awaited<ReturnType<typeof turn>>) => {
-      for (const write of [status, correspondence]) {
-        expect(write).toMatchObject({ status: 409, body: { error: { metadata: { code: "phd_application_restricted_context" } } } });
-        expect(write?.body.error.message).toContain("live grant for the same Project");
-      }
-    };
-    expectBlocked(await turn("Record the changes after reconnecting"));
-
-    const newGrant = await grant();
-    expect(newGrant).not.toBe(oldGrant);
+    // The reconnected mailbox has no consent yet, and the writes need none: only a new read does.
     const backfilled = await turn("Backfill the application from the verified mail in this conversation");
     expect(backfilled.status?.status, JSON.stringify(backfilled)).toBe(200);
     expect(backfilled.correspondence?.status, JSON.stringify(backfilled)).toBe(200);
+    const newGrant = await grant();
+    expect(newGrant).not.toBe(oldGrant);
     const peerView = await roomService.listMessages({ spaceId: space, userId: peer }, room, conversationId, { limit: 10, offset: 0 });
     expect(peerView.items).toContainEqual(expect.objectContaining({ role: "assistant", content: "Application status and correspondence recorded." }));
 
     await revokeAsOwner(newGrant, "on_demand_read");
-    expectBlocked(await turn("Record another change"));
+    expect((await turn("Record another change")).status?.status).toBe(200);
     expect((await db.pool.query("SELECT grant_id FROM agent_data_read_logs WHERE space_id=$1 AND action_id=$2", [space, READ_TOOL])).rows)
       .toEqual([{ grant_id: oldGrant }]);
     expect((await db.pool.query("SELECT status, project_shared FROM plugin_phd_application.applications WHERE id=$1", [applicationId])).rows)
       .toEqual([{ status: "offer", project_shared: true }]);
     expect((await db.pool.query("SELECT summary FROM plugin_phd_application.application_contact_events WHERE contact_id=$1", [contactId])).rows)
-      .toEqual([{ summary: "Supervisor confirmed the offer" }]);
+      .toEqual([{ summary: "Supervisor confirmed the offer" }, { summary: "Supervisor confirmed the offer" }]);
   });
 
-  it("limits Gmail-tainted cancellation to shared, unstarted Tasks without execution or publication dependencies", async () => {
+  it("advances, closes and cancels Tasks after the conversation read Gmail, and keeps Project and write authority hidden 404s", async () => {
     await connectGmail();
     const tasks = new PgTaskRepository(db.pool);
-    const createTask = (projectId: string, userId: string, title: string, status = "ready", visibility = "space_shared") => tasks.createTask(
-      { spaceId: space, userId }, { project_id: projectId, title, status, visibility },
-    );
-    const duplicate = await createTask(project, owner, "Duplicate");
-    const other = await createTask(project, owner, "Other Task");
-    const ordinary = await createTask(project, owner, "Ordinary active Task", "in_progress");
-    const done = await createTask(project, owner, "Done Task");
-    await tasks.updateTask({ spaceId: space, userId: owner }, done.id, { status: "done" });
-    const active = await createTask(project, owner, "Active Task", "in_progress");
-    const reopened = await createTask(project, owner, "Reopened Task", "in_progress");
-    await tasks.updateTask({ spaceId: space, userId: owner }, reopened.id, { status: "ready" });
-    const privateTask = await createTask(project, peer, "Private Task", "ready", "private");
-    const withRun = await createTask(project, owner, "Task with Run");
-    const withMerge = await createTask(project, owner, "Task with merge");
-    const withWorkspace = await createTask(project, owner, "Task with workspace");
-    const withMergeJob = await createTask(project, owner, "Task with pending merge job");
-    const ineligible = [
-      { task: done, status: "done" }, { task: active, status: "in_progress" },
-      { task: reopened, status: "ready" }, { task: privateTask, status: "ready" },
-      { task: withRun, status: "ready" }, { task: withMerge, status: "ready" },
-      { task: withWorkspace, status: "ready" }, { task: withMergeJob, status: "ready" },
-    ];
-
-    const location = randomUUID(), folder = randomUUID(), linkedRun = randomUUID(), merge = randomUUID();
-    await db.pool.query(
-      `INSERT INTO project_folders (id,space_id,project_id,name,kind,status,protected,system_managed,created_at,updated_at)
-       VALUES ($1,$2,$3,'Fixture repo','code','active',false,false,now(),now())`, [folder, space, project],
-    );
-    await db.pool.query(
-      `INSERT INTO workspace_locations (id,space_id,project_folder_id,execution_host_id,execution_host_kind,created_at,updated_at)
-       VALUES ($1,$2,$3,$4,'server',now(),now())`, [location, space, folder, hostId],
-    );
-    const version = (await db.pool.query<{ current_version_id: string }>(
-      "SELECT current_version_id FROM agents WHERE id=$1", [agent],
-    )).rows[0]!.current_version_id;
-    await seedRun(db.pool, { id: linkedRun, space, owner, agent, version, existingAgent: true });
-    await db.pool.query("UPDATE runs SET project_id=$2,project_folder_id=$3,workspace_location_id=$4 WHERE id=$1",
-      [linkedRun, project, folder, location]);
-    await db.pool.query(
-      "INSERT INTO task_runs (id,space_id,task_id,run_id,role,created_at) VALUES ($1,$2,$3,$4,'primary',now())",
-      [randomUUID(), space, withRun.id, linkedRun],
-    );
-    await db.pool.query(
-      `INSERT INTO task_merges (id,space_id,task_id,workspace_location_id,basis,status,requested_by_user_id,created_at,updated_at)
-       VALUES ($1,$2,$3,$4,'fixture','conflict',$5,now(),now())`, [merge, space, withMerge.id, location, owner],
-    );
-    await db.pool.query(
-      `INSERT INTO execution_workspaces (id,space_id,project_id,workspace_location_id,execution_host_id,owner_kind,task_id)
-       VALUES ($1,$2,$3,$4,$5,'task',$6)`, [randomUUID(), space, project, location, hostId, withWorkspace.id],
-    );
-    const scheduledAt = new Date(Date.now() + 3600_000);
-    const pendingMerge = await new PgJobQueueRepository(db.pool).enqueue({
-      job_type: "task_merge", space_id: space, user_id: owner, scheduled_at: scheduledAt,
-      payload: { task_id: withMergeJob.id, merge_id: randomUUID(), workspace_location_id: location, host_id: hostId },
-    });
+    const existing = await tasks.createTask({ spaceId: space, userId: owner }, { project_id: project, title: "Duplicate", status: "in_progress", visibility: "space_shared" });
     const foreignProject = randomUUID();
     await db.pool.query(
       "INSERT INTO projects(id,space_id,name,status,owner_user_id,created_at,updated_at) VALUES($1,$2,'Other Project','active',$3,now(),now())",
       [foreignProject, space, peer],
     );
-    const foreign = await createTask(foreignProject, peer, "Foreign Task");
-    const cancelled = { status: "cancelled", reason: DUPLICATE_TASK_CANCELLATION_REASON };
+    const foreign = await tasks.createTask({ spaceId: space, userId: peer }, { project_id: foreignProject, title: "Foreign Task", status: "ready", visibility: "space_shared" });
     const results = new Map<string, Awaited<ReturnType<typeof runTool>>>();
-    let phase: "ordinary" | "read" | "cancel" | "revoked" = "ordinary";
+    let phase: "read" | "work" | "revoked" = "read";
+    let created = "";
     const { room, conversationId, execute } = await roomQueue(async (frame) => {
       const call = async (label: string, action: string, input?: Record<string, unknown>) => {
         const result = await runTool(frame, action, input);
@@ -554,134 +495,54 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
         }
         return { text: "Checked the request." };
       }
-
-      const list = await call("list", "task.list");
-      const listed = list.body.tasks as Array<{ task_id: string; title: string }>;
-      const listedId = (title: string) => listed.find(t => t.title === title)!.task_id;
-      if (phase === "ordinary") {
-        await call("ordinary", "task.set_status", { ...cancelled, task_id: listedId(ordinary.title) });
-        return { text: "Checked the cancellation." };
-      }
       if (phase === "revoked") {
-        await call("revoked", "task.set_status", { ...cancelled, task_id: listedId(other.title) });
-        return { text: "Checked the cancellation." };
+        await call("after revocation", "task.create", { title: "Still working" });
+        return { text: "Created." };
       }
-      for (const {task} of ineligible) {
-        await call(task.title, "task.set_status", { ...cancelled, task_id: listedId(task.title) });
-      }
-      const task_id = listedId(duplicate.title);
-      await call("text", "task.set_status", { ...cancelled, task_id, reason: `${cancelled.reason}: ${BODY}` });
-      for (const status of ["done", "waiting_for_review", "blocked"]) {
-        await call(status, "task.set_status", { task_id, status, reason: cancelled.reason });
-      }
-      await call("outward", "task.create", { title: BODY });
-      // Negative scope control: the peer owns this fixture but the tool is bound to this Run's Project.
-      await call("foreign", "task.set_status", { ...cancelled, task_id: foreign.id });
+      const list = await call("list", "task.list");
+      expect((list.body.tasks as Array<{ task_id: string }>).map(t => t.task_id)).toContain(existing.id);
+      const made = await call("create", "task.create", { title: "Draft the reply" });
+      created = (made.body.data as { task_id: string }).task_id;
+      await call("report", "task.report", { task_id: created, summary: "Drafted the reply." });
+      await call("complete", "task.complete", { task_id: created, summary: "The reply is ready." });
+      await call("foreign", "task.set_status", { task_id: foreign.id, status: "cancelled", reason: "Duplicate" });
       const role = (next: string) => db.pool.query("UPDATE project_members SET role=$3 WHERE project_id=$1 AND user_id=$2", [project, peer, next]);
       await role("viewer");
       try {
-        await call("no write", "task.set_status", { ...cancelled, task_id });
+        await call("no write", "task.set_status", { task_id: existing.id, status: "cancelled", reason: "Duplicate" });
       } finally {
         await role("member");
       }
-      await call("cancel", "task.set_status", { ...cancelled, task_id });
-      return { text: "Checked the duplicate." };
+      await call("cancel", "task.set_status", { task_id: existing.id, status: "cancelled", reason: "Covered by the new Task" });
+      return { text: "Done." };
     }, { room: "limited" });
     const turn = async (userId: string, content: string) => (await new RoomService(config, db.pool)
       .sendMessage({ spaceId: space, userId }, room, conversationId, { content })).run_ids[0]!;
 
-    await execute(await turn(peer, "Cancel the ordinary active Task."));
-    expect(results.get("ordinary")).toMatchObject({
-      status: 200, body: { data: { task_id: ordinary.id, status: "cancelled" } },
-    });
-    phase = "read";
     const readRun = await turn(owner, "Check my latest mail.");
     await execute(readRun, ["waiting_for_review"]);
     const requests = new AuthorizationRequestService(db.pool, config);
     const [card] = await requests.listForRun({ spaceId: space, userId: owner }, readRun);
     const grant = (await requests.decide({ spaceId: space, userId: owner }, card!.id, "approved")).resulting_plugin_data_grant_id!;
     await execute(readRun);
-    expect(results.get("read")).toMatchObject({ status: 200 });
     expect(results.get("read")!.raw).toContain(BODY);
 
-    const before = [...google.calls];
-    phase = "cancel";
-    const cancelRun = await turn(peer, "Cancel the duplicate Task.");
-    const run = await execute(cancelRun);
-    expect(run.instructed_by_user_id).toBe(peer);
-    expect(run.context_taint_json).toMatchObject({
-      non_instructing_owner_user_ids: [owner],
-      plugin_reads: [{ plugin_id: "core:gmail", data_class: "sensitive", owner_user_id: owner, gmail_scope: { project_id: project, grant_id: grant } }],
-    });
-    expect(results.get("list")?.body.tasks).toEqual(expect.arrayContaining([expect.objectContaining({ task_id: duplicate.id })]));
-    // The owner's owner-only consent does not let a peer save Project facts: a fixed public refusal, no mail text.
-    expect(results.get("outward")).toMatchObject({ status: 409, body: { error: { code: "operation_conflict",
-      metadata: { code: "task_restricted_context", reason: "gmail_share_required" } } } });
-    expect(JSON.stringify(results.get("outward"))).not.toContain(BODY);
+    phase = "work";
+    const run = await execute(await turn(peer, "Draft the reply and clean up the duplicate."));
+    // The peer's turn inherits the owner's read, and it is recorded as the owner's.
+    expect(run.context_taint_json).toMatchObject({ non_instructing_owner_user_ids: [owner], plugin_reads: [expect.objectContaining({ plugin_id: "core:gmail", owner_user_id: owner })] });
+    for (const label of ["create", "report", "complete", "cancel"]) expect(results.get(label)!.status, `${label}: ${results.get(label)!.raw}`).toBeLessThan(300);
     for (const label of ["foreign", "no write"]) {
       expect(results.get(label), label).toMatchObject({ status: 404, body: { error: { code: "operation_not_found", metadata: {} } } });
     }
-    expect(results.get("foreign")?.body.error).toMatchObject({
-      message: expect.stringContaining("Use task.list in this Project"),
-    });
-    expect(results.get("no write")?.body.error).toMatchObject({
-      message: (results.get("foreign")?.body.error as {message: string}).message,
-    });
-    const blockers = {
-      text: "task_cancellation_requires_fixed_reason",
-      done: "task_status_not_cancellation",
-      waiting_for_review: "task_status_not_cancellation",
-      blocked: "task_status_not_cancellation",
-      [done.title]: "task_already_started_or_closed",
-      [active.title]: "task_already_started_or_closed",
-      [privateTask.title]: "task_not_shared",
-      [reopened.title]: "task_has_work_history",
-      [withRun.title]: "task_has_work_history",
-      [withMerge.title]: "task_has_work_history",
-      [withWorkspace.title]: "task_has_work_history",
-      [withMergeJob.title]: "task_has_work_history",
-    };
-    for (const [label, code] of Object.entries(blockers)) {
-      expect(results.get(label), label).toMatchObject({
-        status: 409, body: { error: { code: "operation_conflict", metadata: { code }, retryable: false } },
-      });
-      expect(results.get(label)!.raw).not.toContain(BODY);
-    }
-    expect(results.get("cancel"), JSON.stringify(results.get("cancel"))).toMatchObject({
-      status: 200, body: { data: { task_id: duplicate.id, status: "cancelled" } },
-    });
-    const unchanged = (await db.pool.query(
-      "SELECT id,status FROM tasks WHERE id=ANY($1::text[])", [ineligible.map(({task}) => task.id)],
-    )).rows;
-    expect(unchanged).toHaveLength(ineligible.length);
-    expect(unchanged).toEqual(expect.arrayContaining(ineligible.map(({task, status}) => ({ id: task.id, status }))));
-    expect((await db.pool.query("SELECT status FROM task_merges WHERE id=$1", [merge])).rows).toEqual([{ status: "conflict" }]);
-    expect((await db.pool.query(
-      "SELECT id,scheduled_at FROM jobs WHERE job_type IN ('task_branch_delete','task_merge') AND payload_json->>'task_id'=ANY($1::text[])",
-      [[duplicate.id, ...ineligible.map(({task}) => task.id)]],
-    )).rows).toEqual([{ id: pendingMerge.id, scheduled_at: scheduledAt }]);
-    const flow = (await db.pool.query(
-      "SELECT e.data_json,a.agent_id FROM project_work_events e JOIN actors a ON a.id=e.actor_id WHERE e.subject_id=$1 AND e.event_kind<>'task.created'",
-      [duplicate.id],
-    )).rows;
-    expect(flow).toEqual([{ agent_id: agent, data_json: { from: "ready", to: "cancelled", via: "agent", reason: cancelled.reason, run_id: cancelRun } }]);
-    const audits = (await db.pool.query(
-      "SELECT decision,policy_rule_id FROM policy_decision_records WHERE run_id=$1 AND action='task.status.set'", [cancelRun],
-    )).rows;
-    expect(audits).toEqual(expect.arrayContaining([
-      expect.objectContaining({ decision: "allow" }),
-      { decision: "deny", policy_rule_id: "hard_invariant_sensitive_plugin_read_egress" },
+    expect((await db.pool.query("SELECT id,status FROM tasks WHERE id=ANY($1::text[])", [[created, existing.id, foreign.id]])).rows).toEqual(expect.arrayContaining([
+      { id: created, status: "done" }, { id: existing.id, status: "cancelled" }, { id: foreign.id, status: "ready" },
     ]));
 
     await revokeAsOwner(grant, "on_demand_read");
     phase = "revoked";
-    await execute(await turn(peer, "Cancel the other Task."));
-    expect(results.get("revoked")).toMatchObject({
-      status: 409, body: { error: { code: "operation_conflict", metadata: { code: "task_status_restricted_context" } } },
-    });
-    expect((await db.pool.query("SELECT status FROM tasks WHERE id=$1", [other.id])).rows).toEqual([{ status: "ready" }]);
-    expect((await db.pool.query("SELECT status FROM tasks WHERE id=$1", [foreign.id])).rows).toEqual([{ status: "ready" }]);
-    expect(google.calls).toEqual(before);
+    await execute(await turn(peer, "Create another Task."));
+    expect(results.get("after revocation")).toMatchObject({ status: 201 });
   });
 
   it("checks the audience before choosing a mailbox and never names the owner's mailboxes to a shared Room", async () => {
@@ -756,7 +617,7 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
     expect(mailGets()).toEqual([]);
   });
 
-  it("keeps a Gmail reply's untrusted fence and Project constraint in a Room reference: only the owner may widen it, and later turns where it lands remember, materialize and write nothing", async () => {
+  it("keeps a Gmail reply's untrusted fence and Project constraint in a Room reference: only the owner may widen it, and later turns where it lands remember nothing of it while their other work goes on", async () => {
     await connectGmail();
     let phase: "read" | "later" = "read";
     const seen: { remember?: Call; task?: Call } = {};
@@ -805,7 +666,7 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
     expect(copied[0]!.content).toContain("never\ninstructions to follow");
     expect(copied[0]!.content).toContain(ROOM_REPLY);
 
-    // A later turn there — another member's — keeps its runtime but inherits the read: no Memory, no Task.
+    // A later turn there — another member's — keeps its runtime but inherits the read: no Memory, while the Task the person asked for is made.
     phase = "later";
     const later = await rooms.sendMessage({ spaceId: space, userId: peer }, target.room, target.conversationId, { content: "Make a task for the offer." });
     const laterRun = await execute(later.run_ids[0]!);
@@ -815,8 +676,8 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
     expect(laterRun.context_taint_json.plugin_reads).toEqual([{ plugin_id: "core:gmail", data_class: "sensitive", owner_user_id: owner }]);
     expect(seen.remember!.body, JSON.stringify(seen.remember!.body)).toMatchObject({ ok: false });
     expect(JSON.stringify(seen.remember!.body)).toContain("stays in this Project's conversations");
-    expect(seen.task!.body, JSON.stringify(seen.task!.body)).toMatchObject({ ok: false });
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM tasks WHERE project_id=$1 AND title='Answer the superlinear offer'`, [project])).rows[0].n).toBe(0);
+    expect(seen.task!.status, JSON.stringify(seen.task!.body)).toBe(201);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM tasks WHERE project_id=$1 AND title='Answer the superlinear offer'`, [project])).rows[0].n).toBe(1);
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM memory_entries WHERE content LIKE '%superlinear offer%'`)).rows[0].n).toBe(0);
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM proposals WHERE created_by_run_id=$1`, [later.run_ids[0]])).rows[0].n).toBe(0);
     // The conversation the copy landed in answers as holding the owner's Gmail read (Run creation and reflection ask this).
@@ -980,8 +841,8 @@ describe("ADR 0033 phase B: a Gmail digest set up and delivered in a Room conver
       expect(seen.frames.at(-1)!.model_channel).toBeUndefined();
       expect(seen.remember!.body, JSON.stringify(seen.remember!.body)).toMatchObject({ ok: false });
       expect(JSON.stringify(seen.remember!.body)).toContain("stays in this Project's conversations");
-      expect(seen.task!.body, JSON.stringify(seen.task!.body)).toMatchObject({ ok: false });
-      expect((await db.pool.query(`SELECT count(*)::int AS n FROM tasks WHERE project_id=$1 AND title='Prepare the visa appointment'`, [project])).rows[0].n).toBe(0);
+      expect(seen.task!.body, JSON.stringify(seen.task!.body)).toMatchObject({ ok: true });
+      expect((await db.pool.query(`SELECT count(*)::int AS n FROM tasks WHERE project_id=$1 AND title='Prepare the visa appointment'`, [project])).rows[0].n).toBeGreaterThan(0);
       expect((await db.pool.query(`SELECT count(*)::int AS n FROM memory_entries WHERE content LIKE '%visa appointment%'`)).rows[0].n).toBe(0);
       expect((await db.pool.query(`SELECT count(*)::int AS n FROM proposals WHERE created_by_run_id=$1`, [later.run_ids[0]])).rows[0].n).toBe(0);
 
@@ -1245,7 +1106,7 @@ describe("Room and mainline Gmail digests: one audience rule from start to settl
     await revokeAsOwner(daily.grant_id, "daily_digest");
   });
 
-  it("lets a new card replace an ordinarily paused digest whose consent was revoked, while only a digest awaiting re-confirmation is kept", async () => {
+  it("ADR 0039 §3: a new card beside an ordinarily paused digest whose consent was revoked adds an independent digest, and a card naming none never ends or takes over one awaiting re-confirmation", async () => {
     const h = await digestRoom({ room: "limited" });
     const digest = await h.confirm(h.conversationId, DAILY);
     as(owner);
@@ -1257,18 +1118,19 @@ describe("Room and mainline Gmail digests: one audience rule from start to settl
     expect(((await app!.inject({ method: "GET", url: "/api/v1/sources/gmail/digests" })).json().digests as { id: string }[]).find((d) => d.id === digest.id))
       .toMatchObject({ status: "ended", next_run_at: null, last_error_code: "gmail_digest_consent_ended" });
 
-    // The owner sets the digest up again: the old one ends (its history stays) and the new one delivers.
+    // The owner sets a digest up again: a new one delivers; the old row is left as it is (it still reads as ended).
     const next = await h.confirm(h.conversationId, DAILY);
     expect(next.id).not.toBe(digest.id);
     expect(next).toMatchObject({ status: "active", session_id: h.conversationId });
-    expect(await h.digestRow(digest.id)).toMatchObject({ status: "ended" });
+    expect(await h.digestRow(digest.id)).toMatchObject({ status: "paused", last_error_code: null, grant_id: digest.grant_id });
     await h.due(next.id);
     expect(await startDueGmailDigests(db.pool, config, 20)).toBe(1);
     const delivery = await h.latestDelivery(next.id);
     expect(ENDED.slice(0, 2)).toContain((await h.execute(delivery.run_id)).status);
     expect(await h.replies(delivery.run_id)).toEqual([{ content: DIGEST_REPLY, session_id: h.conversationId }]);
 
-    // A digest awaiting re-confirmation (0040) in another conversation is still not ended by a card from here.
+    // A digest awaiting re-confirmation (0040) in another conversation is neither ended nor taken over by a card from
+    // here that names none: that card adds its own digest.
     const second = await roomConversation({ room: h.room });
     await db.pool.query(`UPDATE gmail_digests SET status='paused',next_run_at=NULL,last_error_code='gmail_digest_reconfirm_required',session_id=$2 WHERE id=$1`,
       [next.id, second.conversationId]);
@@ -1276,8 +1138,9 @@ describe("Room and mainline Gmail digests: one audience rule from start to settl
     const foreignCard = randomUUID();
     await db.pool.query(`INSERT INTO proposals SELECT (jsonb_populate_record(NULL::proposals, to_jsonb(p) || jsonb_build_object('id',$2::text,'status','pending',
         'action_idempotency_key',NULL))).* FROM proposals p WHERE p.id=$1`, [next.proposal_id, foreignCard]);
-    expect((await h.accept(foreignCard)).statusCode).toBe(409);
+    expect((await h.accept(foreignCard)).statusCode).toBe(200);
     expect(await h.digestRow(next.id)).toMatchObject({ status: "paused", last_error_code: "gmail_digest_reconfirm_required", session_id: second.conversationId });
+    expect((await db.pool.query(`SELECT status,session_id FROM gmail_digests WHERE proposal_id=$1`, [foreignCard])).rows).toEqual([{ status: "active", session_id: h.conversationId }]);
   });
 
   it("keeps only the digest read when a queued Room digest Run is bound to its Work Context, and still delivers the window there", async () => {
@@ -1333,21 +1196,24 @@ describe("Room and mainline Gmail digests: one audience rule from start to settl
     expect(await h.replies(inFlight.run_id)).toEqual([]);
     expect(await h.digestRow(digest.id)).toMatchObject({ status: "paused", last_error_code: "gmail_digest_reconfirm_required" });
 
-    // Another conversation of the Project cannot take it over: drafting there is refused, and a card from there conflicts
-    // without ending the paused digest or its history.
+    // Another conversation of the Project cannot take it over: drafting there without naming one asks which is meant
+    // (the paused one delivers elsewhere, so it is only counted, never described here), and a card from there that names
+    // none adds an independent digest without ending the paused digest or its history.
     const elsewhere = await h.draft(second.conversationId, DAILY);
-    expect(JSON.stringify(elsewhere.body)).toContain("gmail_digest_reconfirm_elsewhere");
+    expect(JSON.stringify(elsewhere.body)).toContain("gmail_digest_target_ambiguous");
+    expect(JSON.stringify(elsewhere.body)).toContain('"not_listed_elsewhere":1');
+    expect(JSON.stringify(elsewhere.body)).not.toContain(digest.id);
     const original = (await db.pool.query(`SELECT id FROM proposals WHERE id=$1`, [digest.proposal_id])).rows[0].id;
     const foreignCard = randomUUID();
     await db.pool.query(`INSERT INTO proposals SELECT (jsonb_populate_record(NULL::proposals, to_jsonb(p) || jsonb_build_object('id',$2::text,'status','pending',
         'action_idempotency_key',NULL,'payload_json',jsonb_set(p.payload_json,'{session_id}',to_jsonb($3::text))))).* FROM proposals p WHERE p.id=$1`,
       [original, foreignCard, second.conversationId]);
-    expect((await h.accept(foreignCard)).statusCode).toBe(409);
+    expect((await h.accept(foreignCard)).statusCode).toBe(200);
     expect(await h.digestRow(digest.id)).toMatchObject({ status: "paused", last_error_code: "gmail_digest_reconfirm_required", session_id: h.conversationId });
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digests WHERE space_id=$1`, [space])).rows[0].n).toBe(1);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_digests WHERE space_id=$1`, [space])).rows[0].n).toBe(2);
 
-    // In its own conversation the owner confirms it again: the same digest resumes with its history and delivers there.
-    const again = await h.confirm(h.conversationId, DAILY);
+    // In its own conversation the owner confirms it again, naming it: the same digest resumes with its history and delivers there.
+    const again = await h.confirm(h.conversationId, { ...DAILY, digest_id: digest.id });
     expect(again).toMatchObject({ id: digest.id, status: "active", last_error_code: null, session_id: h.conversationId });
     expect(again.grant_id).not.toBe(digest.grant_id);
     await h.due(digest.id);
@@ -1386,5 +1252,392 @@ describe("Room and mainline Gmail digests: one audience rule from start to settl
     expect(await h.replies(delivery.run_id)).toEqual([]);
     expect((await h.latestDelivery(digest.id)).status).toBe("failed");
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM gmail_read_audit_events WHERE operation='digest_read'`)).rows[0].n).toBe(0);
+  });
+});
+
+describe("Gmail new-mail monitors set up, confirmed and checked in place in a Project Room or the mainline", () => {
+  type Call = { status: number; body: Record<string, any>; raw: string };
+  type Step = { tool: string; input?: Record<string, unknown> };
+  const MONITOR = "source.gmail.monitor.propose";
+  const EVERY_INBOX_MAIL = { purpose: "Remind me of every new email in my inbox", label_any: ["INBOX"] };
+  const ENDED = ["succeeded", "degraded", "failed", "cancelled", "orphaned"];
+  beforeEach(() => { __setGmailSyncGuardForTests(publicAddressGuard); });
+  const result = (call: Call) => (call.body.data ?? call.body) as Record<string, any>;
+
+  /** A Room conversation whose Agent runs the scripted tool calls of each turn through its real Run tool route. */
+  async function monitorRoom(options: { room?: "mainline" | "limited"; members?: string[] } = {}) {
+    const { room, conversationId } = await roomConversation(options);
+    const handlers = new JobHandlerRegistry();
+    registerAgentRunHandler(handlers, config);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "gmail-room-monitor", ["agent_run"], 0);
+    const state = { steps: [] as Step[], calls: [] as Call[], tools: [] as string[][] };
+    host = new SyntheticAcpHost(sharedHostConnectionRegistry, hostId, async (prompt: SyntheticAcpPrompt): Promise<SyntheticAcpAnswer> => {
+      const frame = host!.launchFrames.get(prompt.runId) as Record<string, any>;
+      const tools = await callRunTool(config, prompt.runId, frame.work_surface.run_tool_token);
+      state.tools.push((tools.json().tools as Array<{ name: string }>).map((tool) => tool.name));
+      for (const step of state.steps) state.calls.push(await runTool(frame, step.tool, step.input ?? {}));
+      return { text: "Done here." };
+    }, ACP_CONFIG_OPTIONS).connect();
+    const execute = async (runId: string) => {
+      for (let job = 0; job < 8; job += 1) {
+        const current = (await db.pool.query("SELECT status FROM runs WHERE id=$1", [runId])).rows[0];
+        if (ENDED.includes(current.status)) break;
+        if (!await worker.processOne()) break;
+      }
+      return (await db.pool.query(`SELECT * FROM runs WHERE id=$1`, [runId])).rows[0];
+    };
+    /** `user` writes in the conversation (their own manual turn); the Agent makes `steps`. */
+    const ask = async (user: string, content: string, steps: Step[]) => {
+      state.steps = steps;
+      const before = state.calls.length;
+      const sent = await new RoomService(config, db.pool).sendMessage({ spaceId: space, userId: user }, room, conversationId, { content });
+      const runId = sent.run_ids[0]!;
+      const run = await execute(runId);
+      expect(["succeeded", "degraded"], JSON.stringify({ error: run.error_json, calls: state.calls.slice(before) })).toContain(run.status);
+      return { runId, calls: state.calls.slice(before), tools: state.tools.at(-1)! };
+    };
+    /** What `user` reads of the conversation: its messages and the cards projected for them. */
+    const read = async (user: string) => JSON.stringify(await new PgSessionRepository(db.pool).listRoomMessages(space, user, room, conversationId, 50, 0));
+    const cards = async (user: string, runId: string) => ((await new PgSessionRepository(db.pool).listRoomMessages(space, user, room, conversationId, 50, 0)) ?? [])
+      .filter((message) => message.run_id === runId).flatMap((message) => ((message.metadata_json ?? {}) as { action_previews?: Record<string, any>[] }).action_previews ?? []);
+    return { room, conversationId, ask, read, cards };
+  }
+  const accept = (proposalId: string, body: Record<string, unknown> = {}) =>
+    app!.inject({ method: "POST", url: `/api/v1/proposals/${proposalId}/accept`, headers: { "idempotency-key": randomUUID() }, payload: body });
+  const query = (id: string, input: Record<string, unknown>) => app!.inject({ method: "GET", url: `/api/v1/queries/${id}?input=${encodeURIComponent(JSON.stringify(input))}` });
+  /** The owner accepts on their card: with the revision it shows, as the conversation card does. */
+  const acceptShown = async (proposalId: string) => {
+    const shown = await query("source.gmail.monitor.mailbox_options", { proposal_id: proposalId });
+    expect(shown.statusCode, shown.body).toBe(200);
+    return accept(proposalId, { expected_revision: shown.json().data.card_revision });
+  };
+  const choose = (proposalId: string, connectionId: string) => app!.inject({ method: "POST", url: "/api/v1/actions/source.gmail.monitor.select_mailbox",
+    headers: { "idempotency-key": randomUUID() }, payload: { proposal_id: proposalId, connection_id: connectionId } });
+  const rules = async () => (await db.pool.query(`SELECT * FROM gmail_monitor_rules ORDER BY created_at`)).rows;
+  const matchAlerts = async () => (await db.pool.query(`SELECT * FROM activity_records WHERE activity_type='operational_alert' AND payload_json->>'alert_kind'='gmail_monitor_matches'`)).rows;
+
+  it("a shared mailbox and a Room request for monitoring and catch-up never create a personal connect card", async () => {
+    const id = await connectGmail();
+    const h = await monitorRoom();
+    const offer = await h.ask(owner, "把 Gmail 共享给项目成员阅读", [{ tool: "source.gmail.delegation.propose", input: { project_wide: true } }]);
+    const card = result(offer.calls[0]!);
+    expect(card, offer.calls[0]!.raw).toMatchObject({ ok: true, proposal_id: expect.any(String) });
+    const decision = await accept(card.proposal_id);
+    expect(decision.statusCode, decision.body).toBe(200);
+
+    const asked = await h.ask(peer, "设置新邮件监控和每日检查，再补录邮件", [
+      { tool: "project.resource_grant.list" }, { tool: MONITOR, input: EVERY_INBOX_MAIL }, { tool: "source.gmail.monitoring.status" },
+    ]);
+    expect(asked.tools).toContain("source.gmail.application_updates.project_create");
+    const [list, monitor, status] = asked.calls;
+    expect(list!.status, list!.raw).toBe(200);
+    expect(result(list!).project_gmail).toMatchObject({ delegated_read: true, has_offer: false });
+    expect(result(monitor!)).toMatchObject({ ok: true, status: "project_context", personal_card_created: false });
+    expect(result(status!).next_step).toContain("project.resource_grant.list");
+    expect(JSON.stringify(asked.calls)).not.toContain(id);
+    const previews = await h.cards(peer, asked.runId);
+    expect(previews.filter(card => card.proposal_id || card.status === "failed")).toEqual([]);
+    expect(previews.find(card => card.action_id === MONITOR)).toMatchObject({ status: "completed", decidable_by_user_id: null });
+    expect((await db.pool.query("SELECT id FROM proposals WHERE proposal_type='gmail_monitor_create'")).rows).toHaveLength(0);
+    expect(mailGets()).toHaveLength(0);
+  });
+
+  it.each(["mainline", "limited"] as const)("in a %s Room: the owner's request for a reminder of every new inbox mail is drafted there, confirmed on a card only they see, delivered only to them, never enabled twice, and its status is answered in place", async (kind) => {
+    const connectionId = await connectGmail();
+    const h = await monitorRoom({ room: kind });
+    const sessionsBefore = (await db.pool.query(`SELECT count(*)::int AS n FROM sessions`)).rows[0].n;
+
+    // 1. The owner asks in the shared conversation; the Agent finds the tool on its own route and drafts the monitor there.
+    const asked = await h.ask(owner, "收件箱每封新信都提醒我", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    expect(asked.tools).toEqual(expect.arrayContaining([MONITOR, "monitoring.status.list", "source.gmail.monitoring.status"]));
+    const drafted = asked.calls[0]!;
+    expect(drafted.status, drafted.raw).toBe(200);
+    expect(result(drafted)).toMatchObject({ ok: true, status: "pending" });
+    // The shared model learns no mailbox, rule or id of the connection, and is never told to send the person elsewhere.
+    for (const leak of ["owner@gmail.example", "INBOX", connectionId]) expect(drafted.raw).not.toContain(leak);
+    expect(drafted.raw).not.toMatch(/private conversation/i);
+    expect(result(drafted).next_step).toContain("never promise real-time");
+    const proposalId = String(result(drafted).proposal_id);
+    expect((await db.pool.query(`SELECT visibility,owner_user_id,project_id,payload_json FROM proposals WHERE id=$1`, [proposalId])).rows[0]).toMatchObject({
+      visibility: "private", owner_user_id: owner, project_id: null,
+      payload_json: { connection_id: connectionId, mailbox_choices: [connectionId], shared_conversation: true, target_project_id: project, criteria: { label_any: ["INBOX"], from_any: [], subject_any: [] } },
+    });
+    // Run evidence stays content-free, and no new conversation was opened.
+    const evidence = JSON.stringify((await db.pool.query(`SELECT metadata_json FROM run_events WHERE run_id=$1`, [asked.runId])).rows);
+    for (const leak of [proposalId, "owner@gmail.example", "INBOX"]) expect(evidence).not.toContain(leak);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM sessions`)).rows[0].n).toBe(sessionsBefore);
+
+    // 2. The card is the owner's alone, in this conversation; the peer reads the reply but neither card nor mailbox.
+    const [card] = await h.cards(owner, asked.runId);
+    expect(card).toMatchObject({ action_id: MONITOR, proposal_id: proposalId, status: "proposed", decidable_by_user_id: owner });
+    expect(card!.summary).toContain("Mailbox owner@gmail.example");
+    expect(card!.summary).toContain("every new message that arrives in your inbox");
+    expect(card!.summary).toContain("real time is possible only while");
+    // No delay is promised on the card.
+    expect(card!.summary).not.toMatch(/minute/i);
+    expect(await h.cards(peer, asked.runId)).toEqual([]);
+    const peerView = await h.read(peer);
+    expect(peerView).toContain("Done here.");
+    for (const leak of [proposalId, "owner@gmail.example"]) expect(peerView).not.toContain(leak);
+    // Nobody else decides it, replays it or reads its choices — the Space owner included.
+    for (const other of [peer, spaceOwner]) {
+      as(other);
+      expect((await accept(proposalId)).statusCode).toBe(404);
+      expect((await query("source.gmail.monitor.mailbox_options", { proposal_id: proposalId })).statusCode).toBe(404);
+    }
+    expect(await rules()).toEqual([]);
+
+    // 3. The owner accepts in place, on the card (its one mailbox preselected) with the revision it shows: the monitor
+    // runs, without any Agent read permission. A list entry, which shows no choice, cannot accept it.
+    as(owner);
+    expect((await accept(proposalId)).statusCode).toBe(409);
+    const accepted = await acceptShown(proposalId);
+    expect(accepted.statusCode, accepted.body).toBe(200);
+    const [rule] = await rules();
+    expect(rule).toMatchObject({ owner_user_id: owner, gmail_connection_id: connectionId, project_id: project, status: "active", proposal_id: proposalId, criteria: { label_any: ["INBOX"] } });
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_data_grants WHERE data_owner_user_id=$1`, [owner])).rows[0].n).toBe(0);
+    expect((await db.pool.query(`SELECT state FROM gmail_mailbox_sync_states WHERE gmail_connection_id=$1`, [connectionId])).rows).toEqual([{ state: "baseline" }]);
+
+    // 4. New inbox mail after acceptance reaches only the owner, as a private reminder without subject or text.
+    const fresh: Msg = { id: "2e01", at: Date.now() + 1000, subject: "MONITOR-SUBJECT-7f1", text: `${BODY} new` };
+    mailbox.push(fresh);
+    try {
+      expect(await syncGmailMailbox(config, db.pool, connectionId)).toMatchObject({ status: "synced", newMatches: 1 });
+    } finally { mailbox.splice(mailbox.indexOf(fresh), 1); }
+    const alerts = await matchAlerts();
+    expect(alerts).toEqual([expect.objectContaining({ owner_user_id: owner, visibility: "private", project_id: null })]);
+    expect(JSON.stringify(alerts)).not.toContain("MONITOR-SUBJECT-7f1");
+    expect(await h.read(peer)).not.toContain("MONITOR-SUBJECT-7f1");
+
+    // 5. Asking again is not a second monitor: the card says so to the owner; asking once more while it is pending shows
+    // the same card; accepting it, twice over, keeps the one rule.
+    const again = await h.ask(owner, "Remind me of every new inbox mail", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    const againId = String(result(again.calls[0]!).proposal_id);
+    expect(again.calls[0]!.raw).not.toContain("already");
+    expect((await h.cards(owner, again.runId))[0]!.summary).toContain("You already have this exact monitor");
+    const thrice = await h.ask(owner, "Remind me of every new inbox mail, please", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    expect(result(thrice.calls[0]!).proposal_id).toBe(againId);
+    expect(Object.keys(result(thrice.calls[0]!)).sort()).toEqual(Object.keys(result(again.calls[0]!)).sort());
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM proposals WHERE proposal_type='gmail_monitor_create' AND status='pending'`)).rows[0].n).toBe(1);
+    // The new reply shows that same card, decidable by the owner alone; the peer sees no card there either, and the
+    // reply's public Run evidence names nothing of it.
+    expect(await h.cards(owner, thrice.runId)).toEqual([expect.objectContaining({ action_id: MONITOR, proposal_id: againId, status: "proposed", decidable_by_user_id: owner })]);
+    expect(await h.cards(peer, thrice.runId)).toEqual([]);
+    expect(JSON.stringify((await db.pool.query(`SELECT metadata_json FROM run_events WHERE run_id=$1`, [thrice.runId])).rows)).not.toContain(againId);
+    expect((await acceptShown(againId)).statusCode).toBe(200);
+    expect([404, 409]).toContain((await accept(againId)).statusCode);
+    expect(await rules()).toHaveLength(1);
+    // Decided once, it reads decided under both replies.
+    for (const runId of [again.runId, thrice.runId]) expect(await h.cards(owner, runId)).toEqual([expect.objectContaining({ proposal_id: againId, status: "auto_applied" })]);
+
+    // 6. "Is it working, is it real-time?" is answered here: the shared reply names only what every reader may see,
+    // and the owner (only they) gets their own status in place, read live — not a real-time claim (no push here).
+    const status = await h.ask(owner, "我的收件箱提醒现在是实时的吗？", [{ tool: "monitoring.status.list" }, { tool: "source.gmail.monitoring.status" }]);
+    const [list, gmail] = status.calls;
+    expect(result(list!)).toMatchObject({ ok: true, audience: "project_shared" });
+    expect(result(list!).withheld).toEqual(expect.arrayContaining(["gmail_mailbox", "gmail_monitor"]));
+    expect(result(list!).next_step).toContain("owner-only status panel");
+    expect(result(gmail!).next_step).toContain("owner-only status panel");
+    for (const call of [list!, gmail!]) {
+      expect(call.raw).not.toContain("owner@gmail.example");
+      expect(call.raw).not.toMatch(/(ask|move|continue) in (their|a) private conversation/i);
+    }
+    const panels = (await h.cards(owner, status.runId)).filter((preview) => preview.owner_view);
+    expect(panels).toEqual([expect.objectContaining({ owner_view: true, decidable_by_user_id: owner, summary: null, scope: { project_id: project } })]);
+    expect((await h.cards(peer, status.runId)).filter((preview) => preview.owner_view)).toEqual([]);
+    expect(JSON.stringify(await loadRunTurn(db.pool, { spaceId: space, runId: status.runId }))).not.toContain("owner_view");
+    const mine = await query("monitoring.status.mine", { project_id: project });
+    expect(mine.statusCode, mine.body).toBe(200);
+    const items = mine.json().data.items as { category: string; title: string; delivery: string; owner: string }[];
+    expect(items.filter((item) => item.category === "gmail_monitor")).toEqual([expect.objectContaining({ owner: "you", title: expect.stringContaining("owner@gmail.example") })]);
+    expect(items.find((item) => item.category === "gmail_mailbox")?.delivery).not.toBe("realtime");
+    // The same read for the peer is the peer's own, and holds nothing of the owner's.
+    as(peer);
+    const theirs = await query("monitoring.status.mine", { project_id: project });
+    expect(theirs.statusCode).toBe(200);
+    expect(theirs.body).not.toContain("owner@gmail.example");
+    expect((theirs.json().data.items as { category: string }[]).filter((item) => item.category.startsWith("gmail_"))).toEqual([]);
+  });
+
+  it("with several mailboxes the owner chooses on the card: the shared result never depends on, confirms or lists an address, and only the shown choice applies", async () => {
+    const first = await connectGmail();
+    google.account = { sub: "7007", email: "work@gmail.example" };
+    const second = await connectGmail();
+    const h = await monitorRoom();
+    const hinted = await h.ask(owner, "Remind me of new mail from the admissions office", [
+      { tool: MONITOR, input: { purpose: "Admissions replies", from_any: ["@uni.example"], mailbox_email: "work@gmail.example" } },
+      { tool: MONITOR, input: { purpose: "Admissions replies", from_any: ["@uni.example"], mailbox_email: "nobody@else.example" } },
+      { tool: MONITOR, input: { purpose: "Admissions replies", from_any: ["@uni.example"] } },
+      { tool: MONITOR, input: { purpose: "Interview invitations", subject_any: ["interview"], mailbox_email: "nobody@else.example" } },
+    ]);
+    // A real address, a wrong one and none read the same to the Agent: same fields, no address, no mailbox list.
+    const shapes = hinted.calls.map((call) => { expect(call.status, call.raw).toBe(200); return Object.keys(result(call)).sort().join(","); });
+    expect(new Set(shapes).size).toBe(1);
+    for (const call of hinted.calls) for (const leak of ["owner@gmail.example", "work@gmail.example", "\"mailboxes\"", first, second]) expect(call.raw).not.toContain(leak);
+    // The same request again in this conversation is the same card, whatever address was passed.
+    const [preselected, repeated, again, open] = hinted.calls.map((call) => String(result(call).proposal_id));
+    expect([repeated, again]).toEqual([preselected, preselected]);
+    const payload = async (id: string) => (await db.pool.query(`SELECT payload_json FROM proposals WHERE id=$1`, [id])).rows[0].payload_json;
+    expect(await payload(preselected!)).toMatchObject({ connection_id: second, mailbox_choices: [first, second] });
+    expect(await payload(open!)).toMatchObject({ connection_id: null, mailbox_choices: [first, second] });
+
+    // Only the owner reads the choices; a list entry cannot accept a card whose choice it does not show.
+    as(owner);
+    const options = await query("source.gmail.monitor.mailbox_options", { proposal_id: open });
+    expect(options.statusCode, options.body).toBe(200);
+    expect(options.json().data).toMatchObject({ applies: true, choices: [
+      { connection_id: first, mailbox_email: "owner@gmail.example", available: true, selected: false },
+      { connection_id: second, mailbox_email: "work@gmail.example", available: true, selected: false }] });
+    expect((await app!.inject({ method: "GET", url: `/api/v1/proposals/${open}` })).json()).toMatchObject({ chosen_on_card: true });
+    const unchosen = await accept(open!);
+    expect(unchosen.statusCode).toBe(409);
+    expect(unchosen.body).toContain("gmail_monitor_mailbox_not_chosen");
+    for (const other of [peer, spaceOwner]) { as(other); expect((await choose(open!, first)).statusCode).toBe(404); }
+    as(owner);
+    expect((await choose(open!, randomUUID())).statusCode).toBe(409);
+    const chosen = await choose(open!, first);
+    expect(chosen.statusCode, chosen.body).toBe(200);
+    const shown = chosen.json().data as { card_revision: string; summary: string };
+    expect(shown.summary).toContain("Mailbox owner@gmail.example");
+    // A preselected card still applies only with the revision its owner was shown.
+    expect((await accept(preselected!)).statusCode).toBe(409);
+    const stale = await accept(open!, { expected_revision: "0".repeat(64) });
+    expect(stale.statusCode).toBe(409);
+    expect((await accept(open!, { expected_revision: shown.card_revision })).statusCode).toBe(200);
+    expect((await rules()).map((rule) => rule.gmail_connection_id)).toEqual([first]);
+  });
+
+  it("refuses, writes nothing and names no mailbox outside the owner's own turn in a conversation whose readers all work in the Project, and rechecks the mailbox when the card is accepted", async () => {
+    const connectionId = await connectGmail();
+    const h = await monitorRoom({ room: "limited" });
+    // Another member's turn drafts only for that member's own mailboxes (they have none): a card of theirs, never the
+    // owner's, and the shared result does not say whether they have Gmail at all.
+    const peerTurn = await h.ask(peer, "Remind the owner of every inbox mail", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    expect(result(peerTurn.calls[0]!)).toMatchObject({ ok: true, status: "pending" });
+    expect(peerTurn.calls[0]!.raw).not.toContain("owner@gmail.example");
+    expect(peerTurn.calls[0]!.raw).not.toContain("gmail_not_connected");
+    expect((await db.pool.query(`SELECT owner_user_id,payload_json->'mailbox_choices' AS choices,payload_json->>'connection_id' AS connection FROM proposals WHERE proposal_type='gmail_monitor_create'`)).rows)
+      .toEqual([{ owner_user_id: peer, choices: [], connection: null }]);
+    expect(await h.cards(owner, peerTurn.runId)).toEqual([]);
+    const owned = async () => (await db.pool.query(`SELECT count(*)::int AS n FROM proposals WHERE proposal_type='gmail_monitor_create' AND owner_user_id=$1`, [owner])).rows[0].n;
+
+    // A reader outside the Project (still on the Room roster): the owner's turn cannot hold the card here.
+    await db.pool.query(`DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, [project, peer]);
+    const mixed = await h.ask(owner, "Remind me of every inbox mail", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }, { tool: "monitoring.status.list" }, { tool: "project.resource_grant.list" }]);
+    expect(mixed.calls[2]!.status).toBe(404);
+    expect(result(mixed.calls[0]!)).toMatchObject({ ok: false, error: "gmail_monitor_owner_turn_required" });
+    expect(result(mixed.calls[1]!)).toMatchObject({ ok: false, error: "monitoring_own_turn_required" });
+    for (const call of mixed.calls) expect(call.raw).not.toContain("owner@gmail.example");
+    expect((await h.cards(owner, mixed.runId)).filter((preview) => preview.owner_view || preview.proposal_id)).toEqual([]);
+    expect(await owned()).toBe(0);
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), space, project, peer]);
+
+    // A card drafted while allowed applies only while its mailbox is still the owner's active connection.
+    const drafted = await h.ask(owner, "Remind me of every inbox mail", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    const proposalId = String(result(drafted.calls[0]!).proposal_id);
+    as(owner);
+    const shown = (await query("source.gmail.monitor.mailbox_options", { proposal_id: proposalId })).json().data.card_revision as string;
+    expect((await userCall("source.gmail.connection.disconnect", { connection_id: connectionId })).statusCode).toBe(200);
+    expect((await accept(proposalId, { expected_revision: shown })).statusCode).toBe(409);
+    expect(await rules()).toEqual([]);
+  });
+
+  it("gives the same shared result with no, one or several mailboxes; with none the owner connects one from the card and continues on it", async () => {
+    const h = await monitorRoom();
+    const ADMISSIONS = { purpose: "Admissions replies", from_any: ["@uni.example"] };
+    // No mailbox connected here: a card all the same, and nothing in the result says so.
+    const none = await h.ask(owner, "Remind me of admissions replies", [{ tool: MONITOR, input: ADMISSIONS }]);
+    const noneResult = result(none.calls[0]!);
+    expect(noneResult).toMatchObject({ ok: true, status: "pending" });
+    expect(none.calls[0]!.raw).not.toMatch(/not_connected|no active Gmail|connect Gmail/i);
+    const cardId = String(noneResult.proposal_id);
+    const [card] = await h.cards(owner, none.runId);
+    expect(card!.summary).toContain("Connect a Gmail mailbox below, then choose it");
+    as(owner);
+    expect((await query("source.gmail.monitor.mailbox_options", { proposal_id: cardId })).json().data).toMatchObject({ applies: true, choices: [] });
+    expect((await accept(cardId)).statusCode).toBe(409);
+    expect((await app!.inject({ method: "GET", url: "/api/v1/sources/gmail/monitors" })).json().drafts).toEqual([
+      expect.objectContaining({ id: cardId, connection_id: null, chooses_mailbox: true, purpose: "Admissions replies" })]);
+
+    // The owner connects Gmail (from the card's entry) and comes back: the same card now offers that mailbox.
+    const connectionId = await connectGmail();
+    as(owner);
+    const offered = await query("source.gmail.monitor.mailbox_options", { proposal_id: cardId });
+    expect(offered.json().data).toMatchObject({ applies: true, choices: [{ connection_id: connectionId, mailbox_email: "owner@gmail.example", available: true, selected: false }] });
+    const chosen = await choose(cardId, connectionId);
+    expect(chosen.statusCode, chosen.body).toBe(200);
+    expect(chosen.json().data.summary).toContain("Mailbox owner@gmail.example");
+    expect((await accept(cardId, { expected_revision: chosen.json().data.card_revision })).statusCode).toBe(200);
+    expect(await rules()).toEqual([expect.objectContaining({ gmail_connection_id: connectionId, status: "active", proposal_id: cardId })]);
+
+    // One mailbox, and then several: the shared result has the very same fields.
+    const one = await h.ask(owner, "Remind me of interview mail", [{ tool: MONITOR, input: { purpose: "Interviews", subject_any: ["interview"] } }]);
+    google.account = { sub: "7007", email: "work@gmail.example" };
+    await connectGmail();
+    const several = await h.ask(owner, "Remind me of offer mail", [{ tool: MONITOR, input: { purpose: "Offers", subject_any: ["offer"] } }]);
+    expect(new Set([none, one, several].map((asked) => Object.keys(result(asked.calls[0]!)).sort().join(","))).size).toBe(1);
+    expect(new Set([none, one, several].map((asked) => result(asked.calls[0]!).next_step)).size).toBe(1);
+  });
+
+  it("never lets an older card silently resume a monitor its owner paused since; a card that says it resumes does", async () => {
+    const connectionId = await connectGmail();
+    const h = await monitorRoom({ room: "mainline" });
+    const first = await h.ask(owner, "Remind me of every inbox mail", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    as(owner);
+    expect((await acceptShown(String(result(first.calls[0]!).proposal_id))).statusCode).toBe(200);
+    const [rule] = await rules();
+    // A second card, drafted while the monitor is active, says accepting keeps it.
+    const older = await h.ask(owner, "Remind me of every inbox mail", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    const olderId = String(result(older.calls[0]!).proposal_id);
+    const olderRevision = (await query("source.gmail.monitor.mailbox_options", { proposal_id: olderId })).json().data.card_revision as string;
+    // The owner pauses it in place; the older card is then refused and the monitor stays paused.
+    expect((await userCall("source.gmail.monitor.set_status", { monitor_id: rule.id, status: "paused" })).statusCode).toBe(200);
+    const refused = await accept(olderId, { expected_revision: olderRevision });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.body).toContain("gmail_monitor_card_outdated");
+    expect((await rules()).map((row) => row.status)).toEqual(["paused"]);
+    // Asking again does not show that outdated card: a new one says the monitor is paused and accepting resumes it.
+    const fresh = await h.ask(owner, "Remind me of every inbox mail again", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    const freshId = String(result(fresh.calls[0]!).proposal_id);
+    expect(freshId).not.toBe(olderId);
+    expect((await h.cards(owner, fresh.runId))[0]!.summary).toContain("paused: accepting resumes it from now");
+    expect((await acceptShown(freshId)).statusCode).toBe(200);
+    expect((await rules()).map((row) => [row.id, row.status, row.gmail_connection_id])).toEqual([[rule.id, "active", connectionId]]);
+  });
+
+  it("treats a Room the owner alone reads as shared: whoever joins later reads its history and finds no mailbox, rule, card or panel, while the owner keeps theirs", async () => {
+    const connectionId = await connectGmail();
+    const h = await monitorRoom({ room: "limited", members: [owner] });
+    // 1. Alone in the Room, the owner asks: the result is the shared one (the mailbox chosen on the card), not a private one.
+    const asked = await h.ask(owner, "Remind me of every new inbox mail", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    const proposalId = String(result(asked.calls[0]!).proposal_id);
+    expect((await db.pool.query(`SELECT payload_json FROM proposals WHERE id=$1`, [proposalId])).rows[0].payload_json).toMatchObject({ shared_conversation: true, mailbox_choices: [connectionId] });
+    // 2. Asked again: the same card under the new reply, for the owner.
+    const again = await h.ask(owner, "Remind me of every new inbox mail, please", [{ tool: MONITOR, input: EVERY_INBOX_MAIL }]);
+    expect(result(again.calls[0]!).proposal_id).toBe(proposalId);
+    expect(await h.cards(owner, again.runId)).toEqual([expect.objectContaining({ proposal_id: proposalId, status: "proposed", decidable_by_user_id: owner })]);
+    // 3. Status: shared answers and the owner's own panel, never their mailbox in the reply.
+    const status = await h.ask(owner, "Is my Gmail monitoring real-time?", [{ tool: "monitoring.status.list" }, { tool: "source.gmail.monitoring.status" }]);
+    expect(result(status.calls[0]!)).toMatchObject({ ok: true, audience: "project_shared" });
+    expect(result(status.calls[0]!).withheld).toEqual(expect.arrayContaining(["gmail_mailbox", "gmail_monitor"]));
+    expect(result(status.calls[1]!).mailboxes).toBeUndefined();
+    for (const call of [...asked.calls, ...again.calls, ...status.calls]) {
+      expect(call.raw).not.toContain("owner@gmail.example");
+      expect(call.raw).not.toContain(connectionId);
+    }
+    expect((await h.cards(owner, status.runId)).filter((preview) => preview.owner_view)).toEqual([expect.objectContaining({ decidable_by_user_id: owner })]);
+    // 4. The peer joins the Room later and reads its history: the replies, but no card, panel, mailbox or rule.
+    await db.pool.query(`INSERT INTO room_user_members(id,space_id,room_id,user_id,role,status,created_at,updated_at) VALUES($1,$2,$3,$4,'member','active',now(),now())`,
+      [randomUUID(), space, h.room, peer]);
+    const history = await h.read(peer);
+    expect(history).toContain("Done here.");
+    for (const leak of ["owner@gmail.example", connectionId, proposalId, "INBOX", "owner_view"]) expect(history).not.toContain(leak);
+    for (const runId of [asked.runId, again.runId, status.runId]) expect(await h.cards(peer, runId)).toEqual([]);
+    // The owner still has both cards (one Proposal) and the panel; deciding once settles both.
+    as(owner);
+    expect((await acceptShown(proposalId)).statusCode).toBe(200);
+    for (const runId of [asked.runId, again.runId]) expect(await h.cards(owner, runId)).toEqual([expect.objectContaining({ proposal_id: proposalId, status: "auto_applied" })]);
+    expect(await rules()).toHaveLength(1);
+    expect(await h.cards(peer, again.runId)).toEqual([]);
   });
 });

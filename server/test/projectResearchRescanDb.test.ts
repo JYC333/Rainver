@@ -5,7 +5,7 @@ import { createQuestionThreadScope, seedArxivSourceChain, seedPendingScreeningGa
 import { useTestDatabase } from "./support/testDatabase.js";
 import { seedSpaceOwnerProject, seedAgentWithVersion } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
-import { upsertSourceChannelScanTask } from "../src/modules/sources/sourceConnectionScheduler.js";
+import { recordChannelScanState, syncChannelCollectionSchedule } from "../src/modules/sources/sourceConnectionScheduler.js";
 import { loadConfig } from "../src/config.js";
 import { ProjectResearchOrchestrator } from "../src/modules/projectResearch/orchestrator.js";
 import { registerProjectResearchExecutionHandlers } from "../src/modules/projectResearch/executionRegistration.js";
@@ -331,6 +331,12 @@ describe("ProjectResearchOrchestrator.rescanEmptyBackfill (real Postgres)", () =
     if (!db.available) return;
     await seedOperation("active", "backfill", [PLAN]);
     await seedPlan("completed", 0);
+    const range = { from: "2026-01-01T00:00:00.000Z", to: "2026-02-01T00:00:00.000Z", operation_id: OPERATION, status: "pending" };
+    const earlierRange = { from: "2025-12-01T00:00:00.000Z", to: range.from, operation_id: randomUUID(), status: "partial" };
+    await db.pool.query(
+      `UPDATE project_research_workflows SET state_json=state_json || $2::jsonb WHERE object_id=$1`,
+      [WORKFLOW, JSON.stringify({ coverage_ranges: [earlierRange, { from: range.from }, range] })],
+    );
 
     await new ProjectResearchOrchestrator(db.pool, CONFIG).reconcileOperation(SPACE, OPERATION);
 
@@ -349,11 +355,12 @@ describe("ProjectResearchOrchestrator.rescanEmptyBackfill (real Postgres)", () =
       [SPACE, PROJECT, WORKFLOW],
     );
     expect(checkpoint.rows).toHaveLength(0);
-    const workflow = await db.pool.query<{ status: string; current_stage: string }>(
-      `SELECT status, current_stage FROM project_research_workflows WHERE object_id=$1`,
+    const workflow = await db.pool.query<{ status: string; current_stage: string; state_json: Record<string, unknown> }>(
+      `SELECT status, current_stage, state_json FROM project_research_workflows WHERE object_id=$1`,
       [WORKFLOW],
     );
-    expect(workflow.rows[0]).toEqual({ status: "paused", current_stage: "initial_intake_setup" });
+    expect(workflow.rows[0]).toMatchObject({ status: "paused", current_stage: "initial_intake_setup" });
+    expect(workflow.rows[0]?.state_json.coverage_ranges).toEqual([earlierRange, { ...range, status: "completed" }]);
   });
 
   it("saves a channel-less draft carrying the refinement assessment", async () => {
@@ -554,11 +561,9 @@ describe("ProjectResearchOrchestrator.rescanEmptyBackfill (real Postgres)", () =
     const dueAt = "2025-11-24T09:00:00.000Z";
     const lastRunAt = "2025-11-17T09:00:00.000Z";
     if (taskState !== "missing") {
-      await upsertSourceChannelScanTask(db.pool, {
-        channel: { id: CHANNEL, space_id: SPACE, owner_user_id: OWNER, status: taskState === "due" ? "active" : "paused", fetch_frequency: frequency },
-        nextRunAt: taskState === "due" ? dueAt : null,
-        lastRunAt,
-      });
+      // The connector's scan state, and the Channel's collection tick in the one collection scheduler.
+      await recordChannelScanState(db.pool, { channel: { id: CHANNEL, space_id: SPACE, owner_user_id: OWNER }, lastRunAt });
+      await syncChannelCollectionSchedule(db.pool, CHANNEL, { nextRunAt: taskState === "due" ? dueAt : null });
     }
     if (runKind === "incremental") {
       await db.pool.query(
@@ -575,9 +580,8 @@ describe("ProjectResearchOrchestrator.rescanEmptyBackfill (real Postgres)", () =
         `UPDATE project_research_workflows SET state_json=state_json || $2::jsonb WHERE object_id=$1`,
         [WORKFLOW, JSON.stringify({ monitoring: { active: true, watermark_after: liveWatermark } })],
       );
-      await upsertSourceChannelScanTask(db.pool, {
-        channel: { id: CHANNEL, space_id: SPACE, owner_user_id: OWNER, status: "active", fetch_frequency: "daily" },
-        nextRunAt: now,
+      await recordChannelScanState(db.pool, {
+        channel: { id: CHANNEL, space_id: SPACE, owner_user_id: OWNER },
         cursor: { last_published_at: liveWatermark, overlap_hours: 48 },
         watermark: { value: liveWatermark },
       });
@@ -603,26 +607,26 @@ describe("ProjectResearchOrchestrator.rescanEmptyBackfill (real Postgres)", () =
     );
     expect(channel.rows[0]).toMatchObject({ status, fetch_frequency: frequency });
     if (frequency === "weekly") expect(channel.rows[0]?.schedule_rule_json).toEqual(weeklyRule);
+    const tick = () => db.pool.query(
+      `SELECT t.status, t.next_run_at, g.agent_id FROM scheduler_tasks t JOIN source_goals g ON g.id::text=t.task_key
+        WHERE t.task_type='source_goal_tick' AND g.legacy_channel_id=$1`,
+      [CHANNEL],
+    );
     if (runKind === "incremental" && status === "active") {
-      const task = await db.pool.query(
-        `SELECT status, next_run_at, last_run_at FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1`,
-        [CHANNEL],
-      );
-      const nextRunAt = taskState === "due" ? dueAt : computeNextCheckAt(frequency, channel.rows[0]!.updated_at, { scheduleRule: weeklyRule });
+      const nextRunAt = taskState === "due" ? dueAt : computeNextCheckAt(frequency, new Date().toISOString(), { scheduleRule: weeklyRule });
       expect(nextRunAt).not.toBeNull();
-      expect(task.rows).toEqual([{
-        status: "active",
-        next_run_at: new Date(nextRunAt!),
-        last_run_at: taskState === "missing" ? null : new Date(lastRunAt),
-      }]);
+      expect((await tick()).rows).toEqual([{ status: "active", next_run_at: new Date(nextRunAt!), agent_id: null }]);
+      if (taskState !== "missing") {
+        const scan = await db.pool.query(
+          `SELECT status, next_run_at, last_run_at FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1`, [CHANNEL],
+        );
+        expect(scan.rows).toEqual([{ status: "archived", next_run_at: null, last_run_at: new Date(lastRunAt) }]);
+      }
     }
+    if (status !== "active") expect((await tick()).rows).toEqual([]);
     if (runKind === "baseline") {
       expect(channel.rows[0]?.schedule_rule_json).toBeNull();
-      const task = await db.pool.query(
-        `SELECT next_run_at FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1`,
-        [CHANNEL],
-      );
-      expect(task.rows).toEqual([{ next_run_at: null }]);
+      expect((await tick()).rows).toEqual([]);
     }
     if (runKind === "historical_backfill") {
       const workflow = await db.pool.query(

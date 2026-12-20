@@ -11,6 +11,8 @@ import {PgSourcesRepository} from '../repository.js';
 import {activeGoalIntent,requireGoal,requireLegacyGoalSource,goalSourceFingerprint,type GoalRow} from './access.js';
 import {preflightGoalSource} from './preflight.js';
 import {sourceGoalError} from './dispatchError.js';
+import {bindingIncludedSql} from './sourcePreferences.js';
+import {channelTopicSourceExcluded} from './channelTopics.js';
 
 /** Called with the goal row locked, by both the scheduler and manual admission.
  * Durable jobs and native collection audits are the existing execution owners. */
@@ -54,6 +56,7 @@ export async function requestGoalCheck(db:Queryable,config:ServerConfig,identity
   if(g.active_version_id!==input.expected_version_id)throw sourceGoalError(409,'source_goal_message_superseded');
   if(g.compatibility_json?.scheduler_owner==='legacy'&&g.legacy_channel_id){
    await requireLegacyGoalSource(tx,config,identity,g,true);
+   if(await channelTopicSourceExcluded(tx,g))throw sourceGoalError(409,'source_goal_source_excluded');
    await tx.query('SELECT id FROM source_channels WHERE id=$1 AND space_id=$2 FOR UPDATE',[g.legacy_channel_id,g.space_id]);
    const pending=await tx.query<{id:string}>(`SELECT id FROM extraction_jobs WHERE space_id=$1 AND metadata_json->>'source_channel_id'=$2 AND status IN ('pending','running') LIMIT 1`,[g.space_id,g.legacy_channel_id]);
    if(pending.rows[0])return {status:'in_progress' as const,job_id:pending.rows[0].id};
@@ -66,6 +69,7 @@ export async function requestGoalCheck(db:Queryable,config:ServerConfig,identity
    FROM source_goal_bindings b WHERE goal_id=$1 AND space_id=$2 AND EXISTS(
     SELECT 1 FROM source_goal_versions v CROSS JOIN LATERAL jsonb_array_elements(v.plan_json->'sources') s
     WHERE v.id=$3 AND v.goal_id=$1 AND s->>'source_connection_id'=b.source_connection_id)
+   AND ${bindingIncludedSql('b')}
    ORDER BY b.id FOR UPDATE`,[id,g.space_id,g.active_version_id]);
   const bindings=rows.rows.filter(b=>b.ready||input.retry_failed&&retryableNativeCollection(b));
   if(!bindings.length)throw sourceGoalError(409,'source_cooldown');

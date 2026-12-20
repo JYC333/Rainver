@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
+import type { WorkspaceChangeEntry } from '@rainver/protocol'
 import type { Run } from '../../types/api'
 import { isTerminalRunStatus, type RoomTurnGroup } from './roomTimeline'
 import { workspaceRunActive } from '../runs/WorkspaceChangeList'
@@ -11,20 +12,37 @@ function settled(runs: readonly (Run | undefined)[]): runs is Run[] {
   return runs.every(run => run && isTerminalRunStatus(run.status) && run.status !== 'waiting_for_review')
 }
 
+// The session read owns recovery and progress for native merges. A historical
+// turn may load first or last, but cannot claim an action from the transcript end.
+export function planPendingWork(items: readonly WorkspaceChangeEntry[], presented: ReadonlySet<string>) {
+  const sessionMerges = new Set<string>()
+  const remaining = items.filter(({ change }) => {
+    if (change.cleanup_only) return true
+    if (change.native_integration && !change.parent_workspace_id && change.integration_id &&
+        (change.state === 'integrating' || (change.state === 'blocked' && change.integration_status === 'failed'))) {
+      sessionMerges.add(change.change_set_id)
+      return true
+    }
+    return !presented.has(change.change_set_id)
+  })
+  return { sessionMerges, remaining }
+}
+
 /**
  * Which request group shows each batch. A batch several groups touch (one
  * conversation batch spans turns until it is finished) belongs to the latest
  * *settled* group: an unfinished or approval-waiting later group cannot carry
  * a summary, so the earlier one keeps it rather than leaving it to nobody.
  */
-export function planTurnSummaries(groups: readonly RoomTurnGroup[], runs: Record<string, Run | undefined>): Map<string, TurnSummaryPlan> {
+export function planTurnSummaries(groups: readonly RoomTurnGroup[], runs: Record<string, Run | undefined>, sessionMerges: ReadonlySet<string> = new Set()): Map<string, TurnSummaryPlan> {
   const ready = groups.flatMap(group => {
     const groupRuns = group.runIds.map(id => runs[id])
     return settled(groupRuns) ? [{ group, runs: groupRuns }] : []
   })
-  const owner = new Map<string, string>()
+  const owner = new Map<string, string | null>()
   for (const { group, runs: groupRuns } of ready)
     for (const run of groupRuns) for (const change of run.workspace_changes ?? []) owner.set(change.change_set_id, group.anchorMessageId)
+  for (const id of sessionMerges) owner.set(id, null)
   return new Map(ready.map(({ group, runs: groupRuns }) => [group.anchorMessageId, {
     runs: groupRuns,
     exclude: new Set([...owner].filter(([, anchor]) => anchor !== group.anchorMessageId).map(([id]) => id)),

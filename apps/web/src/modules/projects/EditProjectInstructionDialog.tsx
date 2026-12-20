@@ -42,7 +42,7 @@ export default function EditProjectInstructionDialog(props: { projectId: string;
       if (publish) { setDraft(null); setTitle(''); setText(''); props.onOpenChange(false) }
     } catch (error) { toast.error(errMsg(error)) } finally { setSaving(false) }
   }
-  return <Dialog open={props.open} onOpenChange={props.onOpenChange}><DialogContent>
+  return <Dialog open={props.open} onOpenChange={props.onOpenChange}><DialogContent className="reading-touch">
     <DialogHeader><DialogTitle>Project instruction</DialogTitle><DialogDescription>Only an explicitly reviewed and published instruction is delivered to agents.</DialogDescription></DialogHeader>
     <div className="space-y-3"><div><Label htmlFor="instruction-title">Title</Label><Input id="instruction-title" value={title} onChange={e => setTitle(e.target.value)} disabled={Boolean(draft)} /></div><div><Label htmlFor="instruction-text">Instruction</Label><Textarea id="instruction-text" rows={7} value={text} onChange={e => setText(e.target.value)} disabled={Boolean(draft)} /></div></div>
     <DialogFooter><Button variant="ghost" onClick={() => props.onOpenChange(false)}>Cancel</Button>{draft && <Button variant="outline" disabled={saving} onClick={() => setDraft(null)}>Create corrected version</Button>}{!draft && <Button disabled={saving || !title.trim() || !text.trim()} onClick={() => void create()}>Save draft</Button>}{draft?.status === 'draft' && <Button disabled={saving} onClick={() => void transition(false)}>Submit for review</Button>}{draft?.status === 'in_review' && <Button disabled={saving} onClick={() => void transition(true)}>Publish</Button>}</DialogFooter>

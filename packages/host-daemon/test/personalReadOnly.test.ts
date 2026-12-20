@@ -253,7 +253,7 @@ read gate || true
       await writeFile(join(adapterRoot, 'package.json'), '{}');
       await writeFile(join(adapterDist, '../package.json'), '{"type":"module"}');
       await writeFile(join(adapterDist, 'index.js'), `
-        import { readFileSync, appendFileSync } from "node:fs";
+        import { readFileSync, appendFileSync, existsSync } from "node:fs";
         import { join } from "node:path";
         const file = join(process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json");
         if (!process.env.RAINVER_STRICT_SANDBOX) {
@@ -261,7 +261,10 @@ read gate || true
           console.log("NATIVE_OWNS_RENEWAL");
           process.exit(0);
         }
-        if (JSON.parse(readFileSync(file)).claudeAiOauth.accessToken !== "updated") process.exit(10);
+        if (existsSync(${JSON.stringify(join(loginHome,'.claude','.credentials.json'))})) process.exit(13);
+        if (!existsSync(file)) process.exit(10);
+        const login = JSON.parse(readFileSync(file)).claudeAiOauth;
+        if (login.accessToken !== "updated" || login.refreshToken) process.exit(14);
         try { appendFileSync(file, "bad"); process.exit(11); }
         catch (error) { if (error.code !== "EROFS") throw error; }
         console.log("REFRESHED_LOGIN_BOUND_READ_ONLY");
@@ -273,7 +276,7 @@ test "$5 $6 $7" = 'auth status --json'
 test ! -e file
 login="$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json"
 echo renew >> "$CLAUDE_SECURESTORAGE_CONFIG_DIR/renewals"
-printf '%s' '{"claudeAiOauth":{"accessToken":"updated","expiresAt":${Date.now() + 28_800_000}}}' > "$login.tmp"
+printf '%s' '{"claudeAiOauth":{"accessToken":"updated","refreshToken":"fixture-next","expiresAt":${Date.now() + 28_800_000}}}' > "$login.tmp"
 mv "$login.tmp" "$login"
 `, { mode: 0o700 });
       const credential = join(loginHome, '.claude', '.credentials.json');

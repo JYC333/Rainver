@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { mkdtemp, open, realpath, rename, rm, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -21,11 +21,7 @@ const HOST_NETWORK_ENV = [
 export type ClaudeLoginReadiness = "ready" | "login_required" | "login_refresh_unavailable";
 type ReadinessFailure = Exclude<ClaudeLoginReadiness, "ready">;
 
-interface LoginMetadata {
-  generation: string;
-  accessExpiresAt: number;
-  canRefresh: boolean;
-}
+type LoginMetadata = NonNullable<Awaited<ReturnType<typeof readLogin>>>;
 
 interface RefreshDiagnostics {
   command: "completed" | "timed_out" | "output_limit" | "failed_to_start" | "exit_nonzero";
@@ -43,10 +39,12 @@ interface LoginCheck {
   refresh?: RefreshDiagnostics;
 }
 
+export type ClaudeLoginReporter = (check: LoginCheck & { joined: boolean; elapsed_ms: number }) => void;
+
 const pending = new Map<string, Promise<LoginCheck>>();
 const recentFailures = new Map<string, { generation: string; until: number; result: ReadinessFailure }>();
 
-async function readLogin(storage: string): Promise<LoginMetadata | null> {
+async function readLogin(storage: string) {
   let file;
   try {
     file = await open(join(storage, ".credentials.json"), constants.O_RDONLY | constants.O_NONBLOCK);
@@ -64,6 +62,9 @@ async function readLogin(storage: string): Promise<LoginMetadata | null> {
     const hasRefresh = typeof oauth?.refreshToken === "string" && oauth.refreshToken.length > 0;
     if (!hasAccess && !hasRefresh) return null;
     return {
+      // Only these fields may cross the read-only namespace boundary.
+      access: hasAccess ? { accessToken: oauth.accessToken, expiresAt: oauth.expiresAt,
+        scopes: oauth.scopes, subscriptionType: oauth.subscriptionType, rateLimitTier: oauth.rateLimitTier } : null,
       generation: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`,
       accessExpiresAt: hasAccess && Number.isFinite(oauth.expiresAt) ? oauth.expiresAt : 0,
       canRefresh: hasRefresh && (!Number.isFinite(oauth.refreshTokenExpiresAt) || oauth.refreshTokenExpiresAt > Date.now()),
@@ -211,7 +212,7 @@ async function ensureReady(storage: string, executable: string): Promise<LoginCh
 export async function prepareClaudeLogin(
   storage: string,
   executable: string,
-  report?: (check: LoginCheck & { joined: boolean; elapsed_ms: number }) => void,
+  report?: ClaudeLoginReporter,
 ): Promise<ClaudeLoginReadiness> {
   const started = performance.now();
   const canonical = await realpath(storage).catch(() => storage);
@@ -223,4 +224,84 @@ export async function prepareClaudeLogin(
   const check = await preparation;
   report?.({ ...check, joined: !!prior, elapsed_ms: Math.round(performance.now() - started) });
   return check.readiness;
+}
+
+// One volatile, read-only view of an installation while its sandboxed clients
+// are running. Bind the directory: a file bind would pin the first inode.
+interface AccessView {
+  directory: string;
+  users: number;
+  timer?: NodeJS.Timeout;
+  generation?: string;
+  updating?: Promise<void>;
+}
+const views = new Map<string, Promise<AccessView>>();
+
+async function createView(): Promise<AccessView> {
+  if ((await statfs("/dev/shm")).type !== 0x01021994) throw new Error("Claude sandbox requires a memory filesystem");
+  return { directory: await mkdtemp("/dev/shm/rainver-claude-"), users: 0 };
+}
+
+export async function holdClaudeAccess(storage: string, executable: string,
+  report: ClaudeLoginReporter) {
+  const key = await realpath(storage);
+  let creating = views.get(key);
+  if (!creating) {
+    creating = createView().catch(error => { views.delete(key); throw error; });
+    views.set(key, creating);
+  }
+  const view = await creating;
+  view.users++;
+  const file = join(view.directory, ".credentials.json");
+  const release = async () => {
+    view.users--;
+    if (view.users > 0) return;
+    views.delete(key);
+    clearTimeout(view.timer);
+    await view.updating?.catch(() => {});
+    await rm(view.directory, { recursive: true, force: true });
+  };
+  async function update(renew: boolean) {
+    let delay = RETRY_DELAY_MS;
+    try {
+      if (renew) {
+        await prepareClaudeLogin(key, executable, check => {
+          if (check.reason !== "valid_access") report(check);
+        });
+      }
+      const login = await readLogin(key);
+      if (!login?.access || login.accessExpiresAt <= Date.now()) {
+        await rm(file, { force: true });
+        view.generation = undefined;
+        throw new Error("Claude access unavailable");
+      }
+      if (view.generation !== login.generation) {
+        await writeFile(file + ".tmp", JSON.stringify({ claudeAiOauth: login.access }), { mode: 0o600 });
+        await rename(file + ".tmp", file);
+        view.generation = login.generation;
+      }
+      const remaining = login.accessExpiresAt - Date.now() - REFRESH_WINDOW_MS;
+      if (remaining > 0) delay = Math.min(remaining + 50, 60_000);
+    } finally {
+      if (view.users) {
+        view.timer = setTimeout(() => {
+          const started = performance.now();
+          view.updating = update(true).finally(() => { view.updating = undefined; });
+          void view.updating.catch(() => report({ readiness: "login_refresh_unavailable", reason: "check_unavailable", joined: false, elapsed_ms: Math.round(performance.now() - started) }));
+        }, delay);
+        view.timer.unref();
+      }
+    }
+  }
+  try {
+    if (!view.updating) {
+      clearTimeout(view.timer);
+      view.updating = update(false).finally(() => { view.updating = undefined; });
+    }
+    await view.updating;
+    return { directory: view.directory, release };
+  } catch (error) {
+    await release();
+    throw error;
+  }
 }

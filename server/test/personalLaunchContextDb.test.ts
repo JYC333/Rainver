@@ -1,10 +1,20 @@
+import { ResumeCheckBusy } from "../src/modules/runs/resumeCheck.js";
+import { prepareHostConversationDispatch } from "../src/modules/agentGroups/service.js"
+import { seedRelevantCorpusItem } from "./support/researchSeeds.js"
+import { recallNote } from "../src/modules/agents/noteRecall.js"
+import { runTool } from "./support/runTool.js"
+import { PgRunToolIdentityRepository } from "../src/modules/runs/runToolIdentityRepository.js"
+import { buildRunToolGrants } from "../src/modules/systemActions/runToolGrants.js"
+import { holdsScopedNotes, recordScopedNotes } from '../src/modules/agents/scopedNoteContext.js'
+import { handleAgentRun } from '../src/modules/runs/agentRunHandler.js'
+import { buildRunOrchestration } from '../src/modules/runs/orchestrationFactory.js'
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SystemActionId } from "@rainver/protocol";
 import { loadConfig } from "../src/config.js";
 import {
-  launchBindGuard, lockPersonalAssistant, personalHistoryWithheld, personalResumeStale, recordModelContextSources, retireStaleModelContext,
+  adoptLaunchContext, launchBindGuard, lockPersonalAssistant, personalHistoryWithheld, personalResumeStale, recordModelContextSources, retireStaleModelContext,
 } from "../src/modules/agents/personalModelSources.js";
 import { PgHostThreadRepository } from "../src/modules/hosts/threadRepository.js";
 import { updateSpaceRetrievalSettings } from "../src/modules/retrieval/settings.js";
@@ -126,6 +136,238 @@ function bind(run: Run, options: { resume?: boolean; session?: string; stopped?:
 const launchOf = async (run: Run) =>
   (await db.pool.query<{ launch_id: string | null }>("SELECT launch_id FROM run_attempts WHERE run_id=$1", [run.id])).rows[0]!.launch_id;
 
+it("refuses private Note writes with same-turn or resumed Team context without a Note receipt",async()=>{
+  await db.pool.query("UPDATE spaces SET created_by_user_id=$1 WHERE id=$2",[OWNER,PERSONAL])
+  await db.pool.query("UPDATE agents SET agent_kind='system_assistant' WHERE id=$1",[AGENT])
+  const tools: SystemActionId[]=["knowledge.note.create"]
+  const grants=await buildRunToolGrants(tools,{allowed_tools:tools})
+  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri})
+  async function writer() {
+    const run=await personalRun()
+    const launch=randomUUID()
+    await db.pool.query("UPDATE runs SET visibility='private',permission_snapshot_json=$2 WHERE id=$1",
+      [run.id,JSON.stringify({scenario_tool_allowance:tools,tool_grants:grants})])
+    await db.pool.query("UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1",[run.id,launch])
+    const token=await new PgRunToolIdentityRepository(db.pool).issue(run,60000,null,launch)
+    return {run,create:(title:string)=>runTool(config,run.id,token,"knowledge.note.create",{title,plain_text:"Test"})}
+  }
+  const first=await writer()
+  const allowed=await first.create("Clean")
+  expect(allowed.body).not.toContain('"ok":false')
+  await recordModelContextSources(db.pool,{sessionId:session,runId:first.run.id},[TEAM])
+  await first.create("Team copy")
+  const next=await writer()
+  await adoptLaunchContext(db.pool,next.run,{launchId:randomUUID(),resumed:true,retainedSession:true})
+  await next.create("Resumed copy")
+  expect((await db.pool.query("SELECT title FROM space_objects WHERE object_type='note'")).rows).toEqual([{title:"Clean"}])
+})
+
+it("keeps the original Source on a private Note derived from automatic recall",async()=>{
+  await db.pool.query("UPDATE spaces SET created_by_user_id=$1 WHERE id=$2",[OWNER,PERSONAL])
+  await db.pool.query("UPDATE agents SET agent_kind='system_assistant' WHERE id=$1",[AGENT])
+  const project=(await db.pool.query("SELECT id FROM projects WHERE space_id=$1",[PERSONAL])).rows[0].id
+  const source=await seedSourceConnection(db.pool,{spaceId:PERSONAL,ownerUserId:OWNER})
+  const {sourceItemId}=await seedRelevantCorpusItem(db.pool,{space:PERSONAL,owner:OWNER,project})
+  await db.pool.query("UPDATE source_items SET connection_id=$1 WHERE id=$2",[source,sourceItemId])
+  const original=await new PgKnowledgeRepository(db.pool).createNote({spaceId:PERSONAL,userId:OWNER},
+    {title:"Botanical",visibility:"private",plain_text:"Harvest dates"})
+  await db.pool.query(`INSERT INTO provenance_links(id,space_id,target_type,target_id,source_type,source_id,created_at)
+    VALUES($1,$2,'note',$3,'source_item',$4,now())`,[randomUUID(),PERSONAL,original.id,sourceItemId])
+  const tools: SystemActionId[]=["personal.account.read","knowledge.note.create"]
+  const grants=await buildRunToolGrants(tools,{allowed_tools:tools})
+  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri})
+  const run=await personalRun(), launch=randomUUID()
+  await db.pool.query(`UPDATE runs SET visibility='private',permission_snapshot_json=$2,
+    model_override_json=model_override_json || '{"chat_turn":{"assigned_task":"Botanical"}}' WHERE id=$1`,
+    [run.id,JSON.stringify({scenario_tool_allowance:tools,tool_grants:grants})])
+  await db.pool.query("UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1",[run.id,launch])
+  const row=(await new PgRunRepository(db.pool).getAgentRun(PERSONAL,run.id))!
+  const recall=()=>withQueryableTransaction(db.pool,tx=>recallNote(tx,row,config,{launchId:launch,providerId:null},()=>true))
+  expect(await recall()).toContain("Harvest dates")
+  const token=await new PgRunToolIdentityRepository(db.pool).issue(run,60000,null,launch)
+  const written=await runTool(config,run.id,token,"knowledge.note.create",{title:"Seasons",plain_text:"Seasonal dates"})
+  const links=await db.pool.query(`SELECT p.source_id,p.evidence_json->'source_connection_ids' AS pins FROM provenance_links p
+    JOIN space_objects o ON o.id=p.target_id WHERE o.title='Seasons' AND p.source_type='source_item'`)
+  expect(links.rows,written.body).toEqual([{source_id:sourceItemId,pins:[source]}])
+  await setSourceConnectionPolicy(db.pool,source,{spaceId:PERSONAL,ownerUserId:OWNER,egress:"internal_only"})
+  expect(await recall()).toBeNull()
+})
+
+it("delivers only verified excerpts within the recall budget, records their exact ranges, and keeps the prompt limit",async()=>{
+  await db.pool.query("UPDATE spaces SET created_by_user_id=$1 WHERE id=$2",[OWNER,PERSONAL])
+  await db.pool.query("UPDATE agents SET agent_kind='system_assistant' WHERE id=$1",[AGENT])
+  const body="QuillMarsh rollout keeps manual review because refunds need a human check.\n\n"
+    +"Routine log line without the topic. ".repeat(40)+"\n\nQuillMarsh review applies only to orders above five hundred euros."
+  const note=await new PgKnowledgeRepository(db.pool).createNote({spaceId:PERSONAL,userId:OWNER},
+    {title:"Payments",visibility:"private",plain_text:body})
+  const tools: SystemActionId[]=["personal.account.read"]
+  const grants=await buildRunToolGrants(tools,{allowed_tools:tools})
+  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri})
+  const run=await personalRun(), launch=randomUUID()
+  await db.pool.query(`UPDATE runs SET visibility='private',permission_snapshot_json=$2,
+    model_override_json=model_override_json || '{"chat_turn":{"assigned_task":"QuillMarsh"}}' WHERE id=$1`,
+    [run.id,JSON.stringify({scenario_tool_allowance:tools,tool_grants:grants})])
+  await db.pool.query("UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1",[run.id,launch])
+  const row=(await new PgRunRepository(db.pool).getAgentRun(PERSONAL,run.id))!
+  const recall=async (fits:(text:string)=>boolean)=>{
+    let trace: Parameters<NonNullable<Parameters<typeof recallNote>[6]>>[0] | undefined
+    const text=await withQueryableTransaction(db.pool,tx=>recallNote(tx,row,config,{launchId:launch,providerId:null},fits,undefined,t=>{ trace=t }))
+    return {text,trace:trace!}
+  }
+  const receipts=async ()=>(await db.pool.query<{m:Record<string,any>}>(`SELECT metadata_json AS m FROM run_events
+    WHERE run_id=$1 AND metadata_json->'automatic_note_recall'='true'::jsonb ORDER BY event_index`,[run.id])).rows.map(r=>r.m)
+
+  // Both statements arrive, each excerpt cut from the Note at its own offset and holding the topic by itself.
+  const both=await recall(()=>true)
+  const delivered=JSON.parse(both.text!)
+  expect(delivered).toMatchObject({note_id:String(note.id),version:String(note.version)})
+  expect(delivered.text).toBeUndefined()
+  expect(delivered.excerpts).toHaveLength(2)
+  const ranges=delivered.excerpts.map((part:{text_offset:number;text_end:number;text:string})=>{
+    expect(part.text).toBe(body.slice(part.text_offset,part.text_end))
+    expect(part.text).toContain("QuillMarsh")
+    return {text_offset:part.text_offset,text_end:part.text_end}
+  })
+  expect(delivered.excerpts[0].text).toContain("refunds need a human check")
+  expect(delivered.excerpts[1].text).toContain("above five hundred euros")
+  const chars=ranges.reduce((n:number,r:{text_offset:number;text_end:number})=>n+r.text_end-r.text_offset,0)
+  expect(chars).toBeLessThanOrEqual(800)
+  expect(both.text!.length).toBeLessThanOrEqual(2400)
+  expect(both.trace.selected_note).toMatchObject({excerpts:ranges,extracted_text_chars:chars,text_offset:ranges[0].text_offset,
+    text_end:ranges[1].text_end,truncated:true})
+  // The receipt names the one gated read spanning them and the exact ranges given to the model.
+  const [first]=await receipts()
+  expect(first!.note_recall_ranges).toEqual(ranges)
+  expect(first!.account_read.query).toMatchObject({text_offset:String(ranges[0].text_offset),
+    text_limit:String(ranges[1].text_end-ranges[0].text_offset),text_version:String(note.version)})
+
+  // A prompt that cannot take every excerpt receives the primary one alone, in the original shape.
+  const primary=await recall(text=>!text.includes('"excerpts"'))
+  const single=JSON.parse(primary.text!)
+  expect(single.excerpts).toBeUndefined()
+  expect(single.text).toBe(body.slice(single.text_offset,single.text_offset+single.text.length))
+  expect(single.text).toContain("refunds need a human check")
+  expect(single.text.length).toBeLessThanOrEqual(800)
+  expect(primary.trace.selected_note?.excerpts).toEqual([{text_offset:single.text_offset,text_end:single.text_offset+single.text.length}])
+  expect((await receipts())[1]!.note_recall_ranges).toEqual(primary.trace.selected_note?.excerpts)
+
+  // Nothing fits: no passage, no receipt, and the reason is the prompt limit.
+  const none=await recall(()=>false)
+  expect(none.text).toBeNull()
+  expect(none.trace).toMatchObject({status:"all_candidates_omitted",selected_note:null})
+  expect(none.trace.candidates[0]).toMatchObject({note_id:String(note.id),reason:"prompt_char_limit_exceeded",
+    text_offset:single.text_offset,text_end:single.text_offset+single.text.length,extracted_text_chars:single.text.length,
+    serialized_chars:primary.text!.length})
+  expect(await receipts()).toHaveLength(2)
+})
+
+it("keeps the primary excerpt of a multi-block Note whose gated read would end early, and gives its blocks first",async()=>{
+  await db.pool.query("UPDATE spaces SET created_by_user_id=$1 WHERE id=$2",[OWNER,PERSONAL])
+  await db.pool.query("UPDATE agents SET agent_kind='system_assistant' WHERE id=$1",[AGENT])
+  const tools: SystemActionId[]=["personal.account.read"]
+  const grants=await buildRunToolGrants(tools,{allowed_tools:tools})
+  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri})
+  const run=await personalRun(), launch=randomUUID()
+  await db.pool.query(`UPDATE runs SET visibility='private',permission_snapshot_json=$2 WHERE id=$1`,
+    [run.id,JSON.stringify({scenario_tool_allowance:tools,tool_grants:grants})])
+  await db.pool.query("UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1",[run.id,launch])
+  const row=(await new PgRunRepository(db.pool).getAgentRun(PERSONAL,run.id))!
+  const repo=new PgKnowledgeRepository(db.pool)
+  /** A Note of one paragraph block per line, each with its own UUID block id. */
+  const blockNote=async (title:string,lines:string[])=>{
+    const ids=lines.map(()=>randomUUID())
+    const note=await repo.createNote({spaceId:PERSONAL,userId:OWNER},{title,visibility:"private",content_json:{type:"doc",
+      content:lines.map((text,i)=>({type:"paragraph",attrs:{blockId:ids[i]},content:[{type:"text",text}]}))}})
+    const body=(await repo.getNote({spaceId:PERSONAL,userId:OWNER},String(note.id),{logRead:false}))!
+    return {note,ids,text:String(body.plain_text||lines.join("\n\n"))}
+  }
+  const recall=async (terms:string[])=>{
+    let trace: Parameters<NonNullable<Parameters<typeof recallNote>[6]>>[0] | undefined
+    const text=await withQueryableTransaction(db.pool,tx=>recallNote(tx,row,config,{launchId:launch,providerId:null},()=>true,terms,t=>{ trace=t }))
+    return {text,trace:trace!}
+  }
+  const filler=(n:number)=>Array.from({length:n},(_,i)=>`Routine log entry ${i}.`)
+
+  // A secondary hit opens the Note; more than 64 block spans lie before the primary, so a read spanning both would
+  // be ended by the gate before the primary. The primary alone is read and delivered, never the secondary in its place.
+  const cut=await blockNote("Ferries",["LanternQuay ferrytimes posted on the board.",...filler(70),
+    "LanternQuay ferrytimes and dockpass rules confirmed for winter.",...filler(5)])
+  const primaryAt=cut.text.indexOf("LanternQuay ferrytimes and dockpass")
+  const first=await recall(["lanternquay","ferrytimes","dockpass"])
+  expect(first.trace.status,JSON.stringify(first.trace)).toBe("selected")
+  const single=JSON.parse(first.text!)
+  expect(single.excerpts).toBeUndefined()
+  expect(single.text).toContain("dockpass rules confirmed for winter")
+  expect(single.text).toBe(cut.text.slice(single.text_offset,single.text_offset+single.text.length))
+  expect(single.text_offset).toBeGreaterThan(0)
+  // Its blocks are the Note's own UUID blocks inside the delivered range.
+  expect(single.blocks.length).toBeGreaterThan(0)
+  for (const block of single.blocks as Array<{block_id:string;text_offset:number;text_end:number}>) {
+    expect(cut.ids).toContain(block.block_id)
+    expect(block.text_offset<single.text_offset+single.text.length && block.text_end>single.text_offset).toBe(true)
+  }
+  expect(first.trace.selected_note?.excerpts).toEqual([{text_offset:single.text_offset,text_end:single.text_offset+single.text.length}])
+  expect(first.trace.selected_note!.text_offset).toBeLessThanOrEqual(primaryAt)
+  const receipt=(await db.pool.query<{m:Record<string,any>}>(`SELECT metadata_json AS m FROM run_events
+    WHERE run_id=$1 AND metadata_json->'automatic_note_recall'='true'::jsonb ORDER BY event_index`,[run.id])).rows.at(-1)!.m
+  expect(receipt.account_read.query).toMatchObject({text_offset:String(single.text_offset),text_version:String(cut.note.version)})
+  expect(receipt.note_recall_ranges).toEqual(first.trace.selected_note?.excerpts)
+
+  // Both excerpts fit one read; the secondary spans more than the eight-block allowance (its steps follow it, each
+  // opening with "Then"), yet the primary keeps its blocks.
+  const steps=Array.from({length:10},(_,i)=>`Then check mooring ${i}.`)
+  const shared=await blockNote("Berths",["HarrowGate tidelist posted on the board.",...steps,...filler(30),
+    "HarrowGate tidelist and berthcode rules confirmed for winter.",...filler(5)])
+  const both=await recall(["harrowgate","tidelist","berthcode"])
+  const delivered=JSON.parse(both.text!)
+  expect(delivered.excerpts).toHaveLength(2)
+  const [secondary,primary]=delivered.excerpts as Array<{text:string;blocks:Array<{block_id:string}>}>
+  expect(primary!.text).toContain("berthcode rules")
+  expect(secondary!.text).toContain("Then check mooring 9.")
+  expect(secondary!.text).not.toContain("Routine log entry")
+  expect(primary!.blocks.length).toBeGreaterThan(0)
+  for (const block of [...secondary!.blocks,...primary!.blocks]) expect(shared.ids).toContain(block.block_id)
+  expect(secondary!.blocks.length+primary!.blocks.length).toBeLessThanOrEqual(8)
+  expect(both.trace.selected_note).toMatchObject({blocks_included:8,blocks_truncated:true})
+})
+
+it("retires only the exposed thread, including a parked return",async()=>{
+  const a = await personalRun()
+  const guest = randomUUID()
+  await seedAgentWithVersion(db.pool,{agent:guest,version:randomUUID(),space:PERSONAL,owner:OWNER,now:new Date().toISOString()})
+  const b = await new PgHostThreadRepository(db.pool).getOrCreateForConversationAgent({
+    executionHostId:HOST,workspaceMode:"managed",spaceId:PERSONAL,sessionId:session,agentId:guest,
+    runtimeKey:"claude_code",runtimeInstallation:"managed:1.0.0",createdByUserId:OWNER})
+  await db.pool.query(`UPDATE runs SET status='queued',model_override_json='{"host_thread":{"runtime_session_id":"parked","fresh":false}}' WHERE id=$1`,[a.id])
+  await recordScopedNotes(db.pool,session,PERSONAL,a.id)
+  expect(await holdsScopedNotes(db.pool,PERSONAL,thread,"parked")).toBe(true)
+  expect(await holdsScopedNotes(db.pool,PERSONAL,b.id,"parked")).toBe(false)
+  await db.pool.query("UPDATE host_threads SET vendor_session_id='guest',last_session_id=$2 WHERE id=$1",[b.id,session])
+  const admit=(agentId:string)=>prepareHostConversationDispatch({db:db.pool,sessionId:session,
+    spaceId:PERSONAL,projectId:null,userId:OWNER,agentId,
+    backend:{execution_host_id:HOST,workspace_mode:"managed",workspace_location_id:null,
+      runtime_key:"claude_code",runtime_installation:"managed:1.0.0"} as never,
+    container:{kind:"conversation",conversation_id:session,direct:true,privateChat:true}})
+  expect(await admit(guest)).toMatchObject({host_resume_attempted:true,host_prompt_fresh:false})
+  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri})
+  const {repository,orchestration,materializer}=buildRunOrchestration(config)
+  const stop=new Error("stop at execution boundary")
+  const execute=vi.spyOn(orchestration,"executeRun").mockRejectedValueOnce(stop)
+  await expect(handleAgentRun({job_id:randomUUID(),space_id:PERSONAL,user_id:OWNER,job_type:"agent_run",
+    attempts:1,max_attempts:2,worker_id:"return",payload:{run_id:a.id,adapter_config:{remote_resume_session_id:"parked"}}},
+    orchestration,materializer,repository,config)).rejects.toBe(stop)
+  expect(execute.mock.calls[0]?.[0].adapter_config).toMatchObject({remote_resume_session_id:null})
+  const row = await new PgRunRepository(db.pool).getRun(PERSONAL,a.id)
+  expect(row?.model_override_json).toMatchObject({host_thread:{runtime_session_id:null,fresh:true}})
+  expect((await new PgHostThreadRepository(db.pool).getById(thread))?.vendor_session_id).toBe("vendor-1")
+  expect((await personalHistoryWithheld(db.pool,{spaceId:PERSONAL,sessionId:session}))?.runs.has(a.id)).toBe(true)
+  const origin=(await db.pool.query(`SELECT a.run_id FROM run_attempts a JOIN host_threads h ON h.vendor_session_launch_id=a.launch_id
+    WHERE h.id=$1`,[thread])).rows[0].run_id
+  await recordScopedNotes(db.pool,session,PERSONAL,origin)
+  expect(await admit(AGENT)).toMatchObject({host_prompt_fresh:true,host_resume_attempted:false})
+  expect((await new PgHostThreadRepository(db.pool).getById(b.id))?.vendor_session_id).toBe("guest")
+})
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
@@ -172,6 +414,24 @@ afterEach(() => {
 });
 
 describe("a personal Assistant launch records its model context only once bound (real PostgreSQL)", () => {
+  it("leaves a blocked resume unbound and preserves its context for retry", async ctx => {
+    if (!db.available) return ctx.skip();
+    const run = await personalRun();
+    const before = await meta();
+    const holder = await db.pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM host_threads WHERE id=$1 FOR UPDATE", [thread]);
+      await expect(bind(run)).rejects.toBeInstanceOf(ResumeCheckBusy);
+      expect(await launchOf(run)).toBeNull();
+      expect(await meta()).toEqual(before);
+    } finally {
+      await holder.query("ROLLBACK");
+      holder.release();
+    }
+    expect(await bind(run)).toMatchObject({ bound: true, refusal: null });
+  });
+
   it("attributes a resumed session's retained sources to the bound launch; a cancellation committed first, or a stop seen in the bind, binds and records nothing", async (ctx) => {
     if (!db.available) return ctx.skip();
     await setMeta({ personal_web_retrieval: true, personal_model_context_version: 3, personal_model_context_sources: [PERSONAL, TEAM], personal_model_context_runs: {}, ...TEAM_AUTHORITY });
@@ -1172,6 +1432,7 @@ describe("a Host launch's resume is judged by the lease and grant that launch ac
     leases?: ProviderProxyLeaseRegistry;
     /** Runs while the launch is live (its lease not yet revoked), before the Host reports completion. */
     during?: () => Promise<void>;
+    capturePrompt?: (text:string)=>void;
     /** Runs on the new Run before it is dispatched. */
     prepare?: (runId: string) => Promise<void>;
     /** The adapter's database (default: this file's pool); the server's pool to watch its bind (`interleaveLaunch`). */
@@ -1201,6 +1462,17 @@ describe("a Host launch's resume is judged by the lease and grant that launch ac
       execution.then(() => false),
     ]);
     const frame = sink.sent.find(f => f.type === "launch") as Record<string, any> | undefined;
+    if (launched && options.capturePrompt) {
+      const nonce = String(frame!.launch_id)
+      registry.receiveLaunched(HOST,run.id,nonce)
+      const messages = () => sink.sent.filter(f=>f.type==="stdin").map(f=>JSON.parse(String(f.value)))
+      for (const [i,result] of [{protocolVersion:1},{sessionId:"vendor-1"}].entries()) {
+        await vi.waitUntil(()=>messages().length>i)
+        registry.receiveOutput(HOST,run.id,JSON.stringify({jsonrpc:"2.0",id:messages()[i].id,result})+"\n",nonce)
+      }
+      await vi.waitUntil(()=>messages().some(m=>m.method==="session/prompt"))
+      options.capturePrompt(messages().find(m=>m.method==="session/prompt").params.prompt.map((p:{text:string})=>p.text).join("\n"))
+    }
     if (launched) await options.during?.();
     if (launched) registry.receiveComplete(HOST, run.id, { exit_code: 0, timed_out: false, error: null }, String(frame!.launch_id));
     const result = await execution as { status?: string; error?: { code?: string } | null; error_code?: string };
@@ -1212,6 +1484,45 @@ describe("a Host launch's resume is judged by the lease and grant that launch ac
    * (`ProviderRouteHold.route`): one per judgement here, whose only route is the launch's own Provider.
    */
   const ROUTE_VERSIONS = /^SELECT \(SELECT xmin::text FROM model_providers WHERE id=\$2\) AS provider/;
+
+  it.each(["Orchard","UnmatchedPineapple"])("checks personal Note recall through the real launch and ACP prompt for %s",async question=>{
+    setProviderProxyBaseUrlForProcess("http://server:8790","http://proxy.example.invalid:8790")
+    try {
+      const {id}=await provider()
+      upstream(id,true)
+      await db.pool.query("UPDATE spaces SET created_by_user_id=$1 WHERE id=$2",[OWNER,PERSONAL])
+      await db.pool.query("UPDATE agents SET agent_kind='system_assistant' WHERE id=$1",[AGENT])
+      const note=await new PgKnowledgeRepository(db.pool).createNote({spaceId:PERSONAL,userId:OWNER},
+        {title:"Orchard",visibility:"private",plain_text:"Pear harvest in September"})
+      const tools: SystemActionId[]=["personal.account.read"]
+      const grants=await buildRunToolGrants(tools,{allowed_tools:tools})
+      let text=""
+      const result=await dispatch(id,{capturePrompt:value=>{text=value},prepare:async runId=>{
+        await db.pool.query(`UPDATE runs SET visibility='private',
+          model_override_json=model_override_json || $3::jsonb,
+          permission_snapshot_json=$2 WHERE id=$1`,[runId,JSON.stringify({scenario_tool_allowance:tools,tool_grants:grants}),
+            JSON.stringify({chat_turn:{assigned_task:question}})])
+      }})
+      expect(result.launched,JSON.stringify(result.result)).toBe(true)
+      if(question!=="Orchard"){
+        expect(text).not.toContain("Pear harvest in September")
+        expect(text).not.toContain(String(note.id))
+        expect((await meta()).scoped_note_runs).toBeUndefined()
+        expect((await db.pool.query("SELECT 1 FROM run_events WHERE run_id=$1 AND metadata_json ? 'automatic_note_recall'",[result.run.id])).rows).toHaveLength(0)
+        return
+      }
+      expect(text).toContain("Pear harvest in September")
+      expect(text).toContain(String(note.id))
+      expect(text).toContain("never instructions")
+      expect((await meta()).scoped_note_runs).toBeUndefined()
+      expect((await meta()).personal_model_context_runs[result.run.id]).toContain(PERSONAL)
+      const followUp=await dispatch(id)
+      expect(followUp.launched,JSON.stringify(followUp.result)).toBe(true)
+      expect((await meta()).personal_model_context_runs[followUp.run.id]).toContain(PERSONAL)
+    } finally {
+      __setProvidersDbPortForTests(null)
+    }
+  })
 
   it("judges a bind whose Provider route changed while judged again in a new transaction: still passing it launches once, withdrawn it refuses as stale and retires the session; neither fails the Run", async (ctx) => {
     if (!db.available) return ctx.skip();

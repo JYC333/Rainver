@@ -480,15 +480,21 @@ describe('Project Files & Code Area', () => {
     fireEvent.click(screen.getByRole('button', { name: /^backups$/ }))
     const modified = await screen.findByTitle('app.ts · modified')
     expect(modified).toHaveTextContent('10B')
-    expect(modified.className).toContain('text-amber-600')
+    expect(modified).toHaveClass('text-warning')
     expect(within(modified).getByLabelText('modified')).toHaveTextContent('M')
     // An untracked directory covers the files beneath it, the way git reports it.
     const untracked = await screen.findByTitle('dump.sql · untracked')
-    expect(untracked.className).toContain('text-emerald-600')
-    expect(screen.getByRole('button', { name: 'clean.ts 5 MB' }).className).not.toContain('text-amber-600')
-    expect(screen.getByRole('button', { name: /^src$/ }).className).toContain('text-amber-600')
+    expect(untracked).toHaveClass('text-success')
+    expect(within(untracked).getByLabelText('untracked')).toHaveTextContent('U')
+    const clean = screen.getByRole('button', { name: 'clean.ts 5 MB' })
+    for (const tint of ['text-warning', 'text-success', 'text-destructive', 'text-accent-foreground']) {
+      expect(clean).not.toHaveClass(tint)
+    }
+    expect(modified).not.toHaveClass('text-success')
+    expect(untracked).not.toHaveClass('text-warning')
+    expect(screen.getByRole('button', { name: /^src$/ })).toHaveClass('text-warning')
     // A folder whose only changes are new files is green, matching the files inside it.
-    expect(screen.getByRole('button', { name: /^backups$/ }).className).toContain('text-emerald-600')
+    expect(screen.getByRole('button', { name: /^backups$/ })).toHaveClass('text-success')
   })
 
   it('loads the selected Project Folder tree and Git status', async () => {

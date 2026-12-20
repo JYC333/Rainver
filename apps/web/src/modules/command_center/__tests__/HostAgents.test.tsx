@@ -346,6 +346,19 @@ describe('HostAgents', () => {
     await waitFor(() => expect(screen.getByTestId('runtime-login-terminal')).toHaveTextContent('Logged out.'))
   })
 
+  it('says why Agents cannot use an account this copy holds, and still lets the owner remove it', async () => {
+    const host = { ...HOST, capabilities_json: { installations: { opencode: [{
+      id: 'own', version: '2.5.1', logged_in: null, options: null, login_unshareable: true,
+    }] } } } as unknown as Host
+    render(<HostAgents host={host} adapters={ADAPTERS} isInstanceAdmin={false} manageable onChanged={vi.fn()} />)
+    expect(screen.queryByRole('button', { name: /Add account|Log in/ })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Remove account from own of OpenCode on Laptop' })).toBeEnabled()
+    await userEvent.click(screen.getByRole('button', { name: /^own · 2\.5\.1/ }))
+    const details = await screen.findByRole('dialog', { name: 'Provider and CLI account details' })
+    expect(details).toHaveTextContent('Agents cannot use accounts signed in here')
+    expect(details).not.toHaveTextContent('No CLI login accounts')
+  })
+
   it('counts distinct OpenCode providers even without CLI accounts', async () => {
     const host = { ...HOST, capabilities_json: { installations: { opencode: [{
       id: 'own', version: 'opencode 1.18.11', logged_in: false, accounts: [],
@@ -520,6 +533,47 @@ describe('HostAgents', () => {
     expect(within(catalog).queryByRole('button',{name:'Upgrade goose on Laptop'})).toBeNull()
     expect(enable.mock.calls.length).toBe(before)
     expect(changed).toHaveBeenCalled()
+  })
+
+  describe('the OpenCode compatibility entry', () => {
+    const LEGACY = 'acp_opencode_v2'
+    const entry = (id: string, name: string, version = '2.0.0') => ({ ...goose, id, name, version })
+    const legacyAdapter = { runtime_key: LEGACY, display_name: 'OpenCode V2', command: LEGACY, capability_probe: LEGACY, remote_eligible: true, supports_runtime_native: true, supports_model_provider: false } as HostRuntimeDefinitionOption
+    const hostWith = (installations: object) => ({ ...HOST, capabilities_json: { runtimes: [], installations } }) as unknown as Host
+
+    async function openCatalog({ host, adapters = ADAPTERS, admin = true, installedOn }: { host: Host; adapters?: HostRuntimeDefinitionOption[]; admin?: boolean; installedOn?: { host_id: string; name: string }[] }) {
+      vi.mocked(acpAgentsApi.registry).mockResolvedValueOnce({ items: [entry('opencode', 'OpenCode'), entry('opencode-v2', 'OpenCode V2'), entry('opencode-v2x', 'OpenCode V2X')] })
+      vi.mocked(acpAgentsApi.list).mockResolvedValueOnce({ items: installedOn ? [{ ...enabledGoose, ...entry('opencode-v2', 'OpenCode V2'), runtime_key: LEGACY, installed_on: installedOn }] : [] })
+      render(<HostAgents host={host} adapters={adapters} isInstanceAdmin={admin} manageable onChanged={vi.fn()} />)
+      await userEvent.click(screen.getByRole('button', { name: 'Add agent…' }))
+      const catalog = await screen.findByRole('list', { name: 'Agent catalog' })
+      return () => [...catalog.querySelectorAll('[data-registry-agent]')].map(row => row.getAttribute('data-registry-agent'))
+    }
+
+    it.each([
+      ['nothing is installed', { host: hostWith({}) }],
+      ['only the official OpenCode is installed', { host: hostWith({ opencode: [{ id: 'managed:2.0.0', version: '2.0.0' }] }) }],
+      ['it is enabled but installed nowhere', { host: hostWith({}), adapters: [...ADAPTERS, legacyAdapter], installedOn: [] }],
+      ['it is installed only on another Host', { host: hostWith({}), adapters: [...ADAPTERS, legacyAdapter], installedOn: [{ host_id: 'h2', name: 'Desktop' }] }],
+    ])('stays out of the catalog and its search when %s', async (_case, options) => {
+      const ids = await openCatalog(options)
+      expect(ids().sort()).toEqual(['opencode', 'opencode-v2x'])
+      await userEvent.type(screen.getByLabelText('Search agent registry'), 'opencode-v2')
+      expect(ids()).toEqual(['opencode-v2x'])
+    })
+
+    it.each([true, false])('keeps its upgrade and removal on a Host that has it (admin: %s)', async admin => {
+      const ids = await openCatalog({
+        host: hostWith({ [LEGACY]: [{ id: 'managed:1.0.0', version: '1.0.0' }] }), admin,
+        adapters: [...ADAPTERS, legacyAdapter], installedOn: [{ host_id: 'h1', name: 'Laptop' }],
+      })
+      expect(ids()).toEqual(admin ? ['opencode-v2', 'opencode', 'opencode-v2x'] : ['opencode-v2', 'opencode'])
+      expect(within(screen.getByTestId(`host-agent-h1-${LEGACY}`)).getByRole('button', { name: /^Remove/ })).toBeEnabled()
+      await userEvent.type(screen.getByLabelText('Search agent registry'), 'opencode-v2')
+      const catalog = screen.getByRole('list', { name: 'Agent catalog' })
+      await userEvent.click(within(catalog).getByRole('button', { name: 'Upgrade OpenCode V2 on Laptop' }))
+      await waitFor(() => expect(installRuntime).toHaveBeenCalledWith('h1', LEGACY, '2.0.0'))
+    })
   })
 
   it('offers no Log out for a registry agent whose only sign-in is its advertised Agent Auth', () => {

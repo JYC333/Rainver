@@ -1,4 +1,6 @@
-import { isOwnCliUpdateRuntimeKey } from "@rainver/protocol";
+import { statSync } from "node:fs";
+import { join } from "node:path";
+import { isOwnCliUpdateRuntimeKey, loginEmbeddedInState } from "@rainver/protocol";
 import {probeReadOnlyWorkspace} from './readOnlyWorkspace.js';
 import { spawn } from "node:child_process";
 import { resolvePackagedAdapter } from "./adapterInstallation.js";
@@ -38,6 +40,8 @@ export interface RuntimeInstallation {
   options: RuntimeOptions | null;
   /** The accounts a multi-account CLI holds; absent for single-account runtimes. */
   accounts?: RuntimeAccount[];
+  /** The login lives inside this copy's state store, so Agents cannot use it (`embeddedLogin.ts`). */
+  login_unshareable?: true;
   /** The version this copy can be rolled back to; null when there is none. */
   rollback_version?: string | null;
 }
@@ -138,9 +142,87 @@ export function probeVersion(bin: string, timeoutMs = 4000, options: { args?: st
  * ask starts an agent process.
  */
 const OPTIONS_TTL_MS = 15 * 60 * 1000;
-const FAILED_OPTIONS_TTL_MS = 60 * 1000;
-const optionsCache = new Map<string, { at: number; value: RuntimeOptions | null }>();
-const optionsInFlight = new Map<string, Promise<RuntimeOptions | null>>();
+const TRANSIENT_RETRY_BASE_MS = 15 * 1000;
+const TRANSIENT_RETRY_MAX_MS = 60 * 1000;
+/** Upper bound for keeping the last good option list across transient probe failures in the same scope. */
+const LAST_GOOD_MAX_AGE_MS = 60 * 60 * 1000;
+const MAX_OPTIONS_CACHE_ENTRIES = 64;
+
+interface OptionsCacheEntry {
+  scope: string;
+  at: number;
+  nextRetryAt: number;
+  transientFailures: number;
+  value: RuntimeOptions | null;
+  lastGood: { at: number; value: RuntimeOptions } | null;
+}
+
+const optionsCache = new Map<string, OptionsCacheEntry>();
+const optionsInFlight = new Map<string, { scope: string; pending: Promise<RuntimeOptions | null> }>();
+
+function hasSwitchableModelOptions(options: RuntimeOptions["config_options"]): boolean {
+  return options.some(
+    (option) =>
+      option.category === "model"
+      && option.type === "select"
+      && option.options.some((choice) => choice.value !== "default" && choice.value !== "default[]"),
+  );
+}
+
+function runtimeKeyFromCacheKey(key: string): string {
+  const at = key.indexOf("@");
+  return at === -1 ? key : key.slice(0, at);
+}
+
+function isTransientOptionsFailure(value: RuntimeOptions | null, runtimeKey?: string): boolean {
+  if (value === null) return true;
+  if (value.session_available === false) return false;
+  if (runtimeKey === "acp_cursor" && !hasSwitchableModelOptions(value.config_options)) return true;
+  return value.session_available === null && value.config_options.length === 0;
+}
+
+function hasRetainableOptions(value: RuntimeOptions | null, runtimeKey?: string): value is RuntimeOptions {
+  if (value === null || value.session_available === false) return false;
+  if (runtimeKey === "acp_cursor") return hasSwitchableModelOptions(value.config_options);
+  return value.config_options.length > 0 || value.session_available === true;
+}
+
+function setOptionsCacheEntry(key: string, entry: OptionsCacheEntry): void {
+  if (optionsCache.has(key)) optionsCache.delete(key);
+  optionsCache.set(key, entry);
+  while (optionsCache.size > MAX_OPTIONS_CACHE_ENTRIES) {
+    const oldest = optionsCache.keys().next().value;
+    if (oldest === undefined) break;
+    optionsCache.delete(oldest);
+  }
+}
+
+/**
+ * Metadata-only credential scope token (never reads secret bytes — ADR 0008).
+ * Any logout, re-login, credential replacement, or account change alters this
+ * token and immediately invalidates cached and retained option lists.
+ */
+function credentialScopeToken(
+  home: string,
+  state: ToolStateBoundary | null | undefined,
+  loggedInNow: boolean | null,
+  accounts: RuntimeAccount[] | undefined,
+): string {
+  const accountsToken = accounts?.length
+    ? accounts.map((account) => `${account.id}:${account.kind}`).sort().join(",")
+    : "";
+  if (!state) return `no-state:${loggedInNow ?? "null"}:${accountsToken}`;
+  let fileToken = "path-bound";
+  if (!state.path_bound_login) {
+    try {
+      const stat = statSync(join(home, state.home_subdir, state.credential_file));
+      fileToken = `${stat.dev}:${stat.ino}:${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+    } catch {
+      fileToken = "absent";
+    }
+  }
+  return `${loggedInNow ?? "null"}:${fileToken}:${accountsToken}`;
+}
 
 /** Exported for tests: the next `detectCapabilities` re-asks every runtime. */
 export function __clearRuntimeOptionsCache(): void {
@@ -152,23 +234,64 @@ export function __clearRuntimeOptionsCache(): void {
 /** A reconnect is a useful retry boundary, without throwing away valid catalogs. */
 export function clearFailedRuntimeOptionsCache(): void {
   for (const [key, cached] of optionsCache) {
-    if (cached.value === null) optionsCache.delete(key);
+    if (cached.transientFailures === 0 && !isTransientOptionsFailure(cached.value, runtimeKeyFromCacheKey(key))) continue;
+    if (cached.lastGood) {
+      cached.nextRetryAt = 0;
+      cached.transientFailures = 0;
+    } else {
+      optionsCache.delete(key);
+    }
   }
 }
 
-/** Authentication changes this copy's session probe immediately. */
-export function clearRuntimeOptionsCache(runtimeKey: string, installation: string): void {
-  const copy = `${runtimeKey}@${installation}`;
+/** Authentication or installation changes invalidate this copy's cached and retained options immediately. */
+export function clearRuntimeOptionsCache(runtimeKey: string, installation?: string): void {
+  const prefix = installation !== undefined ? `${runtimeKey}@${installation}` : `${runtimeKey}@`;
   for (const key of new Set([...optionsCache.keys(), ...optionsInFlight.keys()])) {
-    if (key !== copy && !key.startsWith(`${copy}:`)) continue;
+    const matches = installation !== undefined
+      ? key === prefix || key.startsWith(`${prefix}:`)
+      : key.startsWith(prefix);
+    if (!matches) continue;
     optionsCache.delete(key);
     optionsInFlight.delete(key);
   }
 }
 
-async function loginState(runtimeKey: string, home: string, state: ToolStateBoundary | null | undefined, options: RuntimeOptions | null): Promise<boolean | null> {
-  if (state) return loggedIn(runtimeKey, home, state);
-  return options?.auth_methods?.length ? options.session_available ?? null : null;
+/**
+ * Reads a copy's passive login state and multi-account inventory once per
+ * heartbeat so capability scoping and reporting never duplicate filesystem or
+ * keychain probes.
+ */
+async function readCopyAuthSnapshot(
+  runtimeKey: string,
+  home: string,
+  state: ToolStateBoundary | null | undefined,
+  version: string | null,
+): Promise<{
+  embedded: boolean;
+  accounts: RuntimeAccount[] | undefined;
+  stateLoggedIn: boolean | null;
+}> {
+  if (loginEmbeddedInState(state, version)) {
+    return { embedded: true, accounts: undefined, stateLoggedIn: null };
+  }
+  const accounts = heldAccounts(home, state);
+  const stateLoggedIn = state ? await loggedIn(runtimeKey, home, state) : null;
+  return { embedded: false, accounts, stateLoggedIn };
+}
+
+function loginReportFromSnapshot(
+  snapshot: { embedded: boolean; accounts: RuntimeAccount[] | undefined; stateLoggedIn: boolean | null },
+  state: ToolStateBoundary | null | undefined,
+  options: RuntimeOptions | null,
+): Pick<RuntimeInstallation, "logged_in" | "accounts" | "login_unshareable"> {
+  if (snapshot.embedded) return { logged_in: null, login_unshareable: true };
+  const resolvedLoggedIn = state
+    ? snapshot.stateLoggedIn
+    : options?.auth_methods?.length
+      ? options.session_available ?? null
+      : null;
+  return { logged_in: resolvedLoggedIn, ...(snapshot.accounts ? { accounts: snapshot.accounts } : {}) };
 }
 
 /** Built-ins with an explicit host login command keep that flow authoritative. */
@@ -242,22 +365,91 @@ async function withManagedCliLogin(manifest: ToolManifest, options: RuntimeOptio
 
 async function runtimeOptions(
   key: string,
+  scope: string,
+  canRetainLastGood: boolean,
   ask: () => Promise<RuntimeOptions | null | undefined>,
 ): Promise<RuntimeOptions | null> {
-  const cached = optionsCache.get(key);
-  const ttl = cached?.value === null ? FAILED_OPTIONS_TTL_MS : OPTIONS_TTL_MS;
-  if (cached && Date.now() - cached.at < ttl) return cached.value;
+  const now = Date.now();
+  let cached = optionsCache.get(key);
+  if (cached && cached.scope !== scope) {
+    optionsCache.delete(key);
+    optionsInFlight.delete(key);
+    cached = undefined;
+  }
+  if (cached && !canRetainLastGood && cached.lastGood) {
+    cached.lastGood = null;
+  }
+  if (cached && now < cached.nextRetryAt) {
+    if (cached.transientFailures > 0) {
+      if (canRetainLastGood && cached.lastGood && now - cached.lastGood.at <= LAST_GOOD_MAX_AGE_MS) {
+        return cached.lastGood.value;
+      }
+      return cached.value;
+    }
+    return cached.value;
+  }
   const prior = optionsInFlight.get(key);
-  if (prior) return prior;
+  if (prior && prior.scope === scope) return prior.pending;
   const pending = Promise.resolve().then(ask).then((value) => {
-    if (optionsInFlight.get(key) !== pending) return optionsCache.get(key)?.value ?? null;
-    if (value === undefined) return cached?.value ?? null;
-    optionsCache.set(key, { at: Date.now(), value });
+    const active = optionsInFlight.get(key);
+    if (active?.pending !== pending) {
+      const latest = optionsCache.get(key);
+      return latest?.scope === scope ? (latest.lastGood?.value ?? latest.value) : null;
+    }
+    const current = optionsCache.get(key);
+    const sameScope = current?.scope === scope ? current : undefined;
+    if (value === undefined) {
+      if (!sameScope) return null;
+      if (sameScope.transientFailures > 0 && canRetainLastGood && sameScope.lastGood && Date.now() - sameScope.lastGood.at <= LAST_GOOD_MAX_AGE_MS) {
+        return sameScope.lastGood.value;
+      }
+      return sameScope.value;
+    }
+    const settledAt = Date.now();
+    const runtimeKey = runtimeKeyFromCacheKey(key);
+    if (isTransientOptionsFailure(value, runtimeKey)) {
+      const failures = (sameScope?.transientFailures ?? 0) + 1;
+      const delay = Math.min(TRANSIENT_RETRY_MAX_MS, TRANSIENT_RETRY_BASE_MS * (2 ** (failures - 1)));
+      const retained = canRetainLastGood && sameScope?.lastGood && settledAt - sameScope.lastGood.at <= LAST_GOOD_MAX_AGE_MS
+        ? sameScope.lastGood
+        : null;
+      setOptionsCacheEntry(key, {
+        scope,
+        at: settledAt,
+        nextRetryAt: settledAt + delay,
+        transientFailures: failures,
+        value,
+        lastGood: retained,
+      });
+      return retained ? retained.value : value;
+    }
+    if (value !== null && value.session_available === false) {
+      setOptionsCacheEntry(key, {
+        scope,
+        at: settledAt,
+        nextRetryAt: settledAt + OPTIONS_TTL_MS,
+        transientFailures: 0,
+        value,
+        lastGood: null,
+      });
+      return value;
+    }
+    const lastGood = canRetainLastGood && hasRetainableOptions(value, runtimeKey)
+      ? { at: settledAt, value }
+      : null;
+    setOptionsCacheEntry(key, {
+      scope,
+      at: settledAt,
+      nextRetryAt: settledAt + OPTIONS_TTL_MS,
+      transientFailures: 0,
+      value,
+      lastGood,
+    });
     return value;
   }).finally(() => {
-    if (optionsInFlight.get(key) === pending) optionsInFlight.delete(key);
+    if (optionsInFlight.get(key)?.pending === pending) optionsInFlight.delete(key);
   });
-  optionsInFlight.set(key, pending);
+  optionsInFlight.set(key, { scope, pending });
   return pending;
 }
 
@@ -286,15 +478,20 @@ export async function detectCapabilities(
         runtimes.push(lookup.runtime);
         versions[lookup.runtime] = version;
         const entry = lookup.argv?.[0] ? resolvePackagedAdapter(lookup.argv[0]) : null;
-        const asked = askOptions ? await runtimeOptions(`${lookup.runtime_key}@${OWN_INSTALLATION}:${version}:${entry ?? "native"}`, () => askOptions(lookup, OWN_INSTALLATION)) : null;
-        const ownAccounts = heldAccounts(homedir(), lookup.state);
+        const ownHome = homedir();
+        const auth = await readCopyAuthSnapshot(lookup.runtime_key, ownHome, lookup.state, version);
+        const ownScope = askOptions
+          ? `${version}:${entry ?? "native"}:${auth.embedded ? "embedded" : credentialScopeToken(ownHome, lookup.state, auth.stateLoggedIn, auth.accounts)}`
+          : "";
+        const asked = askOptions
+          ? await runtimeOptions(`${lookup.runtime_key}@${OWN_INSTALLATION}`, ownScope, auth.stateLoggedIn !== false, () => askOptions(lookup, OWN_INSTALLATION))
+          : null;
         found.push({
           id: OWN_INSTALLATION,
           version,
           runtime_version: version,
-          logged_in: await loginState(lookup.runtime_key, homedir(), lookup.state, asked),
+          ...loginReportFromSnapshot(auth, lookup.state, asked),
           options: reportedOptions(lookup.login, asked),
-          ...(ownAccounts ? { accounts: ownAccounts } : {}),
         });
       }
     } else if (lookup.own_candidates?.length) {
@@ -304,13 +501,23 @@ export async function detectCapabilities(
       // what it said in the handshake; `--version` is not a flag ACP defines.
       const copy = await findOwnCopy(lookup.runtime_key, lookup.own_candidates, log);
       if (copy) {
-        const asked = askOptions ? await runtimeOptions(`${lookup.runtime_key}@${OWN_INSTALLATION}`, () => askOptions(lookup, OWN_INSTALLATION)) : null;
+        const ownHome = homedir();
+        const auth = await readCopyAuthSnapshot(lookup.runtime_key, ownHome, lookup.state, copy.version);
+        const ownScope = askOptions
+          ? `${copy.version ?? "unknown"}:${copy.command}:${auth.embedded ? "embedded" : credentialScopeToken(ownHome, lookup.state, auth.stateLoggedIn, auth.accounts)}`
+          : "";
+        const asked = askOptions
+          ? await runtimeOptions(`${lookup.runtime_key}@${OWN_INSTALLATION}`, ownScope, auth.stateLoggedIn !== false, () => askOptions(lookup, OWN_INSTALLATION))
+          : null;
+        const report = loginReportFromSnapshot(auth, lookup.state, asked);
         found.push({
           id: OWN_INSTALLATION,
           version: copy.version,
           runtime_version: copy.version,
           health_check_protocol: "acp",
-          logged_in: await loginState(lookup.runtime_key, homedir(), lookup.state, asked),
+          logged_in: report.logged_in,
+          ...(report.accounts ? { accounts: report.accounts } : {}),
+          ...(report.login_unshareable ? { login_unshareable: true as const } : {}),
           options: reportedOptions(lookup.login, asked),
         });
       }
@@ -319,16 +526,20 @@ export async function detectCapabilities(
     const rollbackTarget = isOwnCliUpdateRuntimeKey(lookup.runtime_key) ? null : rollbackTargetFor(lookup.runtime_key);
     for (const manifest of managed.get(lookup.runtime_key) ?? []) {
       const id = managedInstallationId(manifest.version);
-      const asked = askOptions ? await runtimeOptions(`${lookup.runtime_key}@${id}`, () => askOptions(lookup, id)) : null;
-      const managedAccounts = heldAccounts(manifest.home, lookup.state);
+      const auth = await readCopyAuthSnapshot(lookup.runtime_key, manifest.home, lookup.state, manifest.version);
+      const manifestScope = askOptions
+        ? `${manifest.version}:${manifest.runtime_version ?? ""}:${manifest.command}:${manifest.home}:${auth.embedded ? "embedded" : credentialScopeToken(manifest.home, lookup.state, auth.stateLoggedIn, auth.accounts)}`
+        : "";
+      const asked = askOptions
+        ? await runtimeOptions(`${lookup.runtime_key}@${id}`, manifestScope, auth.stateLoggedIn !== false, () => askOptions(lookup, id))
+        : null;
       found.push({
         id,
         version: manifest.version,
         runtime_version: manifest.runtime_version ?? null,
         health_check_protocol: manifest.health_check_protocol ?? null,
-        logged_in: await loginState(lookup.runtime_key, manifest.home, lookup.state, asked),
+        ...loginReportFromSnapshot(auth, lookup.state, asked),
         options: reportedOptions(manifest.login, await withManagedCliLogin(manifest, asked)),
-        ...(managedAccounts ? { accounts: managedAccounts } : {}),
         // Only the current copy offers a rollback; the target itself is not one.
         rollback_version: isOwnCliUpdateRuntimeKey(lookup.runtime_key) ? manifest.previous_cli?.version ?? null : rollbackTarget && rollbackTarget.version !== manifest.version
           ? rollbackTarget.version

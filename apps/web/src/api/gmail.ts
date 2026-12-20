@@ -1,11 +1,11 @@
 import {
   GmailConnectionDisconnectOutputSchema, GmailConnectionForgetOutputSchema, GmailConnectionListSchema, GmailConnectionSetAgentReadOutputSchema, GmailConnectorStateSchema, GmailMonitorDeleteOutputSchema,
-  GmailMonitorListSchema, GmailMonitorProposalPayloadSchema, GmailMonitorSetStatusOutputSchema, GmailOAuthStartOutputSchema,
+  GmailMonitorListSchema, GmailMonitorSetStatusOutputSchema, GmailOAuthStartOutputSchema,
   GmailShareOutputSchema, GmailSharePreviewOutputSchema, GmailDigestListSchema, GmailDigestSetStatusOutputSchema, GmailDigestEndOutputSchema,
   GmailSelectionRemoveOutputSchema, GmailThreadReadOutputSchema, GmailThreadSelectionListSchema, GmailApplicationExecutionOptionsOutputSchema,
-  GmailProjectApplicationUpdatesListOutputSchema, GmailProjectApplicationUpdatesSetStatusOutputSchema,
+  GmailProjectApplicationUpdatesListOutputSchema, GmailProjectApplicationUpdatesSetStatusOutputSchema, GmailMonitorMailboxOptionsOutputSchema,
   PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS, GMAIL_OPERATION_SCHEMAS,
-  type OperationInput, type GmailApplicationExecutionOptions, type GmailApplicationExecutionSelection, type GmailConnectionList, type GmailMonitorCriteria, type GmailMonitorList, type GmailProjectAccessChange, type GmailThreadReadOutput, type GmailThreadSelection,
+  type OperationInput, type GmailApplicationExecutionOptions, type GmailMonitorMailboxOptions, type GmailApplicationExecutionSelection, type GmailConnectionList, type GmailMonitorList, type GmailProjectAccessChange, type GmailThreadReadOutput, type GmailThreadSelection,
 } from '@rainver/protocol'
 import { apiTransport, queryOperation } from './operations'
 import { ApiRequestError } from './transport'
@@ -44,23 +44,22 @@ export const gmailConnectorApi = {
   ),
 }
 
-/** A pending monitor draft an Agent wrote for this person; only they can accept or decline it. */
-export interface GmailMonitorDraft { id: string; created_at: string; connection_id: string; purpose: string; criteria: GmailMonitorCriteria }
-function draftItems(raw: unknown): { id: string; created_at: string; payload_json: unknown }[] {
-  const items = (raw as { items?: unknown } | null)?.items
-  if (!Array.isArray(items)) throw new Error('Unexpected proposal list')
-  return items.flatMap(item => {
-    const row = item as { id?: unknown; created_at?: unknown; payload_json?: unknown }
-    return typeof row.id === 'string' && typeof row.created_at === 'string' ? [{ id: row.id, created_at: row.created_at, payload_json: row.payload_json }] : []
-  })
-}
+/**
+ * A pending monitor draft an Agent wrote for this person, as `GET /sources/gmail/monitors` lists it; only they can
+ * accept or decline it. One drafted where others read offers its mailbox as a choice on its conversation card
+ * (`chooses_mailbox`): it is accepted there, not here.
+ */
+export type { GmailMonitorDraft } from '@rainver/protocol'
 
 export const gmailApi = {
   connections: async (o: GmailCallOptions): Promise<GmailConnectionList> =>
     GmailConnectionListSchema.parse(await request('GET', '/sources/gmail/connections', undefined, at(o))),
-  /** Returns Google's consent URL; the caller navigates only on the person's own click. */
-  startOAuth: async (input: { reconnect_connection_id?: string }, o: GmailCallOptions) =>
-    GmailOAuthStartOutputSchema.parse(await request('POST', '/sources/gmail/oauth/start', input, at(o))),
+  /**
+   * Returns Google's consent URL for a connection in the given Space (a conversation card's source Space, else the
+   * active one); the caller navigates only on the person's own click.
+   */
+  startOAuth: async (input: { reconnect_connection_id?: string }, o: GmailCallOptions | CardCallOptions) =>
+    GmailOAuthStartOutputSchema.parse(await request('POST', '/sources/gmail/oauth/start', input, { spaceId: o.spaceId, signal: o.signal })),
   disconnect: async (connectionId: string, key: string, o: GmailCallOptions) =>
     GmailConnectionDisconnectOutputSchema.parse(await operationAt('POST', `/sources/gmail/connections/${seg(connectionId)}/disconnect`, {}, key, at(o))),
   /** The owner's switch for Agent reads in their own private Project conversations (ADR 0032/0033); reads nothing itself. Off ends every Project consent. */
@@ -96,6 +95,15 @@ export const gmailApi = {
   /** The owner's choice on their pending card; the server rechecks it and redraws the card. Nothing runs until they accept. */
   selectApplicationExecution: async (proposalId: string, selection: GmailApplicationExecutionSelection, key: string, o: CardCallOptions): Promise<GmailApplicationExecutionOptions> =>
     GmailApplicationExecutionOptionsOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.application_updates.select_execution', { proposal_id: proposalId, ...selection }, key, o)),
+  /** The owner's own pending monitor card: which of their mailboxes it can watch, the one chosen, and the card revision shown. */
+  monitorMailboxOptions: async (proposalId: string, o: CardCallOptions): Promise<GmailMonitorMailboxOptions> => {
+    const outcome = await queryOperation('source.gmail.monitor.mailbox_options', { proposal_id: proposalId }, o)
+    if (!('status' in outcome) || outcome.status !== 'succeeded') throw new Error('Could not load the mailbox choices')
+    return GmailMonitorMailboxOptionsOutputSchema.parse(outcome.data)
+  },
+  /** The owner's mailbox choice on that card; the server rechecks it and redraws the card. Nothing is monitored until they accept. */
+  selectMonitorMailbox: async (proposalId: string, connectionId: string, key: string, o: CardCallOptions): Promise<GmailMonitorMailboxOptions> =>
+    GmailMonitorMailboxOptionsOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.monitor.select_mailbox', { proposal_id: proposalId, connection_id: connectionId }, key, o)),
   digests: async (o: GmailCallOptions & { reviewProjectId?: string }) => {
     const query = o.reviewProjectId ? `?application_review_project_id=${seg(o.reviewProjectId)}` : ''
     return GmailDigestListSchema.parse(await request('GET', `/sources/gmail/digests${query}`, undefined, at(o))).digests
@@ -107,7 +115,7 @@ export const gmailApi = {
   projectApplicationUpdates: async (projectId: string, o: GmailCallOptions) => {
     const outcome = await queryOperation('source.gmail.application_updates.project_list', { project_id: projectId }, at(o))
     if (!('status' in outcome) || outcome.status !== 'succeeded') throw new Error('Could not load the Project\'s Gmail application updates')
-    return GmailProjectApplicationUpdatesListOutputSchema.parse(outcome.data).automations
+    return GmailProjectApplicationUpdatesListOutputSchema.parse(outcome.data)
   },
   /** A Project editor pauses a shared automation or resumes one paused by hand, under its existing Gmail permission. */
   setProjectApplicationUpdateStatus: async (projectId: string, digestId: string, status: 'active' | 'paused', key: string, o: GmailCallOptions) =>
@@ -130,20 +138,13 @@ export const gmailApi = {
     GmailSelectionRemoveOutputSchema.parse(await operationAt('DELETE', `/sources/gmail/selections/${seg(selectionId)}`, {}, key, at(o))),
   read: async (selectionId: string, cursor: string | null, o: GmailCallOptions): Promise<GmailThreadReadOutput> =>
     GmailThreadReadOutputSchema.parse(await request('POST', `/sources/gmail/selections/${seg(selectionId)}/read`, cursor ? { cursor } : {}, at(o))),
-  /** The person's monitors, content-free sync status and recent match links (ids only, never subject or text). */
+  /** The person's monitors, their pending monitor cards, content-free sync status and recent match links (ids only, never subject or text). */
   monitors: async (o: GmailCallOptions): Promise<GmailMonitorList> =>
     GmailMonitorListSchema.parse(await request('GET', '/sources/gmail/monitors', undefined, at(o))),
   setMonitorStatus: async (monitorId: string, status: 'active' | 'paused', key: string, o: GmailCallOptions) =>
     GmailMonitorSetStatusOutputSchema.parse(await operationAt('POST', `/sources/gmail/monitors/${seg(monitorId)}/status`, { status }, key, at(o))),
   deleteMonitor: async (monitorId: string, key: string, o: GmailCallOptions) =>
     GmailMonitorDeleteOutputSchema.parse(await operationAt('DELETE', `/sources/gmail/monitors/${seg(monitorId)}`, {}, key, at(o))),
-  /** Pending monitor drafts: the server lists only proposals this person may read, and these are private to them. */
-  monitorDrafts: async (o: GmailCallOptions): Promise<GmailMonitorDraft[]> => {
-    return draftItems(await request('GET', '/proposals?status=pending&type=gmail_monitor_create&limit=50', undefined, at(o))).flatMap(item => {
-      const payload = GmailMonitorProposalPayloadSchema.safeParse(item.payload_json)
-      return payload.success ? [{ id: item.id, created_at: item.created_at, connection_id: payload.data.connection_id, purpose: payload.data.purpose, criteria: payload.data.criteria }] : []
-    })
-  },
   /** The ordinary proposal decision: the same accept/decline as everywhere else, with its idempotency key. */
   decideMonitorDraft: async (proposalId: string, decision: 'accept' | 'reject', key: string, o: GmailCallOptions) => {
     await operationAt('POST', `/proposals/${seg(proposalId)}/${decision}`, decision === 'accept' ? { confirm_incomplete_patch: false } : {}, key, at(o))

@@ -1,7 +1,8 @@
-import type { ContextItem, RuntimeContextEnvelope, TurnContextRequest } from "@rainver/protocol";
+import type { ContextItem, ContextTracePlanned, RuntimeContextEnvelope, TurnContextRequest } from "@rainver/protocol";
 import { stableJson } from "./invocationSnapshotService.js";
 import { RuntimeContextPlanner } from "./planner.js";
 import { RuntimeContextPlanningError } from "./windowPlanner.js";
+import { buildPlannedContextTrace, type ContextAcquisitionDiagnostics } from "./contextTrace.js";
 import type { ModelWindowOverride } from "../usage/modelCatalog.js";
 
 export interface RuntimeContextPlanningRequest {
@@ -24,6 +25,7 @@ export interface AcquiredRuntimeContext {
   explicitItems?: ContextItem[];
   continuityItems?: ContextItem[];
   retrievalItems?: ContextItem[];
+  diagnostics?: ContextAcquisitionDiagnostics | null;
 }
 
 export interface RuntimeContextAcquisitionPort {
@@ -35,6 +37,7 @@ export interface RuntimeContextAcquisitionPort {
 
 export interface RuntimeContextExecutionPlan {
   envelope: RuntimeContextEnvelope;
+  plannedTrace?: ContextTracePlanned;
   optionalRetrievalDrift: {
     addedSourceRefs: string[];
     removedSourceRefs: string[];
@@ -66,7 +69,7 @@ export class RuntimeContextPlanningService {
   ) {}
 
   async preview(request: RuntimeContextPlanningRequest): Promise<RuntimeContextEnvelope> {
-    return this.plan(request, "preview");
+    return (await this.planWithTrace(request, "preview")).envelope;
   }
 
   async prepareExecution(
@@ -88,11 +91,11 @@ export class RuntimeContextPlanningService {
     request: RuntimeContextExecutionPlanningRequest,
     preview?: RuntimeContextEnvelope | null,
   ): Promise<RuntimeContextExecutionPlan> {
-    const envelope = await this.plan(request, "execution");
+    const { envelope, plannedTrace } = await this.planWithTrace(request, "execution");
     const optionalRetrievalDrift = preview
       ? comparePreviewToExecution(preview, envelope)
       : { addedSourceRefs: [], removedSourceRefs: [], changedSourceRefs: [] };
-    return { envelope, optionalRetrievalDrift };
+    return { envelope, plannedTrace, optionalRetrievalDrift };
   }
 
   async reconcileActualUsage(input: {
@@ -104,10 +107,10 @@ export class RuntimeContextPlanningService {
     await this.planRecorder.reconcile(input);
   }
 
-  private async plan(
+  private async planWithTrace(
     request: RuntimeContextPlanningRequest,
     mode: "preview" | "execution",
-  ): Promise<RuntimeContextEnvelope> {
+  ): Promise<{ envelope: RuntimeContextEnvelope; plannedTrace: ContextTracePlanned }> {
     const acquired = await this.acquisition.acquire(request, mode);
     if (acquired.setupRef?.type !== "work_context_setup"
       || acquired.setupRef.version !== String(request.turn.expected_setup_version)) {
@@ -121,7 +124,15 @@ export class RuntimeContextPlanningService {
         throw new RuntimeContextPlanningError("invalid_context_item", `Context item ${item.id} failed live revalidation`, [item.id]);
       }
     }
-    return this.planner.plan({ ...acquired, turn: request.turn });
+    const { envelope, itemMetrics } = this.planner.planWithMetrics({ ...acquired, turn: request.turn });
+    return {
+      envelope,
+      plannedTrace: buildPlannedContextTrace({
+        envelope,
+        diagnostics: acquired.diagnostics ?? null,
+        itemMetrics,
+      }),
+    };
   }
 }
 

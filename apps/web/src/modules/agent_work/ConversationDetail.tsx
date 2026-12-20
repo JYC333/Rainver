@@ -12,13 +12,14 @@ import { DetailHeader, type DetailLink } from './WorkDetail'
 import { RESULTS_PAGE, ResultsDrawer, type ResultsSource } from './ResultsDrawer'
 import { SessionConversation, type ConversationTarget, type LocateRequest, type LocateResult } from './WorkConversation'
 import { WorkReasons } from './WorkReasons'
+import { roomConversationPath } from '../../core/spacePath'
 import { WorkReasonActions } from './WorkReasonActions'
 import { failureKind } from './useAgentWorkList'
 
 /** The conversation's own page in its source Space; a chat without an Agent opens in Sessions. */
-export function targetHref(target: ConversationTarget): string {
+export function targetHref(target: ConversationTarget): string | null {
   const session = encodeURIComponent(target.session_id)
-  if (target.room_id) return `/rooms/${encodeURIComponent(target.room_id)}?conversation=${session}`
+  if (target.room_id) return roomConversationPath(target.project_id, target.room_id, target.session_id)
   if (target.agent_id) return `/agents/${encodeURIComponent(target.agent_id)}/chat?session=${session}`
   return `/sessions?open=${session}`
 }
@@ -52,7 +53,8 @@ function distinctReasons(reasons: readonly AgentAttentionReason[]) {
  * conversation, so a composer draft survives. Nothing here writes reading
  * state or treats a read reply as handled.
  */
-export function ConversationDetail({ target, compact, loading, listError, revision, refreshToken, onRefresh, onClose, onChanged }: {
+export function ConversationDetail({ onDenied, target, compact, loading, listError, revision, refreshToken, onRefresh, onClose, onChanged }: {
+  onDenied: () => void
   target: ConversationTarget; compact: boolean; loading: boolean; listError: string | null
   /** Attention source changes: reverify and reread without an explicit refresh. */
   revision: number
@@ -75,12 +77,13 @@ export function ConversationDetail({ target, compact, loading, listError, revisi
   // A stream that ended in a refusal reconnects once access is back (surfaceKey).
   useProjectLiveRefresh(target.project_id ?? '', accessChanged, Boolean(target.project_id), undefined, surfaceKey, target.space_id)
   const removeProtected = useCallback(() => {
+    if (!deniedRef.current) onDenied()
     deniedRef.current = true
     setDenied(true)
     setChecked(null)
     setResultsOpen(false)
     setError('denied')
-  }, [])
+  }, [onDenied])
   useEffect(() => {
     const controller = new AbortController()
     setChecking(true)
@@ -127,8 +130,9 @@ export function ConversationDetail({ target, compact, loading, listError, revisi
     <p className="text-sm font-medium">{t('conversation_ui.run.pending_action')}</p>
     <ConversationRunControls runId={runId} reviewOnly onChanged={onChanged} />
   </Card>) : undefined
+  const href = targetHref(target)
   const links: DetailLink[] = denied ? [] : [
-    { key: 'conversation', to: targetHref(target), label: t('agent_work.open_conversation') },
+    ...(href ? [{ key: 'conversation', to: href, label: t('agent_work.open_conversation') }] : []),
     ...(checked?.task_ids ?? []).map(taskId => ({ key: taskId, to: `/tasks/${encodeURIComponent(taskId)}`, label: t('agent_work.open_task') })),
   ]
   const resultsSource = useMemo<ResultsSource>(() => ({

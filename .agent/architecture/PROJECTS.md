@@ -185,14 +185,21 @@ changing someone's role needs standing to grant the role they hold now.
 
 ### Project member management in the web app
 
-Project Pulse has a **Members** action for the Project creator and Space
-owners/admins. It lists the existing Project roster alongside the creator,
+The **⋯** menu beside the Project name has a **Members** action for the Project
+creator and Space owners/admins, reachable from every Area. It lists the existing Project roster alongside the creator,
 selects candidates from active Space members, and uses the existing Project
 membership add/update/remove APIs. It does not send account invitations or
 add a person to the Space; use Space invitations first. Project creators and
 Space owners may grant `owner`; a Space admin may grant up to `member` and
 cannot replace or remove an existing `owner` membership. The creator's access
 is intrinsic and cannot be removed through a membership row.
+
+When **Members** first opens, it requests the Project roster and the Space
+member list in parallel. The dialog shows **Loading members…** until both
+requests succeed, then displays the member content. If either request fails,
+the dialog keeps the loading text visible and shows the error with **Retry**.
+Retry requests both lists again in parallel and clears the error once both
+succeed.
 
 Project metadata responses and list rows include `current_user_can_read` and
 `current_user_grantable_member_role` (`owner`, `member`, or null). The latter
@@ -230,46 +237,51 @@ authentication mechanism, invitation flow or dependency is added.
 
 A Project's Agent list is `project_agent_links` (schema
 `server/src/db/schema/projectAgents.ts`, owner `server/src/modules/projects/`):
-one row per Project × existing Agent, `active` or `removed`, with who added it.
-It is a reference, never a copy — one Agent keeps one definition, runtime
-profiles and memory across every Project and Room it is used in — and it is
-separate from Room rosters (`room_agent_members`):
+one row per Project × Agent recording status (`active` or `removed`) and who added it.
+Creating a [standard Agent](../modules/agents.md#reusable-agent-identity-and-project-boundaries)
+with a Project, including from a Role, automatically upserts the active link
+in the creation transaction. The link references the same Agent definition,
+runtime profiles and memory across Projects and Rooms. Adding the Agent to
+a Room roster (`room_agent_members`) is a separate action.
 
-- **What a link allows.** Starting new independent work with that Agent placed
-  in this Project: the Agent's first turn in a direct conversation placed in
-  the Project (`agent.chat.send` with `project_id`, whether it creates the
-  Session or names one created empty beforehand with `session.create`) is
-  refused with 409 unless the Agent is on the list (the link is held
-  `FOR SHARE` for the admission) or is the Project's own managed Assistant. A
-  Session in which that Agent already has a Run is an admitted conversation
-  and keeps going after the link is removed; removal stops new conversations,
-  not existing ones. That conversation is a direct session with Project
-  context; it is in no Room and reads no Room history.
-- **Its own Host container.** A host-bound direct conversation placed in a
-  Project runs in that Session's Conversation container, not the person's
-  Agent × person direct one: its `host_threads` row is
-  `container_kind = 'conversation'` keyed `(session_id, agent_id)`, the
-  managed cwd is the daemon's `conversations/<session_id>`, the runtime profile
-  is `agents/<agent_id>/profiles/conversation/<session_id>/…`, and archive
-  intents are keyed by the Session. The same Agent used directly in two
-  Projects (or outside any Project) therefore shares no cwd, vendor session,
-  CLI memory or archive. Such a conversation has no earlier container to
-  restore (`restore_workspace` is refused with 422), `agent.chat.reset_context`
-  with its `session_id` resets only its thread, and `session.delete` closes
-  its threads with a pending archive (cwd once, with the first managed
-  thread). Room-only Location rules (stale-Location admission,
-  isolated-workspace rebinding) are not applied to it. Non-Project direct
-  chats keep the Agent × person container; a Project session from before this
-  change that already ran on that container starts a fresh Conversation
-  container (history is replayed into the fresh vendor session), and a retry
-  of one of its failed turns is refused for review because its pinned thread
-  changed.
-- **What a link does not do.** It adds the Agent to no Room, grants no Room
-  history, and shares nothing: every list read ANDs the viewer's Agent content
-  ACL, so an Agent definition appears only to people its own ACL admits. A live
-  Room use grant may expose a minimal `room_only` Project list entry with no
-  description and only authorized Room links; it grants no direct conversation,
-  configuration or global history access.
+- **What a link allows.** For ordinary direct chat in a Project
+  (`agent.chat.send` with `project_id`), the person must independently have
+  read access to the Agent's content. A `room_only` entry grants no direct
+  chat access. The Agent must be `active` and have a current version.
+  Ordinary direct chat excludes managed Assistants (`system_assistant`).
+
+  The Agent's first turn in a Session requires an active Project link, whether
+  the send creates the Session or uses one created empty by `session.create`.
+  The admission check holds the link `FOR SHARE` and returns 409 if no active
+  link exists. If the same Agent already has a Run in the same Session, the
+  server skips only this link check. Chat can continue after removal if all other
+  admission checks still pass. It has Project context, belongs to no Room
+  and reads no Room history.
+
+  `projectUsesAgent` also recognizes the Project's own managed Assistant.
+  For unattended turns in a private Project conversation, only the server's
+  `project_now` path admits that Assistant. It rechecks `projectUsesAgent`
+  on every turn regardless of prior Runs.
+- **Its own Host thread.** Each Host-bound Project direct Session owns a
+  Conversation thread per Agent (`host_threads.container_kind = 'conversation'`,
+  keyed by `(session_id, agent_id)`). Managed mode uses cwd
+  `conversations/<session_id>` and runtime profile
+  `agents/<agent_id>/profiles/conversation/<session_id>/…`. An isolated
+  Location launch uses the Session × Location worktree and the Agent's
+  [workspace profile](../modules/hosts.md#isolated-execution-workspaces-adr-0029).
+  See [Host direct chat rules](../modules/hosts.md#direct-chat-containers-and-archives)
+  for Run visibility, reset, restore and deletion. Room-only Location rules
+  (stale-Location admission, isolated-workspace rebinding) do not apply.
+  A Project Session that previously ran in the shared Agent × person container
+  starts a fresh Conversation container. History is replayed into the fresh
+  vendor session. The server refuses a retry of an old failed turn for
+  review because its pinned thread changed.
+- **What a link does not do.** It grants no Room membership or Room history.
+  For Project readers, both list and single-entry reads require an active link
+  and an unarchived Agent. Viewers need Agent content access or current
+  permission to use the Agent in at least one Room in this Project. Without
+  content access, they see a `room_only` entry with no description. It grants
+  no access to Agent content, direct chat, configuration or global history.
 - **Who may link.** A Project writer (`project.agent.add`, rechecked under the
   archive fence), for an Agent in the Project's Space that they can read,
   that is `standard`, active, and — unless it
@@ -280,29 +292,39 @@ separate from Room rosters (`room_agent_members`):
   not authority: a replay of a removal that succeeded returns its stored
   receipt (live writer and read authority are still rechecked), while a fresh
   removal of an unlinked Agent answers 404.
-- **Default model.** Project writers with Agent read access can save or clear a
-  model for an active Project Agent from its actions menu. The setting lives on
-  the link and is cleared on removal. The editor reads it and the eligible
-  runtime catalog from `GET /api/v1/projects/:projectId/agents/:agentId/default-model`.
-  `project.agent.default_model.save` validates the selected model against the
-  runtime's advertised options. New direct conversations use it when available.
-  New Room conversations inherit it for this Agent unless the Room explicitly
-  chose a runtime. Existing conversations keep their own settings.
+- **Default model.** Reading or saving the default requires Project write
+  access, Agent content read access and an active link.
+  `GET /api/v1/projects/:projectId/agents/:agentId/default-model` returns the
+  saved default and Host-bound runtime options, which may include unavailable
+  Profiles. An optional `last_used_selection` is only a suggestion.
+  `project.agent.default_model.save` stores a usable Host-bound runtime Profile
+  on the link with at most one model selection validated against its advertised
+  options. Passing `conversation_default: null` or removing the link clears it.
+  The web menu offers **Set Project model** to writers only for active Agents
+  without `room_only`. The dialog can save a selection but cannot clear it.
+
+  Ordinary Project direct chats can inherit the default on creation or from
+  a pre-created draft with no Run, backend binding or initialized execution
+  context, provided the saved Profile is still usable. Room conversations
+  resolve defaults per Agent at initialization. A non-null Room runtime
+  overrides that Agent's Project default. In both cases, explicit runtime
+  and session choices take precedence. Inherited settings apply only to the
+  matching Profile after reconciliation with its current options. Changing
+  the link default does not update initialized conversations.
 - **Room interplay.** `room.agent.add` and `room.agent.add_preset` upsert the
-  link in the Room transaction; `room.agent.remove` keeps it. Adding an Agent
-  that is already an active member also completes a missing link (removed from
-  the Project list, or a roster from before links) without a roster change —
-  no `roster_revision` bump, so pending invitation snapshots stay valid — and
-  under the first add's rule: a private Agent is linked only by its owner
-  (anyone else gets the first add's 404). Reaching a limited Room still needs
-  its own Room writer authority.
+  link in the Room transaction. Re-adding an active specialist repairs a link
+  removed from the Project list or missing from a roster that predates links.
+  `room.agent.remove` keeps the link. See [Room roster rules](../modules/rooms.md#mutable-roster-and-room-only-privacy)
+  for who can repair a link and when re-adding refreshes grants and advances
+  `roster_revision`.
 - **Reads.** `GET /api/v1/projects/:projectId/agents` (Project readers; `q`,
   `limit`, `offset`; `viewer_can_write`) returns each Agent with the Rooms it
   is in **among Rooms the viewer is an active member of** — never a hint of a
   limited Room the viewer is outside (ADR 0018 decision 3).
-  `GET /api/v1/projects/:projectId/agents/:agentId` returns that one entry
-  under the same gates — 404 when it is not on the list, was removed, or is
-  not readable by the viewer — so a single-link check never depends on paging.
+  `GET /api/v1/projects/:projectId/agents/:agentId` checks list visibility
+  independently of paging. It returns 404 for a removed link or any entry
+  outside the viewer's list. A viewer who can use the Agent in a Project
+  Room but cannot read its content receives a `room_only` entry.
   `GET /api/v1/projects/:projectId/agent-candidates` returns the viewer's
   linkable Agents with `linked`.
 - **Reusable identity cutover.** `0019_agent_workspace_and_conversation` makes every
@@ -319,14 +341,22 @@ separate from Room rosters (`room_agent_members`):
 
 The web surface is `/projects/:projectId/agents`
 (`modules/projects/agents/`): **Add existing Agent** (primary, server search
-and paging), **Create new Agent** (secondary; `/agents/new` returns here with
-`created_agent` for a one-click add), **Use in this Project**
+and paging), **Create new Agent** (secondary). The `/agents/new` form
+preselects this Project and lets the user change or clear the selection; its
+model default and services are then this Project's Space's
+([Creating an Agent](../modules/agents.md#creating-an-agent-one-flow)).
+On return with `created_agent`,
+only Project writers may see an add prompt, and only if the ID is absent
+from the currently loaded list. The link may already exist. Other actions
+include **Use in this Project** for active Agents the viewer can read
 (`/projects/:projectId/agents/:agentId/chat`, the shared `ChatPanel` with
 `projectId`; its "not on this Project's list" notice comes only from that
 single-entry read's 404), **Add to Room** (a chosen Room from the viewer's Rooms index; a
 private Agent is shared only with that Room's current members after its owner
-confirms), and **Configure** (`/agents/:id`) / **Work history** (the Space
-Runs page filtered by the Agent, `/runs?agent_id=`).
+confirms), and **Configure** (`/agents/:id`).
+For a `room_only` entry, **Open Room** goes to the first listed Room's
+Members page or, if none is listed, the Rooms index. The entry offers
+neither direct chat nor the actions dropdown.
 
 Reuse / Dependency Check
 - Existing repository capability found? Room roster add/presets, the Agent content ACL (`contentReadSql`), Project writer/archive fences, operation-core registrations and route adapters, `escapeLikePattern`, the shared ChatPanel direct conversation.
@@ -678,9 +708,10 @@ implementation of the same insert. AI edits are expressed as block-level ops (`a
 `replace` / `delete` against top-level Tiptap blocks), so untouched blocks are
 carried over byte-identical and user formatting survives. The UI highlights the
 latest AI edit with its diff and offers one-click rollback; restoring any
-revision writes a new version, so history is never destroyed. An ad-hoc run
-whose base version was overtaken degrades to a clearly labeled append instead
-of merging blindly.
+revision writes a new version, so history is never destroyed. Notebook chat leaves an overtaken version, deletion, repeated text or
+large edit untouched and marks the private answer for manual review.
+Only an applied edit offers Undo. Other ad-hoc workflows retain their
+labeled append fallback.
 
 The first completed synthesis seeds only empty version-1 role-carrying notes.
 Later report snapshots never overwrite evolved notes. A project with
@@ -1116,8 +1147,8 @@ stable error code plus safe diagnostics (artifact id/type, length, SHA-256,
 preview/tail, parser error and position where available), the run is marked
 `degraded`, and a failed `validation_completed` run event is written. Full
 artifact content remains available through the artifact record; logs only add a
-bounded, redacted preview/tail for diagnosis. The operation and Run detail
-views expose the same diagnostics, and the server emits a structured
+bounded, redacted preview/tail for diagnosis. The server keeps these diagnostics; the
+operation view states the outcome and next step in plain words. The server emits a structured
 `[project-research.synthesis] validation_failed` log line. An `idea_review`
 checkpoint is recorded and auto-waived before the
 source schedule is activated.
@@ -1155,9 +1186,14 @@ can distinguish batch preparation, active screening, and a review-ready gate;
 `running` alone is not the research progress contract.
 
 After a bounded baseline is complete, `historical_backfill` creates a separate
-managed operation against the same workflow, monitor bindings, and rules. It
-rejects overlapping coverage and runs through the same explicit intake action,
-screening, synthesis, and idea-review gates. While it runs, successful source
+managed operation against the same workflow, monitor bindings, and rules. The
+new range must end at or before the earliest recorded start. If the workflow
+has no usable coverage entries, admission falls back to `initial_intake.from`.
+Coverage at the arXiv history floor leaves no earlier range, and partial
+coverage must be continued before extending. History admission and coverage
+updates, including empty-result settlement, share the workflow coverage reader
+in `researchHistoryCoverage.ts`. An admitted range runs through intake,
+screening, synthesis, and idea review. While it runs, successful source
 post-processing still materializes items but queues live items in the workflow;
 the queue is flushed into one incremental operation after the historical
 operation reaches a terminal review state. This keeps ingestion available while
@@ -1560,7 +1596,9 @@ extraction) only admit durable work; their provider calls run in workers.
 | GET | `/projects/{id}/folders/{folderId}/tree` \| `/file` \| `/git/status` \| `/git/diff` | Files & Code reads; the requested active remote Location round-trips through the owning host daemon |
 | GET / PUT / POST | `/projects/{id}/folders/{folderId}/file/draft*` | Autosaved Project-writer recovery draft, rebase/discard/save-to-Folder operations; the Project Folder remains canonical |
 | GET | `/projects/{id}/folders/{folderId}/file/revisions` | List available bounded preimages for the active Location |
-| POST | `/projects/{id}/folders/{folderId}/file/revisions/restore-as-draft` | Preview/restore a historical preimage into the contextual draft without mutating the Folder |
+| GET | `/projects/{id}/folders/{folderId}/file/revisions/{revisionId}/preview` | Read the retained preimage for the Files & Code History preview without creating a draft |
+| POST | `/projects/{id}/folders/{folderId}/file/revisions/restore-as-draft` | Queue a private draft restore from a historical preimage. HTTP 202 returns a [Folder IO receipt](../modules/project-files.md#operation-core-metadata-controls). |
+| GET | `/projects/{id}/folder-io/{intentId}` | Read the authorized requester's Folder IO status, result or error. |
 | PUT | `/projects/{id}/research/initial-intake` | Save or update the explicit body `workflow_id`; omitting it creates a new draft Workflow |
 | POST | `/projects/{id}/research/initial-intake/start` | Core command `research.intake.start`: start or idempotently resume the explicit body `workflow_id`; omitting it creates/reuses by its selected Inquiry Thread |
 | GET | `/projects/{id}/research/workflow` | List research workflows for the project |
@@ -1822,6 +1860,173 @@ space.
   (space_id, id)`. A summary or ACL row therefore cannot reference a project in
   another space even via hand-written SQL.
 
+## Project resource grants
+
+[ADR 0039 §2](../decisions/0039-project-collaboration-scheduled-work.md#2-resource-scopes-are-independent-of-membership):
+a member offers one of their own connected resources to a Project explicitly. Within the offer, the people it
+covers set up any number of that Project's tasks on it without asking; anything beyond it becomes a request to the
+resource's owner, and an approved request continues without switching accounts. Nobody else ever acts as the owner,
+and joining the Project grants nothing.
+
+**Data** (`server/src/db/schema/projectResourceGrants.ts`, migration `0025`, former steps `0053_project_resource_grants`,
+`0054_project_resource_use_per_resource`, `0057_project_source_work_purposes`):
+
+- `project_resource_grants`: one live offer per Project and resource, for the purposes its owner names
+  (`resource_kind` `gmail_mailbox` → `application_update`; `source_connection` → any of `project_topic`,
+  `project_monitoring`, `processing_rule`, a new offer defaulting to `project_topic`). Each purpose covers only its
+  own work: an offer for Project topics never covers a monitoring or a rule, and an existing offer gains a purpose
+  only when its owner changes it. A Source offer's `outputs` (null: all) are those of its purposes —
+  `project_items`, `project_recommendations`, and a rule's actions (`batch_digest`, `per_item_summary`,
+  `extract_evidence`, `create_proposals`, `mark_items`). `member_scope` is `current`
+  (the writers when it was offered, frozen into `member_user_ids`), `future` (every writer, now and later) or
+  `selected`. Optional `task_ids`, `read_scope` (`mail: inbox` or `source_channel_ids`), `outputs`, `max_tasks`,
+  `max_runs_per_day` and `expires_at`. `resource_generation` ties the offer to the resource as it was (a reconnected
+  mailbox or a changed Source is no longer offered). `revision` guards concurrent edits.
+- `project_resource_grant_uses`: one row per task running on the resource under an offer, or under one approved
+  request (`request_proposal_id`). `subject_kind` is `gmail_digest`, `source_goal`, `project_monitoring` or
+  `source_processing_rule`; `responsible_user_id` is the writer its runs are for. Each subject has at most one
+  active use per resource (`uq_project_resource_grant_uses_subject`), so one topic can use several offered Sources;
+  a later use of the same task (another writer taking a monitoring over, or a manager taking it back) supersedes the
+  earlier one (`superseded`).
+- `project_resource_grant_events`: the audit trail (`granted`, `updated`, `revoked`, `expired`, `ended`,
+  `task_created`, `task_ended`, `run_admitted`, `run_refused`, `request_*`). These events hold codes only, never
+  content.
+
+**Operations** (`server/src/modules/projectResources/`):
+
+- `project.resource_grant.list`: any Project reader. It shows content-free offers with `can_use` /
+  `unavailable_reason`, plus the reader's own requests and the requests waiting on them. With `include_options` it
+  also returns the reader's own offerable resources and the Project's other current writers (`writers`).
+  A direct Agent turn requires the current Project conversation and Project access for all its readers.
+  Its result omits personal options and masks mailbox labels. `project_gmail` separates the current
+  `project_id`, delegated reading, shared application rules and automation offers. These indicators guide
+  tool selection. The grant's scope, `can_use` and execution checks still apply. Only a matching current
+  `pending` request can be described as awaiting approval. A superseded request, stale mailbox connection
+  or obsolete recovery target is shown as expired. Listing does not modify proposals.
+- `project.resource_grant.save` / `.revoke`: the resource owner only. Another person naming the resource gets
+  404. Narrowing an offer ends the grant-based tasks the new scope no longer covers (`applyGrantScopeToTasks`,
+  `grant_scope_narrowed`); tasks approved one by one stay. Revoking ends every task under the offer at once.
+- A mailbox owner requesting both Project reads and application updates can give the two independent
+  permissions on [one explicit card](../modules/sources.md#shared-project-scope). No existing delegation
+  is promoted. A new offer card fails if another offer appeared before acceptance. A stale connection
+  generation or elapsed expiry never counts as an identical live offer when proposing renewal.
+- `project.resource_grant.propose` / `.propose_revoke`: the Agent drafts the owner's own card (an offer or a
+  change, or stopping it) in their own turn in a conversation of the Project. Nothing changes until they accept it.
+- Requests (`requests.ts`): the private `project_resource_request` card for the resource owner carries the
+  frozen original operation (`ProjectResourceOperationSchema`: `gmail_application_update.create`,
+  `source_goal.bind`, `project_monitoring.propose`, `source_processing_rule.create`, and for existing work
+  `project_monitoring.details` / `project_monitoring.resume` frozen at the monitoring's active version, and
+  `source_processing_rule.update` frozen at the rule's configuration fingerprint) and the exceeded codes. The requester
+  reads only its state (a monitoring's `state.owner_request` shows their own one waiting). Acceptance rechecks
+  everything and continues the operation once, as the requester; a target that changed meanwhile (another version,
+  no longer paused, another rule fingerprint: `source_rule_changed`) applies nothing and the card stays to decline.
+  Decline or expiry runs nothing. The same ask while it waits returns that request; once decided or expired, asking
+  again is a new one. An approval is one-off: it covers
+  this one task, for this requester and what they asked, and a later narrowing of the offer leaves it approved.
+  An approval given while the request's offer was live (`request_approved.grant_id`) is an exception to that offer,
+  not an independent one: its use stands on that offer and ends with it. If the offer is revoked, ends or expires
+  before a monitoring drafted on the approval is activated, activation is refused (`source_request_changed`), and a
+  new offer does not revive it. An approval given with no live offer stands on its own (`grant_id` null). Setting
+  the task up rechecks the approval (`approvedSourceWorkRequest`): approved and not declined or expired, the same
+  requester (still a writer), purpose, Project and collection, and the Source still the owner's, live, at the
+  requested generation. A standing offer (`project_resource_grants`) is what anyone it covers uses without asking.
+
+**Where an offer is used:**
+
+- Gmail application updates on an offered mailbox: `source.gmail.application_updates.project_create`
+  (`gmailApplicationUse.ts`, `gmailGrantedApplicationUpdates.ts`, independent new automations only — strictly rejects
+  `rebuilds_digest_id`), plus `schedule.update` recovery of an ended, unreplaced authorization-lost shared rule
+  (`recoverEndedSharedApplicationUpdate`, preserving `rebuilt_from_digest_id`, effects, read scope, Task link and
+  shared `notice_session_id` without widening; for new/recovered tasks, default Gmail `outputs: null` excludes
+  `item_progress` unless explicitly named, while re-saving an offer with `outputs: null` preserves existing live tasks;
+  stale-generation offers are never reused and safe non-owner requests outside or without a live current-generation
+  offer go privately via `project_resource_request` carrying internal frozen `rebuilds_digest_id`, deduplicated per
+  `resource_generation`). Ending a Gmail digest (`endGmailAgentReadGrants`, `endGmailDigestIn`, `endDigest`) ends its
+  active `project_resource_grant_uses` row (and `grantUsage` / `reapEndedGmailUses` release legacy ended-digest slots
+  without disturbing `active`/`paused` tasks or `board_task_id` history). The task runs privately on the owner's mailbox
+  with the owner's Agent and model. Writers see only its structured results — see
+  [Sources](../modules/sources.md#shared-project-scope).
+- Project topics on another member's offered Source: `source.goal.follow` (`sources/goals/grantedSources.ts`) —
+  see [Source Goals](SOURCE_GOALS.md#sources-offered-to-a-project).
+- Project monitoring and processing rules on another member's offered Source (`projectResources/sourceWork.ts`).
+  The Source's manager (its owner, or a Space owner/admin who reads it) works as before. A writer of the Source's
+  own Project who reads it in full needs no management of the connection: `sourceWorkAuthority` admits them within
+  the offer for that purpose (member, collection, outputs, `max_tasks`, expiry). Within it they propose
+  (`project.monitoring.propose`, still the Project owner's approval of scope and budget), retime in place, resume
+  and run now a monitoring, and create, change and dispatch Project rules on the Source; the monitoring or rule
+  then runs as them (`ensureSourceWorkUse` names them in its use), never as the owner. An approved monitoring
+  always runs as its proposer: the activation applier (`monitoringRunner`) rechecks under the Project, monitoring
+  and offer locks that they still write in the Project and still manage the Source, are within the live offer (a
+  new task takes one `max_tasks` place there, so two drafts proposed within a cap of one install only one) or hold
+  the owner's approval of their request. Otherwise the card stays pending and nothing is installed (409
+  `source_grant_required`, `source_request_changed` or `monitoring_proposer_unavailable`); the approver's own
+  management of the Source never stands in. Beyond
+  it a new monitoring or rule is not set up: the owner gets a request (`resource_request` /
+  `state: requested`) whose approval drafts that monitoring as the writer's for the Project owner, or creates that
+  rule as theirs. Changing existing work beyond it is asked the same way and changes nothing until approved:
+  retiming a monitoring in place (`project.monitoring.details.update`) or resuming it (`.state.update`), and
+  changing or resuming a Project rule, widening its actions included (`source.processing.rule.update`). The command
+  returns `state: requested` with the request; schedule control reports it as waiting (`owner_request`), the
+  monitoring view shows it. A viewer, or a writer who does not read the Source in full, asks nothing. Once
+  approved, the requester holds that one task on the approval for what was approved (their later changes within it
+  need no new request). Every collection and rule run is admitted
+  again (`admitSourceWorkRun` / `checkGrantedRun`) and takes one of the offer's daily runs when it starts (a
+  monitoring's collection in its worker, a rule's run in `executeRule`). Pausing hands nothing over and needs none
+  of this.
+
+**Checks at every step.** Setting a task up locks the grant first and only then checks the offer, member, Task,
+purpose, read scope, outputs, `max_tasks`, expiry and that the resource is still live (`exceededBy`), writing the
+task and its use in that same transaction. Lock order for a Gmail task (`lockGrantForNewTask`): the owner's side of
+the Project, the owner's person and Gmail mutex, the mailbox `FOR SHARE`, then the grant `FOR UPDATE` — the order
+a revocation takes too. A Project topic locks the grant `FOR UPDATE` after its goal (`ensureGrantedGoalUse`). So two
+writers creating at once never both take the last of `max_tasks` (the other is asked of the owner), and a revocation
+or a narrowed scope is serialized with the creation: committed first, the creation sees it (an offer ended meanwhile
+is refused with `project_resource_grant_changed`); committed after, it sees the new task and ends it. Every run checks
+again (`checkGrantedRun`): use active, grant active and unexpired, member and Task still covered, resource
+unchanged, responsible writer still writes in the Project. A refusal ends that task. The daily cap
+(`max_runs_per_day`) is counted only when a Run actually starts: `reserveGrantedRun` checks it after every other
+start condition, under a per-grant transaction advisory lock, and `recordGrantedRunStarted` records
+`run_admitted` with the start. A tick that starts nothing (no new mail, a busy conversation, a pending recovery
+window) takes nothing. Concurrent starts under one offer never exceed the cap. A capped start waits until the
+oldest counted run is a day old: Gmail sets `gmail_resource_grant_daily_limit` and `retry_not_before`, a Source
+binding cools down with `source_grant_daily_limit`.
+
+**Ending.** Revoke (`owner_revoked`), expiry (`expireDueProjectResourceGrants`, swept by the Gmail digest
+scheduler and before a Gmail create; a list shows an expired offer as `grant_expired`, and a Source collection after
+expiry is refused at its run check), the owner
+leaving the Project (`owner_left_project`), and the responsible writer leaving or losing write access
+(`member_left_project`, `endProjectResourceGrantsOf` from `endProjectDataConsents`). Each ends the use and its task in
+the same transaction: a Gmail automation's consent and digest end, a topic's binding of that Source is paused, and
+a processing rule is paused. A monitoring's next collection is refused at its run check (`permission_changed`).
+Re-admission restores nothing.
+
+**Where people act:**
+
+- Web: Project menu → **Shared resources** (`apps/web/src/modules/projects/ProjectResourcesDialog.tsx`, also
+  opened by `?settings=resources`). Every reader sees the offers and whether they may use them. The owner offers,
+  changes and revokes (with confirmation). The form sets every limit, including the Tasks it serves (chosen among
+  the Project's board Tasks the owner reads, `tasks` with `include_options`) and, for a mailbox, the application
+  facts its tasks may record (`outputs`; none ticked means the standard ones). Requests
+  link to their card under Proposals, where the owner approves or declines.
+- Task privacy: an offer's `task_ids` are returned only for the Tasks the reader reads (`readableTaskIds`); the
+  rest are only counted (`hidden_task_count`), never named. The owner can name only Tasks they read
+  (`project_resource_task_invalid` otherwise). A change keeps the Tasks the current offer names that the owner can
+  no longer read, so clearing the visible ones never turns a Task-limited offer into one for any work.
+- Conversation: the Agent lists offers (`project.resource_grant.list`), drafts the owner's offer card
+  (`.propose`), and creating a task beyond an offer returns the request it sent (`source_requests` on
+  `source.goal.follow`; `state: "requested"` with `request_id` from the Gmail create). Revoking from a
+  conversation is a card too: `project.resource_grant.propose_revoke` (the owner's own direct turn) drafts the
+  owner-only private `project_resource_grant_revoke` card, and only its owner's acceptance revokes
+  (`revokeOwnGrant`, the same path as the web). Another member's turn finds no offer of theirs to stop (an
+  owner's `grant_id` answers as unknown, none named answers `not_granted`), and nobody else can accept the card,
+  so nobody revokes in the owner's name. No Agent tool revokes directly.
+
+Tests: `server/test/projectSourceGrantsDb.test.ts`, the ADR 0039 cases in
+`server/test/gmailApplicationUpdatesDb.test.ts`,
+`apps/web/src/modules/projects/__tests__/ProjectResourcesDialog.test.tsx` and the browser fixture
+`apps/web/src/__tests__/project-resources.browser.mjs` (both themes and locales, phone and desktop; screenshots
+in `RESOURCE_SHOTS`).
+
 ## Non-goals
 
 - Project is not a task manager. Use the Task Board for work items.
@@ -1848,6 +2053,19 @@ It carries the fields the Research Area's own `researchOperationDetail` and
 `researchOperationPercent` renderers read, so the front page shows that same
 sentence — "848/873 materials classified" — rather than a second, quieter
 version of it, and reaches it without calling an Area's endpoint.
+The overview (`ProjectPulse`, labeled **Overview / 项目概览**) reads the moving
+Tasks, up to three latest Updates, the Board and the viewer's recent conversations
+(with `enrol: false`, so looking joins no Room). Each is the authorized read its own
+page makes, and each settles alone: a failed one leaves its section out, shows a
+notice with **Try again**, and never renders as "nothing here". Project events
+repeat these reads.
+The overview does not read the Space Calendar. A Calendar event records no
+Project, so listing one here would put a personal or family event into a Project
+on a guess; titles are never used to infer a link. Where the Space has a Calendar,
+**Open calendar** stays available, with or without something due. Events can be
+listed here only once they carry an explicit Project link.
+The Project layout refreshes its overview independently through the Project
+event subscription.
 
 There is no readiness checklist. A Project needs nothing configured before it
 can be talked to or have work put on it. The one Project-level readiness fact
@@ -1856,13 +2074,38 @@ it is true and then stops. Each Area's own empty state offers its first
 action; nothing hides an Area.
 
 Attention is rendered by the persistent navigation shell, which is on screen
-from every Area, and by Pulse. Pulse is the Project's front page — goal and
-current focus, a prompt to define the goal until one exists (it opens the
-same goal dialog as the header's "Edit goal") and a quiet
-line pointing at Files & Code (`?setup=folder`, which opens the connect
-dialog on arrival) until a Folder is connected, what needs
-attention, what is in progress, the latest reported updates — and nothing an
-Area owns.
+from every Area, and by Pulse. Pulse is the Project's front page, in this order:
+
+1. The goal and current focus on two lines, expandable for the full text,
+   editing and Project instructions. A prompt to define the goal
+   shows until one exists, and a quiet line points at Files & Code
+   (`?setup=folder`, which opens the connect dialog on arrival) until a Folder is
+   connected.
+2. **Priorities**: every server attention item, plus the viewer's own open Tasks
+   due today that the server did not already list. `overview/priorities.ts` only
+   orders them (urgent, today, then by attention class and severity) and never
+   decides that something needs a person. Five show; "N more" opens the rest in
+   place and All tasks opens the Board. The navigation badge counts attention
+   alone, so it does not include a Task that is merely due today.
+3. **Continue** (the latest readable conversation and the viewer's Tasks in
+   progress), **Coming up** (this Project's Tasks due in the next seven days) and
+   **In progress**. Continue and In progress appear only when there is something
+   this viewer may read; Coming up also appears, saying nothing is due, to someone
+   with a Calendar to open. A Task listed under one heading does not return under
+   the next. A Task an Agent is running that is due this week stays under In
+   progress with its date; one that is already a priority says there that it is
+   running.
+4. **Latest updates**, always, with **This week's review** beside its heading. The
+   review also reads completed Tasks and Notes, so an empty Project, one with only
+   Notes, or a failed updates read does not take its entry away.
+
+A Project with nothing in it says so once and offers the first step: adding a Task
+or writing a note to someone who can write, opening the Board or Notes to
+someone who can only read. Only one action on the page is filled. While a writer
+still has a goal to define that is **Define the goal**, and adding the first Task
+waits beside it as an outline. The order is the same for every Project. There is no
+layout editor and no stored layout; a package with a declared Project layout
+replaces the list with its own summary view.
 Pulse can edit the goal and current focus directly;
 changing the goal appends an immutable Brief draft while preserving the other
 fields, then makes review and publish explicit. Submitted Briefs remain visible
@@ -2001,9 +2244,9 @@ Canonical Knowledge requires a promotion Proposal.
 
 ## Project navigation and review
 
-All Project routes share one persistent navigation shell in two tiers. Five
-promoted destinations are always visible — **Pulse** (the index route),
-**Board**, **Agents**, **Rooms**, **Updates**. Agents and Rooms are parallel
+All Project routes share one persistent navigation shell in two groups. Five
+**Common** destinations are always visible — **Overview** (the index route, called
+Pulse elsewhere in these guides), **Board**, **Agents**, **Rooms**, **Updates**. Agents and Rooms are parallel
 because they are separate relations: the Agents this Project works with (each
 usable on its own, see "Project Agents"), and the Rooms that decide who can
 see which conversations ([ADR 0018](../decisions/0018-room-as-visibility-boundary.md)
@@ -2011,8 +2254,11 @@ decision 2). The Rooms index lists the viewer's Rooms and links the cross-Room
 conversation list (`GET /projects/{id}/conversations`: every conversation the
 viewer can see across the Project's Rooms, mainline first, each opening in its
 Room; reading it, like the Rooms index, enrols the viewer in the mainline).
-Everything else sits under a collapsible **Areas** disclosure whose open state
-is remembered per browser — five entries, flat: Notes, Inquiry, Sources,
+Occasional actions (Members, Runtime settings, Notifications, Project settings,
+Archive) sit in the **⋯** menu beside the Project name, each shown only to a
+person who may take it; `?settings=runtime` and `?settings=project` open theirs
+from any Area. Everything else sits under a collapsible **Project tools** group whose open state
+is remembered per browser — five entries, flat: Notes, Problems, Reading,
 Files & Code, Decisions. Research is reached inside Inquiry; `/research`
 redirects there. A Room's members (roster, invitations) and its
 conversations are reached from Rooms.
@@ -2116,9 +2362,11 @@ for terminal targets. No process IO occurs inside the core transaction — see
 
 `monitoring/` owns an ordinary Project's confirmed direction, immutable execution
 versions and manual initial-result operations. No Inquiry, FINER assessment,
-ResearchContext or research workflow is created. `project_information_monitoring_versions`
-plus the Project's active-version pointer and paused flag are internal structures,
-not new Space objects. Sources owns executable native search specs and feed/page endpoint fingerprints,
+ResearchContext or research workflow is created. A Project may keep several
+independent monitorings (ADR 0039 §3): `project_information_monitorings` rows
+(each with its active-version pointer and paused flag) and their
+`project_information_monitoring_versions` are internal structures, not new Space
+objects; see [Automations](../modules/automations.md#several-project-monitorings). Sources owns executable native search specs and feed/page endpoint fingerprints,
 backfill plans/segments, item identities, snapshots and materialization. Jobs and
 Runs remain the work/audit mechanisms; manual-only configurations provision no acquisition schedule.
 
@@ -2136,9 +2384,9 @@ The `/api/v1/projects/:projectId/information-monitoring` API is:
 
 | Method/path suffix | Behavior |
 |---|---|
-| GET root | Read active/draft versions, current dependencies, latest operation and ACL-filtered candidates; never acquire or generate |
+| GET root | Read one monitoring (`?monitoring_id=`, default the oldest live one) with `monitorings` summaries: active/draft versions, current dependencies, latest operation and ACL-filtered candidates; never acquire or generate |
 | POST `/source-setup` | Prepare independent paused/manual Source and existing activation/bind owner proposals |
-| POST `/proposals` | Strict config + expected active version + idempotency key; scope changes produce owner-required configuration/history proposals |
+| POST `/proposals` | Strict config + expected active version + idempotency key, plus `monitoring_id` (change that one) or `create_new` (another one); none named with several is 409 and drafts nothing; scope changes produce owner-required configuration/history proposals |
 | PATCH `/details` | Writer-only CAS: recommendation count/language and lower batch/daily limits; rejects unknown scope/depth/up-cap fields |
 | PATCH `/state` | Writer-only CAS paused flag; allowing manual runs does not enable a schedule |
 | POST `/runs` | 202; explicit active version/hash/key and initial/check kind; creates one managed ProjectOperation and Job |
@@ -2150,7 +2398,7 @@ The PATCH `/details` and `/state` URLs are OperationExecutor adapters for
 Both require an explicit Idempotency-Key and return a canonical ID/Space/Project
 receipt. The existing details writer still appends an immutable version only
 within approved scope and lower execution limits; state CAS still updates the
-Project and existing scheduler state together. Version/query locks, live writer
+named monitoring (found through its version) and its scheduler state together. Version/query locks, live writer
 authority, required audit and the receipt share the core transaction. Replay
 does not require the old version to remain active and never reapplies it;
 a fresh stale request returns canonical conflict. Browser helpers read current
@@ -2218,7 +2466,42 @@ recovery when it sees a stopped coordinator. This is not automatic daily or
 unattended recovery.
 
 `project.monitoring.read` exposes only version identities/hashes, pause/write
-capability, filtered dependency metadata and sanitized run status. It returns
+capability, filtered dependency metadata, sanitized run status and
+`existing_coverage`: the Project's own topics the person reads (id, presentation
+title, status, next check) and members' supplies (supplier, rule, live state,
+count), so a conversation reuses what already collects before proposing another
+schedule (`conversationPolicy.ts`); a Project may still add its own follow when
+the person asks. The topic list holds the oldest 50 and says
+`project_topics_truncated` when there are more. Reading it is only a hint: the
+authoritative check is `ProjectMonitoringService.propose` itself (Agent tool,
+HTTP operation and service share it), under the Project row lock so retries and
+concurrent keys get one answer (`existingExactCoverage`). The executable
+identity is the version `config_hash` (whole config plus the Source's query
+fingerprint): an identical active version is reused with its schedule, rule
+and results (`reused: 'active'`, its accepted activation proposal, `paused` as
+it is — a paused one stays paused), an identical pending activation for the same
+expected version is returned instead of being superseded (`reused: 'pending'`
+with its history dependency), and a Source that a collection topic already
+schedules is refused (409, the topic is not named). Reuse applies only to what
+can really run: the topic check comes first. Every path that can install,
+change or resume a monitoring schedule — propose, activation approval
+(including a timing change), resume (`setMonitoringPausedLocked`) and `start` —
+runs the one check `assertMonitoringOwnsSource`
+(`projects/monitoring/sourceOwnership.ts`, over the Source Goals
+`hasGoalSchedulingOwner`) under the Project row lock plus a share lock on the
+Source Channel, which conflicts with the topic takeover's update lock, so
+approval and takeover serialize in either order. An approval after a topic took
+the Source is refused with no effect and stays pending: once the topic stops,
+the same approval installs one schedule; approving an accepted one again is a
+no-op. A takeover of a Source the Project already monitors pauses that
+monitoring as a whole (each monitoring's `paused` and its task), and it
+stays paused until the person resumes it after the topic stops; pausing stays
+allowed. Another frequency, range, limit or wording is never coverage and goes
+through its own proposal. The activation applier also keeps an already active
+identical version as it is (`reused: true`) instead of installing a copy.
+Evidence: `server/test/sourceGoalProjectCompatibilityDb.test.ts` (both orders,
+duplicate and concurrent approvals, the approval/takeover race). It
+returns
 no candidate title/body/summary/reason, Source query/name or config text to the
 model, even when a person can read those in the Project. Human content-read ACL
 is not model egress authorization. The HTTP reader view remains ACL-filtered;
@@ -2256,13 +2539,40 @@ failure/retry behavior rather than being reclassified as a monitoring pause.
 
 ## Confirmed information monitoring schedule (P2)
 
-An optional strict `config.schedule` adds collection_time, stop_time, digest_time
-and recent_window_candidates to the immutable configuration. Times are local to
-config.timezone; collection < stop, and the next-day Digest time precedes the next
-collection time. These are editable suggestions, with no instance defaults that
+An optional strict `config.schedule` adds digest_time and recent_window_candidates
+to the immutable configuration, plus when it collects: either the original daily
+window (collection_time, stop_time; collection < stop, and the next-day Digest time
+precedes the next collection time) or `collection`, any `ScheduleSpec`
+(every N minutes, several times a day, weekdays, month days, cron, a start or end,
+or one collection at a later time, unlike a check now; after its last slot nothing
+is due and monitoring stays on; accepted after a one-time slot has passed, nothing
+is due). A rule keeps its own zone (`schedule.collection.timezone`: one monitoring may
+collect on Tokyo time, another on New York time, each across DST on its own wall
+clock); config.timezone is the Project's day boundary instead — its local days,
+daily totals and digest — shared by all of the Project's monitorings
+(`assertProjectMonitoringClock`) and never moved by a rule. The daily window
+(`collection_time`/`stop_time`) is read in config.timezone. Schedule control reads a
+one-time time given without a zone in the current rule's zone (else
+config.timezone). Every slot of a rule is one collection (`run_kind` `slot`,
+identified by its instant, dispatching until the next slot and at most one day);
+the daily window's collection stays the local day's one `daily` operation. The
+Digest is separate from collection: it still recommends from each complete local
+day at digest_time, and the daily limits bound all of a day's collections
+together. These are editable suggestions, with no instance defaults that
 authorize calls. Scope proposals retain owner approval and independent Sources
-activation/bind/history dependencies; direct details PATCH cannot carry schedule,
-timezone, scope, evidence depth or increased caps. Schedule confirmation checks the
+activation/bind/history dependencies; direct details PATCH cannot carry
+timezone, scope, evidence depth or increased caps. It may carry a new `schedule`
+for a monitoring that already collects automatically ([ADR 0039](../decisions/0039-project-collaboration-scheduled-work.md)
+§1): any Project writer changes when it collects in place, in any zone of its own
+rule, with the same day boundary and digest time and no larger recent window; the version records them
+(`created_by_user_id`), the schedule row runs as them from then on (`user_id`,
+read live by the heartbeat, so leaving the Project blocks the next slot with
+`permission_changed`), a paused monitoring stays paused, and a pending timing-only
+activation draft for the replaced version is superseded. Turning automatic
+collection on, a new day boundary or digest time stay the owner's activation proposal.
+A resume also runs as the person who resumed it; a pause hands nothing over.
+The Project's sources view offers writers a frequency choice for this.
+Schedule confirmation checks the
 existing Digest owner, installs Sources due state and activates only that accepted
 configuration atomically. Manual-only confirmation stays paused.
 
@@ -2294,6 +2604,41 @@ check/daily coordinator closes; it is not a complete-day snapshot. Coverage is
 coarse and shared; individual relevance/read feedback remains private. The Agent
 status action retains its P1 content-free projection.
 
+
+Schedule control (`project_monitoring`, [Automations](../modules/automations.md#schedule-control-coverage))
+changes when it collects only by drafting this same activation proposal
+(`ProjectMonitoringService.propose`, the scope path) with the new rule stored as
+`schedule.collection` (its time zone becomes the configuration's); it is answered
+as waiting for the owner and nothing changes until it is accepted. The card
+(`proposed_content`, title "Change when Project monitoring collects") states the
+new and the current timing, and the monitoring state exposes the confirmed
+`schedule.rule`, `digest_time` and a pending `schedule.proposed`, which the
+Project's reading view shows. A timing-only acceptance reuses the approved
+history plan and relevance rule, and a paused monitoring stays paused. A slot
+reached while a collection still runs waits for it (retry_after, same slot);
+missed slots collapse into one collection that continues from the last recent
+cutoff; a rule past its end leaves nothing due until a new rule or a check now.
+Pause/resume and a one-off check use `project.monitoring.state.update` and
+`project.monitoring.run.start`; neither moves a slot still ahead. A resume keeps
+a due slot while its dispatch window is open (`monitoringDispatchUntil`); a slot
+whose window closed while paused, or a rule that ended meanwhile, is not
+collected late: the task moves to the rule's next slot from now, or nothing due
+(`setMonitoringPausedLocked`).
+
+Who the proposal is placed for (`projects/monitoring/reviewPlacement.ts`): a
+drafter who may decide it (the Project owner, a Space owner/admin; for a details
+proposal also a reviewer) keeps it in their conversation (its visibility and
+creating Run). A Project writer who may not has it placed in the Project
+(`space_shared`, no creating Run), so the Project owner reads and decides it
+while nothing of the writer's private chat or of a Room without the owner is
+linked or shown; with nobody able to decide it who reads the Project, nothing is
+drafted and the pending proposal stays. Drafting needs Source management or,
+for a writer of the Source's own Project, its owner's offer for Project
+monitoring (see Project resource grants): beyond the offer nothing is drafted
+and the Source owner is asked first. An in-place retime makes the writer the
+person it runs as, so only one within the offer changes it in place; anyone else
+gets the request. Schedule control tells someone who may do neither so
+(`schedule_source_owner_required`) instead of a not-found.
 
 ## Generic monitoring Sources and fixed page observations (P3)
 
@@ -2493,10 +2838,15 @@ remains a reader action scoped to the authenticated person.
 Option scores can only be written while the Decision Case is open.
 
 Decision Case commands retain Project writer authority, Case/Thread content
-visibility and the original open/decided/commitment constraints. The delivery
+visibility and the original open/decided/commitment constraints. Before returning
+a stored receipt, every Decision Case command rechecks current access to any
+referenced Case or source Threads. The delivery
 command joins the canonical Task writer in the operation transaction; it creates
-one delivery Task and records its commitment link atomically. Replay checks the
-current Case visibility before returning historical metadata. Active Project
+one delivery Task and records its commitment link atomically. After successful
+delivery, the same idempotency key and input replay the original HTTP 201
+receipt with the delivery Task ID after rechecking that the Project is active
+and the caller can still write to both the Project and the Case. A new key for
+an already delivered Commitment returns HTTP 409 once admitted. Active Project
 fences, locked membership/content authority, domain changes, mandatory operation
 audit and receipts share the core transaction. Named domain refusals are typed;
 unknown helper errors are not reflected or cached as validation failures.

@@ -13,10 +13,10 @@ export type ReadingTopicFilter = { id: string; selection: 'important' | 'all' }
 
 /** Transports server pages; never derives membership, grouping, counts or cursors.
  * A topic filter is part of every request and cursor, like view and search. */
-export function useReading(spaceId: string | null, projectId?: string, view: 'pending' | 'read' | 'all' = 'pending', q = '', limit = 30, topic?: ReadingTopicFilter, sort: 'newest' | 'oldest' = 'newest', favorite?:'only') {
+export function useReading(spaceId: string | null, projectId?: string, view: 'pending' | 'read' | 'all' = 'pending', q = '', limit = 30, topic?: ReadingTopicFilter, sort: 'newest' | 'oldest' = 'newest', favorite?:'only', origin?: 'following' | 'material' | 'supply') {
   const topicId = topic?.id
   const topicSelection = topic ? topic.selection : undefined
-  const key = JSON.stringify([spaceId, projectId, view, q, limit, topicId, topicSelection, sort, favorite])
+  const key = JSON.stringify([spaceId, projectId, view, q, limit, topicId, topicSelection, sort, favorite, origin])
   const current = useRef(key)
   current.current = key
   const generation = useRef(0)
@@ -49,7 +49,7 @@ export function useReading(spaceId: string | null, projectId?: string, view: 'pe
     try {
       const wanted = windowSize ?? limit
       const read = (size: number, after?: string) => informationDigestsApi.reading(
-        spaceId, { favorite, view, q: q || undefined, limit: size, cursor: after, topic: topicId, topic_selection: topicSelection, sort: sort === 'newest' ? undefined : sort }, projectId, { signal: controller.signal },
+        spaceId, { favorite, view, q: q || undefined, limit: size, cursor: after, topic: topicId, topic_selection: topicSelection, sort: sort === 'newest' ? undefined : sort, origin: projectId ? origin : undefined }, projectId, { signal: controller.signal },
       )
       let next = await read(Math.min(100, wanted), cursor)
       if (!active()) return
@@ -78,7 +78,7 @@ export function useReading(spaceId: string | null, projectId?: string, view: 'pe
       if (transport.current?.controller === controller) transport.current = null
       if (active()) setLoading(false)
     }
-  }, [spaceId, projectId, view, q, limit, topicId, topicSelection, sort, favorite, key])
+  }, [spaceId, projectId, view, q, limit, topicId, topicSelection, sort, favorite, origin, key])
   useEffect(() => {
     const owner = mutationOwner.current
     retainedWindow.current = null

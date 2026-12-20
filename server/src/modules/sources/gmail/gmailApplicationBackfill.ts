@@ -1,5 +1,6 @@
 // A manual turn selects mail. The private application Run interprets it again.
 // Only a committed release from the owner's own on-demand Gmail action can contribute.
+import { processingSummary } from "./gmailApplicationResults.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { GMAIL_AGENT_READ_PURPOSE, GMAIL_CONSENT_ID, liveGmailConsentSql } from "./gmailAgentReadGrants.js";
 import type { GmailBackfillItem } from "./gmailAgentReads.js";
@@ -27,12 +28,15 @@ export async function readApplicationBackfillSelection(db: Queryable, scope: Sco
   return { readIds: rows.map(row => row.id), items: [...items.values()] };
 }
 
-export async function queueApplicationBackfill(db: Queryable, scope: Scope, digestId: string, items: GmailBackfillItem[]) {
+export async function queueApplicationBackfill(db: Queryable, scope: Scope, digestId: string, items: GmailBackfillItem[], recheck: boolean) {
   const inserted = await db.query(`INSERT INTO gmail_digest_mail_items
     (digest_id,google_message_id,space_id,owner_user_id,received_at,recorded_at,status,updated_at,backfill_sent)
     SELECT $1,m.id,$2,$3,m.received_at,now(),'pending',now(),m.sent
       FROM jsonb_to_recordset($4::jsonb) AS m(id varchar,received_at timestamptz,sent boolean)
-    ON CONFLICT (digest_id,google_message_id) DO NOTHING`, [digestId, scope.spaceId, scope.owner, JSON.stringify(items)]);
+    ON CONFLICT (digest_id,google_message_id) DO UPDATE SET status='pending',reason=NULL,attempts=0,
+      processing_results='{}',last_delivery_id=NULL,updated_at=now(),backfill_sent=excluded.backfill_sent
+      WHERE $5 AND gmail_digest_mail_items.status IN ('done','failed')
+        AND gmail_digest_mail_items.received_at=excluded.received_at`, [digestId, scope.spaceId, scope.owner, JSON.stringify(items), recheck]);
   if (inserted.rowCount) await db.query("UPDATE gmail_digests SET next_run_at=NULL WHERE id=$1 AND status='active'", [digestId]);
 }
 
@@ -53,10 +57,10 @@ export async function applicationBackfillReport(db: Queryable, scope: { spaceId:
   if (!card) return null;
   const selected = await readApplicationBackfillSelection(db, { ...scope, connectionId: card.gmail_connection_id, runId: card.created_by_run_id }, { readIds: card.backfill.read_ids }, card.include_sent);
   if (selected.readIds.length !== card.backfill.read_ids.length || selected.items.length !== card.backfill.message_count) return null;
-  const items = (await db.query<{ message_id: string; status: string; reason: string | null; shared_facts_posted: number }>(
-    `SELECT m.id AS message_id,COALESCE(i.status,'unavailable') AS status,i.reason,
+  const items = (await db.query<{ message_id: string; status: string; processing_results: Record<string,string>; reason: string | null; shared_facts_posted: number }>(
+    `SELECT m.id AS message_id,COALESCE(i.status,'unavailable') AS status,i.reason,COALESCE(i.processing_results,'{}'::jsonb) AS processing_results,
         (SELECT count(*)::int FROM gmail_application_shared_results s WHERE s.digest_id=$1 AND s.google_message_id=m.id AND s.posted_at IS NOT NULL) AS shared_facts_posted
        FROM unnest($2::varchar[]) AS m(id) LEFT JOIN gmail_digest_mail_items i ON i.digest_id=$1 AND i.google_message_id=m.id
       ORDER BY i.received_at DESC NULLS LAST,m.id`, [card.id, selected.items.map(item => item.id)])).rows;
-  return { proposal_id: cardId, items };
+  return { proposal_id: cardId, items: items.map(({ processing_results, ...item }) => ({ ...item, ...processingSummary({processing_results, reason: item.reason}) })) };
 }

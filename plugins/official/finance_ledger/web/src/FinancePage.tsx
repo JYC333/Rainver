@@ -45,47 +45,53 @@ function todayDate(): string {
 // ── Shared styles (quiet operational UI) ─────────────────────────────────────
 
 const panelStyle: CSSProperties = {
-  border: '1px solid #e5e5e5', borderRadius: 8, padding: '14px 16px', background: '#fff',
+  border: '1px solid var(--border)', borderRadius: 'var(--radius)', overflowX: 'auto', padding: '14px 16px', background: 'var(--card)',
 }
 const panelTitleStyle: CSSProperties = {
-  fontSize: 11, fontWeight: 600, color: '#888', textTransform: 'uppercase',
+  fontSize: 11, fontWeight: 600, color: 'var(--muted-foreground)', textTransform: 'uppercase',
   letterSpacing: '0.05em', margin: '0 0 10px',
 }
 const tableStyle: CSSProperties = {
   width: '100%', borderCollapse: 'collapse', fontSize: 13,
 }
 const thStyle: CSSProperties = {
-  textAlign: 'left', padding: '4px 8px', color: '#999', fontWeight: 500,
-  borderBottom: '1px solid #eee', fontSize: 12, whiteSpace: 'nowrap',
+  textAlign: 'left', padding: '4px 8px', color: 'var(--muted-foreground)', fontWeight: 500,
+  borderBottom: '1px solid var(--border)', fontSize: 12, whiteSpace: 'nowrap',
 }
 const tdStyle: CSSProperties = {
-  padding: '5px 8px', borderBottom: '1px solid #f4f4f4', verticalAlign: 'top',
+  padding: '5px 8px', borderBottom: '1px solid var(--border)', verticalAlign: 'top',
 }
-const monoStyle: CSSProperties = { fontFamily: 'ui-monospace, monospace', whiteSpace: 'nowrap' }
+const monoStyle: CSSProperties = { fontFamily: 'var(--font-mono)', whiteSpace: 'nowrap' }
 const inputStyle: CSSProperties = {
-  padding: '5px 8px', borderRadius: 6, border: '1px solid #ddd', fontSize: 13,
-  fontFamily: 'inherit', boxSizing: 'border-box',
+  padding: '5px 8px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)', fontSize: 13,
+  minWidth: 0, color: 'var(--foreground)', background: 'var(--input)', fontFamily: 'inherit', boxSizing: 'border-box',
 }
+// Override the inline variants only while disabled. The host supplies the disabled cursor.
+const buttonStates = `
+  [&_button:enabled]:cursor-pointer
+  [&_button:disabled]:bg-muted! [&_button:disabled]:text-muted-foreground!
+  [&_button:disabled]:border-border! [&_button:disabled]:border-dashed!
+`
 const buttonStyle: CSSProperties = {
-  padding: '5px 12px', borderRadius: 6, border: '1px solid #ddd', background: '#fff',
-  cursor: 'pointer', fontSize: 13, whiteSpace: 'nowrap',
+  padding: '5px 12px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)', background: 'var(--card)',
+  fontSize: 13, whiteSpace: 'nowrap',
 }
 const primaryButtonStyle: CSSProperties = {
-  ...buttonStyle, background: '#1976d2', borderColor: '#1976d2', color: '#fff', fontWeight: 500,
+  ...buttonStyle, background: 'var(--primary)', borderColor: 'var(--primary)', color: 'var(--primary-foreground)', fontWeight: 500,
 }
 const importButtonStyle: CSSProperties = {
   ...buttonStyle, background: 'var(--card)', color: 'var(--card-foreground)', borderColor: 'var(--border)',
 }
-const errorTextStyle: CSSProperties = { color: '#b71c1c', fontSize: 13 }
+const errorTextStyle: CSSProperties = { color: 'var(--destructive)', fontSize: 13 }
 
 function statusBadge(status: string): CSSProperties {
   const colors: Record<string, [string, string]> = {
-    posted: ['#e8f5e9', '#2e7d32'],
-    proposed: ['#fff8e1', '#b28704'],
-    draft: ['#f5f5f5', '#777'],
-    voided: ['#fbe9e7', '#b71c1c'],
+    posted: ['color-mix(in srgb, var(--success) 12%, var(--card))', 'var(--success)'],
+    proposed: ['color-mix(in srgb, var(--warning) 12%, var(--card))', 'var(--warning)'],
+    draft: ['var(--muted)', 'var(--muted-foreground)'],
+    voided: ['color-mix(in srgb, var(--destructive) 12%, var(--card))', 'var(--destructive)'],
   }
-  const [bg, fg] = colors[status] ?? ['#f5f5f5', '#777']
+  const [bg, fg] = colors[status] ?? ['var(--muted)', 'var(--muted-foreground)']
   return {
     background: bg, color: fg, borderRadius: 10, padding: '1px 8px',
     fontSize: 11, fontWeight: 600, display: 'inline-block',
@@ -297,7 +303,7 @@ function AccountsPanel({
             <option value="personal">Personal (mine)</option>
           </select>
           {owner === 'personal' && (
-            <label style={{ fontSize: 12, color: '#555', display: 'flex', gap: 6, alignItems: 'center' }}>
+            <label style={{ fontSize: 12, color: 'var(--foreground)', display: 'flex', gap: 6, alignItems: 'center' }}>
               <input
                 type="checkbox"
                 checked={visibleToSpace}
@@ -310,7 +316,7 @@ function AccountsPanel({
           {error && <span style={errorTextStyle}>{error}</span>}
         </div>
       )}
-      {accounts.length === 0 && <div style={{ fontSize: 13, color: '#bbb' }}>No accounts yet</div>}
+      {accounts.length === 0 && <div style={{ fontSize: 13, color: 'var(--muted-foreground)' }}>No accounts yet</div>}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
         {accounts.map((account) => {
           const depth = account.name.split(':').length - 1
@@ -321,21 +327,21 @@ function AccountsPanel({
               onClick={() => onSelect(selected ? null : account.id)}
               title={account.closed_at ? `Closed ${account.closed_at}` : `Opened ${account.opened_at}`}
               style={{
-                textAlign: 'left', border: 'none', cursor: 'pointer', fontSize: 13,
+                textAlign: 'left', border: 'none', fontSize: 13,
                 padding: '3px 6px', paddingLeft: 6 + depth * 12, borderRadius: 5,
-                background: selected ? '#e8f0fe' : 'transparent',
-                color: account.closed_at ? '#bbb' : selected ? '#1565c0' : '#444',
+                background: selected ? 'var(--accent)' : 'transparent',
+                color: account.closed_at ? 'var(--muted-foreground)' : selected ? 'var(--accent-foreground)' : 'var(--foreground)',
                 textDecoration: account.closed_at ? 'line-through' : 'none',
               }}
             >
               {account.display_name ?? account.name.split(':').pop()}
-              <span style={{ color: '#ccc', marginLeft: 6, fontSize: 11 }}>
+              <span style={{ color: 'var(--muted-foreground)', marginLeft: 6, fontSize: 11 }}>
                 {account.display_name ? account.name : account.name.split(':')[0]}
               </span>
               {account.owner_user_id && (
                 <span
                   title={account.visibility === 'private' ? 'Personal account, hidden from other members' : 'Personal account'}
-                  style={{ marginLeft: 6, fontSize: 10, background: '#f0f4ff', color: '#4a68a8', borderRadius: 8, padding: '0 6px', fontWeight: 600 }}
+                  style={{ marginLeft: 6, fontSize: 10, background: 'var(--accent)', color: 'var(--accent-foreground)', borderRadius: 'var(--radius)', padding: '0 6px', fontWeight: 600 }}
                 >
                   {account.visibility === 'private' ? 'personal 🔒' : 'personal'}
                 </span>
@@ -379,9 +385,9 @@ function CommoditiesPanel({
     <div style={panelStyle}>
       <h3 style={panelTitleStyle}>Commodities</h3>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-        {commodities.length === 0 && <span style={{ fontSize: 13, color: '#bbb' }}>None yet</span>}
+        {commodities.length === 0 && <span style={{ fontSize: 13, color: 'var(--muted-foreground)' }}>None yet</span>}
         {commodities.map((commodity) => (
-          <span key={commodity.id} style={{ ...monoStyle, fontSize: 12, background: '#f4f4f4', borderRadius: 5, padding: '2px 8px' }}>
+          <span key={commodity.id} style={{ ...monoStyle, fontSize: 12, background: 'var(--muted)', borderRadius: 5, padding: '2px 8px' }}>
             {commodity.symbol}
           </span>
         ))}
@@ -508,7 +514,7 @@ function TransactionEditor({
   ])]
 
   return (
-    <div style={{ ...panelStyle, background: '#fafcff', borderColor: '#cfe0f5' }}>
+    <div style={{ ...panelStyle, background: 'var(--muted)', borderColor: 'var(--primary)' }}>
       <h3 style={panelTitleStyle}>New transaction</h3>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
         <input aria-label="Date" value={date} onChange={(e) => setDate(e.target.value)} style={{ ...inputStyle, width: 110 }} />
@@ -517,7 +523,7 @@ function TransactionEditor({
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         {postings.map((posting, index) => (
-          <div key={index} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <div key={index} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <select
               aria-label={`Posting ${index + 1} account`}
               value={posting.accountId}
@@ -556,7 +562,7 @@ function TransactionEditor({
             </select>
             <button
               aria-label={`Remove posting ${index + 1}`}
-              style={{ ...buttonStyle, padding: '3px 8px', color: '#999' }}
+              style={{ ...buttonStyle, padding: '3px 8px', color: 'var(--muted-foreground)' }}
               onClick={() => setPostings((rows) => rows.filter((_, i) => i !== index))}
               disabled={postings.length <= 2}
             >
@@ -565,14 +571,14 @@ function TransactionEditor({
           </div>
         ))}
       </div>
-      <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center' }}>
+      <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center', flexWrap: 'wrap' }}>
         <button style={buttonStyle} onClick={() => setPostings((rows) => [...rows, { ...emptyPosting(), commodity: defaultCurrency }])}>
           + Posting
         </button>
         <div style={{ flex: 1 }} />
         {error && <span style={errorTextStyle}>{error}</span>}
         <button style={buttonStyle} onClick={onCancel}>Cancel</button>
-        <button style={{ ...primaryButtonStyle, opacity: saving ? 0.6 : 1 }} disabled={saving} onClick={() => void submit()}>
+        <button style={primaryButtonStyle} disabled={saving} onClick={() => void submit()}>
           Post transaction
         </button>
       </div>
@@ -587,7 +593,7 @@ function TransactionsTable({ transactions }: { transactions: FinanceTransaction[
     <div style={panelStyle}>
       <h3 style={panelTitleStyle}>Transactions</h3>
       {transactions.length === 0 ? (
-        <div style={{ fontSize: 13, color: '#bbb' }}>No transactions yet</div>
+        <div style={{ fontSize: 13, color: 'var(--muted-foreground)' }}>No transactions yet</div>
       ) : (
         <table style={tableStyle}>
           <thead>
@@ -649,7 +655,7 @@ function AccountLedger({
       </div>
       {visibilityError && <div style={{ ...errorTextStyle, marginBottom: 6 }}>{visibilityError}</div>}
       {postings.length === 0 ? (
-        <div style={{ fontSize: 13, color: '#bbb' }}>No posted entries</div>
+        <div style={{ fontSize: 13, color: 'var(--muted-foreground)' }}>No posted entries</div>
       ) : (
         <table style={tableStyle}>
           <tbody>
@@ -694,9 +700,9 @@ function BalancesPanel({
             onClick={() => onScopeChange(candidate.id)}
             style={{
               ...buttonStyle, padding: '2px 8px', fontSize: 12,
-              background: scope === candidate.id ? '#e8f0fe' : '#fff',
-              color: scope === candidate.id ? '#1565c0' : '#555',
-              borderColor: scope === candidate.id ? '#a8c4ee' : '#ddd',
+              background: scope === candidate.id ? 'var(--accent)' : 'var(--card)',
+              color: scope === candidate.id ? 'var(--accent-foreground)' : 'var(--foreground)',
+              borderColor: scope === candidate.id ? 'var(--primary)' : 'var(--border)',
             }}
           >
             {candidate.label}
@@ -704,7 +710,7 @@ function BalancesPanel({
         ))}
       </div>
       {balances.length === 0 ? (
-        <div style={{ fontSize: 13, color: '#bbb' }}>No posted balances</div>
+        <div style={{ fontSize: 13, color: 'var(--muted-foreground)' }}>No posted balances</div>
       ) : (
         <table style={tableStyle}>
           <tbody>
@@ -739,14 +745,14 @@ function ValidationPanel({
         <button style={{ ...buttonStyle, padding: '2px 8px', fontSize: 12 }} onClick={onValidate}>Run checks</button>
       </div>
       {checkedAt === null ? (
-        <div style={{ fontSize: 13, color: '#bbb' }}>Not checked yet</div>
+        <div style={{ fontSize: 13, color: 'var(--muted-foreground)' }}>Not checked yet</div>
       ) : errors.length === 0 ? (
-        <div style={{ fontSize: 13, color: '#2e7d32' }}>No validation errors</div>
+        <div style={{ fontSize: 13, color: 'var(--success)' }}>No validation errors</div>
       ) : (
         <ul style={{ margin: 0, paddingLeft: 18 }}>
           {errors.map((error, index) => (
             <li key={index} style={{ ...errorTextStyle, marginBottom: 4 }}>
-              <span style={{ ...monoStyle, fontSize: 11, background: '#fdecea', borderRadius: 4, padding: '1px 5px', marginRight: 6 }}>
+              <span style={{ ...monoStyle, fontSize: 11, background: 'color-mix(in srgb, var(--destructive) 12%, var(--card))', borderRadius: 4, padding: '1px 5px', marginRight: 6 }}>
                 {error.code}
               </span>
               {error.directive_id ? `entry ${error.directive_id}` : ''}
@@ -810,26 +816,26 @@ function ImportEntryRow({
   }
 
   return (
-    <li style={{ padding: '8px 0', borderTop: '1px solid #eee', fontSize: 13 }}>
+    <li style={{ padding: '8px 0', borderTop: '1px solid var(--border)', fontSize: 13 }}>
       <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
-        <span style={{ color: '#999', fontSize: 12 }}>line {entry.source_lineno}</span>
+        <span style={{ color: 'var(--muted-foreground)', fontSize: 12 }}>line {entry.source_lineno}</span>
         <span style={{ fontWeight: 600 }}>{IMPORT_STATUS_LABEL[entry.status]}</span>
-        <span style={{ color: '#777' }}>{entry.entry_type}{entry.entry_date ? ` · ${entry.entry_date}` : ''}</span>
+        <span style={{ color: 'var(--muted-foreground)' }}>{entry.entry_type}{entry.entry_date ? ` · ${entry.entry_date}` : ''}</span>
       </div>
-      <pre style={{ ...monoStyle, fontSize: 12, whiteSpace: 'pre-wrap', background: '#f7f7f7', borderRadius: 6, padding: '6px 8px', margin: '6px 0' }}>
+      <pre style={{ ...monoStyle, fontSize: 12, whiteSpace: 'pre-wrap', background: 'var(--muted)', borderRadius: 'var(--radius-md)', padding: '6px 8px', margin: '6px 0' }}>
         {entry.raw_text}
       </pre>
       {entry.errors.length > 0 && (
         <ul style={{ margin: '4px 0', paddingLeft: 18 }}>
           {entry.errors.map((entryError, index) => (
-            <li key={index} style={entry.status === 'imported' || entry.status === 'excluded' ? { color: '#8a6d00' } : errorTextStyle}>
+            <li key={index} style={entry.status === 'imported' || entry.status === 'excluded' ? { color: 'var(--warning)' } : errorTextStyle}>
               {entryError.code}: {entryError.message}
             </li>
           ))}
         </ul>
       )}
       {entry.status === 'pending_mapping' && entry.missing_commodities.length > 0 && (
-        <div style={{ color: '#8a6d00' }}>
+        <div style={{ color: 'var(--warning)' }}>
           Add {entry.missing_commodities.join(', ')} in Commodities, then retry the import.
         </div>
       )}
@@ -838,7 +844,7 @@ function ImportEntryRow({
           {entry.missing_accounts.map((name) => (
             <label key={name} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <span style={{ ...monoStyle, fontSize: 12 }}>{name}</span>
-              <span style={{ color: '#999' }}>→</span>
+              <span style={{ color: 'var(--muted-foreground)' }}>→</span>
               <select
                 aria-label={`Account for ${name}`}
                 value={mapping[name] ?? ''}
@@ -864,7 +870,7 @@ function ImportEntryRow({
         </div>
       )}
       {entry.status === 'needs_review' && (
-        <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+        <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
           <button style={buttonStyle} disabled={busy} onClick={() => void run(() => onReview(entry.id, 'duplicate'))}>
             Same record, skip
           </button>
@@ -1011,7 +1017,7 @@ function ImportPanel({
       )}
       {result && (
         <div style={{ marginTop: 12, fontSize: 13 }}>
-          <div style={{ color: '#2e7d32' }}>{importSummaryLine(result)}</div>
+          <div style={{ color: 'var(--success)' }}>{importSummaryLine(result)}</div>
           {result.errors.length > 0 && (
             <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
               {result.errors.map((entryError: FinanceLedgerError, index: number) => (
@@ -1061,7 +1067,7 @@ function ImportPanel({
 function ExportPanel({ content, onDone }: { content: string; onDone: () => void }) {
   const [copied, setCopied] = useState(false)
   return (
-    <div style={{ ...panelStyle, background: '#fafcff', borderColor: '#cfe0f5' }}>
+    <div style={{ ...panelStyle, background: 'var(--muted)', borderColor: 'var(--primary)' }}>
       <div style={{ display: 'flex', alignItems: 'center' }}>
         <h3 style={{ ...panelTitleStyle, flex: 1 }}>Beancount export</h3>
         <button
@@ -1076,7 +1082,7 @@ function ExportPanel({ content, onDone }: { content: string; onDone: () => void 
         </button>
         <button style={{ ...buttonStyle, padding: '2px 8px', fontSize: 12 }} onClick={onDone}>Close</button>
       </div>
-      <pre style={{ ...monoStyle, fontSize: 12, whiteSpace: 'pre-wrap', background: '#f7f7f7', borderRadius: 6, padding: 12, maxHeight: 320, overflow: 'auto', margin: 0 }}>
+      <pre style={{ ...monoStyle, fontSize: 12, whiteSpace: 'pre-wrap', background: 'var(--muted)', borderRadius: 'var(--radius-md)', padding: 12, maxHeight: 320, overflow: 'auto', margin: 0 }}>
         {content}
       </pre>
     </div>
@@ -1150,7 +1156,7 @@ function FinanceLedgerView({ api, book, books, onSelectBook, onCreateBook }: {
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null
 
   return (
-    <div style={{ maxWidth: 1080, margin: '0 auto', padding: '28px 24px' }}>
+    <div className={buttonStates} style={{ maxWidth: 1080, margin: '0 auto', padding: '28px 24px' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 18, flexWrap: 'wrap' }}>
         <BookToolbar books={books} activeBookId={book.id} onSelect={onSelectBook} onCreate={onCreateBook} />
         <div style={{ flex: 1 }} />
@@ -1205,8 +1211,8 @@ function FinanceLedgerView({ api, book, books, onSelectBook, onCreateBook }: {
         </div>
       )}
 
-      <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
-        <div style={{ width: 260, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
+        <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 16 }}>
           <AccountsPanel
             accounts={accounts}
             commodities={commodities}
@@ -1308,17 +1314,17 @@ function FinancePage({ host }: { host: FinanceWebHost }) {
   const activeBook = books.find((book) => book.id === activeBookId) ?? null
 
   if (!booksLoaded) {
-    return <div style={{ padding: 40, color: '#bbb', fontSize: 14 }}>Loading…</div>
+    return <div style={{ padding: 40, color: 'var(--muted-foreground)', fontSize: 14 }}>Loading…</div>
   }
 
   if (!activeBook) {
     return (
-      <div style={{ maxWidth: 560, margin: '60px auto', padding: '0 24px' }}>
+      <div className={buttonStates} style={{ maxWidth: 560, margin: '60px auto', padding: '0 24px' }}>
         <BookToolbar books={books} activeBookId={null} onSelect={setActiveBookId} onCreate={createBook} />
         {booksError ? (
           <div style={{ ...errorTextStyle, marginTop: 16 }}>{booksError}</div>
         ) : (
-          <p style={{ color: '#666', fontSize: 14, marginTop: 16 }}>
+          <p style={{ color: 'var(--muted-foreground)', fontSize: 14, marginTop: 16 }}>
             Create your first book to start recording accounts and transactions.
           </p>
         )}

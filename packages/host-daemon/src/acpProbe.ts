@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { acpRuntimeInfo, isAcpAuthRequiredError, type RuntimeAuthMethod, type RuntimeOptionChoice, type RuntimeOptions, type RuntimeSessionConfigOption } from "@rainver/protocol";
+import { acpRuntimeInfo, isAcpAuthRequiredError, parseAcpWireConfigOptions, type RuntimeAuthMethod, type RuntimeOptionChoice, type RuntimeOptions, type RuntimeSessionConfigOption } from "@rainver/protocol";
 import { terminalAuthAvailable } from "./terminalAuth.js";
 import { helperProcessEnv } from "./providerBinding.js";
 import { killProcessGroup } from "./processGroup.js";
@@ -70,34 +70,6 @@ export function parseAcpPromptCapabilities(resultValue: unknown): RuntimeOptions
   };
 }
 
-function selectChoice(value: unknown, group: string | null): RuntimeOptionChoice | null {
-  const entry = record(value);
-  const id = stringOrNull(entry.value);
-  if (!id) return null;
-  return {
-    value: id,
-    name: stringOrNull(entry.name),
-    description: stringOrNull(entry.description),
-    group,
-  };
-}
-
-function selectChoices(value: unknown): RuntimeOptionChoice[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item) => {
-    const entry = record(item);
-    if (Array.isArray(entry.options)) {
-      const group = stringOrNull(entry.name) ?? stringOrNull(entry.group);
-      return entry.options.flatMap((choice) => {
-        const parsed = selectChoice(choice, group);
-        return parsed ? [parsed] : [];
-      });
-    }
-    const parsed = selectChoice(entry, null);
-    return parsed ? [parsed] : [];
-  });
-}
-
 /** ACP defaults a missing method type to protocol-driven Agent Auth. */
 export function parseAcpAuthMethods(value: unknown): RuntimeAuthMethod[] {
   if (!Array.isArray(value)) return [];
@@ -121,28 +93,48 @@ export function parseAcpAuthMethods(value: unknown): RuntimeAuthMethod[] {
 /** Defensive ACP-wire parser, exported so the protocol shape is testable without spawning a CLI. */
 export function parseAcpSessionOptions(resultValue: unknown): RuntimeOptions {
   const result = record(resultValue);
-  const configOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
-  const parsed = configOptions.flatMap((value): RuntimeSessionConfigOption[] => {
-    const option = record(value);
-    const id = stringOrNull(option.id);
-    const name = stringOrNull(option.name) ?? id;
-    if (!id || !name) return [];
-    const base = {
-      id,
-      name,
-      description: stringOrNull(option.description),
-      category: stringOrNull(option.category),
-    };
-    if (option.type === "boolean" && typeof option.currentValue === "boolean") {
-      return [{ ...base, type: "boolean", current_value: option.currentValue }];
-    }
-    if (option.type === "select" && typeof option.currentValue === "string") {
-      return [{ ...base, type: "select", current_value: option.currentValue, options: selectChoices(option.options) }];
-    }
-    return [];
-  });
+  return { config_options: parseAcpWireConfigOptions(result.configOptions) };
+}
 
-  return { config_options: parsed };
+/**
+ * Parses Cursor's `cursor/list_available_models` ACP extension result into a
+ * canonical `model` select option. These values live in Cursor's parameterized
+ * model identifier space (`clientCapabilities._meta.parameterizedModelPicker`),
+ * never in its legacy `variants` space (`default[]`). Returns null when the
+ * runtime reported no valid models; never synthesizes or hardcodes choices.
+ */
+export function parseCursorAvailableModels(resultValue: unknown): RuntimeSessionConfigOption | null {
+  const result = record(resultValue);
+  if (!Array.isArray(result.models)) return null;
+  const seen = new Set<string>();
+  const choices: RuntimeOptionChoice[] = [];
+  for (const item of result.models) {
+    if (choices.length >= 500) break;
+    const entry = record(item);
+    const value = stringOrNull(entry.value);
+    if (!value || value.length > 256 || seen.has(value)) continue;
+    seen.add(value);
+    const name = stringOrNull(entry.name);
+    choices.push({
+      value,
+      name: name ? name.slice(0, 256) : null,
+      description: null,
+      group: null,
+    });
+  }
+  if (choices.length === 0) return null;
+  const currentValue = choices.some((choice) => choice.value === "default")
+    ? "default"
+    : choices[0]!.value;
+  return {
+    id: "model",
+    name: "Model",
+    description: null,
+    category: "model",
+    type: "select",
+    current_value: currentValue,
+    options: choices,
+  };
 }
 
 export { isAcpAuthRequiredError } from "@rainver/protocol";
@@ -325,8 +317,15 @@ export function probeAcpOptions(
     // ACP session setup succeeded, independently of any native login file.
     let authenticateTried = false;
     let sessionRequestId = 2;
+    let cursorModelsTried = false;
+    let cursorModelsRequestId = 5;
+    let savedSessionError: unknown = undefined;
+    let authRetryTarget: "session" | "cursor_models" = "session";
     const openSession = () => {
       send({ jsonrpc: "2.0", id: sessionRequestId, method: "session/new", params: { cwd, mcpServers: [] } });
+    };
+    const requestCursorModels = () => {
+      send({ jsonrpc: "2.0", id: cursorModelsRequestId, method: "cursor/list_available_models", params: {} });
     };
     const stderrTail = () => {
       const text = stderr.trim();
@@ -433,7 +432,18 @@ export function probeAcpOptions(
               continue;
             }
             authenticateTried = true;
+            authRetryTarget = "session";
             send({ jsonrpc: "2.0", id: 3, method: "authenticate", params: { methodId: agentMethod.id } });
+            continue;
+          }
+          // Cursor 2026.12.15 enforces workspace trust inside `session/new`
+          // before returning `configOptions`. Probes must never trust a temp
+          // dir or pass `--trust`; ask Cursor's session-free ACP extension on
+          // the same initialized process instead.
+          if (message.error && !isAcpAuthRequiredError(message.error) && runtimeKey === "acp_cursor" && !cursorModelsTried) {
+            savedSessionError = message.error;
+            cursorModelsTried = true;
+            requestCursorModels();
             continue;
           }
           const parsed = parseAcpSessionProbeResult(message.result, message.error, authMethods, promptCapabilities);
@@ -443,6 +453,41 @@ export function probeAcpOptions(
               ? `session/new failed with a reason other than auth_required and initialize advertised no auth method: ${JSON.stringify(message.error)}`
               : undefined,
           );
+          continue;
+        }
+        if (message.id === cursorModelsRequestId && cursorModelsTried) {
+          const agentMethod = authMethods.find((method) => method.type === "agent");
+          if (message.error && !authenticateTried && agentMethod && isAcpAuthRequiredError(message.error)) {
+            if (options.authenticate === false) {
+              finish({
+                config_options: [],
+                auth_methods: authMethods,
+                session_available: false,
+                ...(promptCapabilities ? { prompt_capabilities: promptCapabilities } : {}),
+              });
+              continue;
+            }
+            authenticateTried = true;
+            authRetryTarget = "cursor_models";
+            send({ jsonrpc: "2.0", id: 3, method: "authenticate", params: { methodId: agentMethod.id } });
+            continue;
+          }
+          const modelOption = !message.error ? parseCursorAvailableModels(message.result) : null;
+          if (modelOption) {
+            finish({
+              config_options: [modelOption],
+              auth_methods: authMethods,
+              session_available: null,
+              ...(promptCapabilities ? { prompt_capabilities: promptCapabilities } : {}),
+            });
+            continue;
+          }
+          const fallbackReason = message.error
+            ? `cursor/list_available_models failed after session/new error: ${JSON.stringify(message.error)}`
+            : "cursor/list_available_models returned no selectable models after session/new error";
+          const parsed = parseAcpSessionProbeResult(undefined, savedSessionError, authMethods, promptCapabilities);
+          if (parsed !== null) onFailure?.(fallbackReason);
+          finish(parsed, parsed === null ? fallbackReason : undefined);
           continue;
         }
         if (message.id === 3) {
@@ -455,6 +500,11 @@ export function probeAcpOptions(
               session_available: false,
               ...(promptCapabilities ? { prompt_capabilities: promptCapabilities } : {}),
             });
+            continue;
+          }
+          if (authRetryTarget === "cursor_models") {
+            cursorModelsRequestId = 6;
+            requestCursorModels();
             continue;
           }
           sessionRequestId = 4;
@@ -479,6 +529,7 @@ export function probeAcpOptions(
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           ...(terminalAuthAvailable() ? { auth: { terminal: true } } : {}),
+          ...(runtimeKey === "acp_cursor" ? { _meta: { parameterizedModelPicker: true } } : {}),
           session: { configOptions: { boolean: {} } },
         },
         clientInfo: { name: "rainver-host", version: "1" },

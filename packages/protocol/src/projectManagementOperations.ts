@@ -22,7 +22,7 @@ export const PROJECT_MANAGEMENT_SCHEMAS={
  'project.update.report':{input:z.object({...project,summary:z.string().trim().min(1).max(8000)}).strict(),output},
  'project.update.undo':{input:z.object({...project,event_id:id}).strict(),output},
  'project.create':{input:z.object({name:text,setup:z.literal('phd_application').optional(),description:optionalText,current_focus:optionalText,settings_json:z.record(z.unknown()).nullish().transform(v=>v??{}),goal:optionalText,scope_included:optionalText,scope_excluded:optionalText,success_definition:optionalText,constraints:optionalText,assumptions:optionalText}).strict(),output},
- 'project.member.add':{input:z.object({...project,user_id:id,role:z.enum(['viewer','member','owner']).default('member')}).strict(),output:output.extend({pending_mailbox_approval:z.literal(true).optional()})},
+ 'project.member.add':{input:z.object({...project,user_id:id,role:z.enum(['viewer','member','owner']).default('member')}).strict(),output},
  'project.member.remove':{input:z.object({...project,user_id:id}).strict(),output},
  'project.brief.create':{input:ProjectBriefVersionWriteRequestSchema.extend(project).strict(),output},
  'project.brief.submit_review':{input:z.object({...project,version_id:id}).strict(),output},

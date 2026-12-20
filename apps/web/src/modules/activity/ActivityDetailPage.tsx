@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../agent_work/workLinks'
 import { useCallback, useEffect, useState, useRef, useSyncExternalStore } from 'react'
 import { useMountedSession } from '../../hooks/useMountedSession'
 import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
@@ -20,7 +21,7 @@ import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { proposalTitle } from '../memory/proposalTitle'
 import { ActivityRecordBadges } from './ActivityRecordBadges'
-import { activityDestination, hasOperationalAlertTarget, isActivityPointer, readActivityPointers } from './activityPointers'
+import { activityDestination, activityText, hasOperationalAlertTarget, isActivityPointer, readActivityPointers } from './activityPointers'
 
 export default function ActivityDetailPage() {
   const { activityId = '' } = useParams()
@@ -116,7 +117,7 @@ function ActivityDetail({ activityId }: { activityId: string }) {
         <>
         <Card className="p-5 space-y-4">
           <div className="flex flex-wrap justify-between gap-2">
-            <h1 className="text-lg font-semibold tracking-tight">{row.title ?? row.source_type}</h1>
+            <h1 className="text-lg font-semibold tracking-tight">{activityText(row, t).title ?? row.source_type}</h1>
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs text-muted-foreground">{formatDateTime(row.created_at)}</span>
               <ContentAccessControl resourceType="activity" resourceId={row.id} ownerUserId={row.owner_user_id ?? row.user_id} />
@@ -126,12 +127,12 @@ function ActivityDetail({ activityId }: { activityId: string }) {
           <div className="flex flex-wrap gap-1.5 items-center">
             <ActivityRecordBadges record={row} pointers={pointers} />
             {row.source_run_id && (
-              <Link to={`/runs/${row.source_run_id}`} className="text-xs text-accent-foreground hover:underline">
-                {t('activity_ui.detail.open_run')}
+              <Link to={sourceWorkPath(row.source_run_id)} className="text-xs text-accent-foreground hover:underline">
+                {t('work_ui.view_source')}
               </Link>
             )}
           </div>
-          <p className="text-sm whitespace-pre-wrap">{row.content}</p>
+          <p className="text-sm whitespace-pre-wrap">{activityText(row, t).content}</p>
           {destination && (
             <Button size="sm" variant="outline" asChild>
               <Link to={destination.path}>{t(destination.label)}</Link>

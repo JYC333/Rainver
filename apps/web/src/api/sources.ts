@@ -559,28 +559,37 @@ export const sourcesApi = {
     get<SourcePostProcessingBriefingDetail>(`/sources/briefings/${encodeURIComponent(channelId)}/${encodeURIComponent(date)}`, options),
 }
 
+const monitoringStatePath=(projectId:string,monitoringId?:string|null,offset?:number)=>{
+  const query=new URLSearchParams();
+  if(offset!==undefined)query.set('offset',String(offset));
+  if(monitoringId)query.set('monitoring_id',monitoringId);
+  const search=query.toString();
+  return `/projects/${encodeURIComponent(projectId)}/information-monitoring${search?`?${search}`:''}`;
+};
 export const projectMonitoringApi = {
-  reconcile:async(projectId:string,key:string=crypto.randomUUID())=>{
-    const receipt=await commandReceipt('project.monitoring.reconcile',{project_id:projectId},key)
+  // A Project may keep several monitorings (ADR 0039 §3): `monitoringId` names the one read or changed (default: its oldest).
+  reconcile:async(projectId:string,monitoringId?:string|null,key:string=crypto.randomUUID())=>{
+    const receipt=await commandReceipt('project.monitoring.reconcile',{project_id:projectId,...(monitoringId?{monitoring_id:monitoringId}:{})},key)
     // Stopped work is reconciled either way; an active coordinator still needs the person to wait or cancel.
-    if(receipt.coordinator_active)throw new Error('Coordinator or child Run is still active; wait or cancel the child Run before retrying')
-    return get<ProjectMonitoringState>(`/projects/${encodeURIComponent(receipt.project_id)}/information-monitoring`,{spaceId:receipt.space_id})
+    if(receipt.coordinator_active)throw new Error('Earlier research work is still active. Wait for it to finish, or stop it, before retrying.')
+    return get<ProjectMonitoringState>(monitoringStatePath(receipt.project_id,monitoringId),{spaceId:receipt.space_id})
   },
-  state:(projectId:string,offset=0)=>get<ProjectMonitoringState>(`/projects/${projectId}/information-monitoring?offset=${offset}`),
+  state:(projectId:string,offset=0,monitoringId?:string|null)=>get<ProjectMonitoringState>(monitoringStatePath(projectId,monitoringId,offset)),
   setup:(projectId:string,query:string,provider_key:'arxiv'|'rss'|'atom'|'web_page'='arxiv',key:string=crypto.randomUUID())=>
     commandReceipt('project.monitoring.source.setup',{project_id:projectId,query,provider_key,idempotency_key:key},key),
   propose:(projectId:string,config:ProjectMonitoringConfig,active:string|null,key:string=crypto.randomUUID())=>
     commandReceipt('project.monitoring.proposal.create',{project_id:projectId,config,expected_active_version_id:active,idempotency_key:key},key),
-  details:async(projectId:string,body:{expected_version_id:string;recommendation_count:number;language:string},key:string=crypto.randomUUID())=>{
+  details:async(projectId:string,body:{expected_version_id:string;recommendation_count?:number;language?:string;schedule?:NonNullable<ProjectMonitoringConfig['schedule']>},monitoringId?:string|null,key:string=crypto.randomUUID())=>{
     const result=await callOperation('project.monitoring.details.update',{project_id:projectId,...body},key);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Monitoring details command did not complete');
-    const state=await get<ProjectMonitoringState>(`/projects/${encodeURIComponent(result.data.project_id)}/information-monitoring`,{spaceId:result.data.space_id});
+    const state=await get<ProjectMonitoringState>(monitoringStatePath(result.data.project_id,monitoringId),{spaceId:result.data.space_id});
     if(!state.active)throw new Error('Monitoring version no longer available');return state.active;
   },
-  paused:async(projectId:string,versionId:string,paused:boolean,key:string=crypto.randomUUID())=>{
+  // The version names its monitoring; only that one is paused or resumed.
+  paused:async(projectId:string,versionId:string,paused:boolean,monitoringId?:string|null,key:string=crypto.randomUUID())=>{
     const result=await callOperation('project.monitoring.state.update',{project_id:projectId,expected_version_id:versionId,paused},key);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Monitoring state command did not complete');
-    return get<ProjectMonitoringState>(`/projects/${encodeURIComponent(result.data.project_id)}/information-monitoring`,{spaceId:result.data.space_id});
+    return get<ProjectMonitoringState>(monitoringStatePath(result.data.project_id,monitoringId),{spaceId:result.data.space_id});
   },
   run:(projectId:string,version:MonitoringVersion,kind:'initial'|'check'='initial',key:string=crypto.randomUUID())=>
     commandReceipt('project.monitoring.run.start',{project_id:projectId,version_id:version.id,config_hash:version.config_hash,kind,idempotency_key:key},key),
@@ -612,7 +621,6 @@ export const sourceGoalsApi={
  findCreation:(key:string,projectId:string|null,options:RequestOptions={})=>get<{goal_id:string|null;space_id?:string}>(`/sources/goal-setup/begin/${encodeURIComponent(key)}${projectId?`?project_id=${encodeURIComponent(projectId)}`:''}`,options),
  message:(goal_id:string,content:string,idempotency_key:string,options:RequestOptions={},execution?:{search_path?:'agent'|'api';agent_id?:string;runtime_profile_id?:string;session_config?:import('@rainver/protocol').RuntimeSessionConfigSelection[]})=>goalCall('source.goal.setup.message',{goal_id,content,idempotency_key,...execution},options),
  /** Maps a Monitor to a topic; the receipt names the goal (`goal_id`). */
- legacy:(channel_id:string,options:RequestOptions={})=>goalCall('source.goal.setup.legacy',{channel_id},options),
  /** One goal control. The preview is queued as a Job; its result appears on the goal (`previews`). */
  action:(id:string,action:SourceGoalAction,body:Record<string,unknown>={},options:RequestOptions={})=>goalCall(SOURCE_GOAL_ACTION_OPERATIONS[action],{goal_id:id,...body} as never,options),
  /** A binding stopped because its Source changed: the Source as it is now and what changed (see the server's reconfirm.ts). */

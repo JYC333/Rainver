@@ -1,4 +1,7 @@
 import { execFileSync, type ExecFileSyncOptions } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { inject } from "vitest";
 import "./sharedPostgres.js";
 import { verificationPostgres } from "./verificationPostgres.js";
@@ -18,9 +21,19 @@ export function postgresFixtureCommand(connectionUri: string) {
     container,
     user: identity[1]!,
     env: container ? process.env : { ...process.env, PGHOST: endpoint.hostname, PGHOSTADDR: endpoint.hostname, PGPORT: endpoint.port },
-    exec(command: "psql" | "pg_dump" | "pg_restore", args: string[], options?: Pick<ExecFileSyncOptions, "input">): Buffer {
+    exec(command: "psql" | "pg_dump" | "pg_restore", args: string[], options?: Pick<ExecFileSyncOptions, "input" | "maxBuffer">): Buffer {
       const bufferOptions = { ...options, encoding: null };
       if (container) return execFileSync("docker", ["exec", "-i", container, command, ...identity, ...args], bufferOptions);
+      // --list exits after the archive header. A large synchronous stdin write
+      // can then fail with EPIPE even though pg_restore read the entire TOC.
+      if (command === "pg_restore" && args.includes("--list") && options?.input) {
+        const dir = mkdtempSync(join(tmpdir(), "rainver-pg-list-"));
+        try {
+          const archive = join(dir, "fixture.dump");
+          writeFileSync(archive, options.input);
+          return execFileSync(command, [...managedArgs, ...identity, ...args, archive], {encoding: null, maxBuffer: options.maxBuffer});
+        } finally { rmSync(dir, {recursive: true, force: true}); }
+      }
       return execFileSync(command, [...managedArgs, ...identity, ...args], bufferOptions);
     },
   };

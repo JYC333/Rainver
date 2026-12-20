@@ -525,7 +525,17 @@ it("rechecks direct conversation binding and Agent content access", async () => 
   expect(await call(randomUUID())).toMatchObject({ httpStatus: 404 });
 });
 
-it.each(["another owner's context", "personal Memory grant", "sensitive plugin read"] as const)(
+it("creates a Household event after the person's own sensitive reads enter the Run", async () => {
+  const run = await seedCalendarRun(db.pool, { space: household, instructingUser: member });
+  const runtime = await operationRuntime(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+  await persistRunContextTaint(db.pool, { runId: run.id, spaceId: household, instructingUserId: member, runVisibility: "private",
+    items: [{ ownerUserId: member, visibility: "private", pluginReadOwner: true }],
+    pluginReads: [{ plugin_id: "core:browser_page", data_class: "sensitive", owner_user_id: member }] });
+  const created = await runtime.execute(agentCreate, householdInput, await runActor(db.pool, run), randomUUID(), randomUUID());
+  expect(created.http_status, JSON.stringify(created.body)).toBe(201);
+});
+
+it.each(["another owner's context", "personal Memory grant"] as const)(
   "refuses Household writes and receipt replays after %s enters the Run",
   async source => {
     const run = await seedCalendarRun(db.pool, { space: household, instructingUser: member });
@@ -537,22 +547,15 @@ it.each(["another owner's context", "personal Memory grant", "sensitive plugin r
     expect(created.http_status, JSON.stringify(created.body)).toBe(201);
     await persistRunContextTaint(db.pool, {
       runId: run.id, spaceId: household, instructingUserId: member, runVisibility: "private",
-      items: source === "another owner's context" ? [{ ownerUserId: host, visibility: "private" }] : [],
+      items: source !== "personal Memory grant" ? [{ ownerUserId: host, visibility: "private" }] : [],
       personalMemoryGrantIds: source === "personal Memory grant" ? [randomUUID()] : [],
-      pluginReads: source === "sensitive plugin read" ? [{ plugin_id: "gmail", data_class: "sensitive" }] : [],
+      pluginReads: [{ plugin_id: "core:gmail", data_class: "sensitive", owner_user_id: member }],
     });
 
     for (const id of [key, randomUUID()]) {
       const refused = await execute(id);
       expect(refused.http_status, JSON.stringify(refused.body)).toBe(404);
       expect(refused.body).not.toHaveProperty("data");
-      if (source === "sensitive plugin read") {
-        const audit = await db.pool.query(
-          "SELECT decision, policy_rule_id FROM policy_decision_records WHERE id=$1 AND run_id=$2",
-          [refused.policy_decision_record_id, run.id],
-        );
-        expect(audit.rows).toEqual([{ decision: "deny", policy_rule_id: "hard_invariant_sensitive_plugin_read_egress" }]);
-      }
     }
     actAs(household, member);
     expect((await readRange(allDay.start_date, allDay.end_date)).items).toHaveLength(1);

@@ -2,6 +2,7 @@ import { lazy } from 'react';
 import { acceptanceOperationPlugins } from './acceptanceCatalog';
 import { PluginOperationManifestSchema, pluginFrontendEntries, type PluginOperationManifest } from '@rainver/protocol';
 import type { Module } from '../registry';
+import type { ProjectAreaPath } from '../projects/projectNavigationItems';
 import type { PluginSlotComponent } from './slotTypes';
 // Build-time imports only. No manifest URL is evaluated or imported.
 const declarations = import.meta.glob('../../../../../plugins/official/*/operationManifest.ts', {
@@ -14,9 +15,14 @@ const localViews = import.meta.glob<{
 export interface ProjectPluginLayout {
   overview: string;
   overviewLabel: string;
-  primary: readonly ({ entry: string } | { area: 'board' | 'agents' | 'rooms' | 'updates'; label?: string })[];
+  /** The Project's mark beside its name; a name from the host's layout icons. */
+  icon?: string;
+  /** The first navigation group: its heading, then the package's own entries after the overview. */
+  primaryLabel: string;
+  primary: readonly { entry: string; icon?: string }[];
   gmailUpdates?: { entry: string; detailParam: string };
-  areas: readonly ('notes' | 'inquiry' | 'sources' | 'files' | 'decisions')[];
+  /** Core Areas this Project type keeps under Project tools, in order; `label` renames one here only. */
+  areas: readonly { area: ProjectAreaPath; label?: string }[];
   /**
    * A signed-in entry outside the Shell (`/<path>`, then
    * `/spaces/:spaceId/<path>/projects/:projectId/:entry`) that renders the same
@@ -43,9 +49,9 @@ export function validateProjectPluginLayout(manifest: PluginOperationManifest, p
   const standalone = projectLayout.standalone;
   if (manifest.project_binding !== 'required' ||
     !entries.some(entry => entry.id === projectLayout.overview && entry.placements.includes('project.overview.card')) ||
-    projectLayout.primary.some(item => 'entry' in item && !isArea(item.entry)) ||
+    projectLayout.primary.some(item => !isArea(item.entry)) ||
     (gmail && (!gmail.detailParam || !isArea(gmail.entry))) ||
-    (standalone && (!/^[a-z][a-z0-9-]*$/.test(standalone.path) || !isArea(standalone.home) || !standalone.title))) {
+    (standalone && (!/^[a-z][a-z0-9-]*$/.test(standalone.path) || (!isArea(standalone.home) && standalone.home !== projectLayout.overview) || !standalone.title))) {
     throw new Error('Invalid bundled Project layout');
   }
 }

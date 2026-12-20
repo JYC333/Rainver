@@ -20,11 +20,14 @@ export async function enqueueDueSourcePostProcessingRules(
       // The job and the advance of `next_run_at` land in one transaction.
       // Do not advance after the enqueue commits. A failed advance would
       // leave the job behind, and the next tick would enqueue the same fire.
-      await withQueryableTransaction(db, async (client) => {
+      const fired = await withQueryableTransaction(db, async (client) => {
+        // Concurrent sweeps and a reschedule meet on the rule and task locks: only the slot still due fires, once.
+        const claimed = await new PgSourcePostProcessingRepository(client).claimDueRule(rule.space_id, rule.id, rule.next_run_at as string | Date, new Date().toISOString());
+        if (!claimed) return false;
         await new PgJobQueueRepository(client).enqueue({
           job_type: SOURCE_POST_PROCESSING_EVENT_JOB_TYPE,
           space_id: rule.space_id,
-          user_id: rule.created_by_user_id,
+          user_id: rule.responsible_user_id,
           agent_id: rule.agent_id,
           payload: {
             trigger_type: "schedule",
@@ -32,9 +35,10 @@ export async function enqueueDueSourcePostProcessingRules(
             source_channel_id: rule.source_channel_id,
           },
         });
-        await new PgSourcePostProcessingRepository(client).recordRuleFire(rule.space_id, rule.id);
+        await new PgSourcePostProcessingRepository(client).recordRuleFire(rule.space_id, rule.id, rule.next_run_at as string | Date);
+        return true;
       });
-      enqueued += 1;
+      if (fired) enqueued += 1;
     } catch {
       // Leave scheduler state unchanged when the fire could not be recorded.
     }

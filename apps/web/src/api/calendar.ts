@@ -1,4 +1,4 @@
-import type { CalendarEvent, CalendarList, CalendarRange, OperationInput, OperationOutput } from '@rainver/protocol'
+import type { CalendarEvent, CalendarList, CalendarRange, PhdCalendarTask, OperationInput, OperationOutput } from '@rainver/protocol'
 import { operationAt } from './operations'
 import { get } from './transport'
 
@@ -25,6 +25,8 @@ export const calendarApi = {
     }
     return [...items.values()]
   },
+  applicationTasks: (spaceId: string, range: Omit<CalendarRange, 'limit' | 'offset' | 'cursor'>, signal: AbortSignal) =>
+    get<{items: PhdCalendarTask[]}>(`/calendar/application-tasks?${new URLSearchParams(range)}`, {spaceId, signal}),
   create: (spaceId: string, fields: EventFields, key: string) =>
     operationAt<OperationOutput<'calendar.event.create'>>('POST', collection, fields, key, { spaceId }),
   update: (spaceId: string, id: string, fields: EventChanges, key: string) =>

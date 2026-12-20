@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../agent_work/workLinks'
 import { useCallback, useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
@@ -18,6 +19,7 @@ import { PreviewBadge, UrgencyBadge } from '../../components/PreviewBadge'
 import { ScopeBadge } from '../../components/ScopeBadge'
 import { EgressReviewNotice, isGrantDerivedProposal } from './EgressReviewNotice'
 import { codePatchAcceptOptions } from './codePatchConfirm'
+import { cardChoiceKind } from './cardChoice'
 import { acceptRefusalKey, decisionOpenOutsideConversation } from './acceptOutcome'
 import {
   TYPE_FILTERS,
@@ -305,9 +307,10 @@ export default function ProposalsPage() {
                 <div className="flex gap-1.5 shrink-0">
                   {awaitingRevision(p)
                     ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`} state={detailState}>{t('knowledge_ui.memory_revision.revise_link')}</Link></Button>
-                    // Its Agent and model are chosen on the card (ADR 0036): accepted where the choice is shown.
-                    : p.chosen_on_card
-                      ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`} state={detailState}>{t('gmail_ui.execution.choose_link')}</Link></Button>
+                    // Something is chosen on the card (ADR 0036) — a monitor's mailbox, or an Agent and model: accepted
+                    // on its detail, where that choice is shown.
+                    : cardChoiceKind(p)
+                      ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`} state={detailState}>{t(cardChoiceKind(p) === 'mailbox' ? 'gmail_ui.monitors.choose_link' : 'gmail_ui.execution.choose_link')}</Link></Button>
                       : <Button size="sm" variant="success" onClick={() => decide(p.id, 'accept')}>Accept</Button>}
                   <Button size="sm" variant="destructive" onClick={() => decide(p.id, 'reject')}>Reject</Button>
                 </div>
@@ -327,8 +330,8 @@ export default function ProposalsPage() {
               {p.preview && <PreviewBadge />}
               {p.expired && <Badge variant="destructive">{t('knowledge_ui.proposal_card.expired')}</Badge>}
               {p.created_by_run_id && (
-                <Link to={`/runs/${p.created_by_run_id}`} className="text-xs text-accent-foreground hover:underline">
-                  {t('knowledge_ui.proposal_card.from_run')}
+                <Link to={sourceWorkPath(p.created_by_run_id)} className="text-xs text-accent-foreground hover:underline">
+                  {t('work_ui.view_source')}
                 </Link>
               )}
             </div>

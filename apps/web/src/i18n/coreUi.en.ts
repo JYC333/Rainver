@@ -1,6 +1,7 @@
 /** UI copy: App frame, shared UI components, graph and editor defaults. */
 export const coreUiEn = {
   core_ui: {
+    save_status: { saving: 'Saving…', saved: 'Saved', dirty: 'Unsaved', error: 'Save failed', retry: 'Retry' },
     error_boundary: {
       title: 'This page encountered an error',
       retry: 'Try again',
@@ -136,11 +137,11 @@ export const coreUiEn = {
       empty_block: '(empty block)',
       version_history: 'Version history',
       loading: 'Loading…',
-      run: 'run',
       hide: 'Hide',
       changes: 'Changes',
       restore: 'Restore',
       no_history: 'No history yet.',
+      ai_work: 'source work',
       ai_edited_before: 'AI edited this note (',
       ai_edited_after: '). Review the change or roll it back.',
       undo_ai: 'Undo AI change',

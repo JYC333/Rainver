@@ -2,16 +2,20 @@ import type { CliStdioController } from "./localCliExecution.js";
 import {
   acpAgentAuthMethodId,
   acpRuntimeInfo,
+  loginEmbeddedInState,
   isAcpAuthRequiredError,
+  isCursorVariantModelValue as isCursorVariantModelString,
+  parseAcpWireConfigOptions,
   type CanonicalModelUsage,
   type CanonicalUsage,
+  type RuntimeSessionConfigOption,
 } from "@rainver/protocol";
 // The phase dispatcher stays hand-rolled. No SDK hook reproduces its
 // start()-independent, phase-named anomaly handling. Wire shapes are
 // checked against the SDK's schema types.
 import type { PermissionOption, ContentBlock } from "@agentclientprotocol/sdk";
 export type { ContentBlock } from "@agentclientprotocol/sdk";
-import { modelUsageFromAcpQuota, usageFromAcp, usageFromClaudeResult } from "./cliRuntimeMeasurement.js";
+import { claudeCacheLifetime, modelUsageFromAcpQuota, usageFromAcp, usageFromClaudeResult } from "./cliRuntimeMeasurement.js";
 import { runtimeModelFallbackNotice } from "./runtimeModelFallback.js";
 import { decidePermission, type PermissionDecisionRecord } from "./runPermissionPolicy.js";
 import {
@@ -129,6 +133,7 @@ export function createCliConversationController(input: {
    */
   attributed_model?: string | null;
   on_protocol_event?: (event: Record<string, unknown>) => void;
+  on_usage_checkpoint?: (usage: CanonicalUsage) => void;
   on_model_selected?: (model: string | null) => void;
   /**
    * The runtime's own report, on the main session of this launch's prompt, that a response came from another
@@ -155,6 +160,16 @@ export function createCliConversationController(input: {
 }
 
 type Send = (message: Record<string, unknown>) => void;
+
+/**
+ * Cursor's legacy `variants` ACP picker formats selectable model ids with a
+ * bracketed variant suffix (e.g. `default[]`, `sonnet-4[thinking=high]`),
+ * whereas its parameterized picker (`clientCapabilities._meta.parameterizedModelPicker`)
+ * uses bare model names matching `cursor/list_available_models`.
+ */
+export function isCursorVariantModelValue(value: unknown): boolean {
+  return typeof value === "string" && isCursorVariantModelString(value);
+}
 
 /** Between `session/new` (2) and the first `session/set_config_option` (3.xx); never a prompt id (4+). */
 const AUTHENTICATE_REQUEST_ID = 2.5;
@@ -206,12 +221,14 @@ export class AcpController implements CliStdioController {
   private answerMessageId: string | null = null;
   private answerInterrupted = false;
   private usage: CanonicalUsage | null = null;
+  private cacheLifetime?: 300 | 3600;
   private claudeReceipts = new Set<string>();
   private claudePromptUsage: CanonicalUsage | null = null;
   private modelUsage: CanonicalModelUsage[] = [];
   private selectedModel: string | null;
   private reportedUsageModel: string | null = null;
   private replyModels = new Set<string>();
+  private answerModels = new Set<string>();
   private reportedFallback = false;
   private acp: import("@rainver/protocol").AcpRuntimeInfo | null = null;
   private sendLive: Send | null = null;
@@ -259,6 +276,7 @@ export class AcpController implements CliStdioController {
     on_thought_delta?: (delta: string) => void;
     attributed_model?: string | null;
     on_protocol_event?: (event: Record<string, unknown>) => void;
+  on_usage_checkpoint?: (usage: CanonicalUsage) => void;
   on_model_selected?: (model: string | null) => void;
     on_model_fallback?: (report: { title: string; description: string | null }) => void;
     on_permission_decision?: (record: PermissionDecisionRecord) => void;
@@ -269,6 +287,14 @@ export class AcpController implements CliStdioController {
   start(send: Send): void {
     this.sendLive = send;
     this.phaseStartedAt = Date.now();
+    // Cursor 2026.12.10/2026.12.15 switch between `parameterized` (matching
+    // `cursor/list_available_models`) and legacy `variants` (`default[]`) based
+    // on `clientCapabilities._meta.parameterizedModelPicker`. Keep legacy
+    // variant mode only when this Run explicitly asks for a saved variant id.
+    const cursorParameterized = this.input.runtime_key === "acp_cursor"
+      && !this.input.session_config?.some(
+        (selection) => selection.category === "model" && isCursorVariantModelValue(selection.value),
+      );
     send({
       jsonrpc: "2.0",
       id: 1,
@@ -278,7 +304,10 @@ export class AcpController implements CliStdioController {
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
-          _meta: { terminal_output: true },
+          _meta: {
+            terminal_output: true,
+            ...(cursorParameterized ? { parameterizedModelPicker: true } : {}),
+          },
           subagents: {},
           session: { configOptions: { boolean: {} }, compaction: {}, notices: {} },
           // Only where the runtime's question tool depends on it:
@@ -477,11 +506,18 @@ export class AcpController implements CliStdioController {
       if (this.input.conversation_managed_model) {
         const model = this.advertisedConfigOptions.find(option => option.category === "model" && option.type === "select");
         // Default is a Rainver picker choice. Send it only when it is also an
-        // actual adapter option; otherwise use the session's own model.
-        const defaultOptionId = model && configChoiceValues(model).includes("default") ? stringField(model, "id") : null;
+        // actual adapter option; older Cursor adapters in variants mode expose
+        // `default[]` instead of `default`.
+        const choices = model ? configChoiceValues(model) : [];
+        const defaultValue = choices.includes("default")
+          ? "default"
+          : this.input.runtime_key === "acp_cursor" && choices.includes("default[]")
+            ? "default[]"
+            : null;
+        const defaultOptionId = model && defaultValue ? stringField(model, "id") : null;
         this.input.session_config = this.input.session_config?.flatMap(selection => {
           if (selection.category !== "model" || selection.value !== "default") return [selection];
-          return defaultOptionId ? [{ ...selection, id: defaultOptionId }] : [];
+          return defaultOptionId && defaultValue ? [{ ...selection, id: defaultOptionId, value: defaultValue }] : [];
         });
       }
       if (!this.sendNextConfig(send, closeStdin)) {
@@ -511,9 +547,16 @@ export class AcpController implements CliStdioController {
         && configChoiceValues(appliedOption).includes(appliedOption.currentValue)
         && (aliasNamesChoice(appliedOption, appliedOption.currentValue, String(selection.value))
           || (selection.fallback_to_default && appliedOption.currentValue !== this.aliasPreviousValue));
-      const runtimeDefault = this.input.conversation_managed_model && selection.category === "model"
-        && selection.value === "default" && typeof appliedOption?.currentValue === "string"
-        && appliedOption.currentValue.length > 0;
+      // Non-Cursor adapters may resolve `default` to a concrete model id, but
+      // echoing the unchanged previous concrete model is never confirmation.
+      // Cursor's own `default` / `default[]` choices confirm verbatim.
+      const runtimeDefault = this.input.conversation_managed_model
+        && this.input.runtime_key !== "acp_cursor"
+        && selection.category === "model"
+        && selection.value === "default"
+        && typeof appliedOption?.currentValue === "string"
+        && appliedOption.currentValue.length > 0
+        && appliedOption.currentValue !== this.aliasPreviousValue;
       if (!appliedOption || appliedOption.type !== selection.type
         || appliedOption.category !== selection.category
         || (appliedOption.currentValue !== selection.value && !resolvedAlias && !runtimeDefault)) {
@@ -564,6 +607,7 @@ export class AcpController implements CliStdioController {
       const usage = withClaudeCacheTtl(reportedUsage, this.claudePromptUsage);
       this.claudePromptUsage = null;
       this.usage = addUsage(this.usage, usage);
+      if (this.canReadClaudeReceipts() && reportedUsage && this.usage) this.input.on_usage_checkpoint?.(this.usage);
       const reportedModels = this.input.attributed_model ? [] : modelUsageFromAcpQuota(result._meta, this.input.runtime_key);
       for (const row of reportedModels) {
         if ((row.usage.output_tokens ?? 0) > 0) this.replyModels.add(row.model);
@@ -643,12 +687,14 @@ export class AcpController implements CliStdioController {
         return;
       }
       if (update.sessionUpdate === "tool_call") this.answerInterrupted = true;
+      if (update.sessionUpdate === "compaction_update" && update.status === "completed") this.cacheLifetime = undefined;
       this.captureSubscriptionQuota(params, update);
       const actualModel = stringField(record(update._meta), "_claude/model");
       if (actualModel && /^[\w./:[\]-]{1,256}$/.test(actualModel) && actualModel !== "default") {
         if (this.phase === "prompt" && update.sessionUpdate === "agent_message_chunk") {
           this.replyModels.add(actualModel);
         }
+        if (this.phase === "prompt" && this.prompted) this.answerModels.add(actualModel);
         this.reportedUsageModel = actualModel;
         if (!this.input.attributed_model) this.input.on_model_selected?.(actualModel);
       }
@@ -748,6 +794,9 @@ export class AcpController implements CliStdioController {
     const modelUsage = this.claudePromptUsage
       ? addModelUsage(this.modelUsage, fallbackModel && fallbackModel !== "default" ? fallbackModel : null, this.claudePromptUsage)
       : this.modelUsage;
+    const observedSessionConfigOptions: RuntimeSessionConfigOption[] = this.completed && !this.error
+      ? parseAcpWireConfigOptions(this.advertisedConfigOptions)
+      : [];
     return {
       completed: this.completed,
       acp: this.acp,
@@ -761,6 +810,7 @@ export class AcpController implements CliStdioController {
       text: this.text,
       reply_model: this.sentPromptCount === 1 && !this.askedUser && !this.yieldRequested && !this.reportedFallback
         && this.replyModels.size === 1 ? [...this.replyModels][0] : undefined,
+      answer_models: [...this.answerModels],
       single_text_reply: this.singleTextReply && this.sentPromptCount === 1 && !this.askedUser && !this.yieldRequested,
       // A prompted session is durable. An account failure cannot disprove
       // the durability of an existing session, even before initialize replies.
@@ -773,8 +823,12 @@ export class AcpController implements CliStdioController {
       context_window: this.contextWindow,
       usage_updates: { count: this.usageUpdates, used_total: this.usageUpdatesUsedTotal },
       acp_prompt_count: this.sentPromptCount,
+      ...(this.cacheLifetime ? { cache_ttl_seconds: this.cacheLifetime } : {}),
+      prompt_sent: this.prompted,
+      last_phase: this.phase,
       asked_user: this.askedUser,
       ...(this.droppedConfig.length ? { dropped_session_config: [...this.droppedConfig] } : {}),
+      ...(observedSessionConfigOptions.length ? { observed_session_config_options: observedSessionConfigOptions } : {}),
     };
   }
 
@@ -938,7 +992,7 @@ export class AcpController implements CliStdioController {
         return this.sendNextConfig(send, closeStdin);
       }
       this.fail(
-        `${this.label()} ACP did not advertise value '${String(selection.value)}' for session option '${selection.id}'`,
+        `${this.label()} ACP did not advertise value '${String(selection.value)}' for session option '${selection.id}'${this.unshareableLoginHint(selection)}`,
         closeStdin,
       );
       return true;
@@ -986,6 +1040,18 @@ export class AcpController implements CliStdioController {
       },
     });
     return true;
+  }
+
+  /**
+   * Why a native-login model the person can see in their own CLI is missing
+   * here: this version keeps its accounts in the store that also holds its
+   * sessions, which no isolated Agent session may open (B68).
+   */
+  private unshareableLoginHint(selection: AcpSessionConfigSelection): string {
+    const version = this.acp?.version;
+    if (selection.category !== "model" || this.input.attributed_model || !version
+      || !loginEmbeddedInState(getRuntimeAdapterSpec(this.input.runtime_key)?.credentials.state, version)) return "";
+    return `. ${this.label()} ${version} stores its accounts together with its sessions, so isolated Agent sessions cannot use accounts signed in on the Host. To use this model, add its vendor as a Model Provider and bind this Agent to it, then switch this conversation's backend in its model settings or start a new conversation; no other model was used`;
   }
 
   /** `session/new`, or `session/resume` for a bound conversation; sent again after `authenticate`. */
@@ -1172,7 +1238,10 @@ export class AcpController implements CliStdioController {
     const usage = usageFromClaudeResult(record(result.usage));
     if (!usage) return;
     this.claudeReceipts.add(id);
+    if (usage.cache_creation_input_tokens) this.cacheLifetime = claudeCacheLifetime(record(result.usage));
     this.claudePromptUsage = addUsage(this.claudePromptUsage, usage);
+    const cumulative = addUsage(this.usage, this.claudePromptUsage);
+    if (cumulative) this.input.on_usage_checkpoint?.(cumulative);
   }
 
   private captureSubscriptionQuota(

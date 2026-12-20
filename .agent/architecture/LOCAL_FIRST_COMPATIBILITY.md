@@ -182,7 +182,7 @@ the server behind a short-lived proxy lease.
 | Drafts (knowledge, decision, note) | User-resolved conflict if diverged; present a diff |
 | Active memory / proposal apply / policy / Project Folder | No offline apply; queue and submit when online |
 
-Do not prematurely introduce CRDT or operational transform. The current user scale and sync surface do not justify the complexity. Start with version-based conflict detection and user-prompted resolution where needed.
+Personal Notes use Yjs for independent block edits under server version checks. See [Sync and conflicts](../modules/sync-and-conflicts.md).
 
 ---
 
@@ -190,7 +190,7 @@ Do not prematurely introduce CRDT or operational transform. The current user sca
 
 The following are explicitly out of scope for this system:
 
-- **CRDT** — premature for current scale and object types
+- **CRDT outside personal Notes**
 - **Full event sourcing** — not the current storage model; adding it retroactively is high risk
 - **Full offline agent execution** — violates policy enforcement and memory authority boundaries
 - **Full mobile database sync** — no current mobile client; design when the need is concrete
@@ -204,7 +204,7 @@ These absences must not influence current implementation decisions.
 ## 10. Current constraint
 
 Local-first compatibility is a **preservation constraint** on schema and API
-design. There is no local-first infrastructure. When adding new syncable
+design. Personal Notes have a partitioned Web store and a bounded merge history. When adding new syncable
 objects, apply the column guidelines in section 3. When adding
 server-authoritative objects, do not expose them to offline mutation paths.
 

@@ -3,7 +3,7 @@ import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectAgentsPage from '../agents/ProjectAgentsPage'
 import { agentsApi, projectsApi, roomsApi } from '../../../api/client'
-import { agentCreationReturnPath, withCreatedAgent } from '../agentCreationReturn'
+import { agentCreationReturnPath, agentCreationReturnTo, withCreatedAgent } from '../agentCreationReturn'
 import type { ProjectAgent, ProjectRoomSummary, Room } from '../../../types/api'
 
 vi.mock('../../../api/client', () => ({
@@ -286,6 +286,9 @@ describe('Agent creation return path', () => {
   it('accepts only a Project Agents or Rooms path and adds the created Agent', () => {
     expect(agentCreationReturnPath('/projects/p-1/agents')).toBe('/projects/p-1/agents')
     expect(agentCreationReturnPath('/projects/p-1/rooms?room=r-1&view=members')).toBe('/projects/p-1/rooms?room=r-1&view=members')
+    // For an Agent of that Project only: not of another whose id merely starts alike, and not of none.
+    expect(agentCreationReturnTo('/projects/p-1/agents', 'p-1')).toBe('/projects/p-1/agents')
+    for (const other of ['p', 'p-2', 'p-1x', '']) expect(agentCreationReturnTo('/projects/p-1/agents', other), other).toBeNull()
     for (const bad of ['https://evil.test/projects/p/agents', '//evil.test', '/settings', '/projects/p-1/files', '/projects/../agents', null]) {
       expect(agentCreationReturnPath(bad)).toBeNull()
     }

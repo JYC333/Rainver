@@ -264,3 +264,158 @@ describe('probeAcpOptions authentication', () => {
     expect(result).toEqual({ config_options: [], auth_methods: [expect.objectContaining({ id: 'cursor_login' })], session_available: false })
   })
 })
+
+describe('probeAcpOptions Cursor protocol fixtures (2026.12.15, 2026.12.10, legacy)', () => {
+  function fakeCursor(mode: '2026.12.15' | '2026.12.15-auth-first' | '2026.12.15-empty' | '2026.12.10' | 'legacy-variants'): string {
+    return `
+      const rl = require("node:readline").createInterface({ input: process.stdin });
+      let authenticated = ${mode !== '2026.12.15-auth-first'};
+      let parameterized = false;
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        const reply = (body) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...body }) + "\\n");
+        if (msg.method === "initialize") {
+          parameterized = msg.params?.clientCapabilities?._meta?.parameterizedModelPicker === true;
+          return reply({
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { promptCapabilities: { image: true, embeddedContext: false } },
+              authMethods: [{ id: "cursor_login", name: "Cursor Login" }],
+            },
+          });
+        }
+        if (msg.method === "authenticate") {
+          authenticated = true;
+          return reply({ result: {} });
+        }
+        if (msg.method === "session/new") {
+          if (!authenticated) return reply({ error: { code: -32000, message: "Authentication required" } });
+          if ("${mode}".startsWith("2026.12.15")) {
+            return reply({ error: { code: -32600, message: "Workspace Trust Required: untrusted temp dir" } });
+          }
+          if ("${mode}" === "2026.12.10" && parameterized) {
+            return reply({
+              result: {
+                sessionId: "s-1210",
+                configOptions: [
+                  { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "agent", options: [{ value: "agent", name: "Agent" }] },
+                  { id: "model", name: "Model", category: "model", type: "select", currentValue: "default", options: [
+                    { value: "default", name: "Auto" },
+                    { value: "claude-4.5-sonnet", name: "Claude 4.5 Sonnet" },
+                  ] },
+                ],
+              },
+            });
+          }
+          return reply({
+            result: {
+              sessionId: "s-legacy",
+              configOptions: [
+                { id: "model", name: "Model", category: "model", type: "select", currentValue: "default[]", options: [
+                  { value: "default[]", name: "Auto" },
+                  { value: "sonnet-4[thinking=high]", name: "Sonnet 4 Thinking" },
+                ] },
+              ],
+            },
+          });
+        }
+        if (msg.method === "cursor/list_available_models") {
+          if (!authenticated) return reply({ error: { code: -32000, message: "Authentication required" } });
+          if ("${mode}" === "2026.12.15-empty") return reply({ result: { models: [] } });
+          return reply({
+            result: {
+              models: [
+                { value: "default", name: "Auto", configOptions: [] },
+                { value: "claude-4.5-sonnet", name: "Claude 4.5 Sonnet", configOptions: [{ id: "thinking", type: "select", currentValue: "high", options: [{ value: "high", name: "High" }] }] },
+                { value: "gpt-5.2", name: "GPT-5.2", configOptions: [] },
+              ],
+            },
+          });
+        }
+        return reply({ error: { code: -32601, message: "Method not found: " + msg.method } });
+      });
+    `
+  }
+
+  it('discovers parameterized models via cursor/list_available_models when Cursor 2026.12.15 refuses untrusted temp cwd', async () => {
+    const { probeAcpOptions } = await import('../src/acpProbe.js')
+    const result = await probeAcpOptions(process.execPath, ['-e', fakeCursor('2026.12.15')], {}, process.cwd(), 10_000, undefined, 'acp_cursor', { authenticate: true })
+    expect(result).toMatchObject({
+      session_available: null,
+      auth_methods: [expect.objectContaining({ id: 'cursor_login' })],
+      prompt_capabilities: { image: true, embedded_context: false, resource_link: true },
+      config_options: [{
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        current_value: 'default',
+        options: [
+          { value: 'default', name: 'Auto', description: null, group: null },
+          { value: 'claude-4.5-sonnet', name: 'Claude 4.5 Sonnet', description: null, group: null },
+          { value: 'gpt-5.2', name: 'GPT-5.2', description: null, group: null },
+        ],
+      }],
+    })
+  })
+
+  it('authenticates first when Cursor 2026.12.15 requires cursor_login before workspace trust refusal and model discovery', async () => {
+    const { probeAcpOptions } = await import('../src/acpProbe.js')
+    const result = await probeAcpOptions(process.execPath, ['-e', fakeCursor('2026.12.15-auth-first')], {}, process.cwd(), 10_000, undefined, 'acp_cursor', { authenticate: true })
+    expect(result?.config_options[0]).toMatchObject({
+      id: 'model',
+      category: 'model',
+      options: expect.arrayContaining([expect.objectContaining({ value: 'gpt-5.2' })]),
+    })
+    expect(result?.session_available).toBeNull()
+  })
+
+  it('does not call cursor/list_available_models or authenticate when credentials are known absent', async () => {
+    const { probeAcpOptions } = await import('../src/acpProbe.js')
+    const result = await probeAcpOptions(process.execPath, ['-e', fakeCursor('2026.12.15-auth-first')], {}, process.cwd(), 10_000, undefined, 'acp_cursor', { authenticate: false })
+    expect(result).toMatchObject({
+      config_options: [],
+      session_available: false,
+      auth_methods: [expect.objectContaining({ id: 'cursor_login' })],
+    })
+  })
+
+  it('never fabricates models when cursor/list_available_models returns empty', async () => {
+    const { probeAcpOptions } = await import('../src/acpProbe.js')
+    const reasons: string[] = []
+    const result = await probeAcpOptions(process.execPath, ['-e', fakeCursor('2026.12.15-empty')], {}, process.cwd(), 10_000, (r) => reasons.push(r), 'acp_cursor', { authenticate: true })
+    expect(result).toMatchObject({
+      config_options: [],
+      session_available: null,
+      auth_methods: [expect.objectContaining({ id: 'cursor_login' })],
+    })
+    expect(reasons.join('\n')).toMatch(/cursor\/list_available_models returned no selectable models/)
+  })
+
+  it('keeps Cursor 2026.12.10 parameterized session/new discovery and older pre-parameterized variant discovery working', async () => {
+    const { probeAcpOptions } = await import('../src/acpProbe.js')
+    const v1210 = await probeAcpOptions(process.execPath, ['-e', fakeCursor('2026.12.10')], {}, process.cwd(), 10_000, undefined, 'acp_cursor', { authenticate: true })
+    expect(v1210).toMatchObject({
+      session_available: true,
+      config_options: expect.arrayContaining([
+        expect.objectContaining({ id: 'mode', category: 'mode' }),
+        expect.objectContaining({
+          id: 'model',
+          category: 'model',
+          current_value: 'default',
+          options: expect.arrayContaining([expect.objectContaining({ value: 'claude-4.5-sonnet' })]),
+        }),
+      ]),
+    })
+    const legacy = await probeAcpOptions(process.execPath, ['-e', fakeCursor('legacy-variants')], {}, process.cwd(), 10_000, undefined, 'acp_cursor', { authenticate: true })
+    expect(legacy).toMatchObject({
+      session_available: true,
+      config_options: [expect.objectContaining({
+        id: 'model',
+        current_value: 'default[]',
+        options: expect.arrayContaining([expect.objectContaining({ value: 'default[]' })]),
+      })],
+    })
+  })
+})

@@ -113,9 +113,14 @@ export async function assessWorkspaceRetention(db:Queryable,workspaceId:string):
  return result('reclaimable',reason);
 }
 
+// A confirmed release supersedes its source refusal, whether the source Job
+// or the final ref page finishes it. Independent ref waits live in cleanup_json.
+export const reclaimedRetentionSql = "retention_json - ARRAY['proof_refused_reason','proof_refused_tip','proof_refused_at','proof_probe_at','proof_observation','proof_observed_at']";
+
 /** Persist the visible assessment; reclaim facts and holds survive re-assessment. */
 export async function recordRetention(db:Queryable,workspaceId:string,patch:Partial<WorkspaceRetention>&Record<string,unknown>){
- await db.query(`UPDATE execution_workspaces SET retention_json=retention_json||$2::jsonb||jsonb_build_object('assessed_at',now()) WHERE id=$1`,[workspaceId,JSON.stringify(patch)]);
+ const previous=patch.state==='reclaimed'?reclaimedRetentionSql:'retention_json';
+ await db.query(`UPDATE execution_workspaces SET retention_json=(${previous})||$2::jsonb||jsonb_build_object('assessed_at',now()) WHERE id=$1`,[workspaceId,JSON.stringify(patch)]);
 }
 
 /** Merge commits whose tree may equal the source tip (native publication writes a new commit). */

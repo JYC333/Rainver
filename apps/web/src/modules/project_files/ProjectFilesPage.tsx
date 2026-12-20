@@ -912,7 +912,7 @@ export default function ProjectFilesPage() {
                 <TabsTrigger value="changes" className="text-[10px] px-1 h-6 py-0 leading-none">
                   Changes
                   {(gitStatus?.files.length ?? 0) > 0 && (
-                    <span className="ml-1.5 inline-flex items-center justify-center min-w-4 h-4 px-1.5 rounded-full bg-primary/15 text-primary text-[9px] font-semibold leading-none tabular-nums">
+                    <span className="ml-1.5 inline-flex items-center justify-center min-w-4 h-4 px-1.5 rounded-full bg-accent text-accent-foreground text-xs font-semibold leading-none tabular-nums">
                       {gitStatus!.files.length}
                     </span>
                   )}
@@ -986,10 +986,10 @@ export default function ProjectFilesPage() {
                                 : 'text-muted-foreground hover:text-foreground hover:bg-accent/50',
                             ].join(' ')}
                           >
-                            <span className={`text-[9px] px-1 rounded ${STATUS_VARIANT[f.status] ?? ''}`}>
+                            <span className={`text-xs font-semibold px-1 rounded ${STATUS_VARIANT[f.status] ?? ''}`}>
                               {f.status[0].toUpperCase()}
                             </span>
-                            <span className="truncate font-mono text-[10px]">{f.path}</span>
+                            <span className="truncate font-mono text-xs">{f.path}</span>
                           </button>
                         ))}
                       </div>

@@ -1,6 +1,6 @@
 import { redactEvidenceText } from "../runs/evidenceRedaction.js";
 import { pruneGmailReadAudit } from "../sources/gmail/gmailSelections.js";
-import { pruneGmailMonitorMatches } from "../sources/gmail/gmailMonitors.js";
+import { pruneGmailMonitorMatches, pruneGmailSyncJobs } from "../sources/gmail/gmailMonitors.js";
 import { pruneGmailDigestItems } from "../sources/gmail/gmailDigests.js";
 import {configureWorkspaceRetention} from '../hosts/workspaceRetention.js';
 import {reconcileExecutionWorkspaces} from '../hosts/workspaceReconcile.js';
@@ -27,7 +27,7 @@ import { ExecutionGraphRecoveryService } from "../execution/executionGraphRecove
 import { ProjectResearchPipelineService } from "../projectResearch/index.js";
 import { enqueueDueResearchIntegrityChecks } from "../projectResearch/integrityMonitorService.js";
 import { processAllUnclaimedDomainChangeEvents } from "../knowledgePromotion/revalidationService.js";
-import { HOST_USAGE_REFRESH_INTERVAL_SECONDS, refreshAllHostUsage } from "../hosts/usageService.js";
+import { HOST_USAGE_REFRESH_INTERVAL_SECONDS, refreshAllHostUsage, refreshResetClaudeUsage } from "../hosts/usageService.js";
 import { admitTurnParkedRuns, releaseHeldRuns } from "../rooms/quotaGate.js";
 import { setBackgroundServicesStatusSource } from "./runtimeStatus.js";
 import { AutonomyRecoveryService } from "../autonomy/recoveryService.js";
@@ -387,7 +387,7 @@ export function startBackgroundServices(
     // Subscription quota is readable only on the host that holds the login, so
     // this asks each online host about each copy someone has logged into and
     // caches the numbers, every 15 minutes, skipping a copy read in the last
-    // half of that. This is the only automatic probe: conversations and
+    // half of that. Conversations and
     // cards read the cache, so one login is asked once per pass however many
     // conversations use it. The Room admission gate's own freshness probe
     // (`rooms/subscriptionLogins.ts`) is separate and unchanged.
@@ -398,6 +398,20 @@ export function startBackgroundServices(
       run: async () => {
         const probed = await refreshAllHostUsage(getDbPool(config.databaseUrl!));
         if (probed > 0) log?.info(`[scheduler] host_usage_quota_refresh probed ${probed} copy(ies)`);
+      },
+    });
+    // Cover recent boundaries after a restart, but leave old failures to the sweep.
+    const lookback = HOST_USAGE_REFRESH_INTERVAL_SECONDS * 1000;
+    let checkedThrough = Date.now() - lookback;
+    tasks.push({
+      name: "host_claude_quota_reset",
+      intervalSeconds: 60,
+      runOnStart: false,
+      run: async () => {
+        const now = Date.now();
+        const since = Math.max(checkedThrough, now - lookback);
+        checkedThrough = now;
+        await refreshResetClaudeUsage(getDbPool(config.databaseUrl!), since, now);
       },
     });
     // Agent-triggered Room turns held at a subscription's reserve line start
@@ -564,7 +578,8 @@ export async function pruneContentAccessLogs(
   const matches = await pruneGmailMonitorMatches(db);
   // Rule-digest dedupe rows refer to those matches and keep the same window.
   const digestItems = await pruneGmailDigestItems(db);
-  return (result.rowCount ?? 0) + gmail + matches + digestItems;
+  const syncJobs = await pruneGmailSyncJobs(db);
+  return (result.rowCount ?? 0) + gmail + matches + digestItems + syncJobs;
 }
 
 // Re-export for tests that need queue without full worker.

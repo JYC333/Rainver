@@ -9,6 +9,7 @@ import type { Pool } from "../../db/pool.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { currentAgentRunJobSql } from "../jobs/agentRunGeneration.js";
 import { readSubscriptionQuotaPolicy } from "../providers/subscriptionQuotaPolicy.js";
+import { conversationPlanSources } from "../providers/planUsage/conversationSources.js";
 import { withDbTransaction, type Queryable } from "../routeUtils/common.js";
 import { conversationTurnTaken, PgConversationRuntimeSessionRepository } from "../sessions/conversationRuntimeSessionRepository.js";
 import { PgSessionRepository } from "../sessions/repository.js";
@@ -495,8 +496,9 @@ export async function discussionQuotaHold(db: Queryable, spaceId: string, discus
 /**
  * The conversation's quota as its composer reads it: the Space's lines, the
  * cached window of every login its Agents run on (no probe — this is read on
- * every refresh), and what is held — each hold saying whether the viewer may
- * continue it.
+ * every refresh), what is held — each hold saying whether the viewer may
+ * continue it — and the viewer's own API plan sources of its Agents (no vendor
+ * request; the browser asks for a reading through `provider.plan_usage.refresh`).
  */
 export async function conversationQuota(db: Queryable, spaceId: string, sessionId: string, viewerUserId: string, config?:ServerConfig): Promise<RoomConversationQuota> {
   const policy = await readSubscriptionQuotaPolicy(db, spaceId);
@@ -512,7 +514,11 @@ export async function conversationQuota(db: Queryable, spaceId: string, sessionI
       ORDER BY created_at, id`,
     [spaceId, sessionId],
   )).rows;
-  return { warn_pct: policy.warn_pct, reserve_pct: policy.reserve_pct, logins, holds: await holdsOf(db, spaceId, viewerUserId, held) };
+  return {
+    warn_pct: policy.warn_pct, reserve_pct: policy.reserve_pct, logins, holds: await holdsOf(db, spaceId, viewerUserId, held),
+    // The viewer's own API plan sources, display-only; admission never reads them.
+    ...(config ? { plan_sources: await conversationPlanSources(db, config, spaceId, sessionId, viewerUserId) } : {}),
+  };
 }
 
 async function holdsOf(

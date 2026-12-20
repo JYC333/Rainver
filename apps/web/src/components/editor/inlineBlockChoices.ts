@@ -1,10 +1,10 @@
 import { readerNodeText } from '@rainver/reader-document'
-import { NOTE_BLOCK_REFERENCE_NODE } from '@rainver/protocol'
+import { NOTE_BLOCK_REFERENCE_NODE, NOTE_POINTER_NODE, NOTE_QUERY_NODE } from '@rainver/protocol'
 import type { JSONContent } from '@tiptap/core'
 import type { InlineNoteBlock } from './types'
 
 function containsReference(node: JSONContent): boolean {
-  return node.type === NOTE_BLOCK_REFERENCE_NODE || (Array.isArray(node.content) && node.content.some(containsReference))
+  return node.type === NOTE_QUERY_NODE || node.type === NOTE_POINTER_NODE || node.type === NOTE_BLOCK_REFERENCE_NODE || (Array.isArray(node.content) && node.content.some(containsReference))
 }
 
 // Use the persisted document as received. Normalizing it through an editor can

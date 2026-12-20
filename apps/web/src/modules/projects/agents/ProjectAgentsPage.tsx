@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
-import { Bot, History, Loader2, MessageSquare, MoreHorizontal, Plus, RefreshCw, Settings2, UserMinus, Users } from 'lucide-react'
+import { Bot, Loader2, MessageSquare, MoreHorizontal, Plus, RefreshCw, Settings2, UserMinus, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, projectsApi } from '../../../api/client'
 import { Badge } from '../../../components/ui/badge'
@@ -286,7 +286,6 @@ export default function ProjectAgentsPage() {
                         {t('collab_ui.agents.default_model')}
                       </DropdownMenuItem>
                     )}
-                    <DropdownMenuItem onSelect={() => navigate(`/runs?agent_id=${encodeURIComponent(agent.agent_id)}`)}><History className="size-4" />{t('collab_ui.agents.work_history')}</DropdownMenuItem>
                     {canWrite && (
                       <DropdownMenuItem onSelect={() => setRemoving(agent)}><UserMinus className="size-4" />{t('collab_ui.agents.remove')}</DropdownMenuItem>
                     )}

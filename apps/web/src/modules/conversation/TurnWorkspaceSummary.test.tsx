@@ -22,7 +22,7 @@ vi.mock('../../core/spaceNav', () => ({
 
 import { agentWorkspacesApi, runsApi, callOperation, ApiRequestError } from '../../api/client'
 import { TurnWorkspaceSummary } from './TurnWorkspaceSummary'
-import { ConversationPendingWork } from './ConversationPendingWork'
+import { ConversationPendingWork, useConversationPendingWork } from './ConversationPendingWork'
 import { ConversationScope } from './ConversationScope'
 import { planTurnSummaries, useBusyChangeSets, useMergeHolds } from './turnWorkspacePresentation'
 import type { RoomTurnGroup } from './roomTimeline'
@@ -541,19 +541,26 @@ it('surfaces a decision in the collapsed line and leaves later-owned batches to 
   expect(screen.getByRole('button', { name: 'Check whether already integrated' })).toBeInTheDocument()
 })
 
+function PendingList({conversationId,refreshToken,presented,agentName}:{
+  conversationId:string; refreshToken:string; presented:ReadonlySet<string>; agentName:()=>string|undefined
+}){
+  const work=useConversationPendingWork(conversationId,refreshToken,presented)
+  return <ConversationPendingWork work={work} agentName={agentName}/>
+}
+
 it('lists conversation pending work not already shown by a loaded turn, and reports a failed check', async () => {
   vi.mocked(agentWorkspacesApi.conversationChanges).mockResolvedValue({ items: [
     { change: workspaceChange({ change_set_id: 'shown' }), run: { id: 'r1', status: 'succeeded', agent_id: 'agent-b' } },
     { change: workspaceChange({ change_set_id: 'retained', state: 'blocked', workspace_state: 'blocked' }), run: { id: 'r0', status: 'failed', agent_id: 'agent-b' } },
   ], next_cursor: null })
-  const view = render(<MemoryRouter><ConversationPendingWork conversationId="c" presented={new Set(['shown'])} refreshToken="1" agentName={() => 'Builder'} /></MemoryRouter>)
+  const view = render(<MemoryRouter><PendingList conversationId="c" presented={new Set(['shown'])} refreshToken="1" agentName={() => 'Builder'} /></MemoryRouter>)
   const entry = await screen.findByTestId('conversation-pending-work')
   expect(entry.querySelector('summary')).toHaveTextContent('1 unfinished workspace change in this conversation')
   expect(entry.querySelector('summary')).toHaveTextContent('Needs your decision')
   expect(screen.queryByTestId('workspace-change-shown')).not.toBeInTheDocument()
   view.unmount()
   vi.mocked(agentWorkspacesApi.conversationChanges).mockRejectedValue(new ApiRequestError('down', 503))
-  render(<MemoryRouter><ConversationPendingWork conversationId="c" presented={new Set()} refreshToken="1" agentName={() => undefined} /></MemoryRouter>)
+  render(<MemoryRouter><PendingList conversationId="c" presented={new Set()} refreshToken="1" agentName={() => undefined} /></MemoryRouter>)
   expect(await screen.findByText('Could not check this conversation for unfinished workspace changes.')).toBeInTheDocument()
 })
 
@@ -561,7 +568,7 @@ it('shows a workspace cleanup alert without counting its historical batch as unf
   vi.mocked(agentWorkspacesApi.conversationChanges).mockResolvedValue({ items: [
     { change: workspaceChange({ change_set_id: 'anchor', state: 'integrated', cleanup_state: 'blocked', cleanup_only: true }), run: { id: 'r1', status: 'succeeded', agent_id: null } },
   ], next_cursor: null })
-  render(<MemoryRouter><ConversationPendingWork conversationId="c" presented={new Set(['anchor'])} refreshToken="1" agentName={() => undefined} /></MemoryRouter>)
+  render(<MemoryRouter><PendingList conversationId="c" presented={new Set(['anchor'])} refreshToken="1" agentName={() => undefined} /></MemoryRouter>)
   const line = (await screen.findByTestId('conversation-pending-work')).querySelector('summary')
   expect(line).toHaveTextContent('Workspace cleanup needs attention')
   expect(line).not.toHaveTextContent('unfinished workspace change')
@@ -606,7 +613,7 @@ it('continues to later pending pages, including when the first page is all shown
     : page?.cursor === 'p3'
       ? { items: [{ change: workspaceChange({ change_set_id: 'last', state: 'open' }), run: { id: 'r10', status: 'succeeded', agent_id: null } }], next_cursor: null }
       : { items: [{ change: workspaceChange({ change_set_id: 'shown' }), run: { id: 'r1', status: 'succeeded', agent_id: null } }], next_cursor: 'p2' })
-  render(<MemoryRouter><ConversationPendingWork conversationId="c" presented={new Set(['shown'])} refreshToken="1" agentName={() => undefined} /></MemoryRouter>)
+  render(<MemoryRouter><PendingList conversationId="c" presented={new Set(['shown'])} refreshToken="1" agentName={() => undefined} /></MemoryRouter>)
   const entry = await screen.findByTestId('conversation-pending-work')
   expect(entry.querySelector('summary')).toHaveTextContent('1+ unfinished workspace change in this conversation')
   expect(agentWorkspacesApi.conversationChanges).toHaveBeenCalledWith('c', { cursor: 'p2' }, expect.anything())
@@ -623,7 +630,7 @@ function deferred() {
 }
 const pendingEntry = (id: string) => ({ change: workspaceChange({ change_set_id: id, state: 'blocked' }), run: { id: `run-${id}`, status: 'failed', agent_id: null } })
 const pendingWork = (props: { conversationId?: string; presented?: string[]; refreshToken?: string; actionUserId?: string }) => <MemoryRouter><ConversationScope actionUserId={props.actionUserId}>
-  <ConversationPendingWork conversationId={props.conversationId ?? 'c'} presented={new Set(props.presented ?? [])} refreshToken={props.refreshToken ?? '1'} agentName={() => undefined} />
+  <PendingList conversationId={props.conversationId ?? 'c'} presented={new Set(props.presented ?? [])} refreshToken={props.refreshToken ?? '1'} agentName={() => undefined} />
 </ConversationScope></MemoryRouter>
 /** Every request waits for the test to answer it, keyed by cursor in call order. */
 function answerable() {
@@ -635,6 +642,25 @@ function answerable() {
   })
   return calls
 }
+
+it('shows a failed merge while live refreshes overlap a slow first page',async()=>{
+  const calls=answerable()
+  const view=render(pendingWork({}))
+  view.rerender(pendingWork({refreshToken:'2'}))
+  view.rerender(pendingWork({refreshToken:'3'}))
+  expect(calls).toHaveLength(1)
+  const failed=pendingEntry('saved')
+  Object.assign(failed.change,{native_integration:true,integration_id:'merge',integration_status:'failed'})
+  const empty={...pendingEntry('empty'),change:workspaceChange({source_commit:'a'.repeat(40)})}
+  calls[0]!.reply.resolve({items:[empty,failed],next_cursor:null})
+  expect(await screen.findByRole('button',{name:'Merge into dev'})).toBeEnabled()
+  // An older reply reports the same failed batch after the session read.
+  view.rerender(pendingWork({refreshToken:'3',presented:['saved','change']}))
+  expect(screen.getByRole('button',{name:'Merge into dev'})).toBeEnabled()
+  expect(calls).toHaveLength(2)
+  calls[1]!.reply.resolve({items:[],next_cursor:null})
+  await waitFor(()=>expect(screen.queryByTestId('conversation-pending-work')).not.toBeInTheDocument())
+})
 
 it('a refresh during Load more re-enables paging from the new first page and drops the late older page', async () => {
   const calls = answerable()

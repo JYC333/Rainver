@@ -24,7 +24,16 @@ interface ProjectChatActionPreview {
   summary?: string | null;
   risk_level?: string | null;
   scope?: Record<string, unknown> | null;
+  /**
+   * A status read in a conversation others read withheld the person's own monitoring: the conversation shows that
+   * person (`decidable_by_user_id`, nobody else) a panel of their own status in place, read live from
+   * `monitoring.status.mine` — never from the Run, its events or the model.
+   */
+  owner_view?: true;
 }
+
+/** Status reads whose Run evidence may offer the asking person their own status panel (`owner_view`). */
+const OWNER_VIEW_ACTIONS: ReadonlySet<string> = new Set(["monitoring.status.list", "source.gmail.monitoring.status"]);
 
 interface ProposalPreviewRow {
   id: string;
@@ -78,16 +87,25 @@ export async function loadChatActionPreviewsByRunIds(
     uniqueRunIds.map((runId) => [runId, []]),
   );
   if (uniqueRunIds.length === 0) return byRun;
-  const [proposalRows, eventRows] = await Promise.all([
+  const columns = `p.id, p.proposal_type, p.title, p.status, p.risk_level, p.payload_json,
+              CASE WHEN p.proposal_type IN ('gmail_setup','gmail_read_delegation','gmail_monitor_create','schedule_request','information_follow','project_resource_grant','project_resource_grant_revoke') THEN p.summary END AS summary,
+              p.action_idempotency_key, p.created_by_run_id, p.created_by_agent_id, p.owner_user_id,
+              (p.status = 'pending' AND p.expires_at IS NOT NULL AND p.expires_at <= now()) AS expired`;
+  const [proposalRows, placementRows, eventRows] = await Promise.all([
     db.query<ProposalPreviewRow>(
-      `SELECT id, proposal_type, title, status, risk_level, payload_json,
-              CASE WHEN proposal_type IN ('gmail_setup','gmail_read_delegation') THEN summary END AS summary,
-              action_idempotency_key, created_by_run_id, created_by_agent_id, owner_user_id,
-              (status = 'pending' AND expires_at IS NOT NULL AND expires_at <= now()) AS expired
-         FROM proposals
-        WHERE space_id = $1 AND created_by_run_id = ANY($2::varchar[])
-        ORDER BY created_at`,
+      `SELECT ${columns} FROM proposals p
+        WHERE p.space_id = $1 AND p.created_by_run_id = ANY($2::varchar[])
+        ORDER BY p.created_at`,
       [spaceId, uniqueRunIds],
+    ),
+    // An owner-only card a later reply showed again (`proposal_card_placements`): the same Proposal under that reply too,
+    // still its owner's alone (only owner-only types are placed, and their decider is the owner).
+    db.query<ProposalPreviewRow & { placement_run_id: string; placement_call_id: string | null }>(
+      `SELECT ${columns}, pl.run_id AS placement_run_id, pl.tool_call_id AS placement_call_id
+         FROM proposal_card_placements pl JOIN proposals p ON p.id = pl.proposal_id AND p.space_id = pl.space_id
+        WHERE pl.space_id = $1 AND pl.run_id = ANY($2::varchar[]) AND p.proposal_type = ANY($3::text[])
+        ORDER BY pl.created_at`,
+      [spaceId, uniqueRunIds, OWNER_ONLY_PROPOSAL_TYPES],
     ),
     db.query<ActionEventRow>(
       `SELECT run_id, status, metadata_json
@@ -100,7 +118,11 @@ export async function loadChatActionPreviewsByRunIds(
 
   const proposalIds = new Set(proposalRows.rows.map(row => row.id));
   const proposalCallIds = new Map<string, Set<string>>();
-  for (const row of proposalRows.rows) {
+  const cards = [
+    ...proposalRows.rows.map((row) => ({ row, runId: row.created_by_run_id, callId: row.action_idempotency_key })),
+    ...placementRows.rows.map((row) => ({ row, runId: row.placement_run_id, callId: row.placement_call_id })),
+  ];
+  for (const { row, runId, callId } of cards) {
     // The same decider the accept path enforces, so the card offers the
     // decision to the one person who may make it.
     // An owner-only private draft (a Gmail monitor) is its owner's card alone, never
@@ -108,15 +130,15 @@ export async function loadChatActionPreviewsByRunIds(
     const decider = OWNER_ONLY_PROPOSAL_TYPES.includes(row.proposal_type)
       ? { required: true as const, userId: row.owner_user_id ?? "" }
       : await memoryProposalDecider(db, { space_id: spaceId, ...row });
-    const callIds = proposalCallIds.get(row.created_by_run_id) ?? new Set<string>();
-    if (row.action_idempotency_key) callIds.add(row.action_idempotency_key);
-    proposalCallIds.set(row.created_by_run_id, callIds);
+    const callIds = proposalCallIds.get(runId) ?? new Set<string>();
+    if (callId) callIds.add(callId);
+    proposalCallIds.set(runId, callIds);
     // Withdrawn Gmail cards (ADR 0033 §6: the hand-off and the in-place private check) are history only:
     // never offered for a decision.
     const withdrawn = row.proposal_type === GMAIL_PRIVATE_READ_PROPOSAL || row.proposal_type === GMAIL_PRIVATE_CHECK_PROPOSAL;
-    byRun.get(row.created_by_run_id)?.push({
+    byRun.get(runId)?.push({
       action_id: typeof row.payload_json?.action_id === "string" ? row.payload_json.action_id : row.proposal_type,
-      tool_call_id: row.action_idempotency_key,
+      tool_call_id: callId,
       // An expired Proposal stays `pending` but can no longer be decided: it is not offered.
       status: row.status === "pending" && !row.expired && !withdrawn ? "proposed" : row.status === "accepted" ? "auto_applied" : row.status === "rejected" ? "rejected" : "failed",
       proposal_id: row.id,
@@ -131,12 +153,19 @@ export async function loadChatActionPreviewsByRunIds(
         : row.proposal_type === GMAIL_PRIVATE_READ_PROPOSAL ? gmailPrivateReadSummary(row.payload_json)
         : row.proposal_type === GMAIL_PRIVATE_CHECK_PROPOSAL ? gmailPrivateCheckSummary(row.payload_json)
         // ADR 0035: the combined card and a read delegation show the summary they were drafted with.
-        : row.proposal_type === "gmail_setup" || row.proposal_type === "gmail_read_delegation" ? (typeof row.summary === "string" ? row.summary : null) : null,
+        : row.proposal_type === "gmail_setup" || row.proposal_type === "gmail_read_delegation" || row.proposal_type === "schedule_request" || row.proposal_type === "information_follow" || row.proposal_type === "project_resource_grant" || row.proposal_type === "project_resource_grant_revoke" ? (typeof row.summary === "string" ? row.summary : null)
+        // A monitor card drafted with its card text (mailbox, rule, reminder and timing) shows it; an earlier one its title.
+        : row.proposal_type === "gmail_monitor_create" && typeof row.payload_json?.shared_conversation === "boolean" && typeof row.summary === "string" ? row.summary : null,
       risk_level: row.risk_level,
       scope: typeof row.payload_json?.project_id === "string" ? { project_id: row.payload_json.project_id } : null,
       decidable_by_user_id: decider.required ? decider.userId : null,
     });
   }
+  // The person whose own turn a status read answered: the only one its owner-only panel is shown to.
+  const ownerViewRuns = [...new Set(eventRows.rows.filter((row) => row.metadata_json?.owner_view === true).map((row) => row.run_id))];
+  const askedBy = new Map(ownerViewRuns.length ? (await db.query<{ id: string; instructed_by_user_id: string | null; project_id: string | null }>(
+    `SELECT id,instructed_by_user_id,project_id FROM runs WHERE space_id=$1 AND id=ANY($2::varchar[])`, [spaceId, ownerViewRuns])).rows.map((row) => [row.id, row]) : []);
+  const shownPanel = new Set<string>();
   for (const row of eventRows.rows) {
     const metadata = row.metadata_json && typeof row.metadata_json === "object" ? row.metadata_json : {};
     const actionId = typeof metadata.action_id === "string" ? metadata.action_id : null;
@@ -145,6 +174,18 @@ export async function loadChatActionPreviewsByRunIds(
     // The Proposal card owns decision authority; do not render a duplicate public card.
     if (typeof metadata.proposal_id === "string" && proposalIds.has(metadata.proposal_id)) continue;
     if (!actionId || (callId && proposalCallIds.get(row.run_id)?.has(callId))) continue;
+    const asker = askedBy.get(row.run_id);
+    if (metadata.owner_view === true && OWNER_VIEW_ACTIONS.has(actionId) && metadata.ok !== false && asker?.instructed_by_user_id) {
+      // One panel per turn, however many status reads it made; it carries no status, only who may open it.
+      if (shownPanel.has(row.run_id)) continue;
+      shownPanel.add(row.run_id);
+      byRun.get(row.run_id)?.push({
+        action_id: actionId, tool_call_id: callId, status: "completed", owner_view: true,
+        decidable_by_user_id: asker.instructed_by_user_id, title: actionId, summary: null,
+        scope: asker.project_id ? { project_id: asker.project_id } : null,
+      });
+      continue;
+    }
     const failed = row.status === "failed" || metadata.ok === false;
     byRun.get(row.run_id)?.push({
       action_id: actionId,
@@ -205,12 +246,13 @@ function gmailDigestSummary(payload: Record<string, unknown>): string | null {
   const binding = parsed.success ? parsed.data.runtime_binding ?? null : null;
   if (kind === "application") {
     return parsed.success && parsed.data.effects ? applicationUpdatesCardSummary({
-      mailbox_email: parsed.data.mailbox_email, effects: parsed.data.effects, binding, audience, include_sent: parsed.data.include_sent, project_contacts: parsed.data.project_contacts,
-      change: !!parsed.data.replaces_digest_id, recover_failed_delivery: parsed.data.recover_failed_delivery, backfill_count: parsed.data.backfill?.message_count,
+      mailbox_email: parsed.data.mailbox_email, effects: parsed.data.effects, binding, audience, include_sent: parsed.data.include_sent, project_contacts: parsed.data.project_contacts, correspondence_progress: parsed.data.correspondence_progress,
+      change: !!parsed.data.replaces_digest_id, recover_failed_delivery: parsed.data.recover_failed_delivery, backfill_count: parsed.data.backfill?.message_count, recheck: parsed.data.backfill?.recheck,
     }) : null;
   }
-  return mailbox && (kind === "rule" || (kind === "daily" && localTime && timeZone)) ? digestCardSummary({
-    kind, mailbox_email: mailbox, local_time: localTime, time_zone: timeZone, shared: payload?.shared_conversation === true,
+  const rule = parsed.success && kind === "daily" ? parsed.data.delivery_schedule ?? null : null;
+  return mailbox && (kind === "rule" || (kind === "daily" && ((localTime && timeZone) || rule))) ? digestCardSummary({
+    kind, mailbox_email: mailbox, local_time: localTime, time_zone: timeZone, delivery_schedule: rule, shared: payload?.shared_conversation === true,
     ...(binding ? { agent_name: binding.agent_name, model_label: binding.model_label } : {}), audience,
   }) : null;
 }

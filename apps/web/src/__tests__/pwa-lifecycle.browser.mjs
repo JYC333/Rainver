@@ -90,7 +90,7 @@ async function fixture(initialDir, signedIn = false, store = null, releaseStream
       const status = data !== undefined ? 200 : path === '/api/v1/me' ? 401 : 404
       responses.push({ path, status })
       response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-      response.end(JSON.stringify(data === undefined ? { detail: 'Unavailable in fixture' } : data))
+      response.end(JSON.stringify(status === 401 ? { code: 'authentication_required' } : data === undefined ? { detail: 'Unavailable in fixture' } : data))
       return
     }
     const name = extname(path) ? path.slice(1) : 'index.html'
@@ -210,6 +210,42 @@ test('a clean install caches the offline shell and optional features warm on fir
   }
 })
 
+test('an inconclusive session check pauses the editor and restores unsaved work for the same user', async () => {
+  const app = await fixture(current, true)
+  const context = await browser.newContext({ serviceWorkers: 'block' })
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(10_000)
+    const url = `${app.url}/spaces/${space.id}/projects/${project.id}/files?folder=${folder.id}&path=${file.path}`
+    await page.goto(url)
+    const editor = page.locator('.cm-content')
+    await editor.getByText(file.content.trim()).waitFor()
+    await editor.click()
+    await page.keyboard.press('End')
+    await page.keyboard.type(' unsaved draft')
+    assert.ok((await editor.textContent()).includes('unsaved draft'))
+    let checking = true
+    await page.route('**/api/v1/me', route => checking
+      ? route.fulfill({ status: 503, body: 'Unavailable' })
+      : route.fallback())
+    await page.route('**/api/v1/me/agent-attention/stream', route => route.fulfill({ status: 401 }), { times: 1 })
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await page.locator('[data-session-recovery]').waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await page.locator('[data-session-recovery]').isVisible(), true)
+    assert.equal(await editor.isVisible(), false)
+    assert.equal(page.url(), url)
+    checking = false
+    await page.locator('[data-session-recovery] button').click()
+    await editor.waitFor()
+    assert.ok((await editor.textContent()).includes('unsaved draft'))
+    assert.equal(page.url(), url)
+  } finally {
+    await context.close()
+    await app.close()
+  }
+})
+
 test('an offline PWA reopens a protected deep link and recovers it on reconnect', async () => {
   const app = await fixture(current, true)
   const context = await browser.newContext()
@@ -232,8 +268,9 @@ test('an offline PWA reopens a protected deep link and recovers it on reconnect'
     page.setDefaultTimeout(10_000)
     const navigation = await page.goto(deepLink)
     assert.ok(navigation?.fromServiceWorker(), 'offline navigation used the installed worker')
-    await page.locator('input[type=password]').waitFor()
-    assert.equal(new URL(page.url()).pathname, '/login')
+    await page.locator('[data-session-recovery]').waitFor()
+    assert.equal(page.url(), deepLink)
+    assert.equal(await page.locator('input[type=password]').count(), 0)
     assert.equal(await page.evaluate(() => navigator.onLine), false)
     assert.equal(successfulMeReads(), beforeOffline)
 

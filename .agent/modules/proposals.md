@@ -131,12 +131,10 @@ The public proposal review/apply surface is owned by the server:
   server public route does not fall back to any external proposal port.
 - Proposal creation entrypoints remain in their product modules
   (`memory`, `knowledge`, `agents`, `runs`, etc.).
-- The stored `title` is the text for API and non-web readers. A proposal type
-  whose title is composed from facts records them in its payload and exposes
-  them as `title_parts` (`proposals/titleParts.ts`), so the web words the title
-  per locale; `evolvable_asset_version_promote` records `asset_key` and
-  `candidate_version` for this. Proposals without those facts keep their
-  stored title everywhere.
+- The stored `title` is the text for API and non-web readers.
+  `evolvable_asset_version_promote` records `asset_key` and `candidate_version`
+  in its payload for the `title_parts` projection (`proposals/titleParts.ts`).
+  See [frontend title localization](../architecture/FRONTEND_INFORMATION_ARCHITECTURE.md#1-frontend-role).
 
 This is intentional: the user-facing proposal review API keeps non-registered
 proposal mutations fail-closed instead of silently no-oping.
@@ -366,10 +364,11 @@ run after commit; rejection performs no applier effects or external IO. The
 public operation does not use the Bundle-only rejection override.
 
 The review list keeps the Project, status, type, urgency, expiry and page offset
-in its URL. Opening a Proposal from the list preserves that view for both the
-detail return link and browser Back. A direct detail link returns to the current
-Space's review list. The Memory filter passes create, update, archive and
-`memory_maintenance_packet` types together to the paged list API.
+in its URL. After opening a Proposal from the list, browser Back returns to the
+previous list URL. The detail page's **Proposals** link reuses the saved list
+query when the Space, signed-in user and session still match. Otherwise it opens
+the current Space's default review list. The Memory filter passes create, update,
+archive and `memory_maintenance_packet` types together to the paged list API.
 
 Proposal detail scopes reads to the current Proposal, Space and signed-in session.
 After acceptance, rejection or egress consent succeeds, a failed refresh shows the

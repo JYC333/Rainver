@@ -34,7 +34,7 @@ import { fetchCustomSourceEndpointHtml } from "./customSourceEndpointFetch.js";
 import { executeCustomSourceHandler } from "./customSourceHandlerExecution.js";
 import { validateCustomSourceHandlerOutput } from "./customSourceContractValidator.js";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
-import { getSourceChannelScanTask, upsertSourceChannelScanTask } from "../sourceConnectionScheduler.js";
+import { getChannelCollectionTask, syncChannelCollectionSchedule } from "../sourceConnectionScheduler.js";
 import { resolveRequestedSourceSchedule } from "../sourceScheduleInput.js";
 import { CUSTOM_SOURCE_PIPELINE_HANDLER_ENTRYPOINT } from "./customSourcePipelineInterpreter.js";
 import { CustomSourceCredentialService } from "./customSourceCredentialService.js";
@@ -391,7 +391,7 @@ export class CustomSourceCreateFlowService {
         body: { next_check_at: body.next_check_at, schedule_rule: body.schedule_rule },
         status: "active",
         fetchFrequency: activePointer.rows[0]?.fetch_frequency ?? "manual",
-        existingNextCheckAt: channelId ? (await getSourceChannelScanTask(this.pool, channelId))?.next_run_at : undefined,
+        existingNextCheckAt: channelId ? (await getChannelCollectionTask(this.pool, channelId))?.next_run_at : undefined,
         existingScheduleRule: channelId
           ? (await this.pool.query<{ schedule_rule_json: unknown }>(`SELECT schedule_rule_json FROM source_channels WHERE id = $1`, [channelId])).rows[0]?.schedule_rule_json
           : undefined,
@@ -737,7 +737,7 @@ export async function activateCustomSourceHandlerVersion(
       [connectionId, identity.spaceId],
     );
     const channel = channelResult.rows[0];
-    const existingScheduleTask = channel ? await getSourceChannelScanTask(client, channel.id) : null;
+    const existingScheduleTask = channel ? await getChannelCollectionTask(client, channel.id) : null;
     // The caller's checks ran outside this transaction. Under the lock, the
     // active version must still be the one it checked against; superseding
     // a stale pointer would leave the version activated meanwhile `active`
@@ -790,11 +790,7 @@ export async function activateCustomSourceHandlerVersion(
         `UPDATE source_channels SET status='active', fetch_frequency=$3, schedule_rule_json=$4::jsonb, updated_at=$5 WHERE id=$1 AND space_id=$2`,
         [channel.id, identity.spaceId, channel.fetch_frequency, JSON.stringify(schedule.scheduleRule), now],
       );
-      await upsertSourceChannelScanTask(client, {
-        channel: { id: channel.id, space_id: channel.space_id, owner_user_id: channel.owner_user_id, status: "active", fetch_frequency: channel.fetch_frequency },
-        nextRunAt: schedule.nextRunAt,
-        updatedAt: now,
-      });
+      await syncChannelCollectionSchedule(client, channel.id, { nextRunAt: schedule.nextRunAt, resume: true });
     }
   });
   return now;

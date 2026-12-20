@@ -276,3 +276,23 @@ export const messages = pgTable("messages", {
 	}),
 	check("ck_messages_role", sql`(role)::text = ANY (ARRAY[('user'::character varying)::text, ('assistant'::character varying)::text, ('system'::character varying)::text, ('tool'::character varying)::text])`),
 ]);
+
+// Browser-only send receipts. Only pending or refused queue entries retain input.
+export const personalConversationSends = pgTable("personal_conversation_sends", {
+  spaceId: varchar("space_id", { length: 36 }).notNull(),
+  sessionId: varchar("session_id", { length: 36 }).notNull(),
+  requestId: varchar("request_id", { length: 36 }).notNull(),
+  position: integer().notNull(),
+  digest: text().notNull(),
+  targetId: varchar("target_id", { length: 36 }).notNull(),
+  runId: varchar("run_id", { length: 36 }),
+  status: text().notNull(),
+  content: text(),
+  createdAt: timestamp("created_at", { withTimezone: true }).default(sql`clock_timestamp()`).notNull(),
+}, table => [
+  uniqueIndex("uq_personal_send_request").on(table.sessionId, table.requestId, table.position),
+  index("ix_personal_send_queue").on(table.sessionId, table.status, table.createdAt),
+  uniqueIndex("uq_personal_send_run").on(table.runId),
+  foreignKey({ columns: [table.sessionId, table.spaceId], foreignColumns: [sessions.id, sessions.spaceId] }).onDelete("cascade"),
+  check("ck_personal_send_status", sql`status IN ('queued','sent','changed','failed','withdrawn')`),
+]);

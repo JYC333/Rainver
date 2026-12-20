@@ -88,25 +88,25 @@ function EntryEditor({
         placeholder={messages.placeholder}
         style={{
           width: '100%', minHeight: 200, padding: '12px 14px',
-          borderRadius: 8, border: '1px solid #e0e0e0', fontSize: 15,
-          lineHeight: 1.6, resize: 'vertical', fontFamily: 'inherit',
+          borderRadius: 'var(--radius)', border: '1px solid var(--border)', fontSize: 15,
+          background: 'var(--input)', lineHeight: 1.75, resize: 'vertical', fontFamily: 'inherit',
           boxSizing: 'border-box',
         }}
       />
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13 }}>
-        {saving && <span style={{ color: '#888' }}>{messages.saving}</span>}
-        {saved && !saving && <span style={{ color: '#4caf50' }}>{messages.saved}</span>}
-        {error && <span style={{ color: '#b71c1c' }}>{error}</span>}
+        {saving && <span style={{ color: 'var(--muted-foreground)' }}>{messages.saving}</span>}
+        {saved && !saving && <span style={{ color: 'var(--success)' }}>{messages.saved}</span>}
+        {error && <span style={{ color: 'var(--destructive)' }}>{error}</span>}
         {!saving && !saved && !error && content.length > 0 && (
-          <span style={{ color: '#bbb' }}>{messages.autosave_hint}</span>
+          <span style={{ color: 'var(--muted-foreground)' }}>{messages.autosave_hint}</span>
         )}
         <div style={{ flex: 1 }} />
         <button
           onClick={() => void save(content)}
           disabled={saving}
           style={{
-            padding: '6px 16px', borderRadius: 6, border: 'none',
-            background: '#1976d2', color: '#fff', cursor: 'pointer',
+            padding: '6px 16px', borderRadius: 'var(--radius-md)', border: 'none',
+            background: 'var(--primary)', color: 'var(--primary-foreground)', cursor: 'pointer',
             fontSize: 13, fontWeight: 500, opacity: saving ? 0.6 : 1,
           }}
         >
@@ -134,14 +134,14 @@ function OnThisDay({ api, date, currentEntryId, text, locale }: { api: DiaryApi;
 
   return (
     <div style={{ marginTop: 28 }}>
-      <h3 style={{ fontSize: 13, fontWeight: 600, color: '#888', marginBottom: 12, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+      <h3 style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted-foreground)', marginBottom: 12, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
         {text.on_this_day}
       </h3>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {entries.map((e) => (
-          <div key={e.id} style={{ border: '1px solid #e8e8e8', borderRadius: 8, padding: '14px 16px', background: '#fafafa' }}>
-            <div style={{ fontSize: 12, color: '#888', marginBottom: 6, fontWeight: 500 }}>{formatDiaryDate(e.entry_date, locale)}</div>
-            <p style={{ margin: 0, fontSize: 14, color: '#444', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
+          <div key={e.id} style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius)', overflowX: 'auto', padding: '14px 16px', background: 'var(--muted)' }}>
+            <div style={{ fontSize: 12, color: 'var(--muted-foreground)', marginBottom: 6, fontWeight: 500 }}>{formatDiaryDate(e.entry_date, locale)}</div>
+            <p style={{ margin: 0, fontSize: 14, color: 'var(--foreground)', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
               {e.content.length > 300 ? e.content.slice(0, 300) + '…' : e.content}
             </p>
           </div>
@@ -166,11 +166,11 @@ function Reflections({ api, date, text }: { api: DiaryApi; date: string; text: D
 
   return (
     <div style={{ marginTop: 20 }}>
-      <h3 style={{ fontSize: 13, fontWeight: 600, color: '#888', marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+      <h3 style={{ fontSize: 13, fontWeight: 600, color: 'var(--muted-foreground)', marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
         {text.reflections}
       </h3>
       {reflections.map((r) => (
-        <div key={r.id} style={{ fontSize: 13, color: '#555', lineHeight: 1.6, whiteSpace: 'pre-wrap', padding: '10px 14px', background: '#f0f4ff', borderRadius: 6, marginBottom: 8 }}>
+        <div key={r.id} style={{ fontSize: 13, color: 'var(--foreground)', lineHeight: 1.6, whiteSpace: 'pre-wrap', padding: '10px 14px', background: 'var(--accent)', borderRadius: 'var(--radius-md)', marginBottom: 8 }}>
           {r.content}
         </div>
       ))}
@@ -190,9 +190,9 @@ function HistorySidebar({ api, selectedDate, onSelect, text, locale }: { api: Di
   }, [api])
 
   return (
-    <div style={{ width: 180, flexShrink: 0, borderRight: '1px solid #ebebeb', paddingRight: 16 }}>
-      <div style={{ fontSize: 11, fontWeight: 600, color: '#999', marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.05em' }}>{text.history}</div>
-      {entries.length === 0 && <div style={{ fontSize: 13, color: '#ccc' }}>{text.no_entries}</div>}
+    <div className="w-full max-h-36 shrink-0 overflow-y-auto rounded-lg bg-muted p-3 md:max-h-none md:w-44">
+      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--muted-foreground)', marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.05em' }}>{text.history}</div>
+      {entries.length === 0 && <div style={{ fontSize: 13, color: 'var(--muted-foreground)' }}>{text.no_entries}</div>}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
         {entries.map((e) => (
           <button
@@ -200,8 +200,8 @@ function HistorySidebar({ api, selectedDate, onSelect, text, locale }: { api: Di
             onClick={() => onSelect(e.entry_date)}
             style={{
               textAlign: 'left', padding: '5px 8px', borderRadius: 5, border: 'none',
-              background: e.entry_date === selectedDate ? '#e8f0fe' : 'transparent',
-              color: e.entry_date === selectedDate ? '#1565c0' : '#555',
+              background: e.entry_date === selectedDate ? 'var(--accent)' : 'transparent',
+              color: e.entry_date === selectedDate ? 'var(--accent-foreground)' : 'var(--foreground)',
               cursor: 'pointer', fontSize: 13,
               fontWeight: e.entry_date === selectedDate ? 600 : 400,
             }}
@@ -255,7 +255,7 @@ function DiaryPage({ host }: { host: DiaryWebHost }) {
   }
 
   return (
-    <div style={{ maxWidth: 900, margin: '0 auto', padding: '32px 24px', display: 'flex', gap: 24, alignItems: 'flex-start' }}>
+    <div className="flex flex-col gap-5 md:flex-row" style={{ maxWidth: 900, margin: '0 auto', padding: '24px 16px' }}>
       <HistorySidebar api={api} selectedDate={selectedDate} onSelect={handleSelect} text={text} locale={locale} />
 
       <div style={{ flex: 1, minWidth: 0 }}>
@@ -264,7 +264,7 @@ function DiaryPage({ host }: { host: DiaryWebHost }) {
           {selectedDate !== todayDate() && (
             <button
               onClick={() => handleSelect(todayDate())}
-              style={{ fontSize: 13, color: '#1976d2', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+              style={{ fontSize: 13, color: 'var(--primary)', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
             >
               {text.to_today}
             </button>
@@ -272,7 +272,7 @@ function DiaryPage({ host }: { host: DiaryWebHost }) {
         </div>
 
         {loadingEntry ? (
-          <div style={{ color: '#bbb', fontSize: 14 }}>{text.loading}</div>
+          <div style={{ color: 'var(--muted-foreground)', fontSize: 14 }}>{text.loading}</div>
         ) : entryError ? (
           <div role="alert">
             {text.entry_load_failed}{' '}

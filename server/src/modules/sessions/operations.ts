@@ -1,10 +1,18 @@
+import {isTurnTaken} from '../rooms/messageQueue.js';
+import {isConversationTurnInProgressError} from './conversationRuntimeSessionRepository.js';
+import {classifyRoomRefusal} from '../rooms/classifyRefusal.js';
+import {privateProject,transferPrivate,transferScope} from '../agents/privateTransfer.js';
+import type {AssistantTransfer,AssistantPreview} from '@rainver/protocol';
+import {assertParticipantInstruction} from "./participantAuthority.js";
+import {lockPersonalReceiptSpace} from '../access/personalSpace.js';
+import {personalAssistantSpace,lockPersonalAssistant} from '../agents/personalAssistant.js';
 import {assertDirectInstructionActor} from '../systemActions/operations/actor.js';
 import {SESSION_OPERATION_SCHEMAS,SESSION_QUERY_SCHEMAS,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {getDbPool} from '../../db/pool.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {hidden,markedRefusal,OperationError} from '../systemActions/operations/errors.js';
+import {hidden,markedRefusal,OperationError,OperationRefusal} from '../systemActions/operations/errors.js';
 import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from '../projects/access.js';
 import {sendPendingManagedWorkspaceArchive} from '../hosts/managedWorkspaceOperations.js';
 import {HostDispatchRefusal} from '../agentGroups/hostDispatchErrors.js';
@@ -31,20 +39,31 @@ export function sessionOperationRegistrations(definitions:ReadonlyMap<string,Reg
  return ([...Object.keys(SESSION_OPERATION_SCHEMAS),...Object.keys(SESSION_QUERY_SCHEMAS)] as Id[]).map(id=>({
   definition:definitions.get(id)!,
   ...(id==='conversation.execution.preflight'?{readKind:'metadata' as const}:{}),
+  ...(id.startsWith('assistant.')?{admission:{kind:'person' as const},domainAuthorizationFirst:true}:{}),
   ...(id==='session.create'?{userContentCreation:true as const}:{}),
   successStatus:id==='session.create'||id==='session.message.add'?201:200,
   async resolve(_db,raw,a){const i=raw as Input;
+   if(id.startsWith('assistant.'))return {authority:`assistant:${a.principal.id}`,targets:{},resourceType:'session',resourceId:null};
    if(id==='session.create')return {authority:`space:${a.space_id}`,targets:{project_id:i.project_id??null},resourceType:'session',resourceId:null};
    return {authority:`session:${i.session_id}`,targets:{session_id:i.session_id},resourceType:'session',resourceId:i.session_id!};
   },
   async authorize(db,raw,a){const i=raw as Input,p=person(a);
+   if(id.startsWith('assistant.')){
+    const home=await lockPersonalReceiptSpace(db,p.userId);
+    if(a.principal.kind!=='user'||home!==await personalAssistantSpace(db,p.userId))throw hidden();
+    const source=id==='assistant.thread.create'?str(i.source_id):i.session_id;
+    if(source&&!await new PgSessionRepository(db).getWechatPersonalSession(home,p.userId,source))throw hidden();
+    if(id==='assistant.thread.link'&&i.project_id)await privateProject(db,p.userId,i.project_id);
+    return;
+   }
    if(id==='conversation.execution.initialize')await assertDirectInstructionActor(db,a);
    if(a.principal.kind==='agent'){
+    if(id==='conversation.execution.initialize')await assertParticipantInstruction(db,a,raw as Parameters<typeof assertParticipantInstruction>[2]);
     const run=(await db.query<{session_id:string|null}>(`SELECT session_id FROM runs WHERE id=$1 AND space_id=$2`,[a.run_id,a.space_id])).rows[0];
     if(!run?.session_id || run.session_id!==i.session_id || a.effective_origin!=='manual')throw hidden();
    }
    if(id==='session.create'){
-    if(i.metadata&&Object.hasOwn(i.metadata,'wechat_personal'))throw new OperationError('operation_invalid_input',422);
+    if(i.metadata&&(Object.hasOwn(i.metadata,'wechat_personal')||Object.hasOwn(i.metadata,'private_participant')))throw new OperationError('operation_invalid_input',422);
     await lockPlacement(db,a,i.project_id);return;
    }
    if(id==='conversation.execution.initialize'||id==='conversation.execution.attachment.mutate'||id==='conversation.execution.preflight'){
@@ -56,12 +75,45 @@ export function sessionOperationRegistrations(definitions:ReadonlyMap<string,Reg
   async authorizeResult(db,raw,a){
    const out=raw as {space_id?:string;session_id?:string};
    if(id==='conversation.execution.preflight'||id==='session.delete')return;
+   if(id.startsWith('assistant.')){
+    const user=a.on_behalf_of_user_id!;
+    const space=await lockPersonalReceiptSpace(db,user);
+    if(!out.session_id||!await new PgSessionRepository(db).getWechatPersonalSession(space,user,out.session_id))throw hidden();
+    if(id.startsWith('assistant.transfer.')){
+     const result=raw as AssistantPreview;
+     const current=await transferScope(db,user,space,result.target);
+     if(current.admission!==result.admission)throw hidden();
+     if(id==='assistant.transfer.preview'&&(current.revision!==result.revision||!(await db.query(
+       "SELECT 1 FROM private_thread_state WHERE session_id=$1 AND preview_id=$2 AND expires_at>clock_timestamp()",
+       [result.session_id,result.preview_id])).rowCount))throw hidden();
+    }
+    return;
+   }
    if(out.space_id!==a.space_id)throw hidden();
    if(id==='session.create'||id==='session.message.add'||id==='session.reflect'){if(!await new PgSessionRepository(db as never).getSession(a.space_id,a.on_behalf_of_user_id!,out.session_id!))throw hidden();}
   },
   async execute(db,raw,a){
    const i=raw as Input,p=person(a),sessions=new PgSessionRepository(db as never),base={space_id:a.space_id,session_id:i.session_id!};
    switch(id){
+    case 'assistant.thread.link':{
+     await lockPersonalAssistant(db,p.userId);
+     await db.query(`INSERT INTO private_thread_state(session_id,project_id) VALUES ($1,$2)
+       ON CONFLICT(session_id) DO UPDATE SET project_id=excluded.project_id`,[i.session_id,i.project_id]);
+     return {session_id:i.session_id};
+    }
+    case 'assistant.transfer.preview':
+    case 'assistant.transfer.send':{
+     await lockPersonalAssistant(db,p.userId);
+     return transferPrivate(db,config,p.userId,await lockPersonalReceiptSpace(db,p.userId),raw as AssistantTransfer,
+       id==='assistant.transfer.send'?i.preview_id as string:undefined);
+    }
+    case 'assistant.thread.create':{
+     await lockPersonalAssistant(db,p.userId);
+     const space=await lockPersonalReceiptSpace(db,p.userId);
+     const created=await sessions.createSession(space,p.userId,{metadata:{wechat_personal:true,assistant_web_only:true}});
+     if(i.source_id)await db.query("INSERT INTO private_thread_state(session_id,source_id) VALUES($1,$2)",[created.id,i.source_id]);
+     return {session_id:created.id,created_at:created.created_at};
+    }
     case 'session.create':{
      const created=await sessions.createSession(a.space_id,p.userId,{projectFolderId:i.project_id?str(i.project_folder_id):null,projectId:i.project_id??null,title:str(i.title),metadata:i.metadata&&typeof i.metadata==='object'?i.metadata as Record<string,unknown>:null});
      return {id:created.id,space_id:a.space_id,session_id:created.id};
@@ -90,17 +142,17 @@ export function sessionOperationRegistrations(definitions:ReadonlyMap<string,Reg
     }
     case 'conversation.execution.initialize':{
      const {session_id:_session,...request}=raw as Record<string,unknown>;
-     await new ConversationExecutionContextService(db).initialize(p,i.session_id!,request as never);
+     await new ConversationExecutionContextService(db, config).initialize(p,i.session_id!,request as never);
      return {...base,id:i.session_id!};
     }
     case 'conversation.execution.attachment.mutate':{
      const {session_id:_session,...mutation}=raw as Record<string,unknown>;
-     const out=await new ConversationExecutionContextService(db).mutateAttachment(p,i.session_id!,mutation as never);
+     const out=await new ConversationExecutionContextService(db, config).mutateAttachment(p,i.session_id!,mutation as never);
      return {...base,id:out.attachment.id,attachment_id:out.attachment.id,effective_after_run_id:out.effective_after_run_id};
     }
     case 'conversation.execution.preflight':{
      const {session_id:_session,...request}=raw as Record<string,unknown>;
-     return new ConversationExecutionContextService(db).preview(p,i.session_id!,request as never);
+     return new ConversationExecutionContextService(db, config).preview(p,i.session_id!,request as never);
     }
    }
   },
@@ -127,6 +179,15 @@ export function sessionOperationRegistrations(definitions:ReadonlyMap<string,Reg
    }
   }}:{}),
   classifyError(e){
+   if(id.startsWith('assistant.transfer.')){
+    const refusal=classifyRoomRefusal(e);
+    if(!refusal)return undefined;
+    // Cached failures outlive Room standing. Never cache destination details
+    // in a personal receipt, even when the ordinary Room can show them.
+    const busy=isTurnTaken(e)||isConversationTurnInProgressError(e);
+    const status=refusal.httpStatus===429?429:refusal.httpStatus===409?409:422;
+    return new OperationRefusal(status,'sessions','Room transfer refused',{code:busy?'conversation_turn_in_progress':'transfer_refused'});
+   }
    if(e instanceof ConversationInputError||e instanceof HostDispatchRefusal||(e instanceof ConversationExecutionContextError&&[409,422].includes(e.statusCode)))return markedRefusal(e,'sessions');
    return undefined;
   },

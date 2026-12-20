@@ -42,7 +42,7 @@ describe('navigation model', () => {
     expect(RAIL_ITEMS[0].id).toBe('home')
     const labels = RAIL_ITEMS.map(i => i.label.toLowerCase())
     expect(labels).toEqual(expect.arrayContaining([
-      'home', 'inbox', 'sources', 'review', 'knowledge', 'tasks', 'projects', 'agents', 'evolution', 'instance settings', 'settings',
+      'home', 'inbox', 'information', 'review', 'knowledge', 'tasks', 'projects', 'agents', 'evolution', 'instance settings', 'settings',
     ]))
   })
 
@@ -63,7 +63,9 @@ describe('navigation model', () => {
     expect(byId['instance-settings']).toBe('home')
     expect(byId.evolution).toBe('home')
     expect(byId.inbox).toBe('space')
-    expect(byId.source).toBe('space')
+    // The Information Center replaced the manual Sources rail entry; its routes stay for deep links.
+    expect(byId.source).toBeUndefined()
+    expect(byId.information).toBe('home')
     expect(byId.review).toBe('space')
     expect(byId.knowledge).toBe('space')
   })

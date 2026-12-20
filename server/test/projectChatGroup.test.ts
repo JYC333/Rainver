@@ -8,7 +8,9 @@ describe("projectChatActionPreviews", () => {
   describe("loadProjectChatActionPreviews", () => {
     it("deduplicates proposal events and projects failed action events", async () => {
       const query = vi.fn(async (sql: string, params?: unknown[]) => {
-        expect(params).toEqual(["space-1", ["run-1"]]);
+        expect(params?.slice(0, 2)).toEqual(["space-1", ["run-1"]]);
+        // No owner-only card was shown again under this reply.
+        if (sql.includes("FROM proposal_card_placements")) return { rows: [] };
         if (sql.includes("FROM proposals")) {
           return { rows: [{
             id: "proposal-1",
@@ -35,7 +37,7 @@ describe("projectChatActionPreviews", () => {
         // The reason, when one was recorded, not just the code.
         expect.objectContaining({ action_id: "research.start_acquisition", status: "failed", summary: expect.stringContaining("Use one of these ids exactly: t-1") }),
       ]);
-      expect(query).toHaveBeenCalledTimes(2);
+      expect(query).toHaveBeenCalledTimes(3);
     });
 
     it("projects a rejected proposal as status 'rejected', not 'failed'", async () => {
@@ -67,12 +69,19 @@ describe("projectChatToolPermissions", () => {
     // Project tools belong to the conversation's Project. Personal quotas
     // belong to the private conversation's owner.
     it("gives both Project chats the Project allowance and reserves quotas for a direct chat",()=>{
-      const inProject = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, "browser.page.use", "browser.page.interact", ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
+      const inProject = ["conversation.notes.read", ...ROOM_CONVERSATION_TOOL_ALLOWANCE, "browser.page.use", "browser.page.interact", ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
       expect(conversationToolGrantInput({ room_id: "room-1", project_id: "project-1" })).toEqual({
         capabilities_json: inProject,
         scenario_tool_allowance: inProject,
       });
-      const inPrivateProject = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, "host.subscription_quota.read", ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
+      const inPrivateProject = [
+        "conversation.notes.read",
+        ...ROOM_CONVERSATION_TOOL_ALLOWANCE,
+        "host.subscription_quota.read",
+        "browser.page.use",
+        "browser.page.interact",
+        ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE,
+      ];
       expect(conversationToolGrantInput({ project_id: "project-1" })).toEqual({
         capabilities_json: inPrivateProject,
         scenario_tool_allowance: inPrivateProject,
@@ -102,8 +111,11 @@ describe("projectChatToolPermissions", () => {
       const withResource = conversationToolGrantInput({ project_id: "project-1", has_input_resources: true });
       expect(clean.scenario_tool_allowance).not.toContain("input_resource.read");
       expect(withResource.scenario_tool_allowance).toEqual([
+        "conversation.notes.read",
         ...ROOM_CONVERSATION_TOOL_ALLOWANCE,
         "host.subscription_quota.read",
+        "browser.page.use",
+        "browser.page.interact",
         ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE,
         "input_resource.read",
         "input_resource.search",

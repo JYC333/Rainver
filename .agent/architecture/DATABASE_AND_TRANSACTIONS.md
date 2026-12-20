@@ -31,6 +31,23 @@ retain the existing short-transaction owner. Code given a checked-out Client mus
 starting the next; `Promise.all` of queries on that Client queues them concurrently
 and triggers the pg@9 deprecation warning.
 
+`boundStatements` applies transaction-local PostgreSQL lock and statement
+timeouts on the owning client and reduces both to the remaining budget.
+It preserves the client's identity for commit guards and restores its query
+method before commit or rollback. The clock includes pool wait, though it
+cannot interrupt connection acquisition or a commit in flight. Room send
+installs these limits before creating the operation port. History tools
+and resume checks use their own budgets. Optional Note recall can recover
+a lock refusal at its savepoint during bind.
+
+On `room.message.send`, `roomSendTransaction` sends checked parameterized
+SELECT, WITH, INSERT and UPDATE statements of 256 to 16,384 characters to
+`pg` as named statements. Each physical connection can retain up to 96
+distinct send statements. Additional shapes run unnamed. Only SQL text
+determines the name. Each execution supplies current parameters and runs
+the normal authorization, SQL guard and timing checks on the same client.
+No results or permission decisions are reused. A new connection starts cold.
+
 Services an operation core may call take a `Queryable` and open their
 transactions through `withQueryableTransaction` (Agent, Room, Room roster/
 discussion/queue, Agent group and conversation execution-context services do),
@@ -142,7 +159,10 @@ and membership → Space → Folders → Rooms → Room members → content rows
 demoted resource, Runs, outputs, report and lineage Artifacts, Source
 items/snapshots/connections, Threads), each followed by its shares and grants
 → channels, subscriptions and windows; the Rooms and members are its
-`beforeContent` step. It then locks research Operations → Following goals and
+`beforeContent` step. Discovery and revalidation batch the Run roots and
+viewer grants. For multiple shared Run locks, dependent lateral reads follow
+the ordered Run IDs and lock each Run followed by its grants. Exclusive Run
+locks retain the individual lock path. It then locks research Operations → Following goals and
 versions → Run groups and sessions, all `FOR SHARE`. The Room comes before
 its members, Runs, groups and conversations because every Room-exclusive
 writer takes it first: the roster writer (Room → members), the Room Agent
@@ -642,18 +662,20 @@ and keep product settings in scoped settings or domain tables. The durable
 `jobs` table remains the execution queue; `scheduler_tasks` is only scheduler
 cursor/state metadata used to decide when to enqueue or fire work.
 Current recurring scheduler cursors include daily capture reports
-(`daily_capture_report`), automation schedules (`automation`), source
-channel scans (`source_channel_scan`), and source post-processing rules
-(`source_post_processing_rule`). Every scheduled Channel scan enqueue —
-built-in, Custom Source and recipe — goes through `enqueueChannelScanIfDue`
-(`sources/scanSchedule.ts`): it locks the connection FOR SHARE and then the
-Channel FOR UPDATE (the parent-before-Channel order Channel edits and Goal
-reconfirmation take), re-checks in a new statement that the task is still due
-and runnable (active, not manual, no active Source Goal owning the Channel,
-no scan in flight — the predicate the due batch shares) plus the
-implementation's own conditions, and inserts the job and any paired row (a
-Custom Source `source_handler_runs` row) in that one transaction. Overlapping
-ticks or schedulers enqueue at most one pending scheduled scan per Channel.
+(`daily_capture_report`), automation schedules (`automation`), Source goal and
+Channel topic ticks (`source_goal_tick`), and source post-processing rules
+(`source_post_processing_rule`). `source_goal_tick` is the one collection clock
+for Channels: a due Channel topic queues its scan through
+`PgSourcesRepository.scanChannel` while the scheduler holds the project and goal
+locks and takes the Channel `FOR UPDATE NOWAIT` (a busy Channel waits for the
+next pass). Channel writers lock the parent connection, then the Channel, then
+the task and goal (`syncChannelCollectionSchedule`). `scanChannel` re-checks
+the Channel, the active plan owner and any scan in flight, and inserts the job
+and any paired row (a Custom Source `source_handler_runs` row) in one
+transaction, so overlapping passes and retries enqueue at most one scan per
+Channel. `source_channel_scan` rows are archived connector scan state (cursor,
+watermark, last run) with no due time; see
+[Channel topics](SOURCE_GOALS.md#channel-topics-one-collection-scheduler).
 Do not move execution-queue timestamps such as `jobs.scheduled_at` or
 domain work-item due timestamps such as `memory_maintenance_jobs.run_after`
 into `scheduler_tasks`; those rows are the work being processed, not the
@@ -890,7 +912,11 @@ reference the removed column.
 
 The opt-in operation executor (`systemActions/operations/executor.ts`) uses
 `withTransaction` and an invocation-scoped `db/operationTransaction.ts` query
-port. `withQueryableTransaction` recognizes its active host brand before legacy
+port. Optional diagnostic query observation reports statement duration on that
+port and on host-owned `SAVEPOINT operation_work` without proxying the raw
+`PoolClient`, so commit-guard and rollback identity stay on the original
+client. An observer failure cannot change the query result or replace a SQL
+error. `withQueryableTransaction` recognizes its active host brand before legacy
 Pool/PoolClient detection. The port exposes neither connect nor release; core
 alone owns outer transaction control and invalidates the port on exit. Domain
 SAVEPOINT/ROLLBACK TO/RELEASE statements with unquoted labels are translated into
@@ -1212,3 +1238,22 @@ pointer resolver may pin an inactive source membership so canonical access can
 return unresolved; destination Personal membership stays mandatory. No inactive
 membership grants content authority. Pointer state, source audit, summaries,
 disclosure consumption, fused provenance/egress and core receipts commit together.
+
+## Personal Web conversation sends
+
+The account lock precedes live owner, Session, roster and turn checks.
+`personal_conversation_sends` keys a browser request by Session, request id
+and recipient position. A pending row and its ordinary release job commit
+together. The job carries identifiers only. Under the same lock it rechecks
+FIFO order, membership, Host and turn availability. A busy job defers.
+Run creation, message attachment and the receipt update commit together.
+Withdrawal links the next release job to the first cancelled position’s
+predecessor under the account lock. A worker rereads its persisted link after
+taking the lock, even if it claimed the job before the edit. A sent prefix of
+a multi-recipient request remains intact. Release requires the expected Run,
+succeeded or degraded, with a successful latest chat completion referencing
+its nonempty assistant reply in that Session.
+Released or withdrawn rows retain no input text. A release refusal rolls
+back the dispatch savepoint and leaves the failed text for the owner.
+Only the owner-facing read merges recipient Runs by receipt. Model history
+always uses the original Session boundary.

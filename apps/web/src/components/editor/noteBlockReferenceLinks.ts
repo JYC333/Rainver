@@ -1,4 +1,4 @@
-import { NoteBlockReferenceSchema, type NoteBlockReference } from '@rainver/protocol'
+import { NotePointerSchema, NoteBlockReferenceSchema, type NoteBlockReference } from '@rainver/protocol'
 
 export function parseNoteBlockHash(noteId: string, hash: string): NoteBlockReference | null {
   const match = /^#note-(?:version-(\d+)-)?block-(.+)$/.exec(hash)
@@ -29,4 +29,15 @@ export function parseNoteBlockLink(value: string, location: URL, spaceId: string
   } catch {
     return null
   }
+}
+
+export function personalBlockLink(value: string, location: URL) {
+  try {
+    const url = new URL(value, location)
+    const match = /^\/spaces\/([^/]+)\//.exec(url.pathname)
+    if (!match) return null
+    const spaceId = decodeURIComponent(match[1])
+    const pointer = parseNoteBlockLink(value, location, spaceId)
+    return pointer && NotePointerSchema.safeParse({ ...pointer, spaceId }).data
+  } catch { return null }
 }

@@ -2,13 +2,15 @@ import {z} from 'zod';
 import {CaptureRequestSchema,CaptureResponseSchema,RelocationRequestSchema,RelocationResponseSchema} from './capture.js';
 import {ProposalOutSchema} from './proposals.js';
 import {IdSchema,ISODateTimeSchema} from './common.js';
+import {ScheduleSpecSchema} from './schedules.js';
 export const ActivityRecordOutputSchema=z.object({
  id:IdSchema,space_id:IdSchema,user_id:IdSchema.nullable(),project_folder_id:IdSchema.nullable(),agent_id:IdSchema.nullable(),
  source_type:z.string(),title:z.string().nullable(),content:z.string(),source_run_id:IdSchema.nullable(),source_task_id:IdSchema.nullable(),source_session_id:IdSchema.nullable(),source_url:z.string().nullable(),
  status:z.string(),metadata_json:z.record(z.string(),z.unknown()),aggregate_key:z.string().nullable(),visibility:z.string(),access_level:z.string(),owner_user_id:IdSchema.nullable(),
  occurred_at:ISODateTimeSchema.nullable(),created_at:ISODateTimeSchema,updated_at:ISODateTimeSchema,project_id:IdSchema.nullable(),
 }).strict();
-const settingFields={enabled:z.boolean(),local_time:z.string().regex(/^\d{2}:\d{2}$/),timezone:z.string().min(1),include_source_types:z.array(z.string()),create_experience_proposals:z.boolean(),create_memory_proposals:z.boolean(),experience_confidence_threshold:z.number().min(0).max(1),memory_confidence_threshold:z.number().min(0).max(1),max_experience_proposals_per_day:z.number().int().min(0).max(20),max_memory_proposals_per_day:z.number().int().min(0).max(10)};
+/** `schedule`: reports triggered by any recurring time rule instead of daily at `local_time` (each covers whole local days, one report per day); null for the daily time. */
+const settingFields={enabled:z.boolean(),local_time:z.string().regex(/^\d{2}:\d{2}$/),timezone:z.string().min(1),schedule:ScheduleSpecSchema.nullable(),include_source_types:z.array(z.string()),create_experience_proposals:z.boolean(),create_memory_proposals:z.boolean(),experience_confidence_threshold:z.number().min(0).max(1),memory_confidence_threshold:z.number().min(0).max(1),max_experience_proposals_per_day:z.number().int().min(0).max(20),max_memory_proposals_per_day:z.number().int().min(0).max(10)};
 export const DailyCaptureSettingPatchSchema=z.object(settingFields).partial().strict();
 const settingOutput=z.object({...settingFields,id:IdSchema,space_id:IdSchema,user_id:IdSchema,last_report_date:z.string().nullable(),next_run_at:ISODateTimeSchema.nullable(),created_at:ISODateTimeSchema,updated_at:ISODateTimeSchema}).strict();
 const activityTarget=z.object({activity_id:IdSchema}).strict();

@@ -1,4 +1,4 @@
-import { upsertSourceChannelScanTask } from "./sourceConnectionScheduler.js";
+import { syncChannelCollectionSchedule } from "./sourceConnectionScheduler.js";
 import { computeNextCheckAt } from "./sourceScanCadence.js";
 import {lockSourceChannelReference} from './sourceMonitorParent.js';
 import {canWriteProject} from '../projects/access.js';
@@ -46,17 +46,7 @@ export function registerSourceChannelProposalAppliers(registry: ProposalApplierR
       `UPDATE source_channels SET status='active', updated_at=$3 WHERE id=$1 AND space_id=$2`,
       [channelId, proposal.space_id, now],
     );
-    await upsertSourceChannelScanTask(db, {
-      channel: {
-        id: channelId,
-        space_id: proposal.space_id,
-        owner_user_id: draft.owner_user_id,
-        status: "active",
-        fetch_frequency: draft.fetch_frequency,
-      },
-      nextRunAt: computeNextCheckAt(draft.fetch_frequency, now, { scheduleRule: draft.schedule_rule_json }),
-      updatedAt: now,
-    });
+    await syncChannelCollectionSchedule(db, channelId, { nextRunAt: computeNextCheckAt(draft.fetch_frequency, now, { scheduleRule: draft.schedule_rule_json }), resume: true });
     return {
       result_type: "source_channel",
       result: { source_channel_id: channelId, source_connection_id: draft.connection_id, status: "active" },

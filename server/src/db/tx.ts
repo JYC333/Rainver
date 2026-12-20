@@ -49,14 +49,36 @@ export function runCommitBoundary(client: object): void {
 
 export function closeCommitBoundary(client: object): void { commitGuards.delete(client); }
 
+export interface TransactionTimingHooks {
+  onConnect?: (durationMs: number) => void;
+  onBegin?: (durationMs: number) => void;
+  onCommit?: (durationMs: number, outcome: "committed" | "rolled_back") => void;
+  onTotal?: (durationMs: number) => void;
+}
+
+function notifyTiming(run: (() => void) | undefined): void {
+  if (!run) return;
+  try {
+    run();
+  } catch {
+    // Diagnostic timing must not alter transaction outcome, leak a client, or hide a SQL error.
+  }
+}
+
 export async function withTransaction<T>(
   pool: Pool,
   fn: (client: PoolClient) => Promise<T>,
+  timing?: TransactionTimingHooks,
 ): Promise<T> {
+  const connectStart = timing ? performance.now() : 0;
   const client = await pool.connect();
+  const txStart = timing ? performance.now() : 0;
+  notifyTiming(timing?.onConnect ? () => timing.onConnect!(txStart - connectStart) : undefined);
   let boundary = false;
   try {
+    const beginStart = timing ? performance.now() : 0;
     await client.query("BEGIN");
+    notifyTiming(timing?.onBegin ? () => timing.onBegin!(performance.now() - beginStart) : undefined);
     boundary = openCommitBoundary(client);
     let result: T;
     try {
@@ -64,21 +86,27 @@ export async function withTransaction<T>(
     } catch (err) {
       // Roll back the failed unit of work; never let a half-applied transaction
       // leak back into the pool.
+      const rollbackStart = timing ? performance.now() : 0;
       await client.query("ROLLBACK").catch(() => {});
+      notifyTiming(timing?.onCommit ? () => timing.onCommit!(performance.now() - rollbackStart, "rolled_back") : undefined);
       throw err;
     }
+    const commitStart = timing ? performance.now() : 0;
     try {
       if (unsafeTransactions.has(client)) throw new Error("Unsafe transaction refused");
       runCommitBoundary(client);
       await client.query("COMMIT");
+      notifyTiming(timing?.onCommit ? () => timing.onCommit!(performance.now() - commitStart, "committed") : undefined);
     } catch (err) {
       await client.query("ROLLBACK").catch(() => {});
+      notifyTiming(timing?.onCommit ? () => timing.onCommit!(performance.now() - commitStart, "rolled_back") : undefined);
       throw err;
     }
     return result;
   } finally {
     if (boundary) closeCommitBoundary(client);
     client.release(unsafeTransactions.has(client));
+    notifyTiming(timing?.onTotal ? () => timing.onTotal!(performance.now() - txStart) : undefined);
   }
 }
 

@@ -3,7 +3,7 @@ import {HttpError} from '../routeUtils/common.js';
 import {SystemCommandRefusal,type SystemCommandKindHandler} from '../systemCommands/intents.js';
 import {authorizeProviderCommand} from './operations.js';
 import {runProviderConnectionTest} from './connectionTest.js';
-import {refreshApiPlanUsage} from './planUsage/service.js';
+import {PlanSourceChangedError,refreshApiPlanUsage} from './planUsage/service.js';
 import {ManagedSubscriptionRefreshError,refreshManagedSubscriptionQuota} from './subscriptionOAuth.js';
 
 const providerId=(intent:{frozen_json:Record<string,unknown>})=>String(intent.frozen_json.provider_id??'');
@@ -12,6 +12,7 @@ const json=<T>(value:T):Record<string,unknown>=>JSON.parse(JSON.stringify(value)
 function refused(error:unknown):never{
   // A sign-in renewal that may already have rotated the grant is never sent again: the person reconnects.
   if(error instanceof ManagedSubscriptionRefreshError&&error.code==='subscription_reconnect_required')throw new SystemCommandRefusal(409,error.message,{code:error.code});
+  if(error instanceof PlanSourceChangedError)throw new SystemCommandRefusal(409,error.message,{code:'plan_source_changed'});
   if(error instanceof HttpError&&[409,422].includes(error.statusCode))throw new SystemCommandRefusal(error.statusCode as 409|422,error.message,{code:'provider_refused'});
   if(error instanceof HttpError&&error.statusCode===502)throw new SystemCommandRefusal(409,error.message,{code:'provider_unavailable'});
   throw error;

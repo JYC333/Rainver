@@ -2,7 +2,7 @@ import {phdSearchDirection, phdSearchPreset} from './searchPreset.js';
 import {batchSchema, linkedOpportunitySchema, opportunitySchema, searchSchema, searchOutcome} from './discovery.js';
 import {z} from 'zod';
 import type {PluginOperationManifest} from '@rainver/protocol';
-import {APPLICATION_TRACKS, CONTACT_CHANNELS, CONTACT_DIRECTIONS, CONTACT_LINKS_MAX, CONTACT_RESPONSES, CONTACT_ROLES, DEADLINE_KINDS, DECISION_STATUSES, EXTERNAL_RESULT_STATUSES, FUNDING_LINKS_MAX, FUNDING_SUBMISSIONS, LIBRARY_KINDS, MAIL_FACT_CONFLICTS, MAIL_FACT_OUTCOMES, MATERIAL_KINDS, MATERIAL_STATUSES, PROGRESS_STATUSES} from './domain.js';
+import {APPLICATION_ITEM_STATES, APPLICATION_TRACKS, CONTACT_CHANNELS, CONTACT_DIRECTIONS, CONTACT_LINKS_MAX, CONTACT_RESPONSES, CONTACT_ROLES, DEADLINE_KINDS, DECISION_STATUSES, EXTERNAL_RESULT_STATUSES, FUNDING_LINKS_MAX, FUNDING_SUBMISSIONS, LIBRARY_KINDS, MAIL_FACT_CONFLICTS, MAIL_FACT_OUTCOMES, MATERIAL_KINDS, MATERIAL_STATUSES, PROGRESS_STATUSES} from './domain.js';
 
 /**
  * PhD Application (`phd_application`, formerly `applications`): the first bundled
@@ -20,7 +20,7 @@ export const DaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(v => !Nu
 /** Only web links: a stored source is rendered as a link and must never carry a script URL. */
 export const SourceUrlSchema = z.string().trim().max(2000).url().refine(v => /^https?:\/\//i.test(v), 'Only http(s) links');
 const SourceSchema = z.object({label: optionalText(200), url: SourceUrlSchema.nullable().optional()}).strict();
-const DeadlineInput = z.object({kind: z.enum(DEADLINE_KINDS), label: optionalText(200), due_on: DaySchema}).strict();
+const DatedItemInput = z.object({kind: z.enum(DEADLINE_KINDS), label: optionalText(200), due_on: DaySchema}).strict();
 const ReferenceInput = z.object({type: z.enum(['artifact', 'task']), id}).strict();
 
 const Day = z.string();
@@ -33,8 +33,17 @@ export const HistoryEntry = z.object({
 }).strict();
 export type HistoryEntry = z.infer<typeof HistoryEntry>;
 const SourceOut = z.object({label: z.string().nullable(), url: z.string().nullable()}).strict();
-const UpcomingDeadline = z.object({kind: z.string(), label: z.string().nullable(), due_on: Day, official_at: Stamp.optional()}).strict();
-const DeadlineOut = z.object({attended: z.boolean().optional(), id: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day, task_id: z.string().nullable()}).strict();
+const UpcomingDeadline = z.object({kind: z.string(), label: z.string().nullable(), due_on: Day, official_at: Stamp.optional(), source_kind: z.string().optional()}).strict();
+const ItemState = z.enum(APPLICATION_ITEM_STATES);
+const ItemOut = z.object({
+  id, kind: z.string(), label: z.string().nullable(), due_on: Day.nullable(), official_at: Stamp.optional(),
+  task_id: id.nullable(), state: ItemState, revision: z.number().int().positive(), material_id: id.nullable(),
+  source_kind: z.string(), evidence: z.string().nullable(), review_reason: z.string().nullable(),
+  attended: z.boolean(), duplicate_of: id.nullable(),
+  can_reopen: z.boolean().optional(), available_official_at: Stamp.optional(),
+  task_unavailable: z.boolean().optional(), task_open: z.boolean().optional(), settlement_pending: z.boolean().optional(), official_task_changed: z.boolean().optional(),
+}).strict();
+export type Item = z.infer<typeof ItemOut>;
 const Version = z.number().int().positive();
 const GenerationRowOut = z.object({
   id: z.string(), requirements: z.string(), created_at: z.string(),
@@ -63,7 +72,7 @@ const ApplicationRow = z.object({
   submission: z.string().nullable(),
   status: z.string(), result_note: z.string().nullable(), source: SourceOut.nullable(), archived: z.boolean(), revision: z.number().int(), updated_at: Stamp,
   next_deadline: UpcomingDeadline.nullable(),
-  deadlines: z.number().int(), materials: z.object({done: z.number().int(), total: z.number().int()}).strict(),
+  deadline_count: z.number().int(), materials: z.object({done: z.number().int(), total: z.number().int()}).strict(),
   /** A program application's funding records (ids). */
   funding_ids: z.array(z.string()),
   owned_by_caller: z.boolean().optional(),
@@ -97,10 +106,21 @@ const FundingLinkInput = z.object({...project, funding_id: id, application_id: i
  */
 const MailFactEffect = z.discriminatedUnion('kind', [
   z.object({kind: z.literal('status'), status: z.enum(EXTERNAL_RESULT_STATUSES)}).strict(),
+  z.object({kind: z.literal('item_progress'), subject: z.enum(['supervisor','portal','references','transcript','proposal','supplement']),
+    stage: z.enum(['requested','sent','confirmed']), due_on: DaySchema.optional()}).strict(),
   z.object({kind: z.literal('submission_received')}).strict(),
   z.object({kind: z.literal('deadline'), deadline_kind: z.enum(DEADLINE_KINDS), due_on: DaySchema, label: optionalText(200)}).strict(),
   z.object({kind: z.literal('contact'), direction: z.enum(CONTACT_DIRECTIONS), email: z.string().trim().email().max(320),
-    name: optionalText(200), role: z.enum(CONTACT_ROLES).optional(), automatic_reply: z.literal(true).optional()
+    name: optionalText(200), role: z.enum(CONTACT_ROLES).optional(),
+    progress: z.object({
+      topics: z.array(z.enum(['formal_application_requested','documents_requested','documents_sent','documents_received',
+        'reference_received','reference_pending','proposal_requirements','proposal_sent','interview_invitation',
+        'funding_unavailable','funding_guidance','supervision_available','supervision_unavailable'])).min(1).max(8),
+      proposal_max_pages: z.number().int().min(1).max(999).optional(),
+      next_step: z.enum(['apply','send_documents','check_references','revise_proposal','await_confirmation',
+        'confirm_interview','check_funding','notify_after_submission']).optional(),
+    }).strict().or(z.literal('correspondence_only')).optional().describe('Required on progress-enabled cards except automatic replies. Use correspondence_only for a simple exchange without further progress. Never include email text.'),
+    automatic_reply: z.literal(true).optional()
       .describe('An inbound automatic reply from the application contact, such as an out-of-office reply.')}).strict(),
 ]);
 const MailFactSource = z.object({
@@ -111,17 +131,25 @@ const MailFactSource = z.object({
 }).strict();
 const MailFactOut = z.object({
   id: z.string(), application_id: z.string(), effect: z.string(), outcome: z.enum(MAIL_FACT_OUTCOMES), reason: z.enum(MAIL_FACT_CONFLICTS).nullable(),
-  before: z.string().nullable(), after: z.string().nullable(), deadline_id: z.string().nullable(),
+  before: z.string().nullable(), after: z.string().nullable(), item_id: z.string().nullable(),
   source_message_id: z.string(), source_received_at: Stamp, recorded_at: Stamp,
 }).strict();
 const ContactLinks = z.array(id).max(CONTACT_LINKS_MAX);
 
 const frequency = z.enum(['daily', 'weekly']);
 const timezone = z.string().trim().min(1).max(100);
+const reminder = z.object({enabled:z.boolean(), zone:timezone, snooze_until:Stamp.nullable(), item_snoozes:z.record(z.string(),Stamp)}).strict();
 const scheduleReadiness = z.enum(['ready', 'agent_unavailable', 'runtime_unavailable', 'scheduler_disabled', 'instance_updating']);
+const watchUrls = z.array(z.string().url().max(2000)).min(1).max(5).optional();
+/** Which of the person's searches here: one by id, or a new one even when an identical one exists (ADR 0039 §3). */
+const searchTarget = {
+  search_id: id.optional().describe('One of your searches in this Project, from opportunity_schedule.list; never composed'),
+  create_new: z.boolean().optional().describe('Start another independent search even when one with the same criteria exists'),
+};
 const scheduleView = z.object({
-  batch_id: id.nullable(), frequency, timezone,
-  revision: id.optional(), scope_kind: z.enum(['specific', 'exploratory']).nullable().optional(),
+  search_id: id,
+  batch_id: id.nullable(), frequency, timezone, watch_urls:watchUrls,
+  revision: id.optional(), schedule: z.record(z.string(), z.unknown()).optional(), schedule_description: z.string().max(400).optional(), scope_kind: z.enum(['specific', 'exploratory']).nullable().optional(),
   source_preset: z.literal(phdSearchPreset.id).nullable().optional(), immediate_pending: z.boolean().optional(),
   failure_reason: z.enum(['enqueue_failed', 'round_ended_without_batch', 'search_limited', 'previous_round_stalled', 'authority_lost', 'runtime_unavailable']).nullable().optional(),
   criteria: z.array(z.string()),
@@ -140,15 +168,19 @@ export const inputs = {
   'opportunity_search.get': z.object({...project, batch_id: id}).strict(),
   'opportunity_search.save': searchSchema.extend(project),
   'opportunity_schedule.draft': phdSearchDirection.extend(project),
-  'opportunity_schedule.get': z.object(project).strict(),
+  'reminder.get': z.object(project).strict(),
+  'reminder.update': z.object({...project, enabled:z.boolean().optional(), zone:timezone.optional(), item_id:id.optional(),
+    snooze_hours:z.union([z.literal(0),z.literal(24)])}).strict(),
+  'opportunity_schedule.get': z.object({...project, search_id: searchTarget.search_id}).strict(),
+  'opportunity_schedule.list': z.object(project).strict(),
   'opportunity_schedule.readiness': z.object(project).strict(),
-  'opportunity_schedule.configure': z.object({...project, schedule: z.object({batch_id: id, frequency, timezone}).strict().nullable()}).strict(),
+  'opportunity_schedule.configure': z.object({...project, ...searchTarget, schedule: z.object({batch_id: id, frequency, timezone}).strict().nullable()}).strict(),
   'opportunity_schedule.preset': z.object(project).strict(),
   'opportunity_schedule.confirm': z.object({
-    ...project, expected_revision: id.nullable(), ...phdSearchDirection.shape, source_preset: z.literal(phdSearchPreset.id), frequency, timezone,
+    ...project, ...searchTarget, expected_revision: id.nullable(), ...phdSearchDirection.shape, watch_urls:watchUrls, source_preset: z.literal(phdSearchPreset.id), frequency, timezone,
   }).strict(),
   'opportunity_schedule.control': z.object({
-    ...project, expected_revision: id, action: z.enum(['pause', 'resume', 'run_now']),
+    ...project, search_id: searchTarget.search_id, expected_revision: id, action: z.enum(['pause', 'resume', 'run_now']),
   }).strict(),
   'application.list': z.object({...project, include_archived: z.boolean().optional(), track: z.enum(APPLICATION_TRACKS).optional()}).strict(),
   'application.get': z.object({...project, application_id: id}).strict(),
@@ -156,7 +188,7 @@ export const inputs = {
   'application.summary': z.object({...project, include_overview: z.boolean().optional()}).strict(),
   'application.create': z.object({
     ...project, track: z.enum(APPLICATION_TRACKS).default('phd'), institution: text(200), program: text(200), department: optionalText(200), intake: optionalText(100), notes: optionalText(4000),
-    source: SourceSchema.nullable().optional(), deadlines: z.array(DeadlineInput).max(20).optional(), create_tasks: z.boolean().optional(), checklist: z.enum(['track_default', 'empty']).default('track_default'),
+    source: SourceSchema.nullable().optional(), items: z.array(DatedItemInput).max(20).optional(), create_tasks: z.boolean().optional(), checklist: z.enum(['track_default', 'empty']).default('track_default'),
     /** Funding track only (required there): its own submission or considered automatically with the program application. */
     submission: z.enum(FUNDING_SUBMISSIONS).describe('Required for funding: separate application or automatic consideration').optional(),
     /** Funding track only: active program applications of this Project it applies to. */
@@ -171,12 +203,20 @@ export const inputs = {
   'funding.link': FundingLinkInput,
   'funding.unlink': FundingLinkInput,
   'application.update_status': z.object({...project, application_id: id, status: z.enum(PROGRESS_STATUSES), result_note: optionalText(1000)}).strict(),
-  'application.record_submission': z.object({...project, application_id: id, evidence: text(1000)}).strict(),
+  'application.record_submission': z.object({...project, application_id: id, evidence: text(1000),
+    from_item: z.object({item_id:id, item_revision:z.number().int().positive(), application_revision:z.number().int().positive()}).strict().optional(),
+  }).strict(),
   'application.propose_status': z.object({...project, application_id: id, status: z.enum(DECISION_STATUSES), result_note: optionalText(1000)}).strict(),
-  'deadline.add': z.object({...project, application_id: id, ...DeadlineInput.shape, create_task: z.boolean().optional()}).strict(),
-  'deadline.update': z.object({...project, deadline_id: id, kind: z.enum(DEADLINE_KINDS).optional(), label: optionalText(200), due_on: DaySchema.optional()}).strict(),
-  'deadline.confirm_attendance': z.object({...project, deadline_id: id, due_on: DaySchema}).strict(),
-  'deadline.remove': z.object({...project, deadline_id: id}).strict(),
+  'item.create': z.object({...project, application_id: id, expected_revision:z.number().int().positive().optional(), kind: z.enum(DEADLINE_KINDS),
+    label: optionalText(200), due_on: DaySchema.nullable().optional(), evidence: text(1000).optional(), create_task: z.boolean().optional(),
+    material_id: id.optional(), waiting: z.boolean().optional(),
+  }).strict(),
+  'item.update': z.object({...project, application_id: id, item_id: id, expected_revision: z.number().int().positive(),
+    due_on: DaySchema.nullable().optional(), label: optionalText(200), evidence: text(1000).optional(),
+    kind: z.enum(DEADLINE_KINDS).optional(), link_task: z.boolean().optional(),
+    transition: z.enum(['sent', 'confirmed', 'complete', 'cancel', 'reopen', 'settle_task', 'sync_official_date', 'follow_official_date']).optional(),
+  }).strict(),
+  'item.confirm_attendance': z.object({...project, application_id: id, item_id: id, expected_revision: Version, due_on: DaySchema}).strict(),
   'material.add': z.object({...project, application_id: id, kind: z.enum(MATERIAL_KINDS), label: optionalText(200), required: z.boolean().optional()}).strict(),
   'material.update': z.object({...project, material_id: id, label: optionalText(200), required: z.boolean().optional(), status: z.enum(MATERIAL_STATUSES).optional(), reference: ReferenceInput.nullable().optional()}).strict(),
   'material.remove': z.object({...project, material_id: id}).strict(),
@@ -219,7 +259,10 @@ export const outputs = {
     observations: z.array(z.object({id, title: z.string()})).optional()}))}).strict(),
   'opportunity_search.get': batchSchema,
   'opportunity_schedule.draft': z.object({href: z.string()}).strict(),
+  'reminder.get': reminder,
+  'reminder.update': reminder,
   'opportunity_schedule.get': scheduleView,
+  'opportunity_schedule.list': z.object({items: z.array(scheduleView.unwrap())}).strict(),
   'opportunity_schedule.readiness': scheduleReadiness,
   'opportunity_schedule.configure': scheduleView,
   'opportunity_search.save': z.object({batch_id: id, href: z.string(), created: z.number().int(), existing: z.number().int(), outcome: searchOutcome.optional(), coverage_gaps: z.number().int().optional()}).strict(),
@@ -228,7 +271,7 @@ export const outputs = {
   'opportunity_schedule.control': scheduleView,
   'application.list': z.object({items: z.array(ApplicationRow)}).strict(),
   'application.get': z.object({
-    application: ApplicationRow.extend({notes: z.string().nullable(), created_at: Stamp}).strict(), deadlines: z.array(DeadlineOut), materials: z.array(MaterialOut),
+    application: ApplicationRow.extend({notes: z.string().nullable(), created_at: Stamp}).strict(), items: z.array(ItemOut), materials: z.array(MaterialOut),
     history: z.array(HistoryEntry),
     outreach: z.object({
       opportunity: opportunitySchema,
@@ -249,12 +292,12 @@ export const outputs = {
     recent_changes: z.array(HistoryEntry),
     overview: z.object({
       records: z.array(z.object({
-        id, track: z.string(), institution: z.string(), program: z.string(), status: z.string(),
-        submission: z.string().nullable(), opportunity_closed: z.boolean(), pending_materials: z.number().int().nonnegative(),
-        deadlines: z.array(UpcomingDeadline.extend({id, task_id: id.nullable(), task_status: z.enum(['done', 'cancelled']).optional(), attended: z.boolean().optional()})),
+        id, revision: z.number().int(), track: z.string(), institution: z.string(), program: z.string(), status: z.string(),
+        submission: z.string().nullable(), archived: z.boolean(), opportunity_closed: z.boolean(), pending_materials: z.number().int().nonnegative(),
+        items: z.array(ItemOut),
       }).strict()),
     }).strict().optional(),
-    upcoming: z.array(z.object({application_id: z.string(), track: z.string(), institution: z.string(), program: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day, official_at: Stamp.optional()}).strict()),
+    upcoming: z.array(z.object({application_id: z.string(), track: z.string(), institution: z.string(), program: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day, official_at: Stamp.optional(), source_kind: z.string().optional()}).strict()),
   }).strict(),
   'application.create': z.object({application_id: z.string(), revision: z.number().int(), task_ids: z.array(z.string())}).strict(),
   'application.share': z.object({application_ids: z.array(id)}).strict(),
@@ -264,10 +307,9 @@ export const outputs = {
   'application.propose_status': z.object({application_id: z.string(), status: z.string(), revision: z.number().int()}).strict(),
   'funding.link': z.object({funding_id: z.string(), application_id: z.string()}).strict(),
   'funding.unlink': z.object({funding_id: z.string(), application_id: z.string()}).strict(),
-  'deadline.add': z.object({deadline_id: z.string(), task_id: z.string().nullable()}).strict(),
-  'deadline.update': Ref('deadline_id'),
-  'deadline.confirm_attendance': Ref('deadline_id'),
-  'deadline.remove': Ref('deadline_id'),
+  'item.create': z.object({item_id: id, task_id: id.nullable(), created: z.boolean(), revision: z.number().int()}).strict(),
+  'item.update': z.object({item_id: id, revision: z.number().int()}).strict(),
+  'item.confirm_attendance': z.object({item_id: id, revision: Version}).strict(),
   'material.add': Ref('material_id'),
   'material.update': Ref('material_id'),
   'material.remove': Ref('material_id'),
@@ -319,7 +361,10 @@ const specs: Record<ApplicationsOperation, Spec> = {
   'opportunity_search.get': {kind: 'query', title: 'Read a PhD opportunity search', description: 'Read a search returned by the batch list and preview its original results and evidence'},
   'opportunity_schedule.readiness': {kind: 'query', person_only: true, title: 'Check PhD search readiness', description: 'Check the scheduler and eligible unattended execution profile'},
   'opportunity_schedule.draft': {kind: 'query', title: 'Preview a PhD search plan', description: 'Return a review link for public search criteria that are safe for everyone in this conversation. Use after discussing a recurring search direction. The person confirms on Opportunities. This does not save or start a plan.'},
-  'opportunity_schedule.get': {kind: 'query', person_only: true, title: 'Read your PhD search schedule', description: 'Read your confirmed recurring search for this Project'},
+  'reminder.get': {kind:'query',person_only:true,title:'My application reminders',description:'Read my reminder preference for this Project'},
+  'reminder.update': {person_only:true,title:'Change my application reminders',description:'Set my local time zone, mute or snooze reminders in this Project'},
+  'opportunity_schedule.get': {kind: 'query', person_only: true, title: 'Read your PhD search schedule', description: 'Read one of your confirmed recurring searches for this Project (by search_id when you keep several)'},
+  'opportunity_schedule.list': {kind: 'query', person_only: true, title: 'List your PhD searches', description: 'List your recurring searches for this Project with their ids, criteria and status'},
   'opportunity_schedule.configure': {person_only: true, title: 'Confirm or pause recurring PhD search', description: 'Freeze the chosen batch criteria and schedule, or pause with a null schedule'},
   'opportunity_schedule.preset': {kind: 'query', person_only: true, title: 'Read the PhD source preset', description: 'Public discovery entry points, with the United Kingdom first and Europe supplementary'},
   'opportunity_schedule.confirm': {person_only: true, title: 'Confirm managed PhD search', description: 'Confirm public search criteria and cadence, and request the first round'},
@@ -336,10 +381,9 @@ const specs: Record<ApplicationsOperation, Spec> = {
   'application.propose_status': {proposal: true, title: 'Propose an application decision', description: 'Propose a consequential status (submitted, accepted, declined, withdrawn); it takes effect only after the person approves it'},
   'funding.link': {title: 'Link funding to an application', description: 'Record that a funding record applies to a program application of this Project; both must be active'},
   'funding.unlink': {title: 'Unlink funding from an application', description: 'Remove a funding link; neither record is changed'},
-  'deadline.add': {title: 'Add a deadline', description: 'Add one of several deadlines; optionally create a Project Task due that day'},
-  'deadline.update': {title: 'Edit a deadline', description: 'Change a deadline kind, label or date; a linked Task is not changed'},
-  'deadline.confirm_attendance': {person_only: true, title: 'Confirm meeting attendance', description: 'Record that you attended the interview or meeting on the shown date'},
-  'deadline.remove': {title: 'Remove a deadline', description: 'Remove a deadline; a linked Task stays on the Board'},
+  'item.create': {title: 'Record an application item', description: 'Add a dated item with due_on and optional create_task. Only a person may supply evidence, link materials, set waiting or add undated work.'},
+  'item.update': {title: 'Update an application item', description: 'Read application.get for item_id and current revision. Edit kind, label or date, or use transition cancel. Only a person may change linked Task dates, supply evidence or perform other transitions.'},
+  'item.confirm_attendance': {person_only: true, title: 'Confirm meeting attendance', description: 'Record that you attended the interview or meeting on the shown date'},
   'material.add': {title: 'Add a material item', description: 'Add a required or optional material to the checklist'},
   'material.update': {title: 'Update a material item', description: 'Change a material status or label, or reference an existing Project Artifact or Task'},
   'material.remove': {title: 'Remove a material item', description: 'Remove a checklist item with its review record and source list; referenced core objects and Notes are not changed'},
@@ -362,13 +406,13 @@ const specs: Record<ApplicationsOperation, Spec> = {
   'contact.merge': {person_only: true, data_class: 'personal', title: 'Merge duplicate contacts', description: 'Keep the chosen contact and move the duplicate’s application links, notes and contact history into it'},
   'contact.delete': {person_only: true, data_class: 'personal', title: 'Delete an unused contact', description: 'Delete a contact with no application links or contact history'},
   'contact.log_event': {data_class: 'personal', title: 'Log a contact event', description: 'Record correspondence that already happened with its response and next step. Reuse the matching Project contact, link a clearly identified application if needed, then log the event. Nothing is sent.'},
-  'mail_fact.apply': {title: 'Record an application fact from Gmail', description: 'In the owner\'s automatic application-update Run, record one fact for an application from an authorized Gmail message. Use contact for actual email correspondence, with its direction and the other person\'s address. An institutional result, receipt or deadline requires an incoming message. The server checks the source, card, current revision and prior outcomes.'},
+  'mail_fact.apply': {title: 'Record an application fact from Gmail', description: 'In the owner\'s automatic application-update Run, record one fact for an application from an authorized Gmail message. Use contact for actual email correspondence, with its direction and the other person\'s address. Include progress on the first contact call when authorized. An institutional result, receipt or deadline requires an incoming message. The server checks the source, card, current revision and prior outcomes.'},
   'mail_fact.list': {kind: 'query', title: 'List facts recorded from Gmail', description: 'List the requesting mailbox owner’s private Gmail automation audit, with the recorded changes and Gmail message IDs. For shared application and meeting facts use application.get and contact.list_events regardless of mailbox ownership. This audit does not determine whether a member can read Gmail under a separate delegation.'},
 };
 
 const manifest: PluginOperationManifest = {
   id: PLUGIN_ID,
-  version: '1.0.0',
+  version: '2.0.0',
   hostApi: 1,
   scope: 'space',
   name: 'PhD Application',
@@ -381,18 +425,19 @@ const manifest: PluginOperationManifest = {
     {name: 'application'},
     {name: 'opportunity', exemption: 'Opportunity records are written atomically with opportunity_search.save'},
     {name: 'opportunity_search'},
-    {name: 'opportunity_schedule', exemption: 'One recurring search per person and Project, read with opportunity_schedule.get'},
+    {name:'reminder', exemption:'Personal settings read by reminder.get'},
+    {name: 'opportunity_schedule', exemption: 'Independent recurring searches per person and Project, read with opportunity_schedule.list / get'},
     {name: 'funding', exemption: 'Funding records are applications of track funding, read with application.list / get'},
     {name: 'library'},
-    {name: 'deadline', exemption: 'Deadlines are read with their application (application.get / summary)'},
+    {name: 'item', exemption: 'Application items are released through the parent application get and summary queries'},
     {name: 'material', exemption: 'Material items are read with their application (application.get); a linked Note version through material.read_note'},
     // Contact details and history are personal (ADR 0030). Writes return only IDs and use Project write authority.
     {name: 'contact', data_class: 'personal'},
     // External facts the owner's Gmail application updates recorded (ADR 0034): the owner's own rows, read with mail_fact.list.
     {name: 'mail_fact'},
   ],
-  migrations: ['0000_phd_application_baseline', '0001_opportunity_discovery', '0002_outreach_preparation', '0003_application_history', '0004_application_history_privacy', '0005_meeting_attendance'],
-  core_ports: ['tasks.create', 'references.resolve', 'notes.read', 'notes.draft'],
+  migrations: ['0000_phd_application_baseline', '0001_opportunity_discovery', '0002_outreach_preparation', '0003_application_history', '0004_application_history_privacy', '0005_meeting_attendance', '0006_application_items_and_follow_up'],
+  core_ports: ['tasks.create', 'tasks.edit', 'references.resolve', 'notes.read', 'notes.draft'],
   proposalTypes: [{id: STATUS_PROPOSAL_TYPE, operation: `plugin.${PLUGIN_ID}.application.propose_status`, payload_schema: inputs['application.propose_status']}],
   web: {entries: [
     {id: 'opportunities', title: 'Opportunities', icon: 'graduation-cap', placements: ['project.area']},
@@ -406,7 +451,8 @@ const manifest: PluginOperationManifest = {
     const query = spec.kind === 'query';
     return {
       id: `plugin.${PLUGIN_ID}.${key}`,
-      version: 1,
+      version: ['application.create', 'application.list', 'application.get', 'application.summary',
+        'item.create', 'item.update', 'mail_fact.apply', 'mail_fact.list'].includes(key) ? 2 : 1,
       title: spec.title,
       description: spec.description,
       kind: query ? 'query' as const : 'command' as const,

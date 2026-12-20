@@ -1,3 +1,4 @@
+import { toolActivityReminder } from "../src/modules/runs/toolActivityReminder.js";
 import { describe, expect, it } from "vitest";
 import { createThreadEventNormalizer, type ThreadEventDraft } from "../src/modules/hosts/threadEventNormalization.js";
 import { createHostTurnProjector, projectHostThreadTurn, projectRunEventTurn, type HostThreadEventRow } from "../src/modules/runs/turnProjection.js";
@@ -14,6 +15,20 @@ function asRows(drafts: ThreadEventDraft[]): HostThreadEventRow[] {
 }
 
 describe("createThreadEventNormalizer", () => {
+  it("warns on distinct delegated tool starts at 100 and each doubling", () => {
+    const count = toolActivityReminder();
+    const starts = (offset: number, length: number) => {
+      const drafts: ThreadEventDraft[] = Array.from({length}, (_, n) =>
+        ({event_type:"tool_activity_started", tool_call_id:String(offset + n)}));
+      count(drafts);
+      return drafts.filter(row => row.status === "runtime_notice");
+    };
+    expect(starts(0,99)).toEqual([]);
+    expect(starts(0,99)).toEqual([]);
+    expect(starts(99,1)[0]?.text).toContain("100 tool calls");
+    expect(starts(100,99)).toEqual([]);
+    expect(starts(199,1)[0]?.text).toContain("200 tool calls");
+  });
   it("resolves a failed private read using complete arguments across different call IDs, without persisting them", () => {
     const update = (sessionId: string, value: Record<string, unknown>) => ({ method: "session/update", params: { sessionId, update: value } });
     const action = "source.gmail.delegated.read";

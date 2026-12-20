@@ -88,10 +88,11 @@ The personal Assistant pins an affiliation's full model delivery through the
 relation's own gate. It locks the endpoints, provenance objects and other
 delivered Space-object roots in one ID-ordered batch before locking the
 relations. The incoming Note link writer uses the same Space-object ID order.
-Model lists sort by disclosed start date, then creation time and ID. Browser
-lists retain their existing start-date ordering and wire fields. Identity and
-note cards record the first full display when the receipt lacks a full-read
-flag, including when the list is empty. Name search (`GET /api/v1/relations/search`,
+Model lists sort by disclosed start date, then creation time and ID. The browser
+affiliation response orders rows by start date descending (undated rows last),
+then by creation time descending. Identity and note cards record the first full
+display when the receipt lacks a full-read flag, including when the list is
+empty. Name search (`GET /api/v1/relations/search`,
 `relations.search`) is shared too: it serves each readable person or
 organization's id, kind and name at any level, records no B11 read in the
 browser or a card, and gives the model each object by name alone, pinned

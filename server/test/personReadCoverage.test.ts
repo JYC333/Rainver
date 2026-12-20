@@ -30,6 +30,7 @@ const inventoryPath = new URL("../src/modules/systemActions/personReadCoverage.j
 
 const ACCOUNT: Record<string, string> = {
   "/api/v1/me/assistant": "The Assistant's own conversation; account results are re-read for its cards",
+  "/api/v1/me/assistant/threads": "Owner-only Web assistant conversation directory",
   "/api/v1/me/assistant/model": "personal.account.read settings: saved model only, not the option list",
   "/api/v1/me/keyboard-shortcuts/voice_record": "personal.account.read settings: voice shortcut binding",
   "/api/v1/reader/preferences/appearance": "personal.account.read reader_appearance: the person's own Reader appearance",
@@ -56,6 +57,8 @@ const TECHNICAL: Record<string, string> = {
   "/api/v1/sources/": HEALTH,
   "/internal/hosts/ws": INTERNAL,
   "/internal/deployment/drain": INTERNAL,
+  // The same-origin model proxy a dispatched Run reaches with its lease token, not a person session.
+  "/api/v1/provider-proxy/*": INTERNAL,
   "/api/v1/auth/config": AUTH,
   "/api/v1/auth/capabilities": AUTH,
   "/api/v1/auth/introspect": AUTH,
@@ -120,6 +123,21 @@ const SIDE_EFFECT: Record<string, string> = {
   "/api/v1/projects/:projectId/folders/:folderId/git/status": EXTERNAL,
   "/api/v1/projects/:projectId/folders/:folderId/git/diff": EXTERNAL,
   "/api/v1/runs/:runId/file-preview": EXTERNAL,
+  "/api/v1/me/information-library/export": "Records a B11 Source item read for each exported shared-Space original",
+};
+
+/** Person-only reads deliberately withheld from Agents (not merely not yet shared). */
+const PERSON_ONLY = "Information Library copies are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)";
+const WITHHELD: Record<string, string> = {
+  "/api/v1/me/information-library": PERSON_ONLY,
+  "/api/v1/me/information-library/entries/:entryId": PERSON_ONLY,
+  "/api/v1/me/information-library/backfill": PERSON_ONLY,
+  // Merges the person's retained copies into the results, so it is withheld like the library it reads.
+  "/api/v1/me/information-library/search": PERSON_ONLY,
+  // One person's own recommendation feedback and settings: owner-only, never released to an Agent or model.
+  "/api/v1/me/information-center/recommendations/preferences": "The person's own recommendation preferences are never released to an Agent or model (SECURITY_AND_ACCESS_BOUNDARIES §8b)",
+  // One person's own alert rules, settings and alerted results: owner-only; their Assistant sees rules and counts only.
+  "/api/v1/me/information-center/alerts": "The person's own alert rules and alerted results are never released to an Agent or model; their Assistant's information.alert.manage sees rules, settings and counts only (SECURITY_AND_ACCESS_BOUNDARIES §8b)",
 };
 
 function classify(path: string, personRead: string | undefined): Row {
@@ -127,7 +145,7 @@ function classify(path: string, personRead: string | undefined): Row {
   if (ACCOUNT[path]) return { entry: "GET", path, classification: "assistant_account", reason: ACCOUNT[path] };
   if (TECHNICAL[path]) return { entry: "GET", path, classification: "technical", reason: TECHNICAL[path] };
   if (SIDE_EFFECT[path]) return { entry: "GET", path, classification: "side_effect", reason: SIDE_EFFECT[path] };
-  return { entry: "GET", path, classification: "uncovered", reason: "Person-visible read not yet shared with the Assistant" };
+  return { entry: "GET", path, classification: "uncovered", reason: WITHHELD[path] ?? "Person-visible read not yet shared with the Assistant" };
 }
 
 function queryRows(): Row[] {

@@ -1,8 +1,9 @@
+import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
 import { ObjectNoteReferences } from '../knowledge/ObjectNoteReferences'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { takeReferences } from './pendingReferences'
 import { useLocation, useParams, useSearchParams } from 'react-router-dom'
-import { Archive, ArchiveRestore, Trash2, ArrowLeft, Loader2, MessageSquare, MessageSquarePlus, RefreshCw, Users } from 'lucide-react'
+import { Archive, ArchiveRestore, Trash2, ArrowLeft, Info, Loader2, MessageSquare, MessageSquarePlus, RefreshCw, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, projectFoldersApi, projectsApi, roomsApi, spacesApi } from '../../api/client'
 import { SpaceLink as Link } from '../../core/spaceNav'
@@ -48,6 +49,7 @@ import { ConversationExecutionPreflight } from '../conversation/ConversationExec
 import { conversationInputSourcesFromExecutionSummary } from '../conversation/ConversationInputComposer'
 
 import { useMobileBreakpoint, useMobileConversation } from '../conversation/mobile/useMobileConversation'
+import { ConversationResults } from '../agent_work/ConversationResults'
 import { MobileConversationNavigation } from '../conversation/mobile/MobileConversationNavigation'
 
 /**
@@ -1000,19 +1002,34 @@ export default function AgentGroupsPage() {
   const conversationAudience = currentConversation?.audience?.restricted
     ? conversationAudienceLabel({ isMainline: detail.room.is_mainline, roomOtherMemberNames: detail.other_member_names, audience: currentConversation.audience }, t)
     : detail.room.is_mainline ? visibility : roomAudience
+  const conversationTitle = currentConversation?.title || t(missingConversation === 'unavailable' ? 'collab_ui.conversation.unavailable_title'
+    : missingConversation === 'failed' ? 'collab_ui.conversation.target_not_loaded_title'
+    : missingConversation ? 'collab_ui.common.loading' : 'collab_ui.conversation.new')
+  const scopeLabel = t('collab_ui.conversation.in_room', { room: titleOf(detail.room) }) + ' · ' + conversationAudience
+  const conversationDetails = !missingConversation && (
+    <div className="space-y-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+      <p className="text-sm font-medium text-foreground">{conversationTitle}</p>
+      <p>{scopeLabel}</p>
+      <p>{t('collab_ui.conversation.recipients_hint')}</p>
+      {currentConversation?.status === 'active' && (
+        <ObjectNoteReferences kind="conversation" id={currentConversation.id}
+          path={`/projects/${encodeURIComponent(detail.room.project_id)}/rooms?room=${encodeURIComponent(detail.room.id)}&conversation=${encodeURIComponent(currentConversation.id)}`} />
+      )}
+    </div>
+  )
   return (
     <div data-conversation-shortcut-context className="project-room-conversation flex min-w-0 flex-col gap-4 p-4 md:p-6 lg:h-full lg:min-h-0 lg:overflow-hidden">
       {mobile && <MobileConversationNavigation
-        title={currentConversation?.title || t(missingConversation === 'unavailable' ? 'collab_ui.conversation.unavailable_title'
-          : missingConversation === 'failed' ? 'collab_ui.conversation.target_not_loaded_title'
-          : missingConversation ? 'collab_ui.common.loading' : 'collab_ui.conversation.new')}
+        title={conversationTitle}
         room={titleOf(detail.room)} audience={visibility} conversationAudience={conversationAudience}
         conversations={conversations} selected={conversationId} unread={unreadConversations}
         onSelect={openConversation} onNew={() => startConversation()}
         onCarry={currentConversation ? () => startConversation([{ kind: 'thread', id: currentConversation.id }]) : undefined}
         carryLabel={t('collab_ui.conversation.carry')}
+        action={currentConversation && <ConversationResults iconOnly className="min-h-11 min-w-11" spaceId={detail.room.space_id} sessionId={currentConversation.id} title={currentConversation.title || t('collab_ui.room.untitled')} />}
         back={<Button asChild size="sm" variant="ghost" className="min-h-11 min-w-11"><Link to={projectBase}><ArrowLeft className="size-5" /><span className="sr-only">{t('collab_ui.room.back')}</span></Link></Button>}
       >
+        {conversationDetails}
         <Button asChild size="sm" variant="ghost"><Link to={roomListHref()}>{t('collab_ui.room.tab_conversations')}</Link></Button>
         <Button asChild size="sm" variant="ghost"><Link to={roomListHref('members')}><Users className="size-4" />{t('collab_ui.conversation.members_link')}</Link></Button>
         {olderConversationsNotice}
@@ -1067,7 +1084,7 @@ export default function AgentGroupsPage() {
         </aside>
 
         <main aria-label="Conversation" className="conversation-main min-w-0 lg:min-h-0 lg:overflow-hidden">
-          <Card className="conversation-card mb-0 flex h-[calc(100dvh-12rem)] min-h-[280px] flex-col overflow-hidden lg:h-full lg:min-h-0">
+          <Card className="conversation-card mb-0 flex h-[calc(100dvh-12rem)] min-h-[280px] flex-col overflow-hidden p-0 lg:h-full lg:min-h-0">
             {missingConversation === 'loading' ? (
               <div role="status" className="m-auto flex items-center gap-2 p-4 text-sm text-muted-foreground">
                 <Loader2 className="size-4 animate-spin" />{t('collab_ui.conversation.target_loading')}
@@ -1094,43 +1111,26 @@ export default function AgentGroupsPage() {
               <div className="m-auto text-sm text-muted-foreground">{t('collab_ui.conversation.choose')}</div>
             ) : (
               <>
-                <div className="conversation-desktop-heading shrink-0 border-b border-border px-4 py-3 md:px-5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <CardTitle className="text-base">
-                        {currentConversation?.title || t('collab_ui.conversation.new')}
-                      </CardTitle>
-                      {/* Which Room this is, and who can see it — the fact a
-                          reader needs before saying anything here. Who is
-                          asked is a separate, per-message choice below. */}
-                      <p className="mt-0.5 text-xs text-muted-foreground">
-                        {t('collab_ui.conversation.in_room', { room: titleOf(detail.room) })}
-                        {' · '}{conversationAudience}
-                      </p>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground">{t('collab_ui.conversation.recipients_hint')}</p>
-                    </div>
-                    {currentConversation && (
-                      // The whole thread, at the grain a whole thread has:
-                      // its summary. Thousands of words of transcript have
-                      // no other bounded form, and the per-message picker
-                      // beside it is for when a few messages are what
-                      // actually matters.
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="shrink-0 text-xs"
-                        onClick={() => {
-                          startConversation([{ kind: 'thread', id: currentConversation.id }])
-                        }}
-                      >
-                        <MessageSquarePlus className="size-3.5" />{t('collab_ui.conversation.carry')}
-                      </Button>
-                    )}
+                {!mobile && <div className="conversation-desktop-heading flex shrink-0 items-center gap-1 border-b border-border px-3 py-2">
+                  <div className="min-w-0 flex-1">
+                    <CardTitle title={conversationTitle} className="truncate text-sm normal-case tracking-normal text-foreground">{conversationTitle}</CardTitle>
+                    <p className="truncate text-xs text-muted-foreground" title={scopeLabel}>{scopeLabel}</p>
                   </div>
-                </div>
-                {currentConversation?.status === 'active' && <div className="shrink-0 border-b border-border px-4 py-2">
-                  <ObjectNoteReferences kind="conversation" id={currentConversation.id}
-                    path={`/projects/${encodeURIComponent(detail.room.project_id)}/rooms?room=${encodeURIComponent(detail.room.id)}&conversation=${encodeURIComponent(currentConversation.id)}`} />
+                  {currentConversation && <>
+                    <ConversationResults iconOnly spaceId={detail.room.space_id} sessionId={currentConversation.id} title={currentConversation.title || t('collab_ui.room.untitled')} />
+                    <Button size="sm" variant="ghost" aria-label={t('collab_ui.conversation.carry')} title={t('collab_ui.conversation.carry')}
+                      onClick={() => startConversation([{ kind: 'thread', id: currentConversation.id }])}>
+                      <MessageSquarePlus className="size-4" />
+                    </Button>
+                  </>}
+                  <Popover key={currentConversation?.id}>
+                    <PopoverTrigger asChild>
+                      <Button size="sm" variant="ghost" aria-label={t('collab_ui.conversation.details')} title={t('collab_ui.conversation.details')}>
+                        <Info className="size-4" />
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="end" aria-label={t('collab_ui.conversation.details')}>{conversationDetails}</PopoverContent>
+                  </Popover>
                 </div>}
                 {/* The conversation itself is the shared module the Project
                     chat panel also renders; this page adds only what is the

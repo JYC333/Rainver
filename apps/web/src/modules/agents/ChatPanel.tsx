@@ -15,6 +15,7 @@ import type {
   AgentOut,
   ChatActionPreview,
   ConversationBackendBinding,
+  ConversationBackendCatalog,
   ConversationBackendOption,
   Message,
   RoomMessage,
@@ -23,10 +24,14 @@ import type {
 import { ConversationView } from '../conversation/ConversationView'
 import {
   ConversationAgentSessionConfigs,
+  isModelListTemporarilyUnavailable,
   mergeSessionConfig,
+  sessionConfigKey,
   type SessionConfigSelection,
 } from '../conversation/ConversationSessionConfig'
-import { messageOutputRef, readBackTurnState, refusedReplySettlement, settledTurn } from '../conversation/settledTurn'
+import { isTransientCatalogReadFailure, useBoundedModelListRecovery } from '../conversation/useModelListRecovery'
+import { runFailureText, turnFailureNote } from '../conversation/runFailureText'
+import { failedSettlement, messageOutputRef, readBackTurnState, refusedReplySettlement, settledTurn } from '../conversation/settledTurn'
 import { GmailSummaryShare } from '../sources/gmail/GmailSummaryShare'
 import { ActionPreviewCards } from '../conversation/ActionPreviewCard'
 import { errMsg } from '../../lib/utils'
@@ -230,16 +235,20 @@ function ChatPanelContent({
   readErrorRef.current = onReadError
   const [backendOptions, setBackendOptions] = useState<ConversationBackendOption[]>([])
   const [backend, setBackend] = useState<ConversationBackendBinding | null>(null)
+  const [catalogError, setCatalogError] = useState<string | null>(null)
   const [loadingBackends, setLoadingBackends] = useState(true)
   const [projectDraft, setProjectDraft] = useState(false)
   const beforeFirstSend = !sessionId || projectDraft
   const [allowQuotaModelSwitch, setAllowQuotaModelSwitch] = useState(false)
   const [allowQuotaAutoContinue, setAllowQuotaAutoContinue] = useState(false)
+  const [backendChange, setBackendChange] = useState<ConversationBackendCatalog['backend_change']>()
   const [savedSessionConfig, setSavedSessionConfig] = useState<SessionConfigSelection[]>([])
   const settingsDraft = useConversationSettings(scope)
   const [sessionConfig, setSessionConfig] = useState<SessionConfigSelection[]>([])
   const [hosts, setHosts] = useState<Awaited<ReturnType<typeof hostsApi.list>>['items']>([])
-  const [restoreWorkspace, setRestoreWorkspace] = useState(false)
+  const sharedDirect = !projectId && (!agent.note_grant || agent.note_grant.mode === 'off')
+  const [restoreRequested, setRestoreWorkspace] = useState(false)
+  const restoreWorkspace = sharedDirect && restoreRequested
   const [hostError, setHostError] = useState<string | null>(null)
   const autoSentRef = useRef(false)
   // Capture the session that was provided at mount time (via URL). Sessions
@@ -247,34 +256,150 @@ function ChatPanelContent({
   // from the DB would wipe error messages that were never persisted.
   const externalSessionRef = useRef(initialSessionId)
 
+  const catalogSeqRef = useRef(0)
+  const savingSettingsRef = useRef(false)
+  savingSettingsRef.current = savingSettings
+  const catalogScopeKey = `${scope.actionUserId ?? userId ?? ''}:${agent.space_id}:${agent.id}:${projectId ?? ''}:${sessionId ?? 'draft'}:${scope.actionRole ?? ''}`
+  const activeCatalogScopeKey = useRef(catalogScopeKey)
+  activeCatalogScopeKey.current = catalogScopeKey
+  const activeCatalogScope = useRef(scope)
+  activeCatalogScope.current = scope
+
+  const showCatalog = useCallback((catalog: ConversationBackendCatalog) => {
+    catalogSeqRef.current += 1
+    const selected = catalogBackend(catalog.options, catalog.binding)
+    setCatalogError(null)
+    setBackendOptions(catalog.options)
+    setBackend(selected)
+    setBackendChange(catalog.backend_change)
+    setProjectDraft(catalog.project_draft === true)
+    const option = catalog.options.find(candidate => candidate.runtime_profile_id === selected?.runtime_profile_id)
+    setSavedSessionConfig(catalog.session_config ?? [])
+    setAllowQuotaModelSwitch(catalog.allow_quota_model_switch ?? false)
+    setAllowQuotaAutoContinue(catalog.allow_quota_auto_continue ?? false)
+    setSessionConfig(mergeSessionConfig(option?.session_config_options ?? [], catalog.session_config ?? []))
+  }, [])
   useEffect(() => {
-    let cancelled = false
+    const seq = ++catalogSeqRef.current
+    const targetScope = scope
+    const controller = new AbortController()
+    setCatalogError(null)
+    catalogStateRef.current = { options: [], backend: null, saved: [] }
+    setBackendOptions([])
+    setBackend(null)
+    setBackendChange(undefined)
+    setSavedSessionConfig([])
+    setSessionConfig([])
     setLoadingBackends(true)
     agentsApi.conversationBackends(agent.id, { ...scope,
+      signal: mergeAbortSignals(scope.signal, controller.signal),
       spaceId: agent.space_id,
       sessionId: initialSessionId ?? undefined,
+      ...(initialSessionId ? { catalog: 'local' as const } : {}),
       projectId,
     })
       .then(catalog => {
-        if (cancelled) return
-        const selected = catalogBackend(catalog.options, catalog.binding)
-        setBackendOptions(catalog.options)
-        setBackend(selected)
-        setProjectDraft(catalog.project_draft === true)
-        const option = catalog.options.find(candidate => candidate.runtime_profile_id === selected?.runtime_profile_id)
-        setSavedSessionConfig(catalog.session_config ?? [])
-        setAllowQuotaModelSwitch(catalog.allow_quota_model_switch ?? false)
-        setAllowQuotaAutoContinue(catalog.allow_quota_auto_continue ?? false)
-        setSessionConfig(mergeSessionConfig(option?.session_config_options ?? [], catalog.session_config ?? []))
+        if (!controller.signal.aborted && catalogSeqRef.current === seq && activeCatalogScope.current === targetScope) showCatalog(catalog)
       })
       .catch(error => {
-        if (!cancelled) toast.error(errMsg(error))
+        if (!controller.signal.aborted && catalogSeqRef.current === seq && activeCatalogScope.current === targetScope) {
+          setCatalogError(errMsg(error))
+          toast.error(errMsg(error))
+        }
       })
       .finally(() => {
-        if (!cancelled) setLoadingBackends(false)
+        if (!controller.signal.aborted) setLoadingBackends(false)
       })
-    return () => { cancelled = true }
-  }, [agent.id, agent.space_id, initialSessionId, projectId, scope])
+    return () => { controller.abort() }
+  }, [agent.id, agent.space_id, initialSessionId, projectId, scope, userId, showCatalog])
+
+  const catalogStateRef = useRef<{ options: ConversationBackendOption[]; backend: ConversationBackendBinding | null; saved: SessionConfigSelection[] }>({
+    options: [], backend: null, saved: [],
+  })
+  catalogStateRef.current = { options: backendOptions, backend, saved: savedSessionConfig }
+
+  const refreshOpenCatalog = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++catalogSeqRef.current
+    const targetScope = scope
+    const targetScopeKey = catalogScopeKey
+    try {
+      const catalog = await agentsApi.conversationBackends(agent.id, {
+        ...scope,
+        signal: mergeAbortSignals(scope.signal, signal),
+        spaceId: agent.space_id,
+        ...(sessionId ? { sessionId } : {}),
+        projectId,
+      })
+      if (
+        signal?.aborted
+        || scope.signal?.aborted
+        || catalogSeqRef.current !== seq
+        || activeCatalogScope.current !== targetScope
+        || activeCatalogScopeKey.current !== targetScopeKey
+        || savingSettingsRef.current
+      ) return
+      const selected = catalogBackend(catalog.options, catalog.binding)
+      const nextOption = catalog.options.find(candidate => candidate.runtime_profile_id === selected?.runtime_profile_id)
+      const prev = catalogStateRef.current
+      const prevOption = prev.options.find(candidate => candidate.runtime_profile_id === prev.backend?.runtime_profile_id)
+      setCatalogError(null)
+      setBackendOptions(catalog.options)
+      setBackend(selected)
+      setBackendChange(catalog.backend_change)
+      setProjectDraft(catalog.project_draft === true)
+      setSavedSessionConfig(catalog.session_config ?? [])
+      setAllowQuotaModelSwitch(catalog.allow_quota_model_switch ?? false)
+      setAllowQuotaAutoContinue(catalog.allow_quota_auto_continue ?? false)
+      setSessionConfig(current => {
+        const prevBaseline = mergeSessionConfig(prevOption?.session_config_options ?? [], prev.saved)
+        const dirty = Boolean(prev.backend) && sessionConfigKey(current) !== sessionConfigKey(prevBaseline)
+        return mergeSessionConfig(nextOption?.session_config_options ?? [], dirty ? current : catalog.session_config ?? [])
+      })
+    } catch (error) {
+      if (
+        signal?.aborted
+        || scope.signal?.aborted
+        || catalogSeqRef.current !== seq
+        || activeCatalogScope.current !== targetScope
+        || activeCatalogScopeKey.current !== targetScopeKey
+        || savingSettingsRef.current
+      ) return
+      // Same-scope transient failures keep the current catalog and unsaved edits
+      // so bounded backoff, focus, and manual Retry keep working. Access refusals
+      // (401/403/404/4xx) clear held catalog state and stop recovery immediately.
+      if (catalogStateRef.current.backend && isTransientCatalogReadFailure(error)) return
+      catalogStateRef.current = { options: [], backend: null, saved: [] }
+      setBackendOptions([])
+      setBackend(null)
+      setBackendChange(undefined)
+      setSavedSessionConfig([])
+      setSessionConfig([])
+      setCatalogError(errMsg(error))
+    }
+  }, [agent.id, agent.space_id, sessionId, projectId, scope, catalogScopeKey])
+
+  useEffect(() => {
+    if (!settingsDraft.open) return
+    const controller = new AbortController()
+    void refreshOpenCatalog(controller.signal).catch(() => undefined)
+    return () => { controller.abort() }
+  }, [settingsDraft.open, refreshOpenCatalog])
+
+  const selectedForRecovery = backendOptions.find(option => option.runtime_profile_id === backend?.runtime_profile_id)
+  const selectedBoundService = Boolean(selectedForRecovery?.model_name) || selectedForRecovery?.model_sources?.current === 'service'
+  const needsModelListRecovery = Boolean(
+    !catalogError
+    && selectedForRecovery
+    && selectedForRecovery.usable !== false
+    && !selectedBoundService
+    && isModelListTemporarilyUnavailable(selectedForRecovery.session_config_options ?? [], { boundService: selectedBoundService, runtimeKey: selectedForRecovery.runtime_key }),
+  )
+  const modelListRecovery = useBoundedModelListRecovery({
+    active: settingsDraft.open && !loadingBackends && !savingSettings,
+    needsRecovery: needsModelListRecovery,
+    identity: `${catalogScopeKey}:${backend?.runtime_profile_id ?? ''}`,
+    retry: refreshOpenCatalog,
+  })
 
   useEffect(() => {
     if (!backendOptions.some(option => option.host_bound)) {
@@ -632,18 +757,18 @@ function ChatPanelContent({
             : [...current, completed]
         })
       } else {
-        const note = res.error ?? t('conversation_ui.chat.turn_failed')
-        const content = res.assistant_message?.content || res.reply || (streamedContent ? `${streamedContent}\n\n${note}` : note)
+        const saved = res.assistant_message?.content || res.reply
+        const note = runFailureText(t, res.error_code, res.error)
         setMessages(current => {
           const streamed = current.find(item => item.id === streamingMessageId)
           const failed: ChatMessage = {
             id: res.assistant_message?.id,
             role: 'assistant',
-            content,
-            error: true,
             // The steps stay on a failure, as much as on a success — when
             // something went wrong they are the explanation.
-            turn: settledTurn(streamed?.turn, 'failed', content, res.assistant_message?.output_ref),
+            ...(saved
+              ? { content: saved, error: true, turn: settledTurn(streamed?.turn, 'failed', saved, res.assistant_message?.output_ref) }
+              : failedSettlement(streamed?.turn, streamedContent, note)),
             outputRef: res.assistant_message?.output_ref,
             actionPreviews: res.action_previews,
             artifactRefs: res.assistant_message?.artifact_refs,
@@ -665,7 +790,7 @@ function ChatPanelContent({
         toast.error(errMsg(e))
         readErrorRef.current?.(e.refusal)
         setMessages(current => current.map(item => item.id === streamingMessageId
-          ? { ...item, id: undefined, runId: e.runId, runIds: [e.runId], ...refusedReplySettlement(item, e.state, t('conversation_ui.chat.turn_failed')) }
+          ? { ...item, id: undefined, runId: e.runId, runIds: [e.runId], ...refusedReplySettlement(item, e.state, turnFailureNote(t, item.turn)) }
           : item))
         return
       }
@@ -779,12 +904,7 @@ function ChatPanelContent({
       const failed = settled.state === 'failed'
       if (failed && !reply) {
         // With no saved reply, keep the streamed steps and the reason it failed.
-        const failure = settled.parts.find(part => part.type === 'diagnostic' && part.level === 'error')
-        const note = failure?.type === 'diagnostic' ? failure.text : t('conversation_ui.chat.turn_failed')
-        settle(message => {
-          const content = message.content ? `${message.content}\n\n${note}` : note
-          return { ...message, content, error: true, turn: settledTurn(finalTurn, 'failed', content) }
-        })
+        settle(message => ({ ...message, ...failedSettlement(finalTurn, message.content, turnFailureNote(t, settled)) }))
         return
       }
       settle(message => {
@@ -806,7 +926,10 @@ function ChatPanelContent({
         // Finished on the server; only the read of its reply was refused.
         toast.error(errMsg(error))
         readErrorRef.current?.(error.refusal)
-        settle(message => ({ ...message, ...refusedReplySettlement({ ...message, turn: (settledResult ?? streamedTurn ?? message.turn) as RunTurn | null }, error.state, t('conversation_ui.chat.turn_failed')) }))
+        settle(message => {
+          const turn = (settledResult ?? streamedTurn ?? message.turn) as RunTurn | null
+          return { ...message, ...refusedReplySettlement({ ...message, turn }, error.state, turnFailureNote(t, turn)) }
+        })
         return
       }
       const note = errMsg(error)
@@ -862,13 +985,13 @@ function ChatPanelContent({
   const selectedBackendKey = backend ? backendKey(backend) : ''
   const selectedHost = selectedBackendOption?.host_id ? hosts.find(host => host.id === selectedBackendOption.host_id) : null
   // Only outside a Project: a Project conversation is its own Host container, with no earlier one to restore.
-  const archivedManagedWorkspace = !projectId && selectedBackendOption?.workspace_mode === 'managed'
+  const archivedManagedWorkspace = sharedDirect && selectedBackendOption?.workspace_mode === 'managed'
     && selectedHost?.managed_workspaces_json?.some(workspace =>
       workspace.container_kind === 'direct' && workspace.agent_id === agent.id && workspace.container_id === userId && workspace.archived_available)
   const hostBlocked = Boolean(selectedBackendOption?.host_bound && selectedBackendOption.usable === false)
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
   async function resetContext() {
-    if (!selectedBackendOption?.host_bound || !selectedBackendOption.host_owner_is_me || !selectedBackendOption.host_online || (projectId && !sessionId)) return
+    if (!selectedBackendOption?.host_bound || !selectedBackendOption.host_owner_is_me || !selectedBackendOption.host_online || (!sharedDirect && !sessionId)) return
     try {
       // The open conversation, Project or not: the server resets the Host thread its turns actually use —
       // its own for a Project conversation or one that may read private data, else the person's direct one.
@@ -937,12 +1060,12 @@ function ChatPanelContent({
             {hostBlocked ? ` · ${selectedBackendOption.reason ?? t('conversation_ui.chat.unavailable')}` : t('conversation_ui.chat.owner_only_suffix')}
           </span>
           {/* A Project conversation's Host session exists once its first turn ran there. */}
-          {selectedBackendOption.host_owner_is_me && selectedBackendOption.host_online && (!projectId || sessionId) && (
+          {selectedBackendOption.host_owner_is_me && selectedBackendOption.host_online && (sharedDirect || sessionId) && (
             <Button type="button" size="sm" variant="outline" disabled={sending} onClick={() => setResetConfirmOpen(true)}>{t('conversation_ui.chat.reset_confirm')}</Button>
           )}
         </div>
       )}
-      {selectedBackendOption && <div className="mb-2 rounded-md border border-border bg-muted/20 px-3 py-2"><ConversationGitContext snapshot={selectedBackendOption.git ?? null} /></div>}
+      {selectedBackendOption && <div className="mb-2 rounded-md border border-border bg-muted/20 px-3 py-2 empty:hidden"><ConversationGitContext snapshot={selectedBackendOption.git ?? null} /></div>}
       {hostError && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-destructive" role="alert">
         <span>{hostError}</span>
       </div>}
@@ -960,7 +1083,9 @@ function ChatPanelContent({
       <ConversationView
         pendingControls={pendingControls}
         entries={messages.map((m, index) => {
-          const runIds = m.role === 'user' ? (m.runIds ?? (m.runId ? [m.runId] : [])) : []
+          const runIds = m.role === 'user' ? (m.runIds ?? (m.runId ? [m.runId] : []))
+            // A blocked reply whose own message is not loaded still offers its decision.
+            : m.turn?.state === 'blocked' && !messages.some(other => other.role === 'user' && (other.runIds ?? [other.runId]).includes(m.turn!.run_id)) ? [m.turn.run_id] : []
           return {
             id: m.id ?? `entry-${index}`,
             role: m.role === 'user' ? 'user' as const : 'assistant' as const,
@@ -989,7 +1114,7 @@ function ChatPanelContent({
               key={runId}
               runId={runId}
               projectId={projectId}
-              onRetry={runId === runIds.at(-1) ? retryRun : undefined}
+              onRetry={m.role === 'user' && runId === runIds.at(-1) ? retryRun : undefined}
               turnFailed={runId === runIds.at(-1) && failedTurnRunIds.has(runId)}
             />) : undefined,
           }
@@ -1019,7 +1144,6 @@ function ChatPanelContent({
           }, { spaceId: agent.space_id, signal, idempotencyKey: key }),
         } : undefined}
         onVoiceSend={text => void send(withPastedText(input, text), inputParts, pastedText)}
-        runHref={entry => (entry.turn ? `/runs/${entry.turn.run_id}` : undefined)}
         placeholder={t('conversation_ui.chat.placeholder')}
         emptyTitle={t('conversation_ui.chat.empty_title')}
         emptyDescription={t('conversation_ui.chat.empty_description')}
@@ -1038,8 +1162,13 @@ function ChatPanelContent({
             } : undefined}
             agents={settingsDraft.configure([{
               id: agent.id, name: agent.name,
-              unavailableReason: selectedBackendOption?.usable === false ? selectedBackendOption.reason ?? t('conversation_ui.chat.unavailable') : undefined,
+              unavailableReason: catalogError ?? (selectedBackendOption?.usable === false ? selectedBackendOption.reason ?? t('conversation_ui.chat.unavailable') : undefined),
               options: selectedBackendOption?.session_config_options ?? [],
+              modelSources: selectedBackendOption?.model_sources,
+              boundService: Boolean(selectedBackendOption?.model_name) || selectedBackendOption?.model_sources?.current === 'service',
+              runtimeKey: selectedBackendOption?.runtime_key,
+              onRetryModelList: modelListRecovery.retryNow,
+              retryingModelList: modelListRecovery.retrying,
               value: sessionConfig,
               beforeFirstSend,
               persistedValue: savedSessionConfig,
@@ -1048,20 +1177,38 @@ function ChatPanelContent({
               onReload: async () => {
                 const catalog = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId })
                 if (scope.signal?.aborted) throw new DOMException('Conversation scope changed', 'AbortError')
-                setSavedSessionConfig(catalog.session_config ?? [])
-                setAllowQuotaModelSwitch(catalog.allow_quota_model_switch ?? false)
-                setAllowQuotaAutoContinue(catalog.allow_quota_auto_continue ?? false)
-                setSessionConfig(mergeSessionConfig(selectedBackendOption?.session_config_options ?? [], catalog.session_config ?? []))
-                return mergeSessionConfig(selectedBackendOption?.session_config_options ?? [], catalog.session_config ?? [])
+                showCatalog(catalog)
+                const selected = catalogBackend(catalog.options, catalog.binding)
+                const option = catalog.options.find(candidate => candidate.runtime_profile_id === selected?.runtime_profile_id)
+                return mergeSessionConfig(option?.session_config_options ?? [], catalog.session_config ?? [])
               },
+              backendChange,
+              backendSwitchDisabled: sending,
+              onAdoptBackend: !beforeFirstSend && sessionId && backend && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async adopt_backend => {
+                setSavingSettings(true)
+                try {
+                  await agentsApi.adoptConversationBackend(agent.id, { session_id: sessionId, runtime_profile_id: backend.runtime_profile_id, adopt_backend }, scope)
+                  const catalog = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId })
+                  if (!scope.signal?.aborted) showCatalog(catalog)
+                } finally { setSavingSettings(false) }
+              } : undefined,
+              onSwitchModelSource: !beforeFirstSend && sessionId && backend && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async model_source => {
+                setSavingSettings(true)
+                try {
+                  await agentsApi.switchConversationModelSource(agent.id, { session_id: sessionId, runtime_profile_id: backend.runtime_profile_id, model_source }, scope)
+                  const catalog = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId })
+                  if (!scope.signal?.aborted) showCatalog(catalog)
+                } finally { setSavingSettings(false) }
+              } : undefined,
               onChange: setSessionConfig,
               onSave: !beforeFirstSend && sessionId && backend && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async (value, allowSwitch?: boolean) => {
+                catalogSeqRef.current += 1
                 setSavingSettings(true)
                 try {
                   const saved = await agentsApi.saveConversationSessionConfig(agent.id, {
                     session_id: sessionId, runtime_profile_id: backend.runtime_profile_id, session_config: value, ...(allowSwitch !== undefined ? { allow_quota_model_switch: allowSwitch } : {}),
                   }, scope)
-                  if (!scope.signal?.aborted) { setSavedSessionConfig(saved?.session_config ?? value); setSessionConfig(saved?.session_config ?? value); setAllowQuotaModelSwitch(saved?.allow_quota_model_switch ?? allowSwitch ?? allowQuotaModelSwitch) }
+                  if (!scope.signal?.aborted) { catalogSeqRef.current += 1; setSavedSessionConfig(saved?.session_config ?? value); setSessionConfig(saved?.session_config ?? value); setAllowQuotaModelSwitch(saved?.allow_quota_model_switch ?? allowSwitch ?? allowQuotaModelSwitch) }
                   return saved.session_config
                 } finally { setSavingSettings(false) }
               } : undefined,

@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { HostUsageQuotaSchema, type HostUsageQuota, type SubscriptionQuotaWindow, type SubscriptionUsageLine, type ConversationQuotaDisplayWindow } from "@rainver/protocol";
+import { HostUsageQuotaSchema, subscriptionUsageProbe, type HostUsageQuota, type SubscriptionQuotaWindow, type SubscriptionUsageLine, type ConversationQuotaDisplayWindow } from "@rainver/protocol";
 import { accountQuota, quotaWindows, subscriptionPoolId } from "../hosts/subscriptionUsage.js";
 import type { Pool } from "../../db/pool.js";
-import { hasSubscriptionQuota, hasSubscriptionQuotaAdmission } from "../hosts/capabilities.js";
+import { hasSubscriptionQuota, hasSubscriptionQuotaAdmission, hasSubscriptionRefusalAdmission } from "../hosts/capabilities.js";
 import { refreshHostUsage } from "../hosts/usageService.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { SUBSCRIPTION_QUOTA_EXHAUSTED } from "../runs/retryPolicy.js";
@@ -138,9 +138,10 @@ export async function cachedLoginReading(db: Queryable, login: SubscriptionLogin
     const id=kind==='session'?'five_hour':'seven_day';
     windows.push({kind,utilization:clampPct(pct),resets_at:resetsAtOf(kind==='session'?quota?.session_resets:quota?.week_resets),checked_at:cached?quota?.window_checked_at?.[id]??iso(cached.checked_at):null});
   }
-  const antigravity=account?.product==='antigravity'||login.runtime_key==='acp_antigravity_acp';
+  const antigravity=account?.product==='antigravity'||subscriptionUsageProbe(login.runtime_key)?.billing_product==='antigravity';
   const display_windows:ConversationQuotaDisplayWindow[] = cached?.quota_json.available ? quotaWindows(cached.quota_json).filter(window=>window.id.length>0).slice(0,64).map(window => ({
     id:window.id, label:window.label||window.id,
+    ...(window.starts_at ? { starts_at: window.starts_at } : {}),
     group:antigravity&&/^gemini-/.test(window.id)?'native':antigravity&&/^3p-/.test(window.id)?'third_party':window.scope==='model'||window.scope==='family'?'other':'account',
     utilization:window.used_pct===null?null:clampPct(window.used_pct), resets:window.resets?.slice(0,512)??null,
     checked_at:cached.quota_json.window_checked_at?.[window.id]??iso(cached.checked_at),
@@ -249,10 +250,10 @@ export function liveQuotaSource(pool: Pool | null, options: { probeDeadlineMs?: 
           reading = quotaReading(cached);
         }
       }
-      // Display-only meters report measured usage. Antigravity and other
-      // model-scoped refusals also stay with the interrupted Run.
-      const refusedAt = !hasSubscriptionQuotaAdmission(login.runtime_key)
-        || login.runtime_key === "acp_antigravity_acp" || reading.model_scoped
+      // Display-only meters report measured usage. Runtimes admitted on
+      // readings only (Antigravity) and other model-scoped refusals stay
+      // with the interrupted Run.
+      const refusedAt = !hasSubscriptionRefusalAdmission(login.runtime_key) || reading.model_scoped
         ? null : await latestRefusalAt(db, login, reading.window ? reading.checked_at : null);
       const refused = refusedAt ? refusedWindow(reading, refusedAt, now) : null;
       // The refusal is the evidence behind this window. Keeping the older

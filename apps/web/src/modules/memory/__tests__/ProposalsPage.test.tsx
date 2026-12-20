@@ -139,19 +139,23 @@ describe('ProposalsPage', () => {
     expect(screen.getAllByRole('button', { name: 'Accept' })).toHaveLength(1)
   })
 
-  it('sends a card whose Agent and model are chosen on it to where the choice is shown; an ordinary summary card keeps Accept', async () => {
+  it('sends a card with a choice made on it (Agent and model, or a monitor\'s mailbox) to where the choice is shown; an ordinary summary card keeps Accept', async () => {
     mocked.list.mockResolvedValue({
       items: [
         proposal('apps', { proposal_type: 'gmail_digest_create', visibility: 'private', owner_user_id: 'user-owner', chosen_on_card: true }),
         proposal('daily', { proposal_type: 'gmail_digest_create', visibility: 'private', owner_user_id: 'user-owner' }),
+        // A monitor card's mailbox is what is chosen on it, never an Agent and model.
+        proposal('monitor', { proposal_type: 'gmail_monitor_create', visibility: 'private', owner_user_id: 'user-owner', chosen_on_card: true }),
       ],
-      total: 2, limit: 80, offset: 0,
+      total: 3, limit: 80, offset: 0,
     })
     render(<MemoryRouter><ProposalsPage /></MemoryRouter>)
 
     expect(await screen.findByRole('link', { name: 'Choose Agent and model' })).toHaveAttribute('href', '/spaces/space-1/proposals/apps')
+    expect(screen.getAllByRole('link', { name: 'Choose Agent and model' })).toHaveLength(1)
+    expect(screen.getByRole('link', { name: 'Choose mailbox' })).toHaveAttribute('href', '/spaces/space-1/proposals/monitor')
     expect(screen.getAllByRole('button', { name: 'Accept' })).toHaveLength(1)
-    expect(screen.getAllByRole('button', { name: 'Reject' })).toHaveLength(2)
+    expect(screen.getAllByRole('button', { name: 'Reject' })).toHaveLength(3)
   })
 
   it('offers no decision on an expired proposal, which stays pending', async () => {

@@ -1,12 +1,14 @@
+import {projectTaskHref} from '../projects/taskHref'
+import {spacePath} from '../../core/spacePath'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import FullCalendar from '@fullcalendar/react'
 import type { DatesSetArg } from '@fullcalendar/core'
 import zhCnLocale from '@fullcalendar/core/locales/zh-cn'
 import interactionPlugin from '@fullcalendar/interaction'
 import timeGridPlugin from '@fullcalendar/timegrid'
 import { ChevronLeft, ChevronRight, Plus } from 'lucide-react'
-import type { CalendarEvent } from '@rainver/protocol'
+import type { CalendarEvent, PhdCalendarTask } from '@rainver/protocol'
 import { calendarApi } from '../../api/calendar'
 import { authApi, spacesApi } from '../../api/identity'
 import { ApiRequestError } from '../../api/transport'
@@ -30,7 +32,7 @@ type Range = { start_date: string; end_date: string }
 type LoadError = 'unavailable' | 'failed' | 'roster_failed' | 'write_refused'
 class RosterLoadError extends Error {}
 
-type Result = { range: Range; events: CalendarEvent[]; members: SpaceMember[] | null; role?: SpaceWithMembership['role'] }
+type Result = { range: Range; events: CalendarEvent[]; applicationTasks: PhdCalendarTask[]; members: SpaceMember[] | null; role?: SpaceWithMembership['role'] }
 
 function accessDenied(error: unknown) {
   return error instanceof ApiRequestError && [401, 403, 404].includes(error.status)
@@ -55,6 +57,7 @@ function initialDay(value: string | null) {
 
 function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: string }) {
   const { t, locale } = useAppTranslation()
+  const navigate = useNavigate()
   const [search, setSearch] = useSearchParams()
   const tipKey = `rainver:calendar-agent-tip:${userId}`
   const [tipDismissed, setTipDismissed] = useState(() => {
@@ -127,14 +130,20 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
         if (eventId && !calendarWriteAllowed(role)) return 'write_refused'
       }
 
-      const [events, members] = await Promise.all([
+      const [events, members, applicationTasks] = await Promise.all([
         calendarApi.list(space.id, { ...visibleRange, time_zone: timeZone }, signal),
         byCreator ? spacesApi.members(space.id, { spaceId: space.id, signal }).catch(error => {
           if (accessDenied(error)) throw error
           throw new RosterLoadError()
         }) : null,
+        byCreator ? {items: []} : calendarApi.applicationTasks(space.id, {...visibleRange, time_zone: timeZone}, signal)
+          .catch(error => {
+            // Existing clients deploy independently from the new optional projection.
+            if (error instanceof ApiRequestError && error.status === 404) return {items: []}
+            throw error
+          }),
       ])
-      return { range: visibleRange, events, members, role }
+      return { range: visibleRange, events, members, role, applicationTasks: applicationTasks.items }
     }
 
     load(range).then(loaded => {
@@ -199,8 +208,12 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
   const inputs = useMemo(() => {
     if (byCreator || !range) return events.map(calendarEventInput)
     const fold = visibleFold(range.start_date, range.end_date)
-    return events.flatMap(event => timeGridInputs(event, fold))
-  }, [byCreator, events, range, locale])
+    return [...events.flatMap(event => timeGridInputs(event, fold)), ...(current?.applicationTasks ?? []).map(task => ({
+      id: `task:${task.id}`, title: task.title, allDay: task.due_date_only,
+      start: task.due_date_only ? task.due_at.slice(0,10) : task.due_at,
+      extendedProps: {task},
+    }))]
+  }, [byCreator, current?.applicationTasks, events, range, locale])
   const household = current?.members ? {
     events: eventById, members: current.members,
     openEvent: (event: CalendarEvent) => openEditor({ event, schedule: event.schedule }),
@@ -328,6 +341,13 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
               </span>
             }}
             eventClick={({ event, el }) => {
+              const task = event.extendedProps.task as PhdCalendarTask | undefined
+              if (task) {
+                void navigate(spacePath(space.id, task.application_id
+                  ? `/projects/${encodeURIComponent(task.project_id)}/plugins/phd_application/board?record=${encodeURIComponent(task.application_id)}`
+                  : projectTaskHref(task.project_id, task.id)))
+                return
+              }
               const selected = eventById.get(event.extendedProps.sourceId ?? event.id)
               if (!selected) return
               openEditor({ event: selected, schedule: selected.schedule })

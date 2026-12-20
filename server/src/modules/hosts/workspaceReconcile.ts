@@ -1,6 +1,8 @@
+import {archiveRetiredWorkspaceThreads,retiredProfileThreadSql} from './workspaceProfileRetirement.js';
 import {lockUnchangedIdleWorkspace,recordClosedCheckpointHistory} from './workspaceReconcileFence.js';
 import {backfillWorkspaceLifecycle} from './workspaceLifecycle.js';
 import {reconcileCheckpointObligations} from '../projectFolders/workspaceCheckpointRecovery.js';
+import {sourceAbsentSql} from '../projectFolders/workspaceReleaseState.js';
 import {probeWorkspaceProofs} from './workspaceProofWake.js';
 import {closeEndedNativeWorkspaceRequests} from './workspaceNativeIntegration.js';
 import {workspaceHostFailureIsTemporary,WORKSPACE_TEMPORARY_HOST_ERRORS} from '../projectFolders/workspacePolicy.js';
@@ -13,7 +15,7 @@ import {enqueueWorkspaceCleanup,refreshCleanupSummary,replaceableSourceCleanup,t
 import {workspaceLocationFrame} from './workspaceLocation.js';
 import {workspaceReference,type ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.js';
 import {canWriteProject} from '../projects/access.js';
-import {assessWorkspaceRetention,classifyLocationRefs,hostReleasesRefs,recordRetention,RECLAIM_PROTOCOL} from './workspaceRetention.js';
+import {assessWorkspaceRetention,classifyLocationRefs,hostReleasesRefs,reclaimedRetentionSql,recordRetention,RECLAIM_PROTOCOL} from './workspaceRetention.js';
 import {CONFIRMED_REF_FAILURES,requiredRefLevel,HISTORY_CHECKPOINT_PROTOCOL} from './workspaceRefRelease.js';
 import {reconcilePublishedWorkspaceChild,reconcileWorkspaceAdoption} from './workspaceAdoption.js';
 import {settlePublishedSquashPredecessors} from './workspaceSquashSettlement.js';
@@ -28,7 +30,10 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
    ELSE EXISTS(SELECT 1 FROM sessions s WHERE s.id=w.session_id AND s.status IN ('closed','archived')) END AS closed_owner
   FROM execution_workspaces w JOIN hosts h ON h.id=w.execution_host_id
   WHERE ($1::varchar IS NULL OR w.execution_host_id=$1) AND ($2::varchar IS NULL OR w.id>$2)
-   AND (w.state<>'retired' OR (w.head_commit IS NULL AND w.cleanup_state='blocked') OR w.retention_json->>'proof_refused_reason'='unmerged_source' OR (COALESCE(w.retention_json->>'state','')<>'reclaimed' AND COALESCE((w.retention_json->>'assessed_at')::timestamptz,'-infinity')<now()-interval '1 hour') OR EXISTS(SELECT 1 FROM jsonb_each(w.cleanup_json) resource
+   AND (w.state<>'retired' OR ((w.retention_json ? 'discard_intent' OR w.retention_json->>'reason'='discarded')
+    AND EXISTS(SELECT 1 FROM host_threads t WHERE ${retiredProfileThreadSql})) OR (w.head_commit IS NULL AND w.cleanup_state='blocked')
+    OR (w.cleanup_state='blocked' AND w.retention_json->>'state'='reclaimed' AND w.inventory_json->>'reconciliation_error'='workspace_reconciliation_failed')
+    OR w.retention_json->>'proof_refused_reason'='unmerged_source' OR (COALESCE(w.retention_json->>'state','')<>'reclaimed' AND COALESCE((w.retention_json->>'assessed_at')::timestamptz,'-infinity')<now()-interval '1 hour') OR EXISTS(SELECT 1 FROM jsonb_each(w.cleanup_json) resource
     WHERE resource.value->>'state' IN ('pending','running','retry_wait')
      OR (resource.value->>'state'='blocked' AND resource.value->>'error' LIKE 'checkpoint_not_in_%')
      OR (resource.value->>'state'='blocked' AND resource.value->>'error' LIKE 'workspace_ignored_quota%' AND (resource.value->>'next_retry_at')::timestamptz<=now())
@@ -49,7 +54,14 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
   if(!user||w.host_kind==='remote'&&w.host_owner!==user||!await canWriteProject(db,w.space_id,w.project_id,user))continue;
   await withQueryableTransaction(db,async tx=>{
    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`workspace-reconcile:${w.id}`]);
-   await lockUnchangedIdleWorkspace(tx,w);
+   const idle=await lockUnchangedIdleWorkspace(tx,w);
+   // Older releases could keep a refusal forever after the parent branch
+   // disappeared. Remove only the obsolete proof wait, even when offline.
+   if(idle&&w.retention_json.state==='reclaimed'&&w.retention_json.proof_refused_reason==='unmerged_source')
+    await tx.query(`UPDATE execution_workspaces SET retention_json=${reclaimedRetentionSql}
+     WHERE id=$1 AND retention_json->>'state'='reclaimed' AND retention_json->>'proof_refused_reason'='unmerged_source'`,[w.id]);
+   if(idle&&w.state==='retired'&&(w.retention_json.discard_intent||w.retention_json.reason==='discarded'))
+    recovered+=await archiveRetiredWorkspaceThreads(tx,w);
    await backfillWorkspaceLifecycle(tx,w.id);
    if(w.state!=='blocked')recovered+=(await reconcileCheckpointObligations(tx,w,user)).scheduled;
    if(w.state!=='retired'){
@@ -109,7 +121,7 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
   });
   if(!hosts.isOnline(w.execution_host_id))continue;
   try{recovered+=await settlePublishedSquashPredecessors(db,w,user,hosts,workspaceRoot);}catch{/* retried next pass */}
-  const proofWaiting=w.retention_json?.proof_refused_reason==='unmerged_source'||Object.values(w.cleanup_json??{}).some(r=>r.state==='retry_wait'&&r.error?.startsWith('checkpoint_not_in_'));
+  const proofWaiting=(w.retention_json.state!=='reclaimed'&&w.retention_json.proof_refused_reason==='unmerged_source')||Object.values(w.cleanup_json??{}).some(r=>r.state==='retry_wait'&&r.error?.startsWith('checkpoint_not_in_'));
   if(await reconcilePublishedWorkspaceChild(db,w,user,hosts,workspaceRoot))recovered++;
   // Settled work already in the target (external merge/squash/rewrite) or with
   // nothing saved closes on exact evidence only. A failed or deferred Git read
@@ -123,8 +135,13 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
    if(observed)await withQueryableTransaction(db,async tx=>{
     if(await recordClosedCheckpointHistory(tx,w,observed))return;
     if(await lockUnchangedIdleWorkspace(tx,w)){
-     await tx.query('UPDATE execution_workspaces SET inventory_json=$2::jsonb WHERE id=$1',[w.id,JSON.stringify(observed)]);
-     await refreshCleanupSummary(tx,w.id);
+     // A generic failure after reclaim needs a fresh absence report before
+     // its alert can clear. Real resource failures still own their state.
+     const saved=await tx.query(`UPDATE execution_workspaces SET inventory_json=$2::jsonb WHERE id=$1 AND (
+      retention_json->>'state' IS DISTINCT FROM 'reclaimed' OR inventory_json->>'reconciliation_error' IS DISTINCT FROM 'workspace_reconciliation_failed'
+      OR (${sourceAbsentSql('($2::jsonb)')} AND $2::jsonb->>'quarantined_whole'='0'
+       AND ($2::jsonb->>'materialization_epoch' IS NULL OR $2::jsonb->>'materialization_epoch'=materialization_epoch::text)))`,[w.id,JSON.stringify(observed)]);
+     if(saved.rowCount)await refreshCleanupSummary(tx,w.id);
     }
    });
   }
@@ -159,9 +176,12 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
     if(replaceableSourceCleanup(current)&&(!current||current.state==='cleaned'||current.expected_commit!==inspection.commit))await enqueueWorkspaceCleanup(tx,w,{id:w.id,generation:w.generation},inspection.commit,true,user);
    }
    if(w.closed_owner&&!owed&&!inventory.active&&!inventory.worktree&&!inventory.registration&&!inventory.run_record&&inventory.quarantined_whole===0){
-    await tx.query(`UPDATE host_threads SET status='closed',vendor_session_id=NULL,vendor_session_launch_id=NULL,pending_archive_at=COALESCE(pending_archive_at,now()),updated_at=now() WHERE execution_workspace_json->>'id'=$1 AND status<>'closed'`,[w.id]);
+    // Task threads have no Agent profile. Retire their runtime binding too.
+    await tx.query(`UPDATE host_threads SET status='closed',vendor_session_id=NULL,vendor_session_launch_id=NULL,updated_at=now()
+     WHERE agent_id IS NULL AND execution_workspace_json->>'id'=$1 AND status<>'closed'`,[w.id]);
     // The branch is intentionally retained. Retiring the logical owner closes caches.
     await tx.query("UPDATE execution_workspaces SET state='retired',updated_at=now() WHERE id=$1",[w.id]);
+    await archiveRetiredWorkspaceThreads(tx,w);
    }
   });
   await scanLocationRefs(db,w,hosts,workspaceRoot);

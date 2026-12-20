@@ -1,3 +1,4 @@
+import type {AgentInitialRuntime} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {HttpError,optionalObject,optionalString,type Queryable} from '../routeUtils/common.js';
 import {PgAgentRepository} from '../agents/repository.js';
@@ -38,6 +39,8 @@ export async function instantiateAgentRole(db:Queryable,config:ServerConfig,plac
     outputPolicyJson:optionalObject(body.output_policy_json)??version.output_policy_json,
     scheduleConfigJson:optionalObject(body.schedule_config_json)??version.schedule_defaults_json,
     outputSchemaJson:optionalObject(body.output_schema_json)??version.output_schema_json,
+    runtime:(body.runtime as AgentInitialRuntime|undefined)??null,
+    expectedDefaultRuntime:(body.expected_default_runtime as AgentInitialRuntime|undefined)??null,
     sourceRole:{roleId:role.id,versionId:version.id},
   });
 }

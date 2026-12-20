@@ -1,3 +1,4 @@
+import { syncChannelCollectionSchedule } from "../../sources/sourceConnectionScheduler.js";
 import { randomUUID } from "node:crypto";
 import { HttpError, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../../routeUtils/common.js";
 import { assertProjectWriter, lockActiveProjectForMutation } from "../../projects/access.js";
@@ -116,11 +117,8 @@ export class ResearchStrategyActivationService {
         );
         const archivedChannelIds = archived.rows.map((row) => row.id);
         if (archivedChannelIds.length > 0) {
-          await this.db.query(
-            `UPDATE scheduler_tasks SET status='archived',next_run_at=NULL,updated_at=$3
-              WHERE space_id=$1 AND task_type='source_channel_scan' AND task_key=ANY($2::text[])`,
-            [identity.spaceId, archivedChannelIds, now],
-          );
+          // Archived Channels collect no more: their channel topics' ticks stop.
+          for (const channelId of archivedChannelIds) await syncChannelCollectionSchedule(this.db, channelId);
         }
       }
       await this.db.query(
@@ -132,11 +130,8 @@ export class ResearchStrategyActivationService {
       `UPDATE source_channels SET status='active',updated_at=$3 WHERE space_id=$1 AND id=ANY($2::text[])`,
       [identity.spaceId, channels, now],
     );
-    await this.db.query(
-      `UPDATE scheduler_tasks SET status='active',next_run_at=COALESCE(next_run_at,$3),updated_at=$3
-        WHERE space_id=$1 AND task_type='source_channel_scan' AND task_key=ANY($2::text[])`,
-      [identity.spaceId, channels, now],
-    );
+    // Each activated Channel collects on its own rule through its channel topic, keeping a due time already set.
+    for (const channelId of channels) await syncChannelCollectionSchedule(this.db, channelId, { keepNextRunAt: true, nextRunAt: now, resume: true });
     await this.db.query(
       `UPDATE project_source_bindings SET status='active',updated_at=$4
         WHERE space_id=$1 AND project_id=$2 AND source_channel_id=ANY($3::text[])`,

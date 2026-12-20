@@ -39,7 +39,7 @@ beforeEach(() => {
   space.activeSpaceId = 'space-a'; space.userId = 'user-a'
   vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [] })
   vi.mocked(gmailApi.digests).mockResolvedValue([])
-  vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([])
+  vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ automations: [], ended: [] })
   vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [] }))
 })
 
@@ -143,6 +143,22 @@ describe('Personal Gmail connections', () => {
     expect(room.getAttribute('href')).toMatch(/\/projects\/p1\/rooms\?room=r2&conversation=s-d2$/)
   })
 
+  it('tells identical summaries of one mailbox and Project apart by when each was set up, and pauses only the one clicked (ADR 0039 §3)', async () => {
+    const digest = (id: string, created: string) => ({ id, connection_id: 'c1', project_id: 'p1', project_name: 'Thesis', session_id: `s-${id}`, room_id: null, agent_id: 'a1',
+      kind: 'daily' as const, local_time: '08:00', time_zone: 'Europe/London', status: 'active' as const, covered_until: now, next_run_at: now, retry_at: null,
+      last_delivered_at: null, failure_count: 0, last_error_code: null, last_delivery: null, created_at: created })
+    vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [{ ...connection('c1'), agent_read_enabled: true }] })
+    vi.mocked(gmailApi.digests).mockResolvedValue([digest('d1', '2026-11-01T09:00:00.000Z'), digest('d2', '2026-11-10T09:00:00.000Z'), { ...digest('d3', now), status: 'ended' as const }])
+    vi.mocked(gmailApi.setDigestStatus).mockResolvedValue({ digest_id: 'd2', space_id: 'space-a', status: 'paused' })
+    render(view())
+    // The two in force each say when they were set up; the ended one is no sibling and does not.
+    expect(await screen.findAllByText(/^Set up /)).toHaveLength(2)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Pause' })[1]!)
+    await waitFor(() => expect(gmailApi.setDigestStatus).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(gmailApi.setDigestStatus).mock.calls[0]![0]).toBe('d2')
+    expect(vi.mocked(gmailApi.setDigestStatus).mock.calls[0]![1]).toBe('paused')
+  })
+
   it('shows an application-update automation with its Agent, model and message counts, and why it waits for a new card', async () => {
     const digest = { id: 'd3', connection_id: 'c1', project_id: 'p1', project_name: 'Thesis', session_id: 's3', room_id: null, agent_id: 'a1', kind: 'application' as const,
       effects: ['interview' as const, 'deadline' as const], runtime: { agent_name: 'Claude', model_label: 'synthetic-model (Default)' }, mail_items: { pending: 2, review: 1, failed: 0 },
@@ -203,10 +219,10 @@ describe('Personal Gmail connections', () => {
   const sharedAutomation = (over: Partial<GmailProjectApplicationAutomation> = {}): GmailProjectApplicationAutomation => ({
     digest_id: 'd9', owner_user_id: 'user-b', owner_name: 'Alex', mine: false, status: 'paused', effects: ['interview'], agent_name: 'Claude',
     model_label: 'opus (Default)', covered_until: now, last_delivered_at: now, last_run: { status: 'failed', finished_at: now, error_code: 'gmail_digest_run_failed' },
-    last_error_code: null, retry_at: null, failure_count: 0, can_pause: false, can_resume: true, ...over })
+    last_error_code: null, retry_at: null, failure_count: 0, can_pause: false, can_resume: true, monitoring: { mode: 'paused', check_interval_seconds: 300, action: 'none' }, ...over })
 
   it('shows a Project editor another member’s shared automation without its mail, and resumes one paused by hand under its existing permission', async () => {
-    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([sharedAutomation()])
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ automations: [sharedAutomation()], ended: [] })
     vi.mocked(gmailApi.setProjectApplicationUpdateStatus).mockResolvedValue({ digest_id: 'd9', project_id: 'p1', status: 'active' })
     render(projectView())
     expect(await screen.findByText('Shared with this Project')).toBeInTheDocument()
@@ -219,7 +235,7 @@ describe('Personal Gmail connections', () => {
     expect(screen.queryByRole('link', { name: 'Open in Gmail' })).not.toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Open private conversation' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument()
-    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([sharedAutomation({ status: 'active', can_pause: true, can_resume: false })])
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ automations: [sharedAutomation({ status: 'active', can_pause: true, can_resume: false })], ended: [] })
     fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
     await waitFor(() => expect(gmailApi.setProjectApplicationUpdateStatus).toHaveBeenCalledWith('p1', 'd9', 'active', expect.any(String), expect.objectContaining({ spaceId: 'space-a' })))
     expect(await screen.findByRole('button', { name: 'Pause' })).toBeInTheDocument()
@@ -227,13 +243,15 @@ describe('Personal Gmail connections', () => {
   })
 
   it('shows a read-only member the shared status without controls, and keeps a reason-paused automation for its owner’s card', async () => {
-    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([
-      sharedAutomation({ digest_id: 'active', status: 'active', can_pause: false, can_resume: false, last_error_code: 'gmail_digest_model_unavailable', retry_at: now }),
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ ended: [], automations: [
+      sharedAutomation({ digest_id: 'active', status: 'active', monitoring: { mode: 'delayed', check_interval_seconds: 180, action: 'owner' }, can_pause: false, can_resume: false, last_error_code: 'gmail_digest_model_unavailable', retry_at: now }),
       sharedAutomation({ digest_id: 'reason', owner_name: null, last_error_code: 'gmail_digest_run_failed', can_resume: false }),
-    ])
+    ] })
     render(projectView())
     expect(await screen.findByText('Shared with this Project')).toBeInTheDocument()
     expect(screen.getByText('The last round did not complete. It retries automatically.')).toBeInTheDocument()
+    expect(screen.getByText(/New mail is not reaching it\. The mailbox owner needs to reconnect Gmail/)).toBeInTheDocument()
+    expect(screen.queryByText(/Last successful check/)).not.toBeInTheDocument()
     expect(screen.getByText('Only people who can edit this Project can pause or resume it.')).toBeInTheDocument()
     expect(screen.getByText("A member's mailbox")).toBeInTheDocument()
     expect(screen.getByText('Paused until the mailbox owner confirms it again on a new card.')).toBeInTheDocument()
@@ -247,7 +265,7 @@ describe('Personal Gmail connections', () => {
       local_time: null, time_zone: null, status: 'paused' as const, covered_until: now, next_run_at: null, retry_at: null, last_delivered_at: null,
       failure_count: 0, last_error_code: null, last_delivery: null, created_at: now }
     vi.mocked(gmailApi.digests).mockResolvedValue([digest])
-    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([sharedAutomation({ digest_id: 'd5', owner_user_id: 'user-a', mine: true })])
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ automations: [sharedAutomation({ digest_id: 'd5', owner_user_id: 'user-a', mine: true })], ended: [] })
     vi.mocked(gmailApi.setProjectApplicationUpdateStatus).mockResolvedValue({ digest_id: 'd5', project_id: 'p1', status: 'active' })
     render(projectView())
     expect(await screen.findByText(/Resume continues under your existing Gmail permission/)).toBeInTheDocument()
@@ -257,15 +275,79 @@ describe('Personal Gmail connections', () => {
     await waitFor(() => expect(gmailApi.setProjectApplicationUpdateStatus).toHaveBeenCalledWith('p1', 'd5', 'active', expect.any(String), expect.objectContaining({ spaceId: 'space-a' })))
   })
 
+  it('shows the owner of a running automation how new mail reaches it, what waits and what starts next', async () => {
+    const digest = { id: 'd6', connection_id: 'c1', project_id: 'p1', project_name: 'Thesis', session_id: 's6', room_id: null, agent_id: 'a1', kind: 'application' as const,
+      effects: ['interview' as const], runtime: { agent_name: 'Claude', model_label: 'opus (Default)' }, mail_items: { pending: 0, review: 0, failed: 0 },
+      monitoring: { connection_id: 'c1', state: 'ok' as const, mode: 'scheduled' as const, push: 'not_configured' as const, last_push_at: null, push_expires_at: null, last_success_at: now, last_attempt_at: now,
+        next_check_at: now, check_interval_seconds: 180, quota_paced: false, cooling_down: false, failure_count: 0, recovery_partial: false, last_error_code: null, push_error_code: null, application_updates_need_new_card: 0 },
+      local_time: null, time_zone: null, status: 'active' as const, covered_until: now, next_run_at: now, retry_at: null, last_delivered_at: now,
+      failure_count: 0, last_error_code: null, last_delivery: null, created_at: now }
+    vi.mocked(gmailApi.digests).mockResolvedValue([digest])
+    render(projectView())
+    expect(await screen.findByText('Scheduled checks, not real time')).toBeInTheDocument()
+    expect(screen.getByText(/No mail is waiting/)).toBeInTheDocument()
+    // It starts by new mail, not by a clock.
+    expect(screen.queryByText(/Next scheduled run/)).not.toBeInTheDocument()
+    vi.mocked(gmailApi.digests).mockResolvedValue([{ ...digest, mail_items: { pending: 2, review: 0, failed: 0 }, monitoring: { ...digest.monitoring, mode: 'realtime', push: 'confirmed', last_push_at: now } }])
+    fireEvent(document, new Event('visibilitychange'))
+    expect(await screen.findByText('Real time')).toBeInTheDocument()
+    expect(screen.getByText(/will be processed shortly/)).toBeInTheDocument()
+  })
+
+  // ADR 0034 §1a: a daily catch-up check instead of the frequent checks — what it is, when it runs, and never "real time".
+  it('shows the owner an automation that looks for missed mail once a day, with its next and last check and the paused-period path', async () => {
+    const digest = { id: 'd7', connection_id: 'c1', project_id: 'p1', project_name: 'Thesis', session_id: 's7', room_id: null, agent_id: 'a1', kind: 'application' as const,
+      effects: ['interview' as const], runtime: { agent_name: 'Claude', model_label: 'opus (Default)' }, mail_items: { pending: 0, review: 0, failed: 0 },
+      monitoring: { connection_id: 'c1', state: 'ok' as const, mode: 'scheduled' as const, push: 'unconfirmed' as const, last_push_at: null, push_expires_at: null, last_success_at: now, last_attempt_at: now,
+        next_check_at: now, check_interval_seconds: null, quota_paced: false, cooling_down: false, failure_count: 0, recovery_partial: false, last_error_code: null, push_error_code: null,
+        application_updates_need_new_card: 0, daily_only: true as const },
+      catch_up: { local_time: '21:30', time_zone: 'Asia/Shanghai', next_at: now, last_at: now, last_found: 2, running: false, partial: true },
+      local_time: '21:30', time_zone: 'Asia/Shanghai', status: 'active' as const, covered_until: now, next_run_at: null, retry_at: null, last_delivered_at: now,
+      failure_count: 0, last_error_code: null, last_delivery: null, created_at: now }
+    vi.mocked(gmailApi.digests).mockResolvedValue([digest])
+    render(projectView())
+    expect(await screen.findByText(/Missed mail: looked for once a day at 21:30 \(Asia\/Shanghai\)/)).toBeInTheDocument()
+    expect(screen.getByText(/next daily check .* · last daily check .*2 missed message/)).toBeInTheDocument()
+    expect(screen.getByText(/reached its limit \(more than 500 messages or older than 7 days\)/)).toBeInTheDocument()
+    expect(screen.getByText(/new mail can wait until the next missed-mail check of the application updates/)).toBeInTheDocument()
+    expect(screen.queryByText('Real time')).not.toBeInTheDocument()
+    expect(screen.queryByText(/about every 0 min/)).not.toBeInTheDocument()
+    vi.mocked(gmailApi.digests).mockResolvedValue([{ ...digest, status: 'paused' as const, monitoring: undefined, catch_up: { ...digest.catch_up, next_at: null, partial: false } }])
+    fireEvent(document, new Event('visibilitychange'))
+    expect(await screen.findByText(/one-time backfill/)).toBeInTheDocument()
+    expect(screen.queryByText(/No further missed-mail check/)).not.toBeInTheDocument()
+    // A one-time rule after its check: no next check and no silent return to checks every few minutes.
+    const once = { kind: 'once' as const, at: now, timezone: 'Asia/Shanghai' }
+    vi.mocked(gmailApi.digests).mockResolvedValue([{ ...digest, local_time: null, time_zone: null, catch_up: { schedule: once, next_at: null, last_at: now, last_found: 0, running: false, partial: false } }])
+    fireEvent(document, new Event('visibilitychange'))
+    expect(await screen.findByText(/No further missed-mail check: this rule has none left/)).toBeInTheDocument()
+  })
+
+  it('tells Project members a shared automation checks missed mail daily, never an interval it does not have', async () => {
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ ended: [], automations: [
+      sharedAutomation({ digest_id: 'daily', status: 'active', can_resume: false, monitoring: { mode: 'scheduled', check_interval_seconds: null, action: 'none', daily_check: { local_time: '08:00', time_zone: 'Europe/Berlin' } } }),
+      sharedAutomation({ digest_id: 'push', status: 'active', can_resume: false, owner_name: 'Sam', monitoring: { mode: 'realtime', check_interval_seconds: null, action: 'none', daily_check: { local_time: '08:00', time_zone: 'Europe/Berlin' } } }),
+    ] })
+    render(projectView())
+    expect(await screen.findByText(/new mail can wait until the daily check at 08:00 \(Europe\/Berlin\)/)).toBeInTheDocument()
+    // Others learn neither the mailbox's push nor its other rules: no cause is named and no interval promised.
+    expect(screen.getByText(/no interval can be promised/)).toBeInTheDocument()
+    expect(screen.queryByText(/push is not working|every hour/)).not.toBeInTheDocument()
+    expect(screen.getByText(/New mail reaches it in real time\. Missed mail is looked for once a day at 08:00/)).toBeInTheDocument()
+    expect(screen.queryByText(/later than usual/)).not.toBeInTheDocument()
+  })
+
   it('links from the mailbox to its project applications and keeps revocation in Connectors', async () => {
     vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [connection('c1')] })
     vi.mocked(gmailApi.digests).mockResolvedValue([{
       id: 'd3', connection_id: 'c1', project_id: 'p1', project_name: 'Thesis', session_id: 's3', room_id: null, agent_id: 'a1',
       kind: 'application', status: 'active', local_time: null, time_zone: null, covered_until: now, next_run_at: null, retry_at: null,
-      last_delivered_at: null, failure_count: 0, last_error_code: null, last_delivery: null, created_at: now,
+      last_delivered_at: null, failure_count: 1, last_error_code: 'gmail_digest_model_unavailable', last_delivery: null, created_at: now,
     }])
     render(view())
     expect(await screen.findByRole('link', { name: 'Open Thesis applications' })).toHaveAttribute('href', '/spaces/space-a/projects/p1/plugins/phd_application/board')
+    expect(screen.getByText('No mail processed yet.')).toBeInTheDocument()
+    expect(screen.getByText(/no longer offers the model you confirmed/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Revoke digest access' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument()
   })
@@ -463,5 +545,65 @@ describe('Personal Gmail connections', () => {
     expect(await screen.findByText(/did not return Google’s sign-in page/)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Continue to Google' })).not.toBeInTheDocument()
     expect(container.querySelector('a[href*="evil"], a[href^="http:"], a[href^="javascript:"]')).toBeNull()
+  })
+
+  // A fault stays in the mailbox's history after it recovers, with what it stopped and how it ended.
+  it('shows the owner the connection history kept after reconnecting, and that ended application updates need a new card', async () => {
+    const reconnected = { ...connection('c1'), application_updates_need_new_card: 2, faults: [
+      { fault_class: 'authorization_revoked' as const, code: 'gmail_invalid_grant', source: 'token_refresh' as const, first_at: now, last_at: now, occurrences: 1,
+        impact: { credential_removed: true, active_monitors: 0, application_updates_ended: 2, digests_ended: 0, read_consents_ended: 1 },
+        resolved_at: now, resolution: 'reconnected' as const, next_step: 'new_card' as const },
+      { fault_class: 'transient' as const, code: 'gmail_google_unavailable', source: 'token_refresh' as const, first_at: now, last_at: now, occurrences: 3,
+        impact: { credential_removed: true, active_monitors: 0, application_updates_ended: 0, digests_ended: 0, read_consents_ended: 0 },
+        resolved_at: now, resolution: 'automatic' as const, next_step: 'none' as const },
+    ] }
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [reconnected] }))
+    render(<MemoryRouter initialEntries={['/connectors#gmail']}><GmailConnectionsCard rulesHref="/connectors?gmailSpace=space-a#gmail-application-rules" /></MemoryRouter>)
+    expect(await screen.findByText(/Connected again, but 2 automatic application update\(s\) ended/)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'See which ones' })).toHaveAttribute('href', '/connectors?gmailSpace=space-a#gmail-application-rules')
+    expect(screen.getByText('Connection history (2)')).toBeInTheDocument()
+    expect(screen.getByText('Google refused the stored authorization')).toBeInTheDocument()
+    expect(screen.getByText('Reconnected')).toBeInTheDocument()
+    expect(screen.getByText('Recovered by itself')).toBeInTheDocument()
+    expect(screen.getByText(/automatic application updates ended \(2\)/)).toBeInTheDocument()
+    expect(screen.getByText(/seen 3 times/)).toBeInTheDocument()
+    expect(screen.getByText(/what this ended stays ended/)).toBeInTheDocument()
+  })
+
+  it('names an operator-only fault without telling the owner to reconnect', async () => {
+    const broken = { ...connection('c1'), faults: [{ fault_class: 'configuration_unavailable' as const, code: 'gmail_credential_unreadable', source: 'token_refresh' as const,
+      first_at: now, last_at: now, occurrences: 4, impact: { credential_removed: false, active_monitors: 1, application_updates_ended: 0, digests_ended: 0, read_consents_ended: 0 },
+      resolved_at: null, resolution: null, next_step: 'operator' as const }] }
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [broken] }))
+    render(accountView())
+    expect(await screen.findByText('Server configuration or key unavailable')).toBeInTheDocument()
+    expect(screen.getByText('Ongoing')).toBeInTheDocument()
+    expect(screen.getByText(/Reconnecting does not help/)).toBeInTheDocument()
+    expect(screen.queryByText(/Connected again, but/)).not.toBeInTheDocument()
+  })
+
+  it('tells Project members a shared automation ended and what its owner must do, without anything from the mailbox', async () => {
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue({ automations: [], ended: [
+      { digest_id: 'e1', owner_user_id: 'user-b', owner_name: 'Alex', mine: false, status: 'ended', reason: 'gmail_reauth_required', action: 'owner_new_card' },
+      { digest_id: 'e2', owner_user_id: 'user-c', owner_name: null, mine: false, status: 'ended', reason: 'gmail_reauth_required', action: 'owner_reconnect' },
+    ] })
+    const { container } = render(projectView())
+    expect(await screen.findByText(/the owner's Gmail is connected again, but that does not restart it/)).toBeInTheDocument()
+    expect(screen.getByText(/until they reconnect Gmail and confirm a new card/)).toBeInTheDocument()
+    expect(screen.getByText("Alex's mailbox")).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
+    expect(container.textContent).not.toMatch(/@example/)
+  })
+
+  it('tells the owner a rule ended by a lost authorization needs a new card even after reconnecting, not a reconnect', async () => {
+    const digest = { id: 'd8', connection_id: 'c1', project_id: 'p1', project_name: 'Thesis', session_id: 's8', room_id: null, agent_id: 'a1', kind: 'application' as const,
+      effects: ['interview' as const], runtime: { agent_name: 'Claude', model_label: 'synthetic-model (Default)' }, mail_items: { pending: 0, review: 0, failed: 0 }, attention: 'new_card' as const,
+      local_time: null, time_zone: null, status: 'ended' as const, covered_until: now, next_run_at: null, retry_at: null, last_delivered_at: null,
+      failure_count: 0, last_error_code: 'gmail_reauth_required', last_delivery: null, created_at: now }
+    vi.mocked(gmailApi.digests).mockResolvedValue([digest])
+    render(projectView())
+    expect(await screen.findByText('Needs a new card')).toBeInTheDocument()
+    expect(screen.getByText(/Reconnecting Gmail does not restart it/)).toBeInTheDocument()
+    expect(screen.queryByText('Needs reconnecting')).not.toBeInTheDocument()
   })
 })

@@ -1,5 +1,9 @@
 # Frontend Information Architecture
 
+For presentation and review, follow the [Rainver UI 2.0 design guide](UI_STYLE_GUIDE.md).
+[Frontend Layout](../modules/frontend-layout.md) describes how the Shell fits
+the viewport. This document covers navigation, scope and page responsibilities.
+
 ## 1. Frontend Role
 
 The frontend is the primary command surface for the Rainver product loop. It provides
@@ -45,20 +49,16 @@ would otherwise keep a rendered page full of the previous person's content. The
 API cache is deleted at boot as well, because one written by an older build
 outlives the code that stopped writing it. API keys are not persisted.
 
-Detail and review panels distinguish an unavailable read from an empty result. In particular,
-Run Detail attempts, evaluations, verifications, finalizations, and route decisions show an
-explicit unavailable state with the server error when their read model fails; an empty history
-means the read succeeded and contains no records. Evolution Inbox also preserves historical
+Detail and review panels distinguish an unavailable read from an empty result. An
+Outputs drawer whose read fails says so and offers Retry; only a successful empty read says
+the work left nothing. Evolution Inbox also preserves historical
 bundle ownership for released members so they cannot be selected into a new bundle when the
 database uniqueness rule still owns that proposal's history.
 
-Run Detail child-resource loading is scoped by `(spaceId, runId)` and a request generation;
-late responses from a previous Run or Space are ignored, and a new scope cannot render the
-previous scope's child records while loading. Workflow-save previews are cleared when preview
-starts, when preview inputs change, and when preview fails; a response is accepted only when
-its generation, `(spaceId, runId)` scope, and normalized name/description snapshot still match
-the current dialog. Changing Run or Space closes and resets the dialog, so Save always requires
-a successful preview for the current Run and input.
+Workflow-save previews are cleared when preview starts, when preview inputs change, and when
+preview fails; a response is accepted only when its generation and normalized name/description
+snapshot still match the current dialog, so Save always requires a successful preview for the
+current work and input.
 
 The frontend owns presentation locale. `apps/web/src/i18n/` uses `react-i18next`
 with bundled English and Simplified Chinese resources, English as the default
@@ -102,8 +102,8 @@ codes shown as values, are displayed as they are; the UI words a server reason
 from its code. A proposal whose title the server composes from facts carries
 those facts as `title_parts` (today: `evolvable_asset_version_promote`), and
 `modules/memory/proposalTitle.ts` words that title in the reader's language on
-every proposal list, detail, Today and Evolution bundle view; any other proposal
-shows its stored title.
+every proposal list, detail, Today and Evolution bundle view. Proposals without
+`title_parts`, including older proposals of the same type, show their stored title.
 
 The frontend should guide users through the product loop rather than act as an app gallery.
 The goal is a working system the user interacts with daily — not a navigation menu of features.
@@ -136,7 +136,7 @@ There are exactly two route scopes (`routeScopeForPath` in `src/core/navigation.
 
 | Scope | Routes | Data source | Write target |
 |---|---|---|---|
-| `home` | `/`, `/home`, `/agent-work`, and neutral system surfaces (`/settings`) | user-level `/me/*` aggregates; Agent Work accepts independently authorized source filters | personal-inbox capture targets **Personal Space**; Agent Work commands target their explicit source Space |
+| `home` | `/`, `/home`, `/agent-work`, `/my-notes`, and neutral system surfaces (`/settings`) | user-level `/me/*` aggregates; Conversations accepts independently authorized source filters | personal-inbox capture targets **Personal Space**; Conversation commands target their explicit source Space |
 | `space` | `/spaces/:spaceId/*` (`…/today`, `…/activity`, `…/knowledge`, …) | space-scoped APIs bound to the URL's `:spaceId` | Project entry points create shared Project content; creation without Project context targets Personal Space privately |
 
 **The active Space lives in the URL.** Space-scoped routes are `/spaces/:spaceId/<module>`;
@@ -209,14 +209,19 @@ is due now (`JOB_RETRY_DUE_SQL` in the jobs repository: pending after a spent
 attempt, attempts left, not a started source dispatch); exhausted `failed`
 Jobs are counted only as `failed`, since nothing retries them.
 
-### Agent Work (`/agent-work`) — user-level workbench
+`suggested_actions` there lists only what a person can do. A Job that retries by
+itself is reported in `job_queue_status`, never as a suggestion.
+
+### Conversations (`/agent-work`) — user-level workbench
 
 `registry.ts` registers a personal module under RequireAuth without a Space-prefixed
 alias. Global Rail, mobile navigation and Home link to it and display the
 account-keyed Shell provider's needs-you/unread-work counts. Filters use source
 Space/Project locally (the Project is chosen by name and applied as its exact
 id) and never switch URL active Space or global reminder scope.
-The list uses server identity/groups/counts/cursors; a selected detail embeds the
+The pinned assistant uses the account-only API. Recent combines the authorized
+Room and direct directories on demand. The For me view retains the original
+work filters. The list uses server identity/groups/counts/cursors; a selected detail embeds the
 existing scoped Room/direct surface or Turn/Run controls. Refresh/offline keeps
 content, draft and focus; denied access removes protected content. The Shell
 aggregate stream owns no per-Run content, sender or execution lifecycle. Sound and
@@ -252,12 +257,12 @@ does not make its Space a write target; only an explicit Project context does.
 Two stable tiers plus per-scene context (`src/core/navigation.tsx`, `src/components/shell/`):
 
 - **Global Rail** (`RAIL_ITEMS`) — narrow, icon-only desktop rail of major destinations, Home
-  first and stable: Home · Agent Work · Command Center (where a bare `/spaces/:spaceId`
+  first and stable: Home · Conversations · Command Center (where a bare `/spaces/:spaceId`
   URL lands; the Space switcher opens Today) · Inbox · Reading · Sources · Review ·
   Knowledge · Shared · Tasks · Projects · Agents · Evolution, with footer items Instance
   Settings (instance admin), Space Settings (space admin), Connectors and Settings.
   The desktop rail can collapse, expand and scroll. On mobile this becomes the bottom tab bar of three primary
-  destinations plus More (`MOBILE_TAB_ITEMS`: Home · Agent Work · Projects, then More).
+  destinations plus More (`MOBILE_TAB_ITEMS`: Home · Conversations · Projects, then More).
 - **Scene Sidebar** (`SCENES`) — second-level navigation for the current scene, changes by
   scene (Inbox / Reading / Review / Agents / Artifacts). Collapsible; when collapsed the expand
   handle is shown in the main header next to the scene title (e.g. "☰ Agents"). Home needs no
@@ -279,7 +284,9 @@ Two stable tiers plus per-scene context (`src/core/navigation.tsx`, `src/compone
 - **Right Inspector** — scene/object-specific and owned by individual pages, never an
   app-level feature menu.
 
-Navigation is URL-based (`?open=` / `?draft=`). There is no mixed sidebar, no personal-as-Space switcher, and no `location.state` handoff.
+Rail and scene destinations use URL paths and query parameters. Individual pages
+read parameters such as `?open=` and `?draft=` and may use `location.state` for
+transient history-entry context. There is no mixed sidebar and no personal-as-Space switcher.
 
 ---
 
@@ -362,16 +369,16 @@ not be navigable.
 | Activity Inbox | Enabled | Functional |
 | Sessions | Enabled | Functional |
 | Tasks | Enabled | Functional; New Task is a compact natural-language form with a few routing selectors and server-applied execution defaults. Task Detail keeps generated acceptance criteria, required outputs, policy, and metadata out of manual JSON inputs; advanced execution limits are collapsed and editable when needed. |
-| Runs | Enabled | Functional; Run Detail opens on permission-filtered, runtime-neutral logical input/output and exposes semantic events, Artifact/Proposal outputs, contract, verification, routing/model provenance, retry attempts, and `waiting_for_review` Resume/Abandon actions with explicit unavailable/failure states. |
+| Single Runs | No page | One execution has no list, page or navigation entry. `/runs` opens Conversations and `/runs/:id` leads to the owning Task or conversation, or shows the work itself ([Agent Attention](../modules/agent-attention.md#product-surface-whole-work-not-executions)). |
 | Proposals | Enabled | Functional |
 | Artifacts | Enabled | Functional |
 | Shared Content | Enabled | Space-scoped targeted publication inbox/outbox at `/publications`. Lists are scoped to the current tab and offer retry on read failure. Import creates an independent private copy. |
 | Memory | Enabled | Functional |
-| Job Queue | Enabled | Infrastructure debug tool |
+| Job Queue | Enabled (instance admin) | Infrastructure diagnostics at `/jobs`, with raw attempts, results and errors. Product pages never send people there; Sources and Proposals state progress in place. |
 | Files & Code | Enabled | Project-scoped Project Folder browser/editor at `/projects/:projectId/files` (Folder selector, CodeMirror file editing, Git status/diff, contextual draft recovery, and Restore as draft history). The selected file's `Current file` bar exists only in this Area and feeds saved/draft metadata to the next Project Conversation send; it is not a global attachment surface. Preferred remote Locations have server/daemon live read/write channels; offline, unknown-location, and not-owned states are explicit. Agent code changes still use code-patch Proposals; human Save to Folder is the only direct canonical file write. |
 | Project Folder Settings | Enabled | Per-Project-Folder settings page at `/projects/:projectId/folders/:folderId`, including a Snapshot settings section that overrides `snapshot_retention_days` / `snapshot_max_count` for that Folder |
 | Snapshot Rollback Defaults | Enabled | Space-admin-only section on Space Settings (`/space-settings`) configuring the space-wide `snapshot_retention_days_default` / `snapshot_max_count_default` that Project Folders inherit absent a per-Folder override |
-| Retrieval Settings | Enabled | Space-scoped UI for the `retrieval.space.settings` scoped setting and retrieval `provider_task_policies` (`/retrieval-settings`); members can view retrieval models, while owner/admin users can edit default search mode, retrieval embedding dimensions/models, native rerank model, rerank/rewrite availability, rewrite/cache/trace defaults, and default result budget. Query rewrite, rerank, and synthesis prompt editing links to Prompt Library rather than duplicating prompt controls here. |
+| Retrieval Settings | Enabled | Space-scoped UI for the `retrieval.space.settings` scoped setting and retrieval `provider_task_policies` (`/retrieval-settings`); members can view retrieval models, while owner/admin users can edit default search mode, retrieval embedding dimensions/models, native rerank model, rerank/rewrite availability, rewrite/cache/trace defaults, and default result budget. Query rewrite, rerank, and synthesis prompt editing links to Prompt Library rather than duplicating prompt controls here. On first load, the settings form appears after the required Space settings read succeeds and the optional reads settle. If the required read fails, loading ends with an error toast and a persistent **Retrieval settings unavailable** card. The card directs users to reload the page to retry and has no retry button. Optional reads fall back to empty data on failure. Metadata and task-policy failures show error toasts, while the calibration artifact list falls back silently. |
 | Settings | Enabled | Functional |
 | Command Center | Enabled | `/command-center`; pairs and manages execution environments, as a flat environment list beside one Host's detail (`?host=`), with the built-in sandbox first and no inferred physical-machine grouping: installing, logging in and rolling back each host's CLI copies, and its ordinary CLI tools with the person's own tool account; where a bare `/spaces/:spaceId` URL lands (the Space switcher opens Today) |
 | Ask Space | Enabled | `/ask-space`; one cited, gap-aware question across Knowledge, Memory, and Project summaries. Requests and follow-ups target the initiating Space. Back from a result restores the question, filters and completed answer for that history entry from tab memory. Session cleanup drops these entries. |
@@ -388,9 +395,9 @@ not be navigable.
 | Evolution | Enabled | `/evolution`; manages candidate asset versions, draft editing, direct candidate/testing transitions, Evaluation Cases, queued evaluations over existing candidate Runs, evaluation evidence, and proposal-backed Promotion. |
 | Evolution Inbox | Enabled | `/evolution/inbox`; consolidates signals, all visible pending proposal evidence (including ordinary memory/code/workflow proposals), evolution bundles, evaluation evidence, and standard approval actions. Bundle decisions remain server-governed and the UI never applies proposals directly. |
 | Providers | Enabled | Functional; provider cards and create/edit forms show capability labels for Chat, Embeddings, and Native rerank, and creation is split into chat-provider, embedding-provider, and rerank-provider flows so retrieval-only providers are not confused with ordinary chat providers |
-| Token Usage | Enabled | Reached from personal Settings (`/settings` → Usage card) at `/usage`, visible to every active member — not a primary rail destination, since it is a lower-frequency review surface and Space Settings is admin-gated and would hide it from ordinary members. Defaults to `Mine` and supports `Shared in space` and `All visible`; all server aggregations are permission-filtered before grouping. The dashboard shows model token usage, estimated cost, accuracy, platform attribution, sessions, dimensions, read-only budget preview, and private local CLI history imports without exposing prompt or completion content. |
+| Token Usage | Enabled | Reached from personal Settings (`/settings` → Usage card) at `/usage`, visible to every active member — not a primary rail destination, since it is a lower-frequency review surface and Space Settings is admin-gated and would hide it from ordinary members. Defaults to `Mine` and supports `Shared in space` and `All visible`; all server aggregations are permission-filtered before grouping. The dashboard shows model token usage, estimated cost, accuracy, platform attribution, sessions, dimensions, a read-only projected total, and private local CLI history imports without exposing prompt or completion content. |
 | Agents | Enabled | The rail opens user-scoped **My Agents** at `/my-agents` (every Agent the person reads or a Room lets them use, across Spaces, filtered by management and source; each entry opens its detail, direct chat, Rooms or plugin page in its own Space, see [agents](../modules/agents.md), "My Agents"); an in-Space `/agents` index redirects there. Space-scoped Agent detail/edit surfaces stay at `/agents/:id`, editable only where the viewer manages the Agent; direct creation can optionally bind an Agent to a paired Host Project Location or a per-Agent managed workspace through the shared host execution picker, so a Project is optional for managed execution. Agent catalog/detail/direct chat show Host and managed-vs-Location mode, host offline/owner-only state, owner-only Reset context, and restore of an archived managed workspace on the first direct turn. Host-bound profiles keep server/provider runtime choices separate from the host's own login. |
-| Project Agents | Enabled (Project navigation entry) | `/projects/:projectId/agents` lists the Agents this Project works with (`project_agent_links`, see [PROJECTS](PROJECTS.md#project-agents)) — separate from Room rosters. **Add existing Agent** is the primary action (server search and paging); **Create new Agent** returns here for a one-click add; each Agent offers **Use in this Project** (a direct conversation placed in the Project at `/projects/:projectId/agents/:agentId/chat`, in no Room), **Add to Room** (a chosen Room), **Configure** and **Work history**. Adding to the Project joins no Room. |
+| Project Agents | Enabled (Project navigation entry) | `/projects/:projectId/agents` lists the Agents this Project works with (`project_agent_links`, see [PROJECTS](PROJECTS.md#project-agents)) — separate from Room rosters. **Add existing Agent** is the primary action (server search and paging); **Create new Agent** returns here for a one-click add. Cards marked `room_only` show **Open Room**. Other cards show **Use in this Project** (a direct conversation placed in the Project at `/projects/:projectId/agents/:agentId/chat`, in no Room), disabled when the Agent status is not `active`. Other actions include **Add to Room** (a chosen Room), **Configure** and **Work history**. Adding to the Project joins no Room. |
 | Rooms | Enabled (Project navigation entry) | `/projects/:projectId/rooms` is the Project's **Rooms** entry ([ADR 0018](../decisions/0018-room-as-visibility-boundary.md) decision 2): an index of the Rooms the viewer is a member of (name, who can see it, people/Agent counts, Open and Members), each Room's conversation list with a **Conversations \| Members** switch (it never jumps into the newest conversation), and the conversation itself, which names its Room, links back to its list and separates members (who can see) from per-message recipients (who answers). Direct `?room=&conversation=` links still open the conversation; the sidecar's "Open in Room" link lands on the conversation being read. There is no cross-Project Rooms index, and a limited Room the viewer is not in is never listed or counted. A Room owns human and Agent rosters plus multiple durable Conversations; each Conversation has one explicit execution preflight that pins its Host, CLI installation, and Primary Workspace, and may carry same-Host Folder attachments with read/write access. Its roster can create a host-bound specialist through the shared Server → Host → Location → adapter → installation picker; such rows show `on <host> · owner-only`, offline state, and an owner-only Reset context action. Each human message executes under that speaker's retrieval identity and the Conversation's pinned Agent runtime bindings, opens one auditable collaboration task, supports direct `@agent` segmentation or manager coordination, and shows paged history plus each Agent's turn as the Agent speaking — one bubble in whichever of its four states it is in (working, blocked, done, failed), with the work folding above the reply once it finishes. Nothing about a Run appears under the person's message, and completed turns have no trailing Run action; only a blocked turn links to the approval or decision it needs. See [`CONVERSATION.md`](CONVERSATION.md). `/agent-groups` remains the backend task/audit authority, not a second conversation UI. There is no separate Project Chat *route*: a collapsible sidecar (one open/close toggle) is mounted beside every Area of the Project shell. It opens on the Project's **mainline** Room (every Project member belongs to it; opening the Project enrols a member who joined later), or on another of the viewer's Rooms chosen in its switcher (remembered per Project; a Room they can no longer read falls back to the mainline). The switcher (`sidecar/SidecarNavigator.tsx`) has two fixed tabs, **Conversations** (the current Room's, the default) and **Rooms**, each with search and a scrolling list. Choosing a Room restores the last conversation the viewer opened there if they can still read it, and **New** always opens a draft in the current Room and closes the switcher. On a phone the switcher is reached from the conversation menu and carries its own **Back to the conversation**. The conversation's actual audience (`RoomConversation.audience`, [ADR 0018](../decisions/0018-room-as-visibility-boundary.md#6-conversation-history-on-room-join)) is always shown under the switcher. Another Project surface may open the panel on a named Room (`sidecar/projectChatOpen.ts`, `openProjectChat`); opening creates nothing, and naming the Room already shown reads it again. The panel renders that Room's own conversation, not a private one, so discussing what you are looking at never means leaving it — including each turn's proposals as Accept/Reject cards that continue the conversation in place, so a decision never means leaving the Project for the Review page. Every Project is created with its mainline Room ([ADR 0018](../decisions/0018-room-as-visibility-boundary.md) decision 4), and a Project nobody has spoken in offers an explicit **New conversation** setup action: the draft shows Agent, Host, CLI, Primary Workspace, and attachments beside the composer; the first message is blocked until that context is initialized, so no Host or workspace switches implicitly. It is suppressed on `/projects/:projectId/rooms`, which is already the Room. The sidecar is open on first arrival where it sits beside the page (≥ `lg`; narrower viewports keep a button, since there it overlays) and its open state and chosen Room are then remembered per Project, its selected conversation per Room, its width per browser (a drag handle on its left edge, keyboard-adjustable, bounded 288–640px); at `lg` it is stuck to the top of the shell's scroll container at that container's measured height, so the message list scrolls inside it and never lengthens the page. The sidecar and full Room page pass Room-specific context into the same `ConversationSurface` (`modules/conversation/`); that module owns transcript, composer, execution preflight and turn rendering, while Room owns audience, roster and routing. Agent and notebook surfaces reuse the same `ConversationView`/`ConversationTurn` primitives. There is no default-Assistant chat entry. |
 | **Home** (user-scoped) | Enabled | Cross-space command center at `/home`; **not** a Space, not in the switcher |
 
@@ -398,10 +405,10 @@ Managed host workspaces are surfaced consistently across the Agents and Rooms ro
 | **Today** (Space) | Enabled | Space-scoped dashboard at `/spaces/:spaceId/today` for the active Space |
 | **Inbox** (Activity) | Enabled | Capture inputs (rail label "Inbox"; route `/activity`) |
 | **Reading (Library module)** | Enabled | Space-local My reading at `/library/reading`, default cross-day pending; read/all views use the same typed server projection. Project opt-in adds only authorized formal recommendations. Daily editions stay at `/library/digests?date=`; By type preserves `/library/items` and its soft type routes. Original briefing and shared Reader deep links remain supported. |
-| **Sources** | Enabled | Space-scoped information stream control plane at `/sources`; owns RSS/Atom/web page connections, owner/visibility metadata, opt-in delivery subscriptions, source-level health, scan state, and source governance. Pending source recommendations show source metadata and Follow/Dismiss/Mute actions without exposing the item stream until the user follows. Project item feeds do not live here. |
-| **Project Sources** | Enabled | The Sources Area at `/projects/:projectId/sources` is labeled Reading and consumes the formal unified recommendation queue, with Read and All material views. Following settings (`?tab=settings`), all candidates (`?tab=raw`), daily editions (`?tab=digest`) and review are secondary destinations. Linked-source management under settings binds existing Sources, explicitly shows/selects the extraction profile and per-binding Standing switch, shows health, runs scans/backfills, pauses/removes bindings, and renders newly materialized source items. A direct binding defaults to the registered generic-document profile and Standing off; comparison is an explicit opt-in. It does not own article-level corpus review. |
+| **Sources** | Enabled (no Global Rail item) | Space-scoped information stream control plane at `/sources`, reached from the Information Center ("Manage Sources and accounts"), Project Reading and deep links since the personal Information Center replaced its rail entry ([information-center](../modules/information-center.md)); owns RSS/Atom/web page connections, owner/visibility metadata, opt-in delivery subscriptions, source-level health, scan state, and source governance. Pending source recommendations show source metadata and Follow/Dismiss/Mute actions without exposing the item stream until the user follows. Project item feeds do not live here. |
+| **Project Sources** | Enabled | The Sources Area at `/projects/:projectId/sources` is labeled Reading and consumes the formal unified recommendation queue, with Read and All material views. Following settings (`?tab=settings`), all candidates (`?tab=raw`), daily editions (`?tab=digest`) and review are secondary destinations. Its reading tabs also include the person's own **My library** (`?tab=library`) and **All Sources** (`?tab=all_sources`), the Information Center's panels restricted to this Project; `?tab=sources` remains the legacy alias of following settings. Linked-source management under settings binds existing Sources, explicitly shows/selects the extraction profile and per-binding Standing switch, shows health, runs scans/backfills, pauses/removes bindings, and renders newly materialized source items. A direct binding defaults to the registered generic-document profile and Standing off; comparison is an explicit opt-in. It does not own article-level corpus review. |
 | **Research page redirects** | Redirect | Focus/setup/standing links reach the problem workspace. Reading/Checklist/Reports/Runs live at `/inquiry/records` with Project-level unbound history. Report object routes retain their IDs and explicit return context. No duplicate Research Focus workbench or mount-time initialization. See [page compatibility](PROJECT_RESEARCH_CALLS.md#problem-workspace-and-page-routing-p5). |
-| **Project Shell** | Enabled | Every `/projects/:projectId/*` destination shares persistent navigation in two tiers: five promoted destinations always visible — **Pulse** (index), **Board**, **Agents**, **Rooms**, **Updates** (Agents and Rooms are parallel entries for two separate relations; the cross-Room conversation list at `/conversations`, grouped by audience with imported CLI history, is reached from the Rooms index) — and five Areas, flat, under a collapsible **Areas** disclosure remembered per browser: Notes, Problems, Reading, Files & Code, Decisions. All candidates and daily editions remain within the Sources route, Knowledge review and Experiments are views of Inquiry, and Project `/learning` redirects to Pulse. `/operations` redirects to the problem workspace records Runs tab. `/digest` and `/raw` redirect to Sources tabs, `/experiments` to the Inquiry experiments view, and `/knowledge-review` to the Inquiry review candidates tab. `/delivery` redirects to Board. A Project's Task also opens inside the shell at `/projects/:projectId/tasks/:taskId`, rendering the same page as top-level `/tasks/:taskId`. `/projects/:projectId/notes` mounts the shared Notes workspace hoisted to the Project collection, with the same editor/actions as global Notes and Project-scoped notebook chat. Every Area is served by the shell's single floating **Capture** composer: the Project shell declares the Project and an Area that knows what it is currently about declares that object (Inquiry declares its focused Thread; no other Area declares one today), which is what makes the object-marginalia destination reachable. Every destination writes an `activity_record` first; the two marginalia destinations additionally project the text into the caller's own private note in the same transaction. Notes may be shared into another Project by explicit confirmation on placement, shown and revocable from the note's `Shared` status chip. Pulse (the index route) is the Project's front page: its goal and current focus, a prompt to define the goal until one exists, what needs attention, what is in progress, and the latest reported updates — and hosts no Area's working surface. It carries no Health field, Autonomy switch, or Pause (nothing writes them), no generated "Next" links (the sidebar already lists the Areas), no "Recent activity" (the raw-material queue under another name), and no per-entity summary rows (the Areas list again with counts). Goal edits append an immutable Brief Version and focus edits update Project presentation metadata. Attention is rendered by the shell sidebar, which is on screen from every Area; Pulse renders the same list unfiltered, so the two cannot disagree about whether anything is pending. Every item carries an `attention_class` — `gate` (a decision is blocked on a person), `remainder` (a bounded pipeline offering to spend more), `next_step` (the system's own recorded suggestion, adoptable in one click from Pulse) or `uncertain` (the Agent flagged its own doubt) — and Pulse groups by it, because a decision, a spend, a suggestion and a doubt are acted on differently; the server refuses an adapter that emits an item without one rather than let it vanish from a surface that renders only the four. Nothing else belongs there: "confirm what I already did" is an Updates row, and one item per element of a decomposition the person asked for is what teaches a person to stop reading the list ([ADR 0017](../decisions/0017-authorization-by-cost-not-authorship.md) §4). The Updates page shows what an Agent did directly, folds one turn's writes of one kind into a single expandable row, and offers Undo on each row that can be put back. **In progress** is every kind of running work, not only Tasks: the overview carries the Project's unfinished Operations (`in_progress`, the fields `researchOperationDetail`/`researchOperationPercent` read), so a research acquisition screening 873 documents shows its stage and "848/873 materials classified" on the front page — with a percentage and step position beside the bar, so a stage that counts nothing of its own (synthesis) still says how far along it is instead of showing only a spinner — and links straight to that Operation's row — Pulse renders the Area's own sentence rather than a second one, and still fetches nothing an Area owns. There is no setup checklist: Pulse asks for a goal until one is defined, and each Area's empty state offers its own first action. nothing hides or converts another Area's objects; zero-Folder Projects keep every Area reachable. |
+| **Project Shell** | Enabled | Every `/projects/:projectId/*` destination shares persistent navigation in two groups, under the Project's name and its **⋯** menu (Members, Runtime settings, Notifications, Project settings, Archive, by permission): five **Common** destinations always visible — **Overview** (index, called Pulse below), **Board**, **Agents**, **Rooms**, **Updates** (Agents and Rooms are parallel entries for two separate relations; the cross-Room conversation list at `/conversations`, grouped by audience with imported CLI history, is reached from the Rooms index) — and five Areas, flat, under a collapsible **Project tools** group remembered per browser: Notes, Problems, Reading, Files & Code, Decisions. All candidates and daily editions remain within the Sources route, Knowledge review and Experiments are views of Inquiry, and Project `/learning` redirects to Pulse. `/operations` redirects to the problem workspace records Runs tab. `/digest` and `/raw` redirect to Sources tabs, `/experiments` to the Inquiry experiments view, and `/knowledge-review` to the Inquiry review candidates tab. `/delivery` redirects to Board. A Project's Task also opens inside the shell at `/projects/:projectId/tasks/:taskId`, rendering the same page as top-level `/tasks/:taskId`. `/projects/:projectId/notes` mounts the shared Notes workspace hoisted to the Project collection, with the same editor/actions as global Notes and Project-scoped notebook chat. Every Area is served by the shell's single floating **Capture** composer: the Project shell declares the Project and an Area that knows what it is currently about declares that object (Inquiry declares its focused Thread; no other Area declares one today), which is what makes the object-marginalia destination reachable. Every destination writes an `activity_record` first; the two marginalia destinations additionally project the text into the caller's own private note in the same transaction. Notes may be shared into another Project by explicit confirmation on placement, shown and revocable from the note's `Shared` status chip. Pulse (the index route) is the Project's front page: its goal and current focus, a prompt to define the goal until one exists, Priorities (what needs this person, then their own Tasks due today), where they left off, what is coming up, what is in progress, and the latest reported updates, each section only when there is something to show — and hosts no Area's working surface. It carries no Health field, Autonomy switch, or Pause (nothing writes them), no generated "Next" links (the sidebar already lists the Areas), no "Recent activity" (the raw-material queue under another name), and no per-entity summary rows (the Areas list again with counts). Goal edits append an immutable Brief Version and focus edits update Project presentation metadata. Attention is rendered by the shell sidebar, which is on screen from every Area; Pulse renders the same list unfiltered, so the two cannot disagree about whether anything is pending. Every item carries an `attention_class` — `gate` (a decision is blocked on a person), `remainder` (a bounded pipeline offering to spend more), `next_step` (the system's own recorded suggestion) or `uncertain` (the Agent flagged its own doubt) — and Pulse labels and orders by it, because a decision, a spend, a suggestion and a doubt are acted on differently; the server refuses an adapter that emits an item without one rather than let it vanish from a surface that renders only the four. Nothing else belongs there: "confirm what I already did" is an Updates row, and one item per element of a decomposition the person asked for is what teaches a person to stop reading the list ([ADR 0017](../decisions/0017-authorization-by-cost-not-authorship.md) §4). The Updates page shows what an Agent did directly, folds one turn's writes of one kind into a single expandable row, and offers Undo on each row that can be put back. **In progress** is every kind of running work, not only Tasks: the overview carries the Project's unfinished Operations (`in_progress`, the fields `researchOperationDetail`/`researchOperationPercent` read), so a research acquisition screening 873 documents shows its stage and "848/873 materials classified" on the front page — with a percentage and step position beside the bar, so a stage that counts nothing of its own (synthesis) still says how far along it is instead of showing only a spinner — and links straight to that Operation's row — Pulse renders the Area's own sentence rather than a second one, and still fetches nothing an Area owns. There is no setup checklist: Pulse asks for a goal until one is defined, and each Area's empty state offers its own first action. nothing hides or converts another Area's objects; zero-Folder Projects keep every Area reachable. |
 | **Inquiry Area / Problems** | Enabled | `/projects/:projectId/inquiry` is the project-local problem workspace: bounded list, definition/boundary/criteria/judgment, server-projected Frame/Plan/Act/Verify/Conclude, explicit select/skip/return/reference, independent round closeout and cognitive history. Task multi-association and bound Research live in the selected problem. Stage navigation writes no progress. Map/Review/Experiments remain sibling legacy views; FINER is optional. See [problem engine](INQUIRY_PROBLEM_ENGINE.md#project-local-workspace-p5). |
 | **Experiments** (Inquiry view) | Enabled | `/projects/:projectId/inquiry?view=experiments` (`/experiments` redirects); manages Definitions, immutable protocol Versions, manual and managed comparison Runs, Observations, reviewed Interpretations, and explicit conversion to Inquiry Signals. Managed setup selects an execution-enabled Folder and active Agent by name; the Agent carries the governed runtime profile. The Run list shows recorded observations and marks the primary metric. Terminal reconciliation returns status and parsed metrics to the Experiment Run. The launch contract names the Experiment Run whose outcome reconciliation owns. Manually attached Runs remain eligible for manual completion and observation recording. Parsed observations are written by governed reconciliation, which skips empty values and invalid metric names. |
 | **Decisions Area** | Enabled | `/projects/:projectId/decisions`; creates standalone or explicitly Inquiry-linked Decision Cases, shows named Thread references, manages Options, Criteria, trade-off scores, Commitments, and explicit Delivery Tasks. |
@@ -423,7 +430,7 @@ Do not add a Global Rail item for a module whose backend surface does not exist.
 
 ### Authentication
 
-- 401 dispatches the `auth:required` event → `RequireAuth` redirects to `/login`, except a 401 whose `code` is `operation_unavailable`: an authentication step that failed (a wrong password at re-authentication) while the session stays valid.
+- An API 401 prompts a shared identity check. A confirmed `/me` denial dispatches `auth:required`. During outages protected routes keep their URL and offer retry. See [session recovery](../modules/auth.md#session-verification-and-recovery).
 - Per-page auth errors should show "Session expired — sign in again" before redirect.
 
 ### 404 / Not Accessible
@@ -433,24 +440,23 @@ Do not add a Global Rail item for a module whose backend surface does not exist.
 - Do not show raw server error text.
 - Show a contextual empty state with a back link, not a toast.
 
-Affected pages: Sessions detail, Task detail, Activity detail, Run detail.
+Affected pages: Sessions detail, Task detail, Activity detail, and links to Agent work.
 
 ### Empty States
 
 | Surface | Empty-state guidance |
 |---|---|
-| Activity Inbox (raw) | "Nothing to process. Use Quick Capture to save a thought." → link to Capture |
-| Proposal Inbox | "No pending proposals. Process activity or ask an agent to generate some." |
-| No runtime configured | "No runtime adapter configured." → link to that Host's Command Center detail (`/command-center?host=…`) when the Host is known |
-| No recent sessions | "Start by asking an agent or capturing a thought." |
-| Unsupported proposal type | "This proposal type cannot be applied yet. Reject to dismiss it." |
-| Hidden task (404) | "This task is not accessible in your current space or visibility level." |
-| Board with filtered tasks | Note: "Tasks filtered by your visibility in this space. Some board items may not be shown." |
+| Activity Inbox (raw) | An empty Raw result in an active Space shows **No captures yet** in both mountings. Only the Space Inbox offers **Open Capture** (`/capture`). See the [shared queue guide](../modules/activity-inbox.md#what-enters-the-inbox-row-by-row). |
+| Proposal Inbox | In Review (`/proposals`), a successful list result with no matches for the current filters shows **No proposals for these filters.** With no active operational Space, the page's fallback shows **Select an operational space to browse proposals.** |
+| Conversation draft with no usable runtime | **Runtime environment** can show a blocker for the selected Host and workspace or name the affected Agent. In the same tab, **Configure or reconnect Host** opens the selected Host's runtime section (`/command-center?host=…&section=runtime`), or `/command-center` when no Host is selected. |
+| Space Today Recent card | "Nothing yet." appears once the session list and Space summary both load successfully and there are no sessions or eligible artifacts to display. |
+| Task detail | Once loading ends with no Task to display, a failed refresh after saving the Task contract, queuing a Run, or requesting a plan shows an alert with **Retry refresh**. Otherwise, an active Space shows **Task not found or not accessible** ("This task may not exist, or it may not be visible in your current space."), and no active Space shows **No space selected**. **Back** returns to the Project Board on a Project route and to Tasks on the standalone route, matching the empty state's **Back to the Board** or **Back to Tasks** link. |
 
 ### Proposal Accept/Reject
 
 Errors on proposal accept/reject must distinguish:
-- Unsupported proposal type → friendly explanation, not raw 422
+- Unsupported proposal type → the Proposal Inbox and detail page show the error
+  toast "This proposal type cannot be applied yet. Reject it to dismiss, or leave it pending."
 - Egress approval required → handled by the `EgressReviewNotice` component
 
 ---
@@ -497,10 +503,11 @@ The frontend is ready for personal dogfooding. The core product loop is usable:
 
 **Current Home / capture facts:**
 
-- Space-scoped routes are URL-scoped (`/spaces/:spaceId/*`) and deep-linkable;
-  the active Space is read from the route; in-app navigation is URL-based (no
-  `location.state` handoffs). A Space the user cannot see falls back to the
-  preferred Space. Backend access control is the source of truth.
+- Space-scoped routes are URL-scoped (`/spaces/:spaceId/*`) and deep-linkable.
+  The active Space is read from the route. In-app navigation is URL-based and
+  can carry transient history-entry context in `location.state`.
+  A Space the user cannot see falls back to the preferred Space. Backend access
+  control is the source of truth.
 - Cross-space Home aggregates are limited to what `/me/*` exposes (proposals,
   tasks, runs, participation, timeline). There are no per-Space "captures
   waiting" / "review packets ready" / "cards due" aggregate endpoints.
@@ -509,8 +516,9 @@ The frontend is ready for personal dogfooding. The core product loop is usable:
   recording, posted through `activityApi.upload` to the personal inbox.
   Conversation composers separately support authenticated PNG/JPEG/WebP input
   and authorized Project Folder file references.
-- Home has no Assistant chat entry; project-bound conversation lives only in
-  the Rooms surface.
+- Home has no Assistant chat entry of its own. Open Room conversations from
+  the Rooms page or the Project chat sidecar. In Project Agents, **Use in this
+  Project** opens a direct conversation in the Project with no Room.
 
 
 ---
@@ -531,10 +539,10 @@ offer grants at full base level because grants never narrow disclosure.
 
 | Backend rule | Frontend implication |
 |---|---|
-| All data routes require `resolveIdentity` | Every data call inside `RequireAuth`; 401 event dispatched by `client.ts` |
+| All data routes require `resolveIdentity` | Every data call inside `RequireAuth`; session verification coordinated by `AuthProvider` |
 | Sessions are user-owned within a space; cross-space access → 404 | Sessions detail must treat 404 as "not accessible" |
 | Task visibility: private or ungranted selected-user tasks return 404 on direct access | Task detail shows "not accessible" empty state |
-| Board task list is filtered by visibility | Board view should indicate filtered content is possible |
+| Board task list is filtered by visibility | The Board displays the returned task cards and filter counts. The [shared-space visibility notice](../plans/unimplemented-from-guides.md#26-frontend-modules-that-are-only-stubs-or-absent) is deferred. |
 | Activity process/consolidate enforces visibility | Same 404 handling in Activity detail |
 | Proposals: accept/reject → 422 for unsupported types | Proposals page distinguishes unsupported-type errors |
 | Egress approval is a cross-space exception | Handled by `EgressReviewNotice` component |
@@ -551,7 +559,7 @@ offer grants at full base level because grants never narrow disclosure.
 
 The clickable dogfooding path is intentionally structured rather than canvas-based:
 
-- `/tasks` → New task (natural-language goal + optional selectors) → Task Detail → Ask Agent to plan or create queued run → `/runs/:id`.
+- `/tasks` → New task (natural-language goal + optional selectors) → Task Detail → Ask Agent to plan or start work → progress, decisions and Outputs on the same Task page.
 - `/tasks/:taskId` → Ask Agent to plan → planning Run → current Plan/Plan
   Detail → pending `plan_review` Proposal → Execute approved Plan → root Run →
   Reconcile. `/plans` is the cross-Task review index for this flow.
@@ -562,13 +570,14 @@ The clickable dogfooding path is intentionally structured rather than canvas-bas
 - `/evolution` → select asset → Create candidate version → Candidate/Testing →
   Evaluation Case → existing candidate Run evaluation → Promotion Proposal →
   `/evolution/inbox` approval.
-- `/runs/:id` → `waiting_for_review` → Resume or Abandon; abandon requires no
+- Conversations → work waiting for review → Resume or Abandon beside it; abandon requires no
   database-side recovery and is terminal.
-- `/runs/:id` (succeeded/degraded, passed evaluation) → Save as workflow →
+- Outputs → Sharing, data access and reuse (succeeded/degraded, passed evaluation) → Save as workflow →
   sanitized Preview → Save. A low-risk extraction creates a draft
-  `workflow_template` version and the Run page shows an "Open draft" link to
-  `/evolution?asset=<id>`; a higher-risk one creates a `workflow_save` Proposal
-  and the link is "Review proposal" (`/proposals/:id`), whose accept response
+  `workflow_template` version and the drawer shows an "Open draft" link to
+  `/spaces/:spaceId/evolution?asset=<id>`, the work's own Space; a higher-risk one
+  creates a `workflow_save` Proposal and the link is "Review proposal"
+  (`/spaces/:spaceId/proposals/:id`), whose accept response
   offers "Open in Evolution". Both links come from the save/accept responses
   and last for that page visit; the asset's `metadata_json` records
   `source: run_extraction`, the extracted `risk_level` (which floors its
@@ -588,7 +597,7 @@ does not apply proposals or infer approval; all mutations go through the server 
 | Graph | Implemented at `/graph` over `GraphProjection` |
 | Cards | Schema only; `/cards` hidden; Knowledge › Cards does not schedule reviews |
 | Time | `planned: true` stub; no backend |
-| Editor / Calendar | No module |
+| Editor / Calendar | No standalone Editor module. Calendar is available at `/spaces/:spaceId/calendar` in the user's own Personal Space and in Household Spaces. |
 | Automation triggers | `manual` and `schedule` only |
 
 

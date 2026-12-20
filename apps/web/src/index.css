@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "./modules/knowledge/notes.css";
 
 /* Streamdown's Markdown utilities live in this installed dependency. */
 @source "../node_modules/streamdown/dist/*.js";
@@ -9,6 +10,9 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
+  --color-canvas: var(--canvas);
+  --text-sm: 0.9375rem;
+  --text-xs: 0.8125rem;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -30,10 +34,13 @@
   --color-accent-foreground:   var(--accent-foreground);
   --color-destructive:         var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
+  --color-quota-time:          var(--quota-time);
   --color-success:             var(--success);
   --color-success-foreground:  var(--success-foreground);
   --color-warning:             var(--warning);
   --color-warning-foreground:  var(--warning-foreground);
+  --color-info:                var(--info);
+  --color-info-foreground:     var(--info-foreground);
   --color-border:              var(--border);
   --color-input:               var(--input);
   --color-ring:                var(--ring);
@@ -41,80 +48,83 @@
 
 /* ── Default dark theme ──────────────────────────────────────────────────── */
 :root {
-  --radius: 0.5rem;
+  color-scheme: dark;
+  --radius: 12px;
   --syntax-symbol: oklch(0.78 0.10 240);
-
-  --background:           oklch(0.14 0.005 264);
-  --foreground:           oklch(0.91 0.01  255);
-
-  --card:                 oklch(0.19 0.01  264);
-  --card-foreground:      oklch(0.91 0.01  255);
-
-  --popover:              oklch(0.19 0.01  264);
-  --popover-foreground:   oklch(0.91 0.01  255);
-
-  --primary:              oklch(0.59 0.214 277);   /* indigo-500 */
-  --primary-foreground:   oklch(1    0     0);
-
-  --secondary:            oklch(0.24 0.013 264);
-  --secondary-foreground: oklch(0.91 0.01  255);
-
-  --muted:                oklch(0.19 0.01  264);
-  --muted-foreground:     oklch(0.51 0.025 262);
-
-  --accent:               oklch(0.22 0.012 264);   /* surface-hover */
-  --accent-foreground:    oklch(0.67 0.19  277);   /* indigo-400 */
-
-  --destructive:          oklch(0.60 0.20   25);   /* red-500 */
-  --destructive-foreground: oklch(1  0      0);
-
-  --success:              oklch(0.72 0.19  155);   /* green-500 */
-  --success-foreground:   oklch(1    0     0);
-
-  --warning:              oklch(0.73 0.18   78);   /* amber-500 */
-  --warning-foreground:   oklch(0.15 0.01   0);
-
-  --border:               oklch(0.24 0.013 264);
-  --input:                oklch(0.14 0.005 264);
-  --ring:                 oklch(0.59 0.214 277);
+  --canvas: #161619;
+  --background: #202024;
+  --foreground: #f1eff6;
+  --card: var(--background);
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --primary: #bc9fff;
+  --primary-foreground: #211633;
+  --secondary: #29292f;
+  --secondary-foreground: var(--foreground);
+  --muted: var(--secondary);
+  --muted-foreground: #b2b1bd;
+  --accent: #39304f;
+  --accent-foreground: #cebaff;
+  --destructive: #ff9499;
+  --destructive-foreground: #30141a;
+  --quota-time: #62d6cd;
+  --success: #6dd5ab;
+  --success-foreground: #10271b;
+  --warning: #efbb69;
+  --warning-foreground: #2b1c09;
+  --info: #86b6ff;
+  --info-foreground: #0f1f3a;
+  --border: #3b3b43;
+  --input: var(--secondary);
+  --ring: var(--primary);
+  --sun: #ecae8b;
 }
 
-/* ── Light purple skin ────────────────────────────────────────────────────── */
+/* Light purple skin */
 html.theme-light {
+  color-scheme: light;
   --syntax-symbol: oklch(0.43 0.13 260);
-  --background:           oklch(0.985 0.005 300);   /* warm off-white */
-  --foreground:           oklch(0.260 0.060 295);   /* deep plum */
+  --canvas: #f3f3f5;
+  --background: #fff;
+  --foreground: #202127;
+  --primary: #704ed0;
+  --primary-foreground: #fff;
+  --secondary: #f7f7f9;
+  --muted-foreground: #62636f;
+  --accent: #eee9ff;
+  --accent-foreground: #6040ba;
+  --destructive: #b83144;
+  --destructive-foreground: #fff;
+  --quota-time: #08746e;
+  --success: #177454;
+  --success-foreground: #fff;
+  --warning: #905400;
+  --warning-foreground: #fff;
+  --info: #2560b8;
+  --info-foreground: #fff;
+  --border: #e5e5eb;
+  --input: var(--background);
+  --sun: #fab78f;
+}
 
-  --card:                 oklch(0.975 0.010 300);   /* light lavender */
-  --card-foreground:      oklch(0.260 0.060 295);
+@layer base {
+  :where(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  :where(input, progress) { accent-color: var(--primary); }
+  :where(button, input, textarea, select):disabled { cursor: not-allowed; }
+  *, ::before, ::after { border-color: var(--border); }
+}
 
-  --popover:              oklch(0.975 0.010 300);
-  --popover-foreground:   oklch(0.260 0.060 295);
-
-  --primary:              oklch(0.620 0.215 300);   /* violet-500 */
-  --primary-foreground:   oklch(1    0     0);
-
-  --secondary:            oklch(0.940 0.025 300);
-  --secondary-foreground: oklch(0.260 0.060 295);
-
-  --muted:                oklch(0.945 0.018 300);
-  --muted-foreground:     oklch(0.520 0.045 295);
-
-  --accent:               oklch(0.945 0.018 300);   /* hover surface */
-  --accent-foreground:    oklch(0.480 0.215 300);   /* violet-600 */
-
-  --destructive:          oklch(0.55 0.22   25);
-  --destructive-foreground: oklch(1  0      0);
-
-  --success:              oklch(0.52 0.18  155);
-  --success-foreground:   oklch(1    0     0);
-
-  --warning:              oklch(0.58 0.18   78);
-  --warning-foreground:   oklch(1    0     0);
-
-  --border:               oklch(0.900 0.025 300);
-  --input:                oklch(1     0     0);
-  --ring:                 oklch(0.620 0.215 300);
+@media (min-width: 768px) {
+  html:not([data-reader-focus]) .shell-workspace {
+    margin: 10px 10px 10px 0;
+    border-radius: 20px;
+    overflow: hidden;
+    box-shadow: 0 1px 4px color-mix(in srgb, var(--foreground) 6%, transparent);
+  }
 }
 
 /* ── Design-system CSS custom properties (accessible from inline styles) ──── */
@@ -150,6 +160,20 @@ html, body, #root {
   -webkit-font-smoothing: antialiased;
 }
 
+.home-greeting {
+  background: linear-gradient(110deg, var(--secondary), color-mix(in srgb, var(--accent) 68%, var(--background)));
+}
+.home-landscape {
+  position: absolute;
+  inset: auto 0 0 auto;
+  width: 56%;
+  height: 100%;
+}
+@media (max-width: 639px) {
+  .home-landscape { height: 54px; width: 75%; }
+  .home-greeting { padding-bottom: 56px; }
+}
+
 /* Home / Space Today: one column below the shell's md rail breakpoint so the
    300px aside cannot crush the main column on a phone. */
 .page-dashboard {
@@ -172,11 +196,13 @@ html, body, #root {
 
 @media (min-width: 768px) {
   .page-dashboard {
-    padding: 16px 20px 96px;
-    grid-template-columns: minmax(0, 1fr) 300px;
-    gap: 18px;
+    padding: 24px clamp(20px, 3vw, 48px) 96px;
+    grid-template-columns: minmax(0, 1fr) clamp(240px, 27%, 320px);
+    gap: 28px;
   }
+}
 
+@media (min-width: 1024px) {
   .page-dashboard-hero {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
@@ -185,7 +211,7 @@ html, body, #root {
 /* Scrollbar */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted-foreground) 45%, transparent); border-radius: 3px; }
 
 /* Expand only the thumb paint, keeping both track dimensions fixed. */
 @media (hover: hover) and (pointer: fine) {
@@ -235,6 +261,35 @@ pre {
 
 [data-note-scroll-pane] .rich-text-editor-surface > :is(p, h1, h2, h3, ul, ol, blockquote) {
   overflow-wrap: anywhere;
+}
+
+[data-note-scroll-pane] .rich-text-page .rich-text-editor-surface {
+  padding-block-end: 1.5rem;
+}
+
+/* Trace only the child rows, in the parent's marker column. The guide
+   occupies no layout space, including in deeply nested lists. */
+[data-note-scroll-pane] .rich-text-editor-surface li > :is(ul, ol) {
+  position: relative;
+  padding-inline-start: 2em;
+}
+
+[data-note-scroll-pane] .rich-text-editor-surface li > :is(ul, ol)::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: -1em;
+  border-inline-start: 1px solid var(--border);
+  pointer-events: none;
+}
+
+[data-note-scroll-pane] .rich-text-editor-surface a[href] {
+  cursor: pointer;
+}
+
+[data-note-scroll-pane] .rich-text-editor-surface a[href]:is(:hover, :focus-visible) {
+  color: var(--primary);
+  text-decoration-thickness: 2px;
 }
 
 [data-note-scroll-pane] .reader-tiptap-root .rich-text-editor-surface > :is(p, h1, h2, h3, ul, ol, blockquote) {
@@ -764,6 +819,14 @@ html[data-reader-focus] :has(> [data-project-navigation]) { grid-template-column
     min-width: 44px;
     min-height: 44px;
   }
+  /* A dialog's corner close fills that area with its icon in the middle. */
+  .reading-touch[role="dialog"] > button:last-child:has(> .sr-only) {
+    top: .25rem;
+    right: .25rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
   /* A labelled checkbox row is the hit area of its small native box. */
   .reading-touch label:has(> input[type="checkbox"]) {
     min-height: 44px;
@@ -906,6 +969,7 @@ html[data-reader-focus] :has(> [data-project-navigation]) { grid-template-column
   --app-safe-left: env(safe-area-inset-left, 0px);
 }
 .app-safe-shell {
+  --shell-toast-bottom: calc(5rem + var(--app-safe-bottom));
   padding: var(--app-content-top) var(--app-safe-right) 0 var(--app-safe-left);
 }
 @media (max-width: 1023px) {
@@ -976,6 +1040,84 @@ html[data-iphone-pwa] :is(input:not([type=checkbox]):not([type=radio]):not([type
   :is(input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]), textarea) { font-size: 16px; }
 }
 
+/* Conversations: the Shell launchers centre on the line where the messages end
+   (useConversationSeam), so the input keeps the full width and bottom edge. */
+@media (width >= 48rem) {
+  [data-work-detail]:not(:has([data-conversation-input])) { padding-bottom: 3.5rem; }
+  html[data-conversation-seam] {
+    --seam-size: 38px;
+    --seam-gap: 9px;
+    --seam-edge: 18px;
+    --seam-clearance: calc(var(--seam-edge) + var(--seam-size) + var(--seam-gap));
+    &:has([data-floating-launcher="personal"]) {
+      --seam-clearance: calc(var(--seam-edge) + 2 * (var(--seam-size) + var(--seam-gap)));
+    }
+    & [data-floating-launcher] {
+      width: var(--seam-size);
+      height: var(--seam-size);
+      top: calc(var(--conversation-seam-top) - var(--seam-size) / 2);
+      right: calc(var(--conversation-seam-right) + var(--seam-edge));
+      bottom: auto;
+      transition: opacity .15s, transform .15s;
+    }
+    & [data-floating-launcher="personal"] {
+      right: calc(var(--conversation-seam-right) + var(--seam-edge) + var(--seam-size) + var(--seam-gap));
+      /* Opaque in every state: the line and messages pass behind it. */
+      background: var(--background);
+      &:hover { background: var(--muted); }
+    }
+    /* Quieter while writing. */
+    &:has([data-work-detail] [data-conversation-input]:focus-within) [data-floating-launcher]:not(:hover, :focus-visible) { opacity: .7; }
+    & [data-quick-capture-panel] {
+      right: calc(var(--conversation-seam-right) + var(--seam-edge));
+      bottom: min(calc(100% - var(--conversation-seam-top) + var(--seam-size) / 2 + var(--seam-gap)), calc(100% - 15rem));
+      max-height: max(14rem, calc(var(--conversation-seam-top) - var(--seam-size) / 2 - var(--seam-gap) - 1rem));
+    }
+    & [data-work-detail] {
+      /* The last message scrolls clear of the launchers' upper half. */
+      & [data-conversation-transcript] [data-conversation-content] { padding-bottom: calc(var(--seam-size) / 2 + var(--seam-gap)); }
+      /* Only the first row meets the launchers. Keep activity controls beside
+         them, but start full-width notices and the composer below them. */
+      & [data-conversation-transcript] + [data-conversation-activity] { padding-right: var(--seam-clearance); }
+      /* Keep the gap outside the scrollable composer, with its divider on the seam. */
+      & [data-conversation-transcript]:has(+ [data-conversation-composer]) { border-bottom: 1px solid var(--border); }
+      & [data-conversation-transcript] + [data-conversation-composer] {
+        --composer-clearance: calc(var(--seam-size) / 2);
+        margin-top: var(--composer-clearance);
+        border-top: 0;
+      }
+      & [data-conversation-transcript] + [data-conversation-reminder] {
+        padding-top: calc(var(--seam-size) / 2 + var(--seam-gap));
+      }
+      & [data-conversation-transcript] + form { margin-top: 1.75rem; }
+      & [data-conversation-transcript] + [data-conversation-input] { margin-top: 1.25rem; }
+    }
+  }
+}
+
+/* Phone: the Shell launchers and the Project chat button float over the lower corners, above the
+   tab bar. What a Project Area lists ends this far above its own lower edge, so its last row's
+   action scrolls clear of them. A Board lane scrolls by itself and takes the same clearance. */
+@media (max-width: 767px) {
+  .project-area-layout {
+    --launcher-clearance: 8.75rem;
+    & [data-project-area-content]:not([data-owns-scroll]), & [data-launcher-clearance] { padding-bottom: var(--launcher-clearance); }
+  }
+  html[data-mobile-conversation] .project-area-layout [data-project-area-content] { padding-bottom: 0; }
+}
+
+/* Outside a Project Area the same launchers float over the lower right at every width (above the
+   tab bar on a phone, 1.25rem inside the workspace corner from `md`). A Shell page whose last row
+   holds controls marks its scrolled content `data-launcher-clearance` and ends this far above its
+   own lower edge, so that row scrolls clear of them. The launchers themselves do not move. */
+[data-launcher-clearance]:not(.project-area-layout *) {
+  --launcher-clearance: 5rem;
+  padding-bottom: var(--launcher-clearance);
+}
+@media (max-width: 767px) {
+  [data-launcher-clearance]:not(.project-area-layout *) { --launcher-clearance: 8.75rem; }
+}
+
 /* Breakpoint based conversation mode, including browser tabs. Shell alone
    owns safe areas. CSS never mounts another ConversationSurface. */
 @media (max-width: 1023px) {
@@ -994,7 +1136,13 @@ html[data-iphone-pwa] :is(input:not([type=checkbox]):not([type=radio]):not([type
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
   }
+  html[data-mobile-conversation] .shell-workspace {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
   html[data-mobile-conversation] .app-safe-shell {
+    background: var(--background);
     top: var(--conversation-visual-top, 0px); bottom: auto;
     height: var(--conversation-visual-height, 100dvh);
     padding-bottom: max(0px, calc(var(--app-safe-bottom) - var(--conversation-keyboard-inset, 0px)));
@@ -1048,7 +1196,7 @@ html[data-iphone-pwa] :is(input:not([type=checkbox]):not([type=radio]):not([type
 [data-conversation-controls]:has([data-voice-hold]) { padding: 0; }
 
 @media (max-width: 1023px) {
-  html[data-mobile-conversation] [data-conversation-controls] { position: sticky; bottom: 0; background: var(--background); }
+  html[data-mobile-conversation] [data-conversation-controls] { position: sticky; bottom: 0; background: var(--background); border-bottom-left-radius: inherit; border-bottom-right-radius: inherit; }
   /* The recording stop button is positioned against the entire composer. */
   html[data-mobile-conversation] [data-conversation-controls]:has([data-voice-stop]) { position: static; }
   html[data-mobile-conversation] [data-conversation-composer] {

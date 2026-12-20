@@ -141,32 +141,25 @@ export function refusalCode(error: unknown): string | undefined {
   return typeof domain === 'string' ? domain : typeof code === 'string' ? code : undefined
 }
 
-/**
- * This browser's session ended: the one `auth:required` every control-plane
- * 401 raises (AuthContext clears residue and tells the other tabs).
- *
- * `startedIn` is the session epoch the request began in. A 401 for a request
- * begun before an already-handled sign-out says nothing new — and after a
- * re-login it would sign the next person out — so it raises nothing. This is
- * also what keeps several streams refused together from raising one sign-out
- * each.
- */
-export function signalAuthRequired(startedIn: number): void {
+/** A refusal may come from a proxy or a single endpoint. Ask AuthProvider
+ * to verify the same browser session before clearing anything across tabs. */
+export const SESSION_CHECK_EVENT = 'auth:check'
+export function requestSessionCheck(startedIn: number): void {
   if (sessionEpoch() !== startedIn) return
-  window.dispatchEvent(new CustomEvent('auth:required'))
+  window.dispatchEvent(new CustomEvent(SESSION_CHECK_EVENT))
 }
 
 /**
  * A control-plane response that did not open (a stream, or a blob read
  * whole). Its body is cancelled
- * first so a refused stream does not hold the connection; a 401 is the
- * session ending (unless the caller already left), anything else that
+ * first so a refused stream does not hold the connection; a 401 requests a
+ * session check (unless the caller already left), anything else that
  * endpoint's own refusal. Errors inside an opened stream are the stream's
  * business events and are never treated as a sign-out here.
  */
 export async function streamRefusal(response: Response, message: string, startedIn: number, signal?: AbortSignal): Promise<ApiRequestError> {
   await response.body?.cancel().catch(() => {})
-  if (response.status === 401 && !signal?.aborted) signalAuthRequired(startedIn)
+  if (response.status === 401 && !signal?.aborted) requestSessionCheck(startedIn)
   noteAccountSwitched(response.status, response.headers.get(ACCOUNT_SWITCHED_HEADER), startedIn, signal)
   return new ApiRequestError(`${message} (${response.status})`, response.status, response.status === 409 && response.headers.get(ACCOUNT_SWITCHED_HEADER) ? 'account_switched' : undefined)
 }
@@ -219,8 +212,8 @@ export async function request<T = unknown>(method: string, path: string, body?: 
     if (requestId) msg += ` (request id: ${requestId})`
     // A failed credential check does not revoke an existing browser session.
     const passwordRefused = path === '/auth/sign-in/email' && code === 'invalid_credentials'
-    if (r.status === 401 && code !== 'operation_unavailable' && !passwordRefused && !options.signal?.aborted) {
-      signalAuthRequired(startedIn)
+    if (path !== '/me' && r.status === 401 && code !== 'operation_unavailable' && !passwordRefused && !options.signal?.aborted) {
+      requestSessionCheck(startedIn)
     }
     if (r.status === 409 && code === 'account_switched' && sessionEpoch() === startedIn) signalAccountSwitched()
     throw new ApiRequestError(msg, r.status, code, payload, requestId)

@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ProjectPrivateChats } from "../../personal_assistant/PrivateDirectory"
+import { useNoteDock } from '../../../components/editor/NoteDock'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type React from 'react'
-import { useLocation, useParams } from 'react-router-dom'
-import { ArrowLeft, Check, ChevronDown, ChevronUp, FileCode2, MessageSquare, PanelRightClose, Plus, X } from 'lucide-react'
+import { useSidecarTransfer } from '../../conversation/SidecarTransfer'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import { ArrowLeft, Check, ChevronDown, ChevronUp, FileCode2, Maximize2, MessageSquare, PanelRightClose, Plus, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { CONVERSATION_MAX_FILE_SNAPSHOT_BYTES } from '@rainver/protocol'
 import { projectsApi, roomsApi } from '../../../api/client'
@@ -61,26 +64,38 @@ function loadConversation(): Promise<SidecarConversation> {
   conversationLoad.catch(() => { conversationLoad = null })
   return conversationLoad
 }
-// From `lg` up the panel opens beside the page by default, so start the load
+/** Where the panel, the Project navigation and a readable page fit side by side. */
+const NARROW = '(max-width: 1279px)'
+const subscribeNarrow = (changed: () => void) => {
+  const media = window.matchMedia?.(NARROW)
+  media?.addEventListener?.('change', changed)
+  return () => media?.removeEventListener?.('change', changed)
+}
+const isNarrow = () => window.matchMedia?.(NARROW).matches ?? false
+// On a wide screen the panel opens beside the page by default, so start the load
 // with this module rather than after the layout's first commit: it then
 // overlaps React's reveal of the Project page instead of following it.
-if (typeof window !== 'undefined' && !window.matchMedia?.('(max-width: 1023px)').matches) {
+if (typeof window !== 'undefined' && !isNarrow()) {
   void loadConversation().catch(() => { /* retried when the panel opens */ })
 }
 
 function readStored(key: string): string | null {
   try { return localStorage.getItem(key) } catch { return null }
 }
-function defaultOpen(key: string): boolean {
+/** What this person last chose for this Project; null while they have not, and the width decides. */
+function storedChoice(key: string): boolean | null {
   const stored = readStored(key)
-  if (stored !== null) return stored === 'true'
-  return true
+  return stored === null ? null : stored === 'true'
 }
 /** Width bounds, in px: narrower than this the composer wraps into uselessness, wider it eats the page. */
 const MIN_WIDTH = 288
 const MAX_WIDTH = 640
 const DEFAULT_WIDTH = 352
 const WIDTH_KEY = `${STORAGE_PREFIX}.width`
+/** What the page keeps beside the panel, in px: the panel gives way before the text beside it does. */
+const MIN_CONTENT_WIDTH = 420
+/** The widest the panel may be in a row this wide. An unmeasured row (0) limits nothing. */
+const widestIn = (row: number) => row > 0 ? Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, row - MIN_CONTENT_WIDTH)) : MAX_WIDTH
 
 function storedWidth(): number {
   const value = Number(readStored(WIDTH_KEY))
@@ -138,36 +153,64 @@ export function focusRefsFor(pathname: string): Array<{ type: 'task'; id: string
   return task?.[1] ? [{ type: 'task', id: task[1] }] : []
 }
 
-export default function ProjectChatSidecar() {
+export default function ProjectChatSidecar({ attention }: { attention?: React.ReactNode }) {
   const { t } = useAppTranslation()
   const { projectId = '', spaceId } = useParams()
   const requestScope = useMemo(() => ({ spaceId }), [spaceId])
+  const transfer = useSidecarTransfer()
+  const navigate = useNavigate()
+  const [expanding, setExpanding] = useState(false)
   const { pathname, search } = useLocation()
   // The Rooms Area is already a Room, usually this one. Do not show two live
   // views of the same conversation side by side.
+  const dock = useNoteDock()
+  const notes = /\/projects\/[^/]+\/notes(?:\/|$)/.test(pathname) ? dock : null
   const onRoomsArea = /\/rooms(\/|$)/.test(pathname)
   const onFilesArea = /\/files(\/|$)/.test(pathname)
 
   const openKey = `${STORAGE_PREFIX}.${projectId}.open`
   const roomKey = `${STORAGE_PREFIX}.${projectId}.room`
   const conversationKey = (roomId: string) => `${STORAGE_PREFIX}.room.${roomId}.conversation`
-  // Open unless this person closed it for this Project: conversation is the
-  // way in, so the panel is there on first arrival rather than a button —
-  // where it sits *beside* the page. Below `lg` it overlays the page, and an
-  // overlay that opens itself on a phone covers the Pulse someone came for.
+  // This person's choice for this Project wins. Without one, the panel follows the
+  // width: there on a wide screen, where it sits *beside* the page, and waiting
+  // behind its button from `lg` to 1279px, where it would squeeze the page. Below
+  // `lg` it overlays the page: an overlay that opens itself on a phone covers the
+  // overview someone came for, so it always starts closed there. Only a choice is
+  // stored, never the default, so a narrow window does not decide for a wide one.
   const mobileChat = useConversationOverlay('projectChat')
-  const [desktopOpen, setDesktopOpen] = useState(() => defaultOpen(openKey))
+  // Per Project: whether you want the Agent alongside one Project says nothing
+  // about whether you want it alongside another.
+  const [chosen, setChosen] = useState(() => ({ key: openKey, value: storedChoice(openKey) }))
+  if (chosen.key !== openKey) setChosen({ key: openKey, value: storedChoice(openKey) })
+  const choice = chosen.key === openKey ? chosen.value : storedChoice(openKey)
+  const setChoice = (value: boolean) => setChosen({ key: openKey, value })
   const mobile = useMobileBreakpoint()
+  const narrow = useSyncExternalStore(subscribeNarrow, isNarrow, () => false)
+  const desktopOpen = choice ?? !narrow
   // The page (pathname) on which a phone chat the person opened was carried
   // beside the page by widening. Narrowed again on that page, the chat is
   // still the one they opened: it stays open, without a history entry, and
   // closes in place. Closing it at either width, or leaving the page, ends it.
   const [carried, setCarried] = useState<string | null>(null)
   const carriedOpen = carried === pathname
-  const open = mobile ? mobileChat.open || carriedOpen : desktopOpen
+  // A phone chat being widened is still open in its overlay until the effect below hands it
+  // over; counting it as closed for that render would remount the conversation.
+  const open = mobile ? mobileChat.open || carriedOpen : notes ? notes.panel === 'chat' : desktopOpen || mobileChat.open
+  const chooseOpen = (value: boolean) => { setChoice(value); writeStored(openKey, String(value)) }
+  // A panel the width put away, rather than the person, is only hidden: what is half-typed,
+  // attached or being read in it is still there when the window widens or they open it again.
+  const [shown, setShown] = useState({ open, mobile, narrow, parked: false })
+  if (shown.open !== open || shown.mobile !== mobile || shown.narrow !== narrow) {
+    setShown({ open, mobile, narrow, parked: !open && (shown.parked || (shown.open && (shown.mobile !== mobile || shown.narrow !== narrow))) })
+  }
+  const parked = !open && shown.parked
+  /** Whether the panel is mounted, on screen or put away. */
+  const present = open || parked
   const setOpen = (value: boolean) => {
     if (!value) setCarried(null)
-    if (!mobile) setDesktopOpen(value)
+    if (notes) notes.show(value ? 'chat' : null)
+    if (!mobile && notes) return
+    if (!mobile) chooseOpen(value)
     else if (value) mobileChat.show()
     else if (mobileChat.open) mobileChat.close()
   }
@@ -184,8 +227,9 @@ export default function ProjectChatSidecar() {
   useEffect(() => {
     if (mobile) return
     if (mobileChat.open) {
-      writeStored(openKey, 'true')
-      setDesktopOpen(true)
+      if (notes) notes.show('chat')
+      // Open because they opened it, but a resize is not a choice to remember.
+      else setChoice(true)
       setCarried(pathname)
       mobileChat.close(undefined, { with: ['conversationDrawer'] })
     } else if (drawerOpen) mobileChat.close(undefined, { with: ['conversationDrawer'] })
@@ -194,9 +238,37 @@ export default function ProjectChatSidecar() {
   // Remembered per browser, not per Project: how wide you like the panel is
   // about your screen, not about the work.
   useMobileConversation(open && !onRoomsArea)
-  const [width, setWidth] = useState(storedWidth)
-  useEffect(() => { writeStored(WIDTH_KEY, String(width)) }, [width])
+  const [preferredWidth, setPreferredWidth] = useState(storedWidth)
   const asideRef = useRef<HTMLElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  // The row the panel shares with the page. The width someone chose stays chosen: in a row too
+  // narrow for it the panel is only drawn narrower, and is itself again once there is room.
+  const [row, setRow] = useState(0)
+  useLayoutEffect(() => {
+    const parent = asideRef.current?.parentElement?.closest<HTMLElement>('[data-project-row]')
+    if (!parent || typeof ResizeObserver === 'undefined') return
+    const measure = () => setRow(parent.clientWidth)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(parent)
+    return () => observer.disconnect()
+  }, [present, onRoomsArea])
+  const maxWidth = widestIn(row)
+  const width = Math.min(preferredWidth, maxWidth)
+  // A drag outlives the render it began in, so it compares with what is drawn now.
+  const drawn = useRef(width)
+  useLayoutEffect(() => { drawn.current = width }, [width])
+  const resize = useCallback((value: number) => {
+    const next = Math.round(Math.min(maxWidth, Math.max(MIN_WIDTH, value)))
+    // Pushed against the limit of a narrow row: nothing moved, so the wider choice stands.
+    if (next === drawn.current) return
+    setPreferredWidth(next)
+    writeStored(WIDTH_KEY, String(next))
+  }, [maxWidth])
+  // Put away while it held the focus: the button that brings it back takes it.
+  useLayoutEffect(() => {
+    if (parked && asideRef.current?.contains(document.activeElement)) triggerRef.current?.focus({ preventScroll: true })
+  }, [parked])
   // The panel must never lengthen the page. The app's scroll container is the
   // shell's <main>, which sits under a header of unknown height, so the only
   // honest way to give the panel a bounded height is to measure that
@@ -211,7 +283,7 @@ export default function ProjectChatSidecar() {
     const observer = new ResizeObserver(measure)
     observer.observe(scroller)
     return () => observer.disconnect()
-  }, [open, onRoomsArea])
+  }, [present, onRoomsArea])
 
   const startResize = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault()
@@ -219,7 +291,7 @@ export default function ProjectChatSidecar() {
     const startWidth = width
     const move = (moveEvent: PointerEvent) => {
       // The handle is on the panel's left edge, so dragging left widens it.
-      setWidth(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, startWidth + (startX - moveEvent.clientX))))
+      resize(startWidth + (startX - moveEvent.clientX))
     }
     const stop = () => {
       document.removeEventListener('pointermove', move)
@@ -227,7 +299,7 @@ export default function ProjectChatSidecar() {
     }
     document.addEventListener('pointermove', move)
     document.addEventListener('pointerup', stop)
-  }, [width])
+  }, [width, resize])
   const [room, setRoom] = useState<Room | null>(null)
   // The Room the viewer chose in the Rooms tab; null is the mainline.
   const [chosenRoomId, setChosenRoomId] = useState<string | null>(() => readStored(roomKey))
@@ -268,7 +340,7 @@ export default function ProjectChatSidecar() {
   const [roomsFailure, setRoomsFailure] = useState<string | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [conversations, setConversations] = useState<RoomConversationRecord[]>([])
-  const unreadConversations = useUnreadConversations(spaceId, projectId, open && !onRoomsArea)
+  const unreadConversations = useUnreadConversations(spaceId, projectId, present && !onRoomsArea)
   const [sessionId, setSessionId] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [ProjectSidecarConversation, setConversationComponent] = useState<SidecarConversation | null>(() => loadedConversation)
@@ -302,9 +374,6 @@ export default function ProjectChatSidecar() {
     setConversationFolderIds(conversationFolderIds)
   }, [conversationFolderIds, setConversationFolderIds])
 
-  // Per Project: whether you want the Agent alongside one Project says nothing
-  // about whether you want it alongside another.
-  useEffect(() => { setDesktopOpen(defaultOpen(openKey)); setCarried(null) }, [openKey])
   useEffect(() => { setChosenRoomId(readStored(roomKey)) }, [roomKey])
 
   // A setup elsewhere (a plugin page) may open the panel on a Room it just
@@ -321,16 +390,17 @@ export default function ProjectChatSidecar() {
       setChosenRoomId(detail.roomId)
       setReloadToken(value => value + 1)
       setNavigatorOpen(false)
-      if (!mobile) setDesktopOpen(true)
-      else mobileChat.show()
+      if (notes) notes.show('chat')
+      if (mobile) mobileChat.show()
+      else if (!notes) chooseOpen(true)
     }
     window.addEventListener(PROJECT_CHAT_OPEN_EVENT, listener)
     return () => window.removeEventListener(PROJECT_CHAT_OPEN_EVENT, listener)
-  }, [projectId, roomKey, mobile, mobileChat])
+  }, [projectId, openKey, roomKey, mobile, mobileChat, notes])
 
   // The Rooms tab's list, read when the navigator opens on it.
   useEffect(() => {
-    if (!projectId || !open || onRoomsArea || !navigatorOpen) return
+    if (!projectId || !present || onRoomsArea || !navigatorOpen) return
     let active = true
     setRoomsFailure(null)
     projectsApi.rooms(projectId, { limit: 100 }, requestScope).then(page => {
@@ -339,8 +409,7 @@ export default function ProjectChatSidecar() {
       if (active) setRoomsFailure(errMsg(error))
     })
     return () => { active = false }
-  }, [projectId, requestScope, open, onRoomsArea, navigatorOpen, roomsRevision])
-  useEffect(() => { if (!mobile) writeStored(openKey, String(desktopOpen)) }, [openKey, desktopOpen, mobile])
+  }, [projectId, requestScope, present, onRoomsArea, navigatorOpen, roomsRevision])
 
   /**
    * Set by a refusal until the reload it started has settled. Meanwhile a list
@@ -350,7 +419,7 @@ export default function ProjectChatSidecar() {
    */
   const refusalReload = useRef(false)
   useEffect(() => {
-    if (!projectId || !open || onRoomsArea) return
+    if (!projectId || !present || onRoomsArea) return
     let active = true
     const generation = ++readGeneration.current
     /** The handoff this read answers for: the one made before it started, if any. */
@@ -503,7 +572,7 @@ export default function ProjectChatSidecar() {
       }
     })()
     return () => { active = false }
-  }, [projectId, requestScope, open, onRoomsArea, chosenRoomId, roomKey, reloadToken])
+  }, [projectId, requestScope, present, onRoomsArea, chosenRoomId, roomKey, reloadToken])
 
   /**
    * The Room shown here, or the conversation open in it, was refused to this
@@ -570,7 +639,7 @@ export default function ProjectChatSidecar() {
   // Restarted by every reload, which disowns a list read already out; a read
   // asked for before a handoff that has not restarted it yet, or while a read
   // was under way, is disowned by its stamp.
-  useRoomConversationRefresh(open && !onRoomsArea ? room?.id ?? null : null, refreshConversations, requestScope, roomListRefused, reloadToken, pollStamp)
+  useRoomConversationRefresh(present && !onRoomsArea ? room?.id ?? null : null, refreshConversations, requestScope, roomListRefused, reloadToken, pollStamp)
 
   const selectConversation = useCallback((id: string) => {
     setExecutionReady(false)
@@ -657,24 +726,51 @@ export default function ProjectChatSidecar() {
 
   if (onRoomsArea) return null
 
-  if (!open) {
-    return (
+  const trigger = !open && (
       <Button
+        ref={triggerRef}
         size="sm"
         variant="outline"
-        // From md up the Shell's quick capture holds the content's lower-right
-        // corner (1.25rem in, 3rem wide); this sits beside it, centred on its row.
-        className="fixed bottom-[calc(4.5rem+var(--app-safe-bottom))] left-4 z-40 shadow md:bottom-[1.875rem] md:left-auto md:right-[5rem]"
+        // From md up the Shell's quick capture and the Personal Assistant hold the
+        // content's lower-right corner; this sits beside them, centred on their row. It floats
+        // over the page, so it is opaque. On a phone it is finger-sized, and the content under it
+        // ends with room to scroll clear of it (`--launcher-clearance`).
+        data-project-chat-trigger=""
+        className="fixed bottom-[calc(4.5rem+var(--app-safe-bottom))] left-4 z-40 bg-card text-foreground shadow max-md:min-h-[44px] max-md:px-3.5 md:bottom-[1.875rem] md:left-auto md:right-[9rem]"
         onClick={() => setOpen(true)}
         aria-label={t('collab_ui.sidecar.open_label')}
       >
         <MessageSquare className="size-4" />
         {t('collab_ui.sidecar.open')}
       </Button>
-    )
-  }
+  )
+  if (!present) return trigger
 
-  const navigator = room && (
+  const expand = transfer && spaceId && room && selectedConversation && (
+    <Button size={mobile ? 'sm' : 'icon-sm'} variant="ghost" disabled={expanding}
+      aria-label={t('agent_work.expand_chat')} title={t('agent_work.expand_chat')}
+      onClick={async () => {
+        setExpanding(true)
+        try {
+          // Flush while Files & Code still owns the editor. Only the server-
+          // checked snapshot reference may cross into the same conversation.
+          const part = await implicitInputResource?.flushForSend()
+          if (sessionIdRef.current !== sessionId || !asideRef.current) return
+          if (implicitInputResource && !part) throw new Error(t('management_ui.file_editor.draft_not_saved'))
+          const nonce = crypto.randomUUID()
+          transfer.current = { nonce, spaceId, projectId, roomId: room.id, sessionId, focusRefs,
+            recipient: recipient?.projectId === projectId && recipient.roomId === room.id && recipient.conversationId === sessionId
+              ? recipient.agentId : undefined,
+            file: implicitInputResource && part ? { ...implicitInputResource, flushForSend: async () => part } : null }
+          navigate('/agent-work', { state: { sidecar: nonce } })
+        } catch (cause) { toast.error(errMsg(cause)) }
+        finally { setExpanding(false) }
+      }}>
+      <Maximize2 className="size-4" />{mobile && t('agent_work.expand_chat')}
+    </Button>
+  )
+  const navigator = room && (<>
+    <ProjectPrivateChats key={projectId} projectId={projectId} />
     <SidecarNavigator
       projectName={null}
       currentRoomId={room.id}
@@ -688,11 +784,13 @@ export default function ProjectChatSidecar() {
       onSelectConversation={selectConversation}
       onSelectRoom={selectRoom}
     />
-  )
+  </>)
 
-  return (
+  return <>
+    {trigger}
     <aside
       ref={asideRef}
+      hidden={parked}
       className={
         // Below `lg` the shell is a single column, so a panel that takes part
         // of the row would halve the page it is meant to sit beside. There it
@@ -700,7 +798,7 @@ export default function ProjectChatSidecar() {
         // of the scroll container at that container's height.
         // The Shell's quick capture floats beside this panel (useProjectContentEdge),
         // so the panel keeps no empty band for it under its footer.
-        'project-chat-safe-overlay fixed right-0 z-40 flex min-h-0 w-[min(22rem,100vw)] flex-col overflow-hidden overscroll-none '
+        'reading-touch project-chat-safe-overlay fixed right-0 z-40 flex min-h-0 w-[min(22rem,100vw)] flex-col overflow-hidden overscroll-none '
         + 'border-l border-border bg-card shadow-xl '
         + 'lg:relative lg:sticky lg:top-0 lg:z-auto lg:self-start lg:w-[var(--sidecar-w)] lg:h-[var(--sidecar-h,100dvh)] lg:shadow-none'
       }
@@ -708,7 +806,7 @@ export default function ProjectChatSidecar() {
         ['--sidecar-w' as string]: `${width}px`,
         ...(height ? { ['--sidecar-h' as string]: `${height}px` } : {}),
       } as React.CSSProperties}
-      data-testid="project-chat-sidecar"
+      data-testid={parked ? undefined : 'project-chat-sidecar'}
     >
       <div
         role="separator"
@@ -716,14 +814,14 @@ export default function ProjectChatSidecar() {
         aria-label="Resize Project chat"
         aria-valuenow={width}
         aria-valuemin={MIN_WIDTH}
-        aria-valuemax={MAX_WIDTH}
+        aria-valuemax={maxWidth}
         tabIndex={0}
         className="absolute inset-y-0 left-0 z-10 hidden w-1.5 cursor-col-resize hover:bg-primary/30 focus-visible:bg-primary/40 lg:block"
         onPointerDown={startResize}
         onKeyDown={event => {
           // Left widens, matching the drag: the edge moves left.
-          if (event.key === 'ArrowLeft') setWidth(current => Math.min(MAX_WIDTH, current + 16))
-          if (event.key === 'ArrowRight') setWidth(current => Math.max(MIN_WIDTH, current - 16))
+          if (event.key === 'ArrowLeft' && width < maxWidth) resize(width + 16)
+          if (event.key === 'ArrowRight') resize(width - 16)
         }}
       />
       {mobile && <MobileConversationNavigation
@@ -737,10 +835,16 @@ export default function ProjectChatSidecar() {
         <DialogClose asChild>
           <Button variant="ghost" size="sm" disabled={!room} onClick={() => { setNavigatorTab('rooms'); setNavigatorOpen(true) }} data-testid="sidecar-mobile-rooms">{t('collab_ui.sidecar.tab_rooms')}</Button>
         </DialogClose>
+        {expand}
         <Button asChild variant="ghost" size="sm"><Link to={room ? `/projects/${projectId}/rooms?room=${room.id}&view=members` : `/projects/${projectId}/rooms`}>{t('collab_ui.conversation.members_link')}</Link></Button>
       </MobileConversationNavigation>}
+      {mobile && attention && (
+        <div className="max-h-[20dvh] shrink-0 overflow-y-auto overscroll-y-contain bg-muted p-2">
+          {attention}
+        </div>
+      )}
       {!mobile && (
-        <Popover open={navigatorOpen && Boolean(room)} onOpenChange={value => {
+        <Popover open={open && navigatorOpen && Boolean(room)} onOpenChange={value => {
           if (value) setNavigatorTab('conversations')
           setNavigatorOpen(value)
         }}>
@@ -768,6 +872,7 @@ export default function ProjectChatSidecar() {
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
+                {expand}
                 <Button size="icon-sm" variant="ghost" disabled={!room} onClick={startThread} aria-label={t('collab_ui.sidecar.new_thread')}>
                   <Plus className="size-4" />
                 </Button>
@@ -867,7 +972,7 @@ export default function ProjectChatSidecar() {
         </Link>
       </div>
     </aside>
-  )
+  </>
 }
 
 function CurrentFileBar({
@@ -892,7 +997,7 @@ function CurrentFileBar({
           <div className="flex items-center gap-1.5 text-xs font-medium">
             <span>Current file</span>
             <span className="rounded border px-1 text-[9px] font-normal text-muted-foreground">{stateLabel}</span>
-            {statusLabel && <span className="text-[10px] text-amber-600 dark:text-amber-400">{statusLabel}</span>}
+            {statusLabel && <span className="text-[10px] text-warning">{statusLabel}</span>}
           </div>
           <div className="truncate font-mono text-[10px] text-muted-foreground" title={attachment.relativePath}>
             {attachment.relativePath} · {formatBytes(attachment.byteSize)}
@@ -902,7 +1007,7 @@ function CurrentFileBar({
               Selection L{attachment.selection.start_line}:C{attachment.selection.start_column}–L{attachment.selection.end_line}:C{attachment.selection.end_column}
             </div>
           )}
-          {disabled && <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">{availability.reason}</p>}
+          {disabled && <p className="mt-1 text-[10px] text-warning">{availability.reason}</p>}
         </div>
         <Button
           type="button"

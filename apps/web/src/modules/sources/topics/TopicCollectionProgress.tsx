@@ -2,7 +2,6 @@ import {useEffect,useRef,useState} from 'react'
 import type {RunTurn,SourceGoalDetail} from '@rainver/protocol'
 import {ApiRequestError,runsApi} from '../../../api/client'
 import {Button} from '../../../components/ui/button'
-import {SpaceLink} from '../../../core/spaceNav'
 import {useAppTranslation} from '../../../i18n'
 import {formatRelativeTime} from '../../../i18n/format'
 
@@ -78,7 +77,6 @@ export function TopicCollectionProgress({run,spaceId,onReload,stopState,onStop}:
  const quiet=phase==='working'&&lastActivity!==null&&now-lastActivity>=5*60_000
  return <section aria-label={t('topics.collectionProgress.title')} className="space-y-2 border-t border-border pt-3 text-sm">
   <div className="flex flex-wrap items-center justify-between gap-2"><p role="status" className="font-medium">{t(`topics.collectionProgress.${phase}`)}</p><div className="flex flex-wrap gap-2">
-   <Button size="sm" variant="ghost" asChild><SpaceLink to={`/runs/${run.id}`}>{t('topics.openExecution')}</SpaceLink></Button>
    {!['saving','failed'].includes(phase)&&connection!=='denied'&&<Button size="sm" variant="outline" disabled={stopping||phase==='stopping'} onClick={onStop}>{t(`topics.collectionProgress.${stopping||phase==='stopping'?'stopping':'stop'}`)}</Button>}
   </div></div>
   {connection==='denied'?<p className="text-muted-foreground">{t('topics.collectionProgress.denied')}</p>:<>

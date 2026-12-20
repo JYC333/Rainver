@@ -156,7 +156,6 @@ export function ProjectResearchStandingPanel({ projectId, canAct }: ProjectResea
                       {busyAdviceId === batch.id ? 'Queueing…' : 'Retry comparison'}
                     </Button>
                   )}
-                  {batch.run_id && <Link to={`/runs/${batch.run_id}`}><Button size="sm" variant="outline">Open run</Button></Link>}
                 </div>
               </Card>
             ))}

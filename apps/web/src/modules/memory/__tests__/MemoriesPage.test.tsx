@@ -184,16 +184,16 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     await waitFor(() => {
       expect(memoryApi.list).toHaveBeenCalledWith(expect.objectContaining({ session: 'session-1' }))
     })
-    expect(await screen.findByText(/Session session-/)).toBeInTheDocument()
+    expect(await screen.findByText('One conversation')).toBeInTheDocument()
   })
 
-  it('carries a paused turn into the list by Run', async () => {
+  it('carries a paused turn into the list', async () => {
     renderPage('/memory?run=run-1')
 
     await waitFor(() => {
       expect(memoryApi.list).toHaveBeenCalledWith(expect.objectContaining({ run: 'run-1' }))
     })
-    expect(await screen.findByText(/Turn run-1/)).toBeInTheDocument()
+    expect(await screen.findByText('One Agent turn')).toBeInTheDocument()
   })
 
   it('archives the caller\'s own entry outright and restores an archived one', async () => {

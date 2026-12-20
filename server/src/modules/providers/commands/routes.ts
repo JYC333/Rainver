@@ -22,6 +22,7 @@ import {
 import { sseResponseHeaders } from "../../../gateway/sse.js";
 
 const provider = { configId: "provider_id" };
+const cliCopy = { hostId: "host_id", runtimeKey: "runtime_key", installation: "installation" };
 /**
  * The provider block's retained write URLs, each bound to one core operation
  * (`providers/operations.ts`). Bodies are the legacy request bodies; the URL's
@@ -43,6 +44,8 @@ export const PROVIDER_OPERATION_ROUTES: readonly OperationAdapterRoute[] = [
   { method: "DELETE", url: "/api/v1/providers/:configId/subscription", operation: "provider.subscription.disconnect", params: provider },
   { method: "POST", url: "/api/v1/providers/:configId/test", operation: "provider.test", params: provider },
   { method: "POST", url: "/api/v1/providers/:configId/plan-usage", operation: "provider.plan_usage.refresh", params: provider },
+  { method: "PUT", url: "/api/v1/providers/plan-usage/links/:hostId/:runtimeKey/:installation", operation: "provider.plan_usage.link.set", params: cliCopy },
+  { method: "DELETE", url: "/api/v1/providers/plan-usage/links/:hostId/:runtimeKey/:installation", operation: "provider.plan_usage.link.delete", params: cliCopy },
   { method: "POST", url: "/api/v1/providers/:configId/subscription/quota", operation: "provider.subscription.quota.refresh", params: provider },
 ];
 

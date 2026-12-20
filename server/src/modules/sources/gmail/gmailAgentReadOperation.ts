@@ -29,8 +29,8 @@
  *   result leaves): rechecks the owner's Project access, person, Run, the
  *   audience (every reader reads the consent's Project), connection authority
  *   and opt-in, the conversation and consent under one lock order, merges the
- *   read into the Run's taint (outward writes of that Run are then refused:
- *   mail is untrusted input), writes the content-free Agent-read log and the
+ *   read into the Run's taint (it narrows who sees the Run's outputs and
+ *   keeps Memory's rule; it refuses no other write), writes the content-free Agent-read log and the
  *   owner's Gmail read audit.
  *
  * Nothing stores the result server-side: a query has no receipt and the Run's
@@ -257,8 +257,7 @@ export async function releaseGmailAgentRead(db: Queryable, config: ServerConfig,
   if (await gmailAgentReadConsentProject(db, { spaceId: actor.space_id, grantId: facts.grantId }) !== facts.projectId) throw withheld();
   if (facts.backfill && (runToolRequest()?.launchId !== facts.backfill.launch_id
     || !await runLaunchIsCurrent(db, { spaceId: actor.space_id, runId: run.id, launchId: facts.backfill.launch_id, lock: true }))) throw withheld();
-  // The read stays this Run's input: outward writes of the Run are refused (mail is untrusted data) and no
-  // artifact, proposal or memory is derived from its output. Later turns of this Project conversation keep
+  // The read stays this Run's input: its outputs stay private and nothing from it is remembered. Later turns of this Project conversation keep
   // its runtime: the Project-bound read does not mark the conversation for isolation.
   await persistRunContextTaint(db, {
     runId: run.id, spaceId: actor.space_id, instructingUserId: person, runVisibility: run.visibility,

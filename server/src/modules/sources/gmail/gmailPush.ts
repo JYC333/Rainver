@@ -12,15 +12,20 @@
  *   future and `iat` not ahead (60 s skew), lifetime ≤ 1 h;
  * - the body (≤ 8 KiB) names exactly the configured subscription.
  *
- * The notification is only a wake-up. Its `historyId` is never trusted or
- * stored; only `emailAddress` selects which connections to sync, and the sync
- * reads changes from the persisted cursor. Every accepted, well-formed or not,
+ * The notification is only a wake-up: `emailAddress` selects which connections
+ * to sync, and the sync reads changes from the persisted cursor. Its
+ * `historyId` is never stored; it only lets a push for changes the cursor has
+ * already passed skip the sync. Its `publishTime` tells a push delivered in
+ * time from a replayed or long-queued one, which proves nothing about
+ * delivery (`gmailSyncRequests.ts`). Every accepted, well-formed or not,
  * answers 204 so Pub/Sub does not redeliver; an authentication failure is 401
  * and touches nothing. Not configured → 404.
  */
 import { createPublicKey, createVerify, type JsonWebKey } from "node:crypto";
 import type { GmailPushConfig } from "../../../config.js";
 import { fetchGuarded, outboundGuard, type OutboundGuard } from "../outboundUrlSafety.js";
+import { isHistoryId } from "./gmailSyncContract.js";
+import type { GmailPushNotice } from "./gmailSyncRequests.js";
 
 export const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs" as const;
 export const GMAIL_PUSH_BODY_LIMIT = 8 * 1024;
@@ -102,13 +107,17 @@ export async function verifyGmailPushToken(config: GmailPushConfig, authorizatio
     && exp > now - SKEW_S && iat <= now + SKEW_S && exp - iat <= 3600 + SKEW_S;
 }
 
-/** The mailbox a well-formed push names, or null. `historyId` is read for shape only and dropped. */
-export function gmailPushMailbox(config: GmailPushConfig, body: unknown): string | null {
+/** The mailbox a well-formed push names, when it was published and up to which change it speaks, or null. */
+export function gmailPushNotice(config: GmailPushConfig, body: unknown): { mailbox: string } & GmailPushNotice | null {
   const envelope = typeof body === "object" && body !== null ? body as Record<string, unknown> : {};
   if (envelope.subscription !== config.subscriptionName) return null;
   const message = typeof envelope.message === "object" && envelope.message !== null ? envelope.message as Record<string, unknown> : {};
   if (typeof message.data !== "string" || message.data.length > 4096) return null;
   const data = decodeJson(message.data.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_"));
   const email = data?.emailAddress;
-  return typeof email === "string" && email.length <= 320 && /^[^\s@]+@[^\s@]+$/.test(email) ? email.toLowerCase() : null;
+  if (typeof email !== "string" || email.length > 320 || !/^[^\s@]+@[^\s@]+$/.test(email)) return null;
+  const published = typeof message.publishTime === "string" && message.publishTime.length <= 40 ? Date.parse(message.publishTime) : NaN;
+  // Google sends the id as a JSON number or string.
+  const historyId = typeof data?.historyId === "number" && Number.isSafeInteger(data.historyId) ? String(data.historyId) : data?.historyId;
+  return { mailbox: email.toLowerCase(), publishedAtMs: Number.isFinite(published) ? published : null, historyId: isHistoryId(historyId) ? historyId : null };
 }

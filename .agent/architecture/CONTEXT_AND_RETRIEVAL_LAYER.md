@@ -247,11 +247,32 @@ and model. A failed send ends that stage without trying another provider.
   in a **separate** `rewrite_items` list, never blended into or co-ranked with the
   primary (original-query) list, so the primary list is never biased by how many
   synonym variants matched.
-- **Context Brief** (`retrieval/synthesis.ts` + `modules/retrieval/synthesisProvider`,
-  routes `POST /api/v1/knowledge/retrieval/brief`,
-  `POST /api/v1/memory/retrieval/brief`, and
-  `POST /api/v1/projects/retrieval/brief`, and
-  `POST /api/v1/sources/retrieval/brief`) — `buildBrief` reuses the same
+- **Context Brief** — Each successful keyed human POST returns a `202` Job
+  receipt. The requester uses its `job_id` to poll the corresponding GET in
+  the same Space. Each read of a completed Brief rechecks current access.
+
+  | Domain | Submit | Read result |
+  |---|---|---|
+  | Knowledge | `POST /api/v1/knowledge/retrieval/brief` | `GET /api/v1/knowledge/retrieval/requests/:jobId` |
+  | Memory | `POST /api/v1/memory/retrieval/brief` | `GET /api/v1/memory/retrieval/requests/:jobId` |
+  | Project | `POST /api/v1/projects/retrieval/brief` | `GET /api/v1/jobs/:jobId` |
+  | Source | `POST /api/v1/sources/retrieval/brief` | `GET /api/v1/sources/retrieval/requests/:jobId` |
+
+  - [Knowledge and Memory](../../server/src/modules/retrieval/contentRequests.ts)
+    withhold the entire result (`result: null` with a positive `withheld`
+    count) if any contributing reference is withheld.
+  - The [Project Job](../../server/src/modules/projects/summaryBriefOperation.ts)
+    also rechecks the whole Brief under the current Job claim before committing
+    completion. The [Job detail reader](../../server/src/modules/jobs/routes.ts)
+    returns `404` if it cannot release the completed Brief.
+  - The [Source reader](../../server/src/modules/sources/retrievalOperations.ts)
+    filters items, citations and stale/thin findings to readable references.
+    If it withholds any reference, it clears the synthesized answer and model
+    findings (uncited claims, contradictions and missing topics). It always
+    removes `trace` from the result.
+
+  In the worker, `buildBrief` (`retrieval/synthesis.ts` +
+  `modules/retrieval/synthesisProvider`) reuses the same
   `collectRankedVisible` pipeline as search (so the read gate is never
   duplicated), then synthesizes a cited answer. The synthesis prompt is bounded by
   a per-source AND total document-text **token budget** (later sources keep their
@@ -261,12 +282,15 @@ and model. A failed send ends that stage without trying another provider.
   access-neutral signals (stale via canonical timestamp / thin / low-coverage) plus
   LLM signals (uncited claims, contradictions, missing topics). It self-gates on a
   configured `retrieval_synthesis` task policy — with none, the brief degrades to a
-  deterministic-only brief. Callers can opt into durable evidence with
-  `persist_artifact: true`, which best-effort writes a `retrieval_brief` artifact
-  containing the query, refs, citations, gap analysis, and settings/egress
-  snapshot. Knowledge artifacts also keep the request trace summary; Memory and
-  Project artifacts omit trace and never copy item snippets/raw content into the
-  artifact payload. These artifacts are `visibility = private` with
+  deterministic-only brief.
+
+  With `persist_artifact: true`, the worker makes a best-effort save of a
+  private [`retrieval_brief` artifact](../../server/src/modules/retrieval/artifacts/brief.ts)
+  from the generated Brief before GET filtering. It stores the query, answer,
+  refs, citations, gap analysis and settings/egress snapshot. [Knowledge](../../server/src/modules/retrieval/contentRequestWork.ts)
+  and standalone human Source artifacts can retain an existing trace. Memory
+  and Project artifacts omit it (`trace: null`) and never copy item snippets
+  or raw content into the payload. These artifacts are `visibility = private` with
   `owner_user_id = viewerUserId`, because answers, titles, and citations can
   derive from that viewer's private/restricted readable scope. Gap findings are
   advisory output, never proposal creation and never canonical writes (invariant
@@ -279,9 +303,11 @@ and model. A failed send ends that stage without trying another provider.
 
 ### Managed Project summary tool sends
 
-Managed Run tools `project.summary.search` and `project.summary.brief` use
-the physical send hook for each server-side query embedding, rerank and
-synthesis fetch. Admission takes the shared `runtime-egress-settings`
+On ordinary managed Runs, [`launchBound`](../../server/src/modules/runs/managedRetrievalTools.ts)
+is always true for `project.summary.search` and `project.summary.brief`
+(`!personalAssistant && spec.domain === "project_public_summary"`), so every
+server-side query embedding, rerank or synthesis fetch goes through the physical send hook.
+Admission takes the shared `runtime-egress-settings`
 lock and checks the current Space egress switch against the physical
 fetch's destination. A trusted local route can pass while external egress
 is off. Binding-time checks still apply.
@@ -664,9 +690,12 @@ does not write canonical Knowledge or Memory. Self-generated
 from subsequent diagnostics aggregation so repeated operator runs do not create
 a feedback meta-loop. Trend diagnostic codes are emitted only when the current
 and previous windows have enough samples; otherwise the report records
-`insufficient_trend_sample`. Memory, Project, and managed-run brief artifacts
-are included only when they use the same `retrieval_brief` artifact type and
-owner. Stale/thin counts are occurrence totals across briefs, not distinct
+`insufficient_trend_sample`. [Diagnostics](../../server/src/modules/retrieval/evalDiagnostics.ts)
+count saved `retrieval_brief` artifacts across surfaces. Each window selects
+the operator's readable private artifacts in the current Space up to a shared
+limit across artifact types. Aggregation skips artifacts whose contributing
+refs can no longer be released to that operator. Managed CLI calls alone
+do not count. Stale/thin counts are occurrence totals across briefs, not distinct
 object counts. `rank_attribution.evidence_kind_counts` remains empty for this
 generated report because brief artifact refs do not persist evidence kind. The
 retention field is metadata, not a TTL or cleanup job.
@@ -882,48 +911,51 @@ proposal authoring UI.
   summary-safe text, Context Ops displays backend aggregate health
   summaries, Retrieval Settings exposes review/scan settings, and proposal
   detail can accept retrieval maintenance packets.
-- **Agent tool surface.** `modules/retrieval/tool/service.ts`
-  (`RetrievalToolService`) is the governed in-platform entrypoint a managed run
-  uses to call retrieval / Context Brief — deliberately NOT an MCP server
-  (invariant 8). The viewer is ALWAYS the run's instructing user (the agent-facing
-  API has no viewer parameter, so a run can never exceed its user's read access);
-  every call is audited as the agent/run actor with pointer metadata only; results
-  are returned, never auto-injected. ACP Agent Runs expose
-  `retrieval.search` and `retrieval.brief` as server-authorized tools only when
-  there is an instructing user and either the space-level
-  `retrieval.space.settings` `retrieval_tool_mode` field (`off`, the default, or
-  `manual_tool_only`) or the run/runtime config opts in (`retrieval_tool_mode` /
-  `retrieval_tools.mode` = `manual_tool_only`, `retrieval_tools.enabled = true`,
-  `retrieval_tools_enabled = true`, or a `retrieval.tools` /
-  `knowledge.retrieval_tools` / `retrieval.manual_tool_only` capability); a Run's
-  own `off` wins over the space setting. Knowledge tools stay named
-  `retrieval.search` / `retrieval.brief`; Memory, Project, and Sources are never silently
-  merged into those tools. They are exposed only by explicit run/runtime
-  configuration or capabilities, as `memory.retrieval.search`,
-  `memory.retrieval.brief`, `project.summary.search`, and
-  `project.summary.brief`, `source.retrieval.search`, and
-  `source.retrieval.brief`, each switched on per domain (`retrieval_tools.domains`,
-  `retrieval_tools.<domain>.enabled`, `memory_retrieval_tools_enabled`,
+- **Agent tool surface.** Managed retrieval stays in-platform without an
+  MCP server (invariant 8). Ordinary Runs use `RetrievalToolService`
+  (`modules/retrieval/tool/service.ts`) for search and Context Brief. The
+  browser personal Assistant has a separate local search path. The viewer
+  is always the Run's instructing user. The Agent cannot supply a viewer or
+  exceed that user's read access. The model calls tools explicitly, with no
+  preflight mode or automatic injection of results. See the
+  [Policy module](../modules/policy.md#wired-enforcement-points) for tool names,
+  binding rules, grants, validation, policy decisions and audit conditions.
+
+  The `retrieval_tool_mode` field in `retrieval.space.settings` defaults to
+  `off`. [Run mode resolution](../../server/src/modules/runs/managedRetrievalTools.ts)
+  considers runtime config, model overrides, then capabilities. Set
+  `retrieval_tool_mode` or `retrieval_tools.mode` to `off` or `manual_tool_only`
+  (`enabled` aliases `manual_tool_only`). Within either config,
+  `retrieval_tools_enabled = true` or `retrieval_tools.enabled = true` takes
+  precedence and selects `manual_tool_only`. The capabilities `retrieval.tools`,
+  `knowledge.retrieval_tools` and `retrieval.manual_tool_only` also select it.
+
+  Additional domains keep separate tools from Knowledge. Domain switches
+  include `retrieval_tools.domains`, `retrieval_tools.<domain> = true`,
+  `retrieval_tools.<domain>.enabled = true`, `memory_retrieval_tools_enabled`,
   `project_public_summary_retrieval_tools_enabled`,
-  `source_retrieval_tools_enabled`, or the matching domain capability). There
-  is no preflight mode: the model calls the tools itself. Each tool invocation passes through a
-  policy-gateway action before search/brief execution:
-  `retrieval.search`, `retrieval.brief`, `memory.retrieval.search`,
-  `memory.retrieval.brief`, `project.summary.search`, or
-  `project.summary.brief`, `source.retrieval.search`, or
-  `source.retrieval.brief`. The policy gate verifies the domain is enabled
-  for the run, that there is an instructed-user viewer, and reserves source and
-  egress denial hooks for the source-policy enforcement slice. It writes
-  pointer-only audit metadata (tool/domain/mode/count-style settings, never query
-  text or content). The `required_scopes` entries on tool bindings remain
-  runtime-host metadata, not the only governance layer. Tool definitions are
-  listed to and called by the ACP Agent Run through the CLI tool transport
-  (`runs/cliToolTransport.ts` → `SystemActionDispatcher`), so the vendor CLI
-  makes the tool calls; the pi-ai Provider chat path uses tools only for
-  structured output. Brief tool results are also surfaced as
-  owner-private `retrieval_brief` run artifacts through the existing materializer;
-  Memory, Project, and Sources brief artifacts omit trace just like their human-facing
-  brief artifact routes.
+  `source_retrieval_tools_enabled` and matching domain capabilities.
+
+  For an active ACP Agent Run, the [CLI tool transport](../../server/src/modules/runs/cliToolTransport.ts)
+  lists and calls tools through the server's [dispatcher](../../server/src/modules/systemActions/systemActionDispatcher.ts).
+  The dispatcher limits bound retrieval tools to those granted to the Run,
+  visible as `agent_tool` and allowed for Agents. The server validates input
+  and enforces retrieval policy on invocation. Separately,
+  [`completePiAiChat`](../../server/src/modules/providers/invocation/piAiChat.ts)
+  supplies a tool only for structured output when `output_format` is set.
+
+  **This managed CLI path does not automatically save a Brief.** For a
+  successful Brief call, `runRetrievalToolCall` builds a private
+  `retrieval_brief` artifact spec alongside `modelResult` and `summary`.
+  The dispatcher returns the executor's result and uses `summary` for the
+  completion event. The CLI transport returns only `modelResult`. The
+  [Run materializer](../../server/src/modules/runs/materializationService.ts)
+  reads output artifacts from the adapter's `output_json.artifacts`. This
+  call does not put the spec there (see the [Project summary case](../../server/test/managedRetrievalSendDb.test.ts#L619)).
+
+  The managed Memory, Project public-summary and Source specs set
+  `persistTrace: false` (`trace: null`). [Ask Space](../../server/src/modules/askSpace/service.ts)
+  uses the same setting when saving those three domain Briefs.
 
 ## Object Schema Registry / object schema posture
 

@@ -5,6 +5,7 @@ import { CliAgentToolTransport } from "./cliToolTransport.js";
 import { liveInputChannel } from "./liveInput.js";
 import { PgRunRepository, type AgentRunRecord } from "./repository.js";
 import { PgRunToolIdentityRepository } from "./runToolIdentityRepository.js";
+import type { RunToolDelivery } from "./runToolRequest.js";
 
 type RunToolReply = { status: number; body: unknown; afterReply?: () => void };
 type RunToolScope = { run: AgentRunRecord; transport: CliAgentToolTransport; launchId: string; startedAt: number };
@@ -22,9 +23,8 @@ export async function resolveRunToolScope(config: ServerConfig, runId: string, t
   return { run, transport: new CliAgentToolTransport(config), launchId: identity.launch_id, startedAt };
 }
 
-/** `delivery.imageFiles`: the requesting Host connection saves captured images as private Run files. */
 export async function dispatchRunTool(scope: RunToolScope, operation: RunToolOperation, signal?: AbortSignal,
-  delivery: { imageFiles?: boolean } = {}): Promise<RunToolReply> {
+  delivery: RunToolDelivery = {}): Promise<RunToolReply> {
   if (operation.kind === "list") {
     const tools = await scope.transport.list(scope.run);
     return { status: 200, body: {
@@ -47,7 +47,7 @@ export async function dispatchRunTool(scope: RunToolScope, operation: RunToolOpe
   try {
     const result = await scope.transport.call(scope.run, {
       id: operation.idempotencyKey, name: actionId, arguments: operation.arguments(),
-    }, signal, { launchId: scope.launchId, startedAt: scope.startedAt, ...(delivery.imageFiles ? { imageFiles: true } : {}) });
+    }, signal, { ...delivery, launchId: scope.launchId, startedAt: scope.startedAt });
     if (result instanceof OperationToolResponse) return { status: result.httpStatus, body: result.body };
     const receipt = result as { ok?: boolean; status?: string } | null;
     const shouldYield = actionId === "agent.wait_for_results" && receipt?.ok === true && receipt.status === "waiting";

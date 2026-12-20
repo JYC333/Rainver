@@ -103,11 +103,10 @@ export default function LoginPage() {
   if (isLoading || currentUser || registrationCompleting) return null
 
   return (
-    <div className="relative min-h-screen flex items-center justify-center bg-background">
+    <div className="relative min-h-screen flex items-center justify-center bg-canvas px-4 py-16">
       <PublicLocaleSwitcher />
       <div
-        className="flex flex-col items-center gap-8 p-10 rounded-2xl border border-border"
-        style={{ background: 'var(--card)', minWidth: 340, maxWidth: 400 }}
+        className="flex flex-col items-center gap-7 w-full max-w-[400px] p-7 sm:p-10 rounded-2xl border border-border bg-card shadow-sm"
       >
         {/* Brand */}
         <div className="flex flex-col items-center gap-3">
@@ -119,12 +118,12 @@ export default function LoginPage() {
         </div>
 
         {(errorMsg || formError) && (
-          <div className="w-full text-sm px-3 py-2.5 rounded-lg border text-destructive">{formError ? t(formError) : errorMsg}</div>
+          <div className="w-full text-sm px-3 py-2.5 rounded-lg border border-destructive/30 bg-destructive/5 text-destructive">{formError ? t(formError) : errorMsg}</div>
         )}
 
         <form onSubmit={signIn} onFocus={preloadAuthenticatedApp} onPointerDown={preloadAuthenticatedApp} className="w-full space-y-3">
-          <input value={email} onChange={event => setEmail(event.target.value)} type="email" autoComplete="email" required placeholder={t('login.email')} className="w-full h-10 px-3 rounded-lg border border-border bg-background text-sm" />
-          <input value={password} onChange={event => setPassword(event.target.value)} type="password" autoComplete="current-password" required placeholder={t('login.password')} className="w-full h-10 px-3 rounded-lg border border-border bg-background text-sm" />
+          <input value={email} onChange={event => setEmail(event.target.value)} type="email" autoComplete="email" required placeholder={t('login.email')} className="w-full h-10 px-3 rounded-lg border border-border bg-input text-sm" />
+          <input value={password} onChange={event => setPassword(event.target.value)} type="password" autoComplete="current-password" required placeholder={t('login.password')} className="w-full h-10 px-3 rounded-lg border border-border bg-input text-sm" />
           <label className="flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={rememberMe} onChange={event => setRememberMe(event.target.checked)} /> {t('login.remember')}</label>
           <Button type="submit" disabled={busy} className="w-full h-10">{busy ? t('login.signing_in') : t('login.sign_in')}</Button>
           <button type="button" onClick={() => void requestReset()} className="w-full cursor-pointer text-xs text-muted-foreground underline">{t('login.forgot_password')}</button>

@@ -111,12 +111,19 @@ Two paths, for two kinds of credential:
 | Managed subscription (held here) | `providers/subscriptionQuota.ts`, in process | the provider row's metadata |
 | A CLI copy's own login (held on a host) | `packages/host-daemon/src/usageProbe.ts`, on the host | `host_runtime_usage` |
 
-The host path answers a `usage_probe` frame: Claude's OAuth usage endpoint for
-`claude_code`, Codex's `app-server` `account/rateLimits/read` for `codex_cli`,
-Antigravity’s documented native CLI status-line quota JSON for
-`acp_antigravity_acp` (`packages/host-daemon/src/antigravityUsage.ts`), and
-"no subscription quota" for everything else rather than a CLI launch that
-learns nothing. Only whitelisted account identifiers, login email/workspace display metadata, numbers, reset times and
+The host path answers a `usage_probe` frame through the reader declared in
+`SUBSCRIPTION_USAGE_PROBES` (`packages/protocol/src/subscriptionUsageProbes.ts`):
+Claude's OAuth usage endpoint for `claude_code`, Codex's `app-server`
+`account/rateLimits/read` for `codex_cli`, Antigravity’s documented native CLI
+status-line quota JSON for `acp_antigravity_acp`
+(`packages/host-daemon/src/antigravityUsage.ts`), and Cursor's usage summary
+for `acp_cursor` (display only). Any other runtime, including MiniMax Code,
+gets "no subscription quota" without its login being read or its CLI being
+launched. The control plane does not ask it at all and lists it as unsupported
+(`modules/hosts.md`, "Subscription quota"). Its owner may instead link the copy
+to their own MiniMax Token Plan connection as an explicit billing source, read
+in process by `providers/planUsage` ([Provider Policy](provider-policy.md#api-subscription-plan-quota),
+"CLI quota sources"); the plan key never reaches the Host, the CLI or the browser. Only whitelisted account identifiers, login email/workspace display metadata, numbers, reset times and
 an unavailable reason come back. The control
 plane caches them (`hosts/usageService.ts`), refreshes on a schedule, and folds in
 the live reading a finished Run carries. `GET /api/v1/hosts/subscription-usage`

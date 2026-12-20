@@ -31,7 +31,7 @@ export function NewApplication({ ctx, track, programs = [], appliesTo = [], onCr
       const source = blank(form.source_label) || blank(form.source_url) ? { label: blank(form.source_label), url: blank(form.source_url) } : null;
       const result = await command<{ application_id: string }>('application.create', {
         track, institution: form.institution.trim(), program: form.program.trim(), department: funding ? null : blank(form.department), intake: blank(form.intake), source,
-        deadlines: form.due_on ? [{ kind: form.kind, due_on: form.due_on }] : [], create_tasks: form.create_tasks,
+        items: form.due_on ? [{ kind: form.kind, due_on: form.due_on }] : [], create_tasks: form.create_tasks,
         ...(funding ? { submission: form.submission, applies_to: links } : {}),
       });
       if ('status' in result && result.status === 'succeeded') onCreated(result.data.application_id);
@@ -64,11 +64,22 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
   const [notice, setNotice] = useState(''), [error, setError] = useState(''), [proposal, setProposal] = useState(''), [busy, setBusy] = useState(false);
   const [facts, setFacts] = useState({ institution: '', program: '', department: '', intake: '', notes: '', source_label: '', source_url: '' });
   const [progress, setProgress] = useState('preparing'), [decision, setDecision] = useState('submitted'), [resultNote, setResultNote] = useState('');
-  const [deadline, setDeadline] = useState({ kind: 'application', label: '', due_on: '', create_task: false });
+  const [snoozes,setSnoozes] = useState<Record<string,string>>();
+  const snooze = async (item_id:string,snooze_hours:number) => {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await command<{item_snoozes:Record<string,string>}>('reminder.update',{item_id,snooze_hours});
+      if ('status' in result && result.status==='succeeded') setSnoozes(result.data.item_snoozes);
+      else setError(t(k('load_failed')));
+    } catch { setError(t(k('load_failed'))); } finally { setBusy(false); }
+  };
+  const newItem = {kind: '', label: '', due_on: '', create_task: false, evidence: ''};
+  const [deadline, setDeadline] = useState(newItem);
   const [material, setMaterial] = useState({ kind: 'other', label: '' });
   const [linking, setLinking] = useState<{ id: string; type: string; ref: string } | null>(null);
   const [notesOpen, setNotesOpen] = useState<string | null>(null);
-  const [editing, setEditing] = useState<{ id: string; kind: string; label: string; due_on: string } | null>(null);
+  const [editing, setEditing] = useState<{ id: string; label: string; due_on: string; evidence: string } | null>(null);
   const [submission, setSubmission] = useState('separate'), [linkTarget, setLinkTarget] = useState('');
   const [candidates, setCandidates] = useState<Application[]>([]);
   const lastRead = useRef(0);
@@ -79,6 +90,9 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
       const data = await query<Detail>('application.get', { application_id: applicationId });
       if (read !== lastRead.current) return;
       setDetail(data); setState('ready');
+      void query<{item_snoozes:Record<string,string>}>('reminder.get',{}).then(value=>{
+        if (read===lastRead.current) setSnoozes(value.item_snoozes);
+      },()=>{if (read===lastRead.current) setError(t(k('load_failed')));});
       const a = data.application;
       const next = {
         facts: { institution: a.institution, program: a.program, department: a.department ?? '', intake: a.intake ?? '', notes: a.notes ?? '', source_label: a.source?.label ?? '', source_url: a.source?.url ?? '' },
@@ -117,10 +131,11 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
   const canEdit = ctx.projectCanWrite !== false;
   const editable = canEdit && !a.archived;
   const funding = a.track === 'funding', automatic = a.submission === 'automatic';
+  const deadlineKind = deadline.kind || (funding ? 'funding' : 'application');
   const decisions = DECISION_STATUSES.filter(v => v !== 'submitted' || (!automatic && a.status !== 'offer'));
   const sourceUrl = a.source?.url && /^https?:\/\//i.test(a.source.url) ? a.source.url : null;
-  const offerDeadline = a.status === 'offer' ? detail.deadlines
-    .filter(deadline => deadline.kind === 'decision')
+  const offerDeadline = a.status === 'offer' ? detail.items
+    .filter((item): item is typeof item & {due_on: string} => item.kind === 'offer_reply' && !item.duplicate_of && !!item.due_on)
     .sort((first, second) => first.due_on.localeCompare(second.due_on))[0] : undefined;
   const result = PERSON_DECIDED_STATUSES.some(status => status === a.status);
   return <div className="space-y-4">
@@ -131,7 +146,7 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
         <div><dt className="text-xs text-muted-foreground">{t(k('next_deadline'))}</dt><dd>{a.next_deadline ? deadlineLabel(ui, a.next_deadline) : t(k('no_deadline'))}</dd></div>
         <div><dt className="text-xs text-muted-foreground">{t(k('materials'))}</dt><dd>{automatic ? t(k('no_checklist')) : t(k('materials_progress'), a.materials)}</dd></div>
       </dl>
-      {a.status === 'offer' && <div className="space-y-1 text-sm">
+      {a.status === 'offer' && detail.items.some(item => item.kind === 'offer_reply' && item.state === 'action') && <div className="space-y-1 text-sm">
         <Badge variant="warning">{t(k('offer_awaiting_response'))}</Badge>
         {offerDeadline && <p>{deadlineLabel(ui, offerDeadline)} {offerDeadline.task_id && <ui.TaskLink id={offerDeadline.task_id}>{t(k('open_task'))}</ui.TaskLink>}</p>}
       </div>}
@@ -168,25 +183,70 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
     </section></Disclosure>
     <section className="space-y-3 border-t border-border pt-4" aria-label={t(k('deadlines'))}>
       <h4 className="text-sm font-semibold">{t(k('deadlines'))}</h4>
-      {detail.deadlines.length ? <ul className="space-y-2">{detail.deadlines.map(d => {
+      {detail.items.some(item => !item.duplicate_of) ? <ul className="space-y-2">{detail.items.filter(item => !item.duplicate_of).map(d => {
+        const until = snoozes?.[d.id];
+        const paused = until && Date.parse(until)>Date.now();
         const name = d.label || t(k(`deadline_kind.${d.kind}`));
+        const patch = (input: Record<string, unknown>) => run('item.update', {
+          application_id: a.id, item_id: d.id, expected_revision: d.revision, ...input,
+        }, 'saved');
         return <li key={d.id} className="space-y-3 rounded-md border border-border p-3 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="min-w-0 break-words"><span className="font-medium">{formatDay(d.due_on)}</span> · {name}{d.task_id && <span className="ml-2 text-xs text-muted-foreground">{t(k('task_linked'))}</span>}{d.attended && <Badge className="ml-2" variant="success">{t(k('interview_attended'))}</Badge>}</span>
+            <span className="min-w-0 break-words"><span className="font-medium">{d.due_on ? d.official_at ? ui.formatInstant(d.official_at) : formatDay(d.due_on) : t(k('home_reason_no_date'))}</span> · {name}{d.task_id && d.id !== offerDeadline?.id && <span className="ml-2"><ui.TaskLink id={d.task_id}>{t(k('open_task'))}</ui.TaskLink></span>}
+              <Badge className="ml-2" variant={d.state === 'review' ? 'warning' : 'muted'}>{t(k(`item_state.${d.state}`))}</Badge>{d.attended && <Badge className="ml-2" variant="success">{t(k('interview_attended'))}</Badge>}</span>
             <div className="flex flex-wrap items-center gap-2">
-              <Button className={touch} size="sm" variant="ghost" disabled={busy || !editable} aria-expanded={editing?.id === d.id} aria-label={t(k('edit_deadline'), { label: name })} onClick={() => setEditing(e => e?.id === d.id ? null : { id: d.id, kind: d.kind, label: d.label ?? '', due_on: d.due_on })}>{t(k('edit'))}</Button>
-              <Button className={touch} size="sm" variant="ghost" disabled={busy || !editable} aria-label={t(k('remove_deadline'), { label: name })} onClick={() => void run('deadline.remove', { deadline_id: d.id }, 'saved')}>{t(k('remove'))}</Button>
+              {snoozes && !['done','cancelled'].includes(d.state) && <>
+                {paused && <span>{t(k('remind_until'))} {ui.formatInstant(until)}</span>}
+                <Button className={touch} size="sm" variant="outline" disabled={busy} onClick={()=>void snooze(d.id,paused?0:24)}>
+                  {t(k(paused?'remind_item_resume':'remind_item_pause'))}
+                </Button>
+              </>}
+              <Button className={touch} size="sm" variant="ghost" disabled={busy || !editable} aria-expanded={editing?.id === d.id} aria-label={t(k('edit_deadline'), { label: name })} onClick={() => setEditing(e => e?.id === d.id ? null : { id: d.id, label: d.label ?? '', due_on: d.due_on ?? '', evidence: d.evidence ?? '' })}>{t(k('edit'))}</Button>
+              <Button className={touch} size="sm" variant="ghost" disabled={busy || !editable} aria-label={t(k('remove_deadline'), { label: name })} onClick={() => void patch({transition: 'cancel'})}>{t(k('remove'))}</Button>
             </div>
           </div>
+          {(d.state === 'review' || d.task_unavailable || d.settlement_pending || d.official_task_changed) && <div className="flex flex-wrap items-center gap-2">
+            {d.state === 'review' && <span>{t(k('item_review_dates'))}</span>}
+            {d.task_unavailable && <span>{t(k('item_unavailable_task'))}</span>}
+            {d.settlement_pending && <span>{t(k('item_settlement_pending'))}</span>}
+            {d.official_task_changed && <span>{t(k('item_official_date_changed'))}</span>}
+            {editable && d.settlement_pending && <Button size="sm" variant="outline" disabled={busy}
+              onClick={() => void patch({transition: 'settle_task'})}>{t(k('item_transition.settle_task'))}</Button>}
+            {editable && d.official_task_changed && <Button size="sm" variant="outline" disabled={busy}
+              onClick={() => void patch({transition: 'sync_official_date'})}>{t(k('item_transition.sync_official_date'))}</Button>}
+          </div>}
           {editable && editing?.id === d.id && <div className="space-y-3 border-t border-border pt-3">
             <div className="grid gap-3 md:grid-cols-3">
-              <Field label={t(k('deadline_kind_label'))}><Select ariaLabel={t(k('deadline_kind_label'))} value={editing.kind === 'interview' ? 'meeting' : editing.kind} onChange={v => setEditing(x => x && { ...x, kind: d.kind === 'interview' && v === 'meeting' ? 'interview' : v })} options={DEADLINE_FORM_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
               <Field label={t(k('deadline_label'))}><Input className={touch} value={editing.label} onChange={e => setEditing(x => x && { ...x, label: e.target.value })} /></Field>
               <DateField ctx={ctx} label={t(k('due_on'))} value={editing.due_on} onChange={value => setEditing(x => x && { ...x, due_on: value })} />
             </div>
-            {d.task_id && <p className="text-xs text-muted-foreground">{t(k('deadline_task_kept'))}</p>}
+            <Field label={t(k('item_evidence'))}><Textarea maxLength={1000} value={editing.evidence}
+              onChange={e => setEditing(x => x && {...x, evidence: e.target.value})} /></Field>
             <div className="flex flex-wrap gap-2">
-              <Button className={touch} size="sm" disabled={busy || !editing.due_on} onClick={async () => { if (await run('deadline.update', { deadline_id: d.id, kind: editing.kind, label: blank(editing.label), due_on: editing.due_on }, 'saved')) setEditing(null); }}>{t(k('save'))}</Button>
+              <Button className={touch} size="sm" disabled={busy} onClick={async () => {
+                if (await patch({evidence: blank(editing.evidence) ?? undefined, label: blank(editing.label),
+                  ...(editing.due_on !== (d.due_on ?? '') && {due_on: blank(editing.due_on)})})) setEditing(null);
+              }}>{t(k('save'))}</Button>
+              {d.state === 'action' && !d.task_id && <Button className={touch} size="sm" variant="outline" disabled={busy}
+                onClick={async () => {
+                  if (await patch({link_task: true})) setEditing(null);
+                }}>{t(k(d.task_unavailable ? 'item_rebuild_task' : 'item_link_task'))}</Button>}
+              {d.available_official_at && <Button className={touch} size="sm" variant="outline" disabled={busy}
+                onClick={async () => {
+                  if (await patch({transition: 'follow_official_date'})) setEditing(null);
+                }}>{t(k('item_transition.follow_official_date'), {date: ui.formatInstant(d.available_official_at)})}</Button>}
+              {(d.state === 'review' ? ['reopen','cancel']
+                : d.state === 'waiting' && d.kind === 'supplement' ? ['confirmed','reopen','cancel']
+                : d.state === 'action' && d.kind === 'supplement' ? ['sent','cancel']
+                : d.state === 'action' && !['offer_reply','application','funding'].includes(d.kind) ? ['complete','cancel']
+                : d.state === 'done' || d.state === 'cancelled' ? ['reopen'] : [])
+                .filter(transition => transition !== 'reopen' || d.can_reopen)
+                .map(transition => <Button key={transition} className={touch} size="sm" variant="outline"
+                  disabled={busy || (['sent','confirmed'].includes(transition) && !editing.evidence.trim())}
+                  onClick={async () => {
+                    if (await patch({transition, evidence: blank(editing.evidence) ?? undefined,
+                      ...(transition === 'reopen' && editing.due_on !== (d.due_on ?? '') && {due_on: blank(editing.due_on)})})) setEditing(null);
+                  }}>{t(k(`item_transition.${transition}`))}</Button>)}
               <Button className={touch} size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(null)}>{t(k('cancel'))}</Button>
             </div>
           </div>}
@@ -195,13 +255,27 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
         : <p className="text-sm text-muted-foreground">{t(k('no_deadlines'))}</p>}
       {editable && <Disclosure title={t(k('add_deadline'))}>
         <div className="grid gap-3 md:grid-cols-3">
-          <Field label={t(k('deadline_kind_label'))}><Select ariaLabel={t(k('deadline_kind_label'))} disabled={!editable} value={deadline.kind} onChange={v => setDeadline(d => ({ ...d, kind: v }))} options={DEADLINE_FORM_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
+          <Field label={t(k('deadline_kind_label'))}><Select ariaLabel={t(k('deadline_kind_label'))} disabled={!editable} value={deadlineKind} onChange={v => setDeadline(d => ({ ...d, kind: v }))} options={DEADLINE_FORM_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
           <Field label={t(k('deadline_label'))}><Input className={touch} disabled={!editable} value={deadline.label} onChange={e => setDeadline(d => ({ ...d, label: e.target.value }))} /></Field>
           <DateField ctx={ctx} label={t(k('due_on'))} disabled={!editable} value={deadline.due_on} onChange={value => setDeadline(d => ({ ...d, due_on: value }))} />
         </div>
+        {(deadlineKind === 'supplement' || deadlineKind === 'offer_reply') &&
+          <Field label={t(k('item_evidence'))}><Textarea maxLength={1000} value={deadline.evidence}
+            onChange={e => setDeadline(d => ({...d, evidence: e.target.value}))} /></Field>}
         <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="h-4 w-4 accent-primary" disabled={!editable} checked={deadline.create_task} onChange={e => setDeadline(d => ({ ...d, create_task: e.target.checked }))} />{t(k('create_task'))}</label>
-          <Button className={touch} size="sm" variant="outline" disabled={busy || !deadline.due_on || !editable} onClick={async () => { if (await run('deadline.add', { application_id: a.id, kind: deadline.kind, label: blank(deadline.label), due_on: deadline.due_on, create_task: deadline.create_task }, 'saved')) setDeadline({ kind: 'application', label: '', due_on: '', create_task: false }); }}>{t(k('add_deadline'))}</Button>
+          {deadlineKind !== 'supplement' && deadlineKind !== 'offer_reply' && deadlineKind !== 'meeting' &&
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="h-4 w-4 accent-primary" disabled={!editable} checked={deadline.create_task} onChange={e => setDeadline(d => ({ ...d, create_task: e.target.checked }))} />{t(k('create_task'))}</label>}
+          <Button className={touch} size="sm" variant="outline"
+            disabled={busy || !editable || (['supplement','offer_reply'].includes(deadlineKind) ? !deadline.evidence.trim() : !deadline.due_on)}
+            onClick={async () => {
+              const needsEvidence = ['supplement', 'offer_reply'].includes(deadlineKind);
+              const saved = await run('item.create', {
+                application_id: a.id, expected_revision: a.revision, kind: deadlineKind,
+                label: blank(deadline.label), due_on: blank(deadline.due_on),
+                ...(needsEvidence ? {evidence: deadline.evidence.trim()} : {create_task: deadline.create_task}),
+              }, 'saved');
+              if (saved) setDeadline(newItem);
+            }}>{t(k('add_deadline'))}</Button>
         </div>
       </Disclosure>}
     </section>

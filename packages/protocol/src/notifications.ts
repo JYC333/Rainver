@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { RunStatus } from "./runOrchestration.js";
 import type { KeyboardShortcutPreference } from "./auth.js";
-import type { MessageOut } from "./memorySessions.js";
+import type { MessageActionPreview, MessageOut } from "./memorySessions.js";
 import type { ReaderAppearance } from "./reader.js";
 
 export type WechatConnectorStatus = "disconnected" | "awaiting_message" | "connected";
@@ -405,7 +405,7 @@ export const ROOM_MESSAGE_PROJECTION = 2;
  */
 export type PersonalAccountContinuedModelPage = PersonReadEntryRequest & { model_page: "continued" };
 
-export type PersonalAssistantTurnReceipt = { run_id: string };
+export type PersonalAssistantTurnReceipt = { run_id: string } | { status: "changed" | "queued" | "failed" | "withdrawn" };
 
 /**
  * A Space whose rows the personal Assistant may give its model now: one the
@@ -430,9 +430,22 @@ export interface PersonalAssistantModelSource {
 export const PERSONAL_ASSISTANT_PUBLIC_FAILURE_CODES = ["model_route_unsettled"] as const;
 export type PersonalAssistantPublicFailureCode = (typeof PERSONAL_ASSISTANT_PUBLIC_FAILURE_CODES)[number];
 
+export interface PersonalAssistantThread {
+  project?: { id:string; space_id:string; name:string } | null;
+  source_id?: string | null;
+  primary?: boolean;
+  busy?: boolean;
+  session_id: string;
+  created_at: string;
+}
+
 export interface PersonalAssistantConversation {
+  participants?: { revision: string; chair: string; members: string[]; invitation_names?: string[] };
+  queue?: Array<{ request_id: string; recipient?: string; text: string; status: "queued" | "failed" }>;
   session_id?: string;
-  messages: Array<{ id: string; role: "user" | "assistant"; content: string; input_parts?: MessageOut["input_parts"]; awaiting_answer?: true; account_reads?: PersonalAccountReadDisplay[] }>;
+  messages: Array<{ id: string; participant?: string; role: "user" | "assistant"; content: string; input_parts?: MessageOut["input_parts"]; awaiting_answer?: true; account_reads?: PersonalAccountReadDisplay[];
+    /** The person's own decision cards the turn drafted (an Information follow card), under its reply. Only theirs. */
+    action_previews?: MessageActionPreview[] }>;
   has_older: boolean;
   busy: boolean;
   failed: boolean;

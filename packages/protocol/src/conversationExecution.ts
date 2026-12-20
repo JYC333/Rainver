@@ -193,6 +193,7 @@ export const ConversationExecutionPreflightResponseSchema = z.object({
 export type ConversationExecutionPreflightResponse = z.infer<typeof ConversationExecutionPreflightResponseSchema>;
 
 export const ConversationExecutionInitializeRequestSchema = z.object({
+  chair_agent_id: IdSchema.optional(),
   participant_agent_ids: z.array(IdSchema).min(1).optional(),
   participant_changes: z.array(z.object({agent_id:IdSchema,participating:z.boolean()}).strict()).optional(),
   participants_revision: z.string().optional(),

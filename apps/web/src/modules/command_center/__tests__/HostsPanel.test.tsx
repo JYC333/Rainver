@@ -70,7 +70,7 @@ describe('HostsPanel', () => {
     expect(within(list).getByRole('button', { name: /Built-in sandbox/ })).toHaveAttribute('aria-current', 'true')
     expect(await screen.findByText('ACP health passed')).toBeInTheDocument()
     expect(screen.getByText(/Selected version/)).toBeInTheDocument()
-    expect(screen.getByText(/every Run is isolated in its own namespace/)).toBeInTheDocument()
+    expect(screen.getByText(/every piece of Agent work is isolated in its own namespace/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Revoke' })).toBeNull()
 
     fireEvent.click(within(list).getByRole('button', { name: /Laptop/ }))
@@ -282,17 +282,32 @@ describe('HostsPanel', () => {
   // Do not describe it as having no controls of its own.
   it('describes the built-in host as isolated, and names the capacity it runs at', async () => {
     renderPanel()
-    expect(await screen.findByText(/every Run is isolated in its own namespace/)).toBeInTheDocument()
-    expect(screen.getByText(/up to 3 runs execute at once/)).toBeInTheDocument()
+    expect(await screen.findByText(/every piece of Agent work is isolated in its own namespace/)).toBeInTheDocument()
+    expect(screen.getByText(/up to 3 Agents work at once/)).toBeInTheDocument()
   })
 
-  it('explains that native login is optional for ACP models but a signed-in Server account is shared', async () => {
-    // A native account is not a prerequisite for every ACP model, but a signed-in
-    // Server copy is usable by everyone authorized to run Agents there.
+  it('says a signed-in Server account is shared by everyone who may run Agents there', async () => {
+    vi.mocked(hostsApi.serverRuntimeProvisioning).mockResolvedValue({
+      host_id: SERVER_HOST.id,
+      runtime_key: 'opencode',
+      installation: { state: 'ready', desired_version: '1.2.3', installed_version: '1.2.3', active_version: '1.2.3', error: null, attempts: 1 },
+      native_account: { installation_id: 'managed:1.2.3', logged_in: true, accounts: null },
+    })
     renderPanel()
-    expect(await screen.findByText(/ACP models may still work without an account/)).toBeInTheDocument()
-    expect(screen.getByText(/If signed in, this account is instance-wide: every person authorized to run Agents on the Server Runtime can use it\./))
-      .toBeInTheDocument()
+    expect(await screen.findByText(/instance-wide OpenCode login .*shared by everyone who may run Agents there/)).toBeInTheDocument()
+  })
+
+  it('does not call a Server account shared when its CLI version keeps it from Agents', async () => {
+    vi.mocked(hostsApi.serverRuntimeProvisioning).mockResolvedValue({
+      host_id: SERVER_HOST.id,
+      runtime_key: 'opencode',
+      installation: { state: 'ready', desired_version: '2.5.1', installed_version: '2.5.1', active_version: '2.5.1', error: null, attempts: 1 },
+      native_account: { installation_id: 'managed:2.5.1', logged_in: null, accounts: null, login_unshareable: true },
+    })
+    renderPanel()
+    expect(await screen.findByText(/Recommended: use a model service/)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Model services' })).toBeInTheDocument()
+    expect(screen.queryByText(/instance-wide OpenCode login/)).toBeNull()
   })
 
   it('lets an administrator upgrade and roll back Server OpenCode through the shared Host controls', async () => {

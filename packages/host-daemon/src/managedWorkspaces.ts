@@ -1,4 +1,5 @@
-import { lstat, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, lutimes, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ensureGitRepository } from "@rainver/folder-read";
 import { configDir } from "./config.js";
@@ -24,30 +25,97 @@ async function realDirectory(path: string): Promise<boolean> {
 // Vendor downloads/catalogs only. Sessions, SQLite (including WAL/SHM), login,
 // skills, installed-plugin registration and user work never enter this list.
 const PROFILE_CACHES = {
-  codex_cli: [
-    [".codex", "cache", "remote_plugin_catalog"],
-    [".codex", "cache", "codex_apps_tools"],
-    [".codex", "cache", "codex_apps_server_info"],
-    [".codex", "plugins", "cache", "openai-curated-remote"],
-  ],
+  codex_cli: {
+    home: ".codex",
+    downloads: [
+      ["cache", "remote_plugin_catalog"],
+      ["cache", "codex_apps_tools"],
+      ["cache", "codex_apps_server_info"],
+      ["plugins", "cache", "openai-curated-remote"],
+    ],
+    catalog: ["models_cache.json"],
+  },
+  claude_code: {
+    home: ".claude",
+    downloads: [],
+    catalog: ["plugins", "plugin-directory-cache-v2.json"],
+  },
 } as const;
 
-async function trimProfileCaches(archive: string): Promise<void> {
-  if (!await realDirectory(archive)) return;
-  for (const [runtime, paths] of Object.entries(PROFILE_CACHES)) {
-    const runtimeRoot = join(archive, runtime);
+async function trimCatalog(home: string, parts: readonly string[], idleBefore?: number): Promise<void> {
+  const path = join(home, ...parts);
+  if (!await realDirectory(dirname(path))) return;
+  const before = await lstat(path).catch(() => null);
+  if (!before?.isFile() || before.nlink !== 1 || before.size > 16 * 1024 * 1024
+    || (idleBefore !== undefined && before.mtimeMs >= idleBefore)) return;
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const current = await file.stat();
+    if (current.ino !== before.ino || current.dev !== before.dev || current.size !== before.size) return;
+    const catalog = JSON.parse(await file.readFile("utf8"));
+    const known = parts.length === 1
+      ? Array.isArray(catalog?.models) && typeof catalog.fetched_at === "string" && "client_version" in catalog
+      : Array.isArray(catalog?.listings) && "schemaVersion" in catalog && "fetchedAt" in catalog;
+    if (known && (await lstat(path)).ctimeMs === before.ctimeMs) await rm(path, { force: true });
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  } finally {
+    await file.close();
+  }
+}
+
+const PROFILE_IDLE_MS = 24 * 60 * 60 * 1000;
+const profileUsers = new Map<string, number>();
+
+/** Join the lifecycle queue before materialization so a launch cannot race a
+ * trim already in progress. Shared readers each own a release. Unsettled
+ * process groups keep their hold alongside the other execution leases. */
+export function holdProfileCaches(providerRoot: string): Promise<() => void> {
+  return lifecycle(async () => {
+    profileUsers.set(providerRoot, (profileUsers.get(providerRoot) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      void lifecycle(async () => {
+        const count = profileUsers.get(providerRoot)!;
+        if (count > 1) {
+          profileUsers.set(providerRoot, count - 1);
+          return;
+        }
+        // Writes to nested session files do not update the provider directory.
+        // Record last use on the directory itself without adding vendor files.
+        const now = new Date();
+        await lutimes(providerRoot, now, now).catch(() => undefined);
+        profileUsers.delete(providerRoot);
+      });
+    };
+  });
+}
+
+async function trimProfileCaches(profile: string, idleBefore?: number): Promise<void> {
+  if (!await realDirectory(profile)) return;
+  for (const [runtime, cache] of Object.entries(PROFILE_CACHES)) {
+    const runtimeRoot = join(profile, runtime);
     if (!await realDirectory(runtimeRoot)) continue;
     for (const provider of await readdir(runtimeRoot, { withFileTypes: true })) {
       if (!provider.isDirectory()) continue;
       const providerRoot = join(runtimeRoot, provider.name);
-      for (const parts of paths) {
-        let target = providerRoot;
+      if (idleBefore !== undefined && (profileUsers.has(providerRoot)
+        || (await lstat(providerRoot)).mtimeMs >= idleBefore)) continue;
+      const home = join(providerRoot, cache.home);
+      if (!await realDirectory(home) || (idleBefore !== undefined && (await lstat(home)).mtimeMs >= idleBefore)) continue;
+      await trimCatalog(home, cache.catalog, idleBefore);
+      for (const parts of cache.downloads) {
+        let target = home;
         let safe = true;
         for (const part of parts) {
           target = join(target, part);
           if (!await realDirectory(target)) { safe = false; break; }
         }
-        if (safe) await rm(target, { recursive: true, force: true });
+        if (safe && (idleBefore === undefined || (await lstat(target)).mtimeMs < idleBefore)) {
+          await rm(target, { recursive: true, force: true });
+        }
       }
     }
   }
@@ -301,7 +369,7 @@ async function sweepAllArchives(now: Date): Promise<number> {
   // The archived profile tree sits at the config root.
   let removed = await sweepArchivesIn(configDir(), now, true);
   const agentsRoot = join(configDir(), "agents");
-  const agents = await readdir(agentsRoot, { withFileTypes: true }).catch(() => []);
+  const agents = await realDirectory(agentsRoot) ? await readdir(agentsRoot, { withFileTypes: true }).catch(() => []) : [];
   for (const agent of agents) {
     if (!agent.isDirectory() || !UUID_LIKE.test(agent.name)) continue;
     removed += await sweepArchivesIn(join(agentsRoot, agent.name, "direct"), now);
@@ -313,7 +381,18 @@ async function sweepAllArchives(now: Date): Promise<number> {
     if (!await realDirectory(profilesRoot)) continue;
     for (const kind of await readdir(profilesRoot, { withFileTypes: true }).catch(() => [])) {
       if (!kind.isDirectory()) continue;
-      removed += await sweepArchivesIn(join(profilesRoot, kind.name), now, true);
+      const base = join(profilesRoot, kind.name);
+      removed += await sweepArchivesIn(base, now, true);
+      if (kind.name !== "workspace") continue;
+      // Yield the queue between containers so launches need not wait for a
+      // full scan. Recheck the path inside the queue after archive/reset.
+      for (const entry of await readdir(base, { withFileTypes: true }).catch(() => [])) {
+        if (!entry.isDirectory() || !UUID_LIKE.test(entry.name)) continue;
+        await lifecycle(async () => {
+          if (!await realDirectory(profilesRoot) || !await realDirectory(base)) return;
+          await trimProfileCaches(join(base, entry.name), now.getTime() - PROFILE_IDLE_MS);
+        });
+      }
     }
   }
   removed += await sweepArchivesIn(join(configDir(), "conversations"), now);

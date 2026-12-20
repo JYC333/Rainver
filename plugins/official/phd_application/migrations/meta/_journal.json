@@ -41,6 +41,13 @@
       "version": "7",
       "when": 1796143944046,
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "tag": "0006_application_items_and_follow_up",
+      "version": "7",
+      "when": 1797101196900,
+      "breakpoints": true
     }
   ],
   "version": "7",

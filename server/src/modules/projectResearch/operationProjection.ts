@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Queryable } from "../routeUtils/common.js";
 import { isUniqueViolation, HttpError, objectValue, optionalString, withQueryableTransaction } from "../routeUtils/common.js";
 import { ProjectOperationService } from "../projects/projectOperationService.js";
+import type { ResearchHistoryRange } from "./researchHistoryCoverage.js";
 
 /**
  * Durable Project Research operation projection and persistence helpers.
@@ -104,7 +105,7 @@ export interface ResearchOperationState {
     to: string | null;
   };
   history: { mode: HistoryMode | null; from: string | null; to: string | null; max_items: number | null };
-  coverage_ranges?: Array<{ from: string; to: string; operation_id: string; status: "pending" | "completed" | "partial" }>;
+  coverage_ranges?: ResearchHistoryRange[];
   watermark: { before: string | null; after: string | null; overlap_hours: number };
   source_item_ids: string[];
   current_stage: ResearchStage;

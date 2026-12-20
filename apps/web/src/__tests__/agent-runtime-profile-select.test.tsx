@@ -22,6 +22,7 @@ vi.mock('sonner', () => ({ toast: toastMock }))
 
 vi.mock('../api/client', () => ({
   agentsApi: {
+    checkRuntimeTrial: () => new Promise(() => {}),
     get: getMock,
     update: vi.fn(),
     updateConfig: vi.fn(),
@@ -52,6 +53,13 @@ vi.mock('../api/client', () => ({
   },
   providersApi: {
     list: vi.fn(async () => []),
+    usable: vi.fn(async () => [{
+      id: 'prov-1', name: 'Prov', provider_type: 'openai', enabled: true, default_model: 'gpt-4o', available_models: ['gpt-4o'], updated_at: 't',
+      claude_compatible_base_url: null, openai_compatible_base_url: 'https://gateway.example/v1', has_subscription: false,
+    }]),
+    models: vi.fn(async () => ({ models: ['gpt-4o', 'gpt-4.1'], source: 'live' })),
+    vendors: vi.fn(async () => [{ id: 'openai', protocol: 'openai_completions' }]),
+    presets: vi.fn(async () => []),
   },
 }))
 
@@ -71,7 +79,6 @@ vi.mock('../modules/agents/ConfigCards', () => ({
   InputsView: () => null, OutputsView: () => null, ScheduleView: () => null, SafetyView: () => null,
 }))
 vi.mock('../modules/agents/AssistantSettingsPanel', () => ({ default: () => null }))
-vi.mock('../modules/providers/ProviderSelector', () => ({ default: () => <div data-testid="provider-selector" /> }))
 vi.mock('react-router-dom', async (orig) => ({
   ...(await orig<typeof import('react-router-dom')>()),
   useParams: () => ({ agentId: 'a1' }),
@@ -159,16 +166,16 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     expect(await screen.findByRole('option', { name: 'Cursor' })).toBeInTheDocument()
     // OpenCode is the one runtime whose contract admits a Provider binding.
     await userEvent.click(screen.getByRole('option', { name: 'OpenCode' }))
-    expect(screen.getByRole('button', { name: 'Backend mode' })).toBeInTheDocument()
-    expect(screen.queryByTestId('provider-selector')).toBeNull()
-    await userEvent.click(screen.getByRole('button', { name: 'Backend mode' }))
-    await userEvent.click(screen.getByRole('option', { name: 'Rainver ModelProvider proxy' }))
-    expect(screen.getByTestId('provider-selector')).toBeInTheDocument()
+    await userEvent.click(await screen.findByRole('button', { name: 'Model source' }))
+    await userEvent.click(screen.getByRole('option', { name: /Prov \(openai\)/ }))
+    expect(await screen.findByRole('button', { name: 'Model' })).toHaveTextContent('gpt-4o')
     await userEvent.click(screen.getByRole('button', { name: 'Runtime' }))
     await userEvent.click(screen.getByRole('option', { name: 'Cursor' }))
-    // A registry agent runs on its own login: no provider selector.
-    expect(screen.queryByTestId('provider-selector')).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Backend mode' })).toBeNull()
+    // A registry agent runs on its own login: the service and its model go, and the page says so.
+    expect(screen.getByText(/Cursor uses only its own account, so the model service was removed/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Model' })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'Model source' }))
+    expect(screen.queryByRole('option', { name: /Prov/ })).toBeNull()
   })
 
   it('keeps ModelProvider mode when the execution target is a paired Host', async () => {
@@ -197,10 +204,8 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Execution host' }))
     await userEvent.click(await screen.findByRole('option', { name: 'Laptop · online' }))
 
-    expect(await screen.findByRole('button', { name: 'Backend mode' })).toHaveTextContent('Rainver ModelProvider proxy')
-    expect(screen.queryByText(/switched back to runtime-native mode/i)).toBeNull()
-    expect(screen.getByTestId('provider-selector')).toBeInTheDocument()
-
+    expect(await screen.findByRole('button', { name: 'Model source' })).toHaveTextContent('Prov (openai)')
+    expect(screen.queryByText(/the model service was removed/i)).toBeNull()
     await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
     await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p1', expect.objectContaining({
       backend_mode: 'model_provider',
@@ -215,8 +220,10 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     // with 422, so the composer must not present it as a choice at all.
     await openRuntimeTab()
     await userEvent.click(await screen.findByRole('option', { name: 'Claude Code' }))
-    expect(screen.queryByRole('button', { name: 'Backend mode' })).toBeNull()
-    expect(screen.queryByTestId('provider-selector')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Model source' })).toHaveTextContent('Own account on Server Runtime')
+    expect(screen.getByText('Claude Code uses only its own account; model services do not apply.')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Model source' }))
+    expect(screen.queryByRole('option', { name: /Prov/ })).toBeNull()
   })
 
   it('keeps the way out of provider mode when the runtime catalog fails to load', async () => {
@@ -234,9 +241,8 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     await openAdvancedRuntime()
 
     expect(await screen.findByText(/runtime catalog could not be loaded/i)).toBeInTheDocument()
-    expect(screen.getByText(/Switch this Profile back to the runtime native account/)).toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: 'Backend mode' }))
-    await userEvent.click(screen.getByRole('option', { name: 'Runtime native account' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Model source' }))
+    await userEvent.click(screen.getByRole('option', { name: /own account/i }))
 
     await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
     await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p1', expect.objectContaining({
@@ -257,7 +263,8 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
     await openAdvancedRuntime()
     // The binding is read from `provider_binding`; a Provider whose name is not in the view is named generically, never by id.
-    expect(await screen.findByText('Saved provider binding: ModelProvider · gpt-4o')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Model source' })).toHaveTextContent('Prov (openai)')
+    expect(await screen.findByRole('button', { name: 'Model' })).toHaveTextContent('gpt-4o')
     expect(screen.queryByText(/prov-1/)).toBeNull()
   })
 
@@ -315,7 +322,7 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     expect(updateRuntimeProfileMock).not.toHaveBeenCalled()
   })
 
-  it('saves the model typed into the Model field of a provider-bound Profile', async () => {
+  it('offers one model choice for a service: listed, or typed in the same place', async () => {
     listRuntimeProfilesMock.mockResolvedValue([{
       id: 'p1', agent_id: 'a1', name: 'Proxied', runtime_key: 'opencode', runtime_config_json: {}, runtime_policy_json: {},
       backend_mode: 'model_provider', model: null,
@@ -325,13 +332,14 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     }])
     render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
     await openAdvancedRuntime()
-    const model = await screen.findByPlaceholderText('claude-sonnet-4-6')
-    expect(model).toHaveValue('gpt-4o')
-    await userEvent.clear(model)
-    await userEvent.type(model, 'gpt-4.1')
+    await userEvent.click(await screen.findByRole('button', { name: 'Model' }))
+    await userEvent.click(screen.getByRole('option', { name: 'Enter another model…' }))
+    const model = screen.getByRole('textbox', { name: 'Model' })
+    expect(model).toHaveValue('')
+    await userEvent.type(model, 'gpt-5-preview')
     await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
     await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p1', expect.objectContaining({
-      model_provider_id: 'prov-1', model_name: 'gpt-4.1',
+      model_provider_id: 'prov-1', model_name: 'gpt-5-preview',
     }), undefined, expect.any(Function)))
   })
 
@@ -383,7 +391,7 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       expect(await screen.findByDisplayValue('Their name')).toBeInTheDocument()
       // Said to be reloaded only once the reread showed the saved values.
       await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('Reloaded with the saved values')))
-      expect(screen.getByPlaceholderText('claude-sonnet-4-6')).toHaveValue('gpt-4.1')
+      expect(await screen.findByRole('button', { name: 'Model' })).toHaveTextContent('gpt-4.1')
       expect(updateRuntimeProfileMock).toHaveBeenCalledTimes(1)
       // A save after the reload is based on what the other session saved.
       await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
@@ -525,13 +533,13 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
 
     render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
     await openAdvancedRuntime()
-    expect(await screen.findByRole('button', { name: 'Backend mode' })).toHaveTextContent('Rainver ModelProvider proxy')
-    expect(screen.queryByText(/does not support a Rainver ModelProvider binding/)).toBeNull()
+    expect(await screen.findByRole('button', { name: 'Model source' })).toHaveTextContent('Prov (openai)')
+    expect(screen.queryByText(/cannot use a model service/)).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
 
     resolveCatalog!({ items: CATALOG })
-    expect(await screen.findByTestId('provider-selector')).toBeInTheDocument()
-    expect(screen.queryByText(/does not support a Rainver ModelProvider binding/)).toBeNull()
+    expect(await screen.findByRole('button', { name: 'Model' })).toHaveTextContent('gpt-4o')
+    expect(screen.queryByText(/cannot use a model service/)).toBeNull()
   })
 
   it('keeps a saved profile on a runtime that has left the catalog', async () => {
@@ -756,10 +764,10 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       expect(host()).toHaveTextContent('Server Runtime')
       expect(host()).not.toHaveTextContent('Laptop')
       expect(screen.getByRole('button', { name: 'Runtime' })).toHaveTextContent('OpenCode')
-      expect(screen.getByRole('button', { name: 'Backend mode' })).toHaveTextContent(
-        profile.backend_mode === 'model_provider' ? 'Rainver ModelProvider proxy' : /native/i,
+      expect(screen.getByRole('button', { name: 'Model source' })).toHaveTextContent(
+        profile.backend_mode === 'model_provider' ? 'Prov (openai)' : /own account/i,
       )
-      expect(screen.queryByText(/switched back to runtime-native mode/i)).toBeNull()
+      expect(screen.queryByText(/the model service was removed/i)).toBeNull()
       await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
       await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', profile.id, expect.objectContaining({
         runtime_key: 'opencode', backend_mode: profile.backend_mode, execution_host_id: 'host-server',
@@ -771,7 +779,7 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       { name: 'Profile A → B', reseed: async () => { await chooseProfile(/Native · opencode/) }, profile: PROFILE_B },
       { name: 'Profile A → B → A', reseed: async () => {
         await chooseProfile(/Native · opencode/)
-        await waitFor(() => expect(screen.getByRole('button', { name: 'Backend mode' })).not.toHaveTextContent('ModelProvider'))
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Model source' })).not.toHaveTextContent('Prov (openai)'))
         await chooseProfile(/Proxied · default/)
       }, profile: PROFILE_A },
       { name: 'the right lost, then regained', reseed: async () => {
@@ -885,14 +893,14 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     /** Runtime → OpenCode on the Laptop, then the proxied backend, which Claude Code would reset. */
     async function chooseProxiedOpenCode() {
       await choose('Runtime', 'OpenCode')
-      await choose('Backend mode', 'Rainver ModelProvider proxy')
+      await choose('Model source', 'Prov (openai)')
     }
     async function expectProxiedOpenCode() {
       expect(host()).toHaveTextContent('Laptop')
       expect(runtime()).toHaveTextContent('OpenCode')
       expect(screen.getByRole('button', { name: 'Runtime installation' })).toHaveTextContent('native-oc:1')
-      expect(screen.getByRole('button', { name: 'Backend mode' })).toHaveTextContent('Rainver ModelProvider proxy')
-      expect(screen.queryByText(/switched back to runtime-native mode/i)).toBeNull()
+      expect(screen.getByRole('button', { name: 'Model source' })).toHaveTextContent('Prov (openai)')
+      expect(screen.queryByText(/the model service was removed/i)).toBeNull()
     }
     async function chooseFolder() { await choose('Default Folder (optional)', 'Use a Project Folder by default') }
     async function expectFolder() {

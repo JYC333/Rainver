@@ -1,10 +1,12 @@
 import { registerPersonalAssistantRoutes } from "./personalAssistantRoutes.js";
+import { registerRuntimeTrialRoutes } from "./runtimeTrialRoutes.js";
 import { registerOperationAdapters, type OperationAdapterRoute } from "../systemActions/operations/routeAdapter.js";
 import { conversationAutoContinueAllowed, conversationModelSwitchAllowed } from "../sessions/conversationQuotaPolicy.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { PgSessionRepository } from "../sessions/repository.js";
 import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
+import { conversationBackendChange } from "../sessions/conversationBackendChange.js";
 import { directProjectConversationDefault, isDraftDirectConversation } from "../sessions/conversationDefaults.js";
 import {
   resolveIdentity as resolveRouteIdentity,
@@ -57,6 +59,7 @@ export const AGENT_OPERATION_ROUTES: readonly OperationAdapterRoute[] = [
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   registerPersonalAssistantRoutes(app, context.config);
+  registerRuntimeTrialRoutes(app, context);
   const agentRepository = () => PgAgentRepository.fromConfig(context.config);
   // The Agent detail page's reads. The generic read keeps managed Assistants
   // out; their detail uses the Assistant's own read boundary instead of
@@ -152,6 +155,16 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   registerPersonReadRoute(app, runtimeDefaultPersonRead, (request, reply) => resolveIdentity(context, request, reply),
     () => dbPool(context.config));
 
+  // What a creation without its own source would be bound to right now, in the caller's Space.
+  app.get("/api/v1/agents/runtime-default/target", async (request, reply) => {
+    const identity = await resolveIdentity(context, request, reply);
+    if (!identity) return reply;
+    try {
+      return reply.send(await agentRepository().getSpaceAgentRuntimeDefaultTarget(identity.spaceId));
+    } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
 
   // A managed Assistant's soft settings. `?project_id=` names a Project's
   // Assistant; without it, the Space's own. The read answers whether the
@@ -259,9 +272,10 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (!directAgent && !roomParticipant?.rows[0]?.present) {
       return reply.code(404).send({ detail: "Agent not found" });
     }
-    const repository = new PgConversationBackendRepository(dbPool(context.config));
+    const repository = new PgConversationBackendRepository(dbPool(context.config), context.config);
     const [options, binding, sessionConfig] = await Promise.all([
-      repository.listOptionsForSession(identity.spaceId, identity.userId, agentId, projectId, sessionId),
+      repository.listOptionsForSession(identity.spaceId, identity.userId, agentId, projectId, sessionId,
+        routeQuery(request).catalog === "local" ? "local" : "live"),
       sessionId
         ? repository.findBinding(identity.spaceId, identity.userId, sessionId, agentId)
         : Promise.resolve(null),
@@ -286,7 +300,11 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         });
       }
     }
+    const change = sessionId ? await conversationBackendChange(dbPool(context.config), {
+      spaceId: identity.spaceId, userId: identity.userId, sessionId, agentId,
+    }) : null;
     return reply.send({
+      ...(change ? { backend_change: change } : {}),
       options, binding, session_config: sessionConfig, allow_quota_model_switch: allowSwitch, allow_quota_auto_continue: allowContinue,
       ...(projectDraft ? { project_draft: true } : {}),
     });

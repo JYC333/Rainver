@@ -1,3 +1,6 @@
+import { participantInstruction, prepareParticipantInstruction, type ParticipantChoices } from './participantInstruction'
+import { sessionsApi } from '../../api/client'
+import { Select } from '../../components/ui/select'
 import { roomVoiceDestination } from './roomVoiceDestination'
 import { roomSendWasRefused } from '../../api/rooms'
 import { usePeriodicRefresh } from '../../hooks/usePeriodicRefresh'
@@ -7,10 +10,10 @@ import { sessionEpoch } from '../../lib/sessionResidue'
 import { useConversationSettings } from './useConversationSettings'
 import type { ConversationExecutionPreflightProps } from './ConversationExecutionPreflight'
 import {ConversationUsage} from './ConversationUsage'
-import { messageRunIds, currentRoomActivity, delegatedChildren, isTerminalRunStatus, roomLiveRunAnchors, roomTurnGroups, retryBatchRunIds, roomRetryBlock } from './roomTimeline'
+import { messageRunIds, currentRoomActivity, delegatedChildren, handledFailures, isTerminalRunStatus, roomLiveRunAnchors, roomTurnGroups, retryBatchRunIds, roomRetryBlock } from './roomTimeline'
 import { planTurnSummaries, useBusyChangeSets, useMergeHolds, usePresentedChanges } from './turnWorkspacePresentation'
 import { TurnWorkspaceSummary } from './TurnWorkspaceSummary'
-import { ConversationPendingWork } from './ConversationPendingWork'
+import { ConversationPendingWork, useConversationPendingWork } from './ConversationPendingWork'
 import {WorkspaceIntegrationNotice,isWorkspaceIntegrationNotice} from './WorkspaceIntegrationNotice'
 import { ConversationFilePreview } from "./ConversationFilePreview"
 import { MarkdownOutputScope } from "../../components/ai-elements/markdownFileContext"
@@ -18,6 +21,7 @@ import { useAttentionViewing } from '../agent_work/AgentAttentionProvider'
 import { useLocalActivityReporter } from '../agent_work/useLocalActivity'
 import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
 import { ConversationScope, useConversationScope } from './ConversationScope'
+import { localizedWorkspaceReason } from './ConversationEnvironmentSummary'
 import {
   conversationPageTicket,
   invalidateConversationPages,
@@ -41,6 +45,7 @@ import type {
   ThreadReferencePick,
   ChatActionPreview,
   ConversationBackendCatalog,
+  ConversationBackendIdentity,
   OpenRoomDiscussionRequest,
   QueuedRoomMessage,
   RoomConversation as RoomConversationRecord,
@@ -61,6 +66,7 @@ import { MessageResponse } from '../../components/ai-elements/message'
 import { AwaitingAnswerMarker } from './AwaitingAnswerMarker'
 import { ConversationTurn } from './ConversationTurn'
 import { messageOutputRef, readBackTurnState, settledTurn } from './settledTurn'
+import { runFailureText, turnFailure } from './runFailureText'
 import {
   RoomMessageComposer,
   emptyRoomMessageComposerValue,
@@ -69,11 +75,14 @@ import {
 import { roomSendDecision } from './roomSendDecision'
 import {
   ConversationAgentSessionConfigs,
+  isModelListTemporarilyUnavailable,
   mergeSessionConfig,
+  sessionConfigKey,
   type SessionConfigSelection,
 } from './ConversationSessionConfig'
+import { isTransientCatalogReadFailure, useBoundedModelListRecovery } from './useModelListRecovery'
 import { ConversationComposer } from './ConversationComposer'
-import { ROOM_LIVE_INPUT_CHOICE_REQUIRED, ROOM_LIVE_INPUT_TARGET_UNAVAILABLE, type ConversationInputPart, type RoomLiveInputCandidate, type RoomLiveTarget } from '@rainver/protocol'
+import { ROOM_LIVE_INPUT_CHOICE_REQUIRED, ROOM_LIVE_INPUT_TARGET_UNAVAILABLE, runNotice, type RunNotice, type ConversationInputPart, type RoomLiveInputCandidate, type RoomLiveTarget } from '@rainver/protocol'
 import { RoomLiveInputChoice, RoomLiveInputStatus, type RoomLiveDelivery } from './RoomLiveInputPanel'
 import { ConversationInputPartsView, type ConversationInputFileSource } from './ConversationInputComposer'
 import type { CurrentFileAttachment } from '../projects/ProjectFolderConversationContext'
@@ -294,7 +303,7 @@ export function ConversationSurface(props: ConversationSurfaceProps) {
   }, [permissionEpoch, props.roomId])
   const voiceContinuation = useVoiceContinuation()
   const voiceDestination = actionSpaceId && props.conversationId
-    ? roomVoiceDestination(actionSpaceId, props.roomId, props.conversationId,
+    ? roomVoiceDestination(actionSpaceId, props.detail?.room.project_id, props.roomId, props.conversationId,
       props.voiceTitle ?? props.detail?.room.title ?? i18n.t('conversation_ui.voice.open_original'))
     : null
   const previousRole = useRef(actionRole)
@@ -561,6 +570,8 @@ function ConversationSurfaceContent({
   // `loadMessages`. Do not pass an inline arrow. Every report would re-run
   // the effect, which re-reads and reports again, and the panel spins from
   // first paint.
+  const [chairState, setChairState] = useState<Pick<RoomConversationRecord, 'id' | 'chair_agent_id' | 'chair_unavailable'>>()
+  const [participantChoices, setParticipantChoices] = useState<ParticipantChoices>()
   const conversationUpdatedRef = useRef(onConversationUpdated)
   useEffect(() => { conversationUpdatedRef.current = onConversationUpdated }, [onConversationUpdated])
   const onSentRef = useRef(onSent)
@@ -805,6 +816,7 @@ function ConversationSurfaceContent({
     // instance's request, and reporting it would drag the surface back to the
     // conversation the person just left.
     if (page.conversation && page.conversation.id === conversationId) {
+      setChairState(page.conversation)
       conversationUpdatedRef.current?.(page.conversation)
     }
     setMessages(current =>
@@ -1073,6 +1085,7 @@ function ConversationSurfaceContent({
   const repliedRunIdsRef = useRef(repliedRunIds)
   repliedRunIdsRef.current = repliedRunIds
   const allDelegatedRunIds = delegatedChildren(messages, runs)
+  const handledRunIds = handledFailures(runs, allDelegatedRunIds)
 
   useEffect(() => {
     // A terminal Run this surface never streamed — it failed, was cancelled
@@ -1149,7 +1162,11 @@ function ConversationSurfaceContent({
     if (visible) setContinuation(null)
   }, [messages, continuation])
 
-  const managerAgentId = detail?.agent_members.find(member => member.role === 'manager')?.agent_id
+  const chair = chairState?.id === conversationId ? chairState : undefined
+  const managerAgentId = chair?.chair_unavailable ? undefined : chair?.chair_agent_id ??
+    detail?.agent_members.find(member => member.role === 'manager')?.agent_id
+  const choices = participantChoices?.sessionId === conversationId && participantChoices?.text === composer.text
+    ? participantChoices : undefined
   const roomAgents = detail?.agent_members.map(member => ({
     id: member.agent_id, name: member.agent_name, kind: member.agent_kind, status: member.status,
   })) ?? []
@@ -1193,11 +1210,19 @@ function ConversationSurfaceContent({
   }, [conversationId, scope.spaceId])
   const activeSettingsScope = useRef(scope)
   activeSettingsScope.current = scope
+  const settingsScopeKey = `${scope.spaceId ?? ''}:${scope.actionUserId ?? userId ?? ''}:${roomId}:${conversationId ?? 'draft'}:${scope.actionRole ?? ''}:${detail?.viewer_can_write ?? ''}:${readOnly}`
+  const activeSettingsScopeKey = useRef(settingsScopeKey)
+  activeSettingsScopeKey.current = settingsScopeKey
+  const backendCatalogSeqRef = useRef(0)
+  const savingSettingsRef = useRef(0)
+  savingSettingsRef.current = savingSettings
   useEffect(() => {
+    backendCatalogSeqRef.current += 1
+    backendCatalogsRef.current = {}
     setBackendErrors({})
     setLoadedBackendCatalogs({})
     setSessionConfig({})
-  }, [scope, conversationId, detail?.viewer_can_write, readOnly])
+  }, [scope, settingsScopeKey])
   const backendCatalogs = loadedBackendCatalogs
   const backendCatalogsRef = useRef(loadedBackendCatalogs)
   backendCatalogsRef.current = loadedBackendCatalogs
@@ -1260,6 +1285,69 @@ function ConversationSurfaceContent({
       : null
   }, [addressedAgentIds, backendCatalogs, inputParts, roomAgents])
 
+  const refreshBackendCatalogs = useCallback(async (signal?: AbortSignal, mode: 'local' | 'live' = 'live') => {
+    const agentIds = configurableAgentKey ? configurableAgentKey.split(':') : []
+    const requestedAgentIds = conversationId ? agentIds : []
+    if (requestedAgentIds.length === 0) return
+    const seq = ++backendCatalogSeqRef.current
+    const targetConversationId = conversationId
+    const targetScope = scope
+    const targetScopeKey = settingsScopeKey
+    const entries = await Promise.allSettled(requestedAgentIds.map(async agentId => ({
+      agentId,
+      catalog: await agentsApi.conversationBackends(agentId, { ...scope,
+        signal: mergeAbortSignals(scope.signal, signal),
+        ...(conversationId ? { sessionId: conversationId } : {}),
+        ...(mode === 'local' ? { catalog: 'local' as const } : {}),
+      }),
+    })))
+    if (
+      signal?.aborted
+      || scope.signal?.aborted
+      || backendCatalogSeqRef.current !== seq
+      || previousConversationId.current !== targetConversationId
+      || activeSettingsScope.current !== targetScope
+      || activeSettingsScopeKey.current !== targetScopeKey
+      || savingSettingsRef.current > 0
+    ) return
+    const previousCatalogs = backendCatalogsRef.current
+    const nextCatalogs: Record<string, ConversationBackendCatalog> = {}
+    const nextErrors: Record<string, string> = {}
+    const transientKept = new Set<string>()
+    entries.forEach((entry, index) => {
+      const agentId = requestedAgentIds[index]!
+      if (entry.status === 'fulfilled') {
+        nextCatalogs[agentId] = entry.value.catalog
+        return
+      }
+      const previous = previousCatalogs[agentId]
+      // Preserve same-scope recoverable catalog and unsaved edits across transient
+      // 5xx/network hiccups; definitive refusals (401/403/404/4xx) always clear state.
+      if (previous && isTransientCatalogReadFailure(entry.reason)) {
+        nextCatalogs[agentId] = previous
+        transientKept.add(agentId)
+        return
+      }
+      nextErrors[agentId] = errMsg(entry.reason)
+    })
+    setBackendErrors(nextErrors)
+    backendCatalogsRef.current = nextCatalogs
+    setLoadedBackendCatalogs(nextCatalogs)
+    setSessionConfig(current => Object.fromEntries(agentIds.map(agentId => {
+      if (transientKept.has(agentId)) return [agentId, current[agentId] ?? []]
+      const catalog = nextCatalogs[agentId]
+      if (!catalog) return [agentId, []]
+      const backend = catalog.binding ?? catalog.options.find(option => option.usable !== false)
+      const option = catalog.options.find(candidate => candidate.runtime_profile_id === backend?.runtime_profile_id)
+      const previous = previousCatalogs[agentId]
+      const previousBackend = previous?.binding ?? previous?.options.find(option => option.usable !== false)
+      const previousOptions = previous?.options.find(option => option.runtime_profile_id === previousBackend?.runtime_profile_id)?.session_config_options ?? []
+      const dirty = Boolean(previous) && current[agentId] !== undefined
+        && sessionConfigKey(current[agentId]!) !== sessionConfigKey(mergeSessionConfig(previousOptions, previous?.session_config ?? []))
+      return [agentId, mergeSessionConfig(option?.session_config_options ?? [], dirty ? current[agentId]! : catalog.session_config ?? [])]
+    })))
+  }, [configurableAgentKey, conversationId, scope, settingsScopeKey])
+
   useEffect(() => {
     const agentIds = configurableAgentKey ? configurableAgentKey.split(':') : []
     // A draft has no session boundary yet. The backend catalog endpoint
@@ -1270,39 +1358,37 @@ function ConversationSurfaceContent({
     // server has created the Conversation.
     const requestedAgentIds = conversationId ? agentIds : []
     if (requestedAgentIds.length === 0) {
+      backendCatalogSeqRef.current += 1
       setLoadedBackendCatalogs({})
       setBackendErrors({})
       setSessionConfig({})
       return
     }
-    let cancelled = false
-    Promise.allSettled(requestedAgentIds.map(async agentId => ({
-      agentId,
-      catalog: await agentsApi.conversationBackends(agentId, { ...scope,
-        ...(conversationId ? { sessionId: conversationId } : {}),
-      }),
-    }))).then(entries => {
-      if (cancelled) return
-      const fetched = Object.fromEntries(entries.flatMap(entry => entry.status === 'fulfilled' ? [[entry.value.agentId, entry.value.catalog]] : []))
-      setBackendErrors(Object.fromEntries(entries.flatMap((entry, index) => entry.status === 'rejected' ? [[requestedAgentIds[index]!, errMsg(entry.reason)]] : [])))
-      const previousCatalogs = backendCatalogsRef.current
-      setLoadedBackendCatalogs(fetched)
-      const catalogs = fetched
-      setSessionConfig(current => Object.fromEntries(agentIds.map(agentId => {
-        const catalog = catalogs[agentId]
-        const backend = catalog?.binding ?? catalog?.options.find(option => option.usable !== false)
-        const option = catalog?.options.find(candidate => candidate.runtime_profile_id === backend?.runtime_profile_id)
-        const previous = previousCatalogs[agentId]
-        const previousBackend = previous?.binding ?? previous?.options.find(option => option.usable !== false)
-        const previousOptions = previous?.options.find(option => option.runtime_profile_id === previousBackend?.runtime_profile_id)?.session_config_options ?? []
-        const dirty = current[agentId] !== undefined && JSON.stringify(current[agentId]) !== JSON.stringify(mergeSessionConfig(previousOptions, previous?.session_config ?? []))
-        return [agentId, mergeSessionConfig(option?.session_config_options ?? [], dirty ? current[agentId]! : catalog?.session_config ?? [])]
-      })))
-    }).catch(error => {
-      if (!cancelled) toast.error(errMsg(error))
+    const controller = new AbortController()
+    void refreshBackendCatalogs(controller.signal, settingsDraft.open ? 'live' : 'local').catch(error => {
+      if (!controller.signal.aborted) toast.error(errMsg(error))
     })
-    return () => { cancelled = true }
-  }, [configurableAgentKey, conversationId, executionReady, scope, settingsVersion, detail?.viewer_can_write, readOnly])
+    return () => controller.abort()
+  }, [configurableAgentKey, conversationId, executionReady, scope, settingsVersion, settingsDraft.open, detail?.viewer_can_write, readOnly, refreshBackendCatalogs])
+
+  const needsModelListRecovery = Boolean(
+    conversationId
+    && participantAgents.some(agent => {
+      const catalog = backendCatalogs[agent.id]
+      if (!catalog || backendErrors[agent.id]) return false
+      const backend = catalog.binding ?? catalog.options.find(option => option.usable !== false)
+      const option = catalog.options.find(candidate => candidate.runtime_profile_id === backend?.runtime_profile_id)
+      if (!option || option.usable === false) return false
+      const bound = Boolean(option.model_name) || option.model_sources?.current === 'service'
+      return !bound && isModelListTemporarilyUnavailable(option.session_config_options ?? [], { boundService: bound, runtimeKey: option.runtime_key })
+    }),
+  )
+  const modelListRecovery = useBoundedModelListRecovery({
+    active: settingsDraft.open && Boolean(conversationId) && savingSettings === 0,
+    needsRecovery: needsModelListRecovery,
+    identity: `${settingsScopeKey}:${configurableAgentKey}`,
+    retry: (signal) => refreshBackendCatalogs(signal, 'live'),
+  })
 
   const configuredBackendsFor = useCallback((recipientAgentIds: string[]): ConversationBackendSelection[] => {
     return recipientAgentIds.flatMap(agentId => {
@@ -1353,6 +1439,33 @@ function ConversationSurfaceContent({
     try {
       const pending = beginSubmission(submittedDraft, inputParts)
       submission = pending
+      const command = !appendedText.trim() && !draftNotTypedRef.current && !inputParts.length && !implicitInputResource
+        && !references?.length && !focusRefs?.length && !joinDiscussionId && !explicitTarget && !recipientPreset
+        ? participantInstruction(composer.text) : null
+      if (command && detail?.agent_members.some(member => member.agent_name === command.name)) {
+        if (!detail?.viewer_can_write || scope.actionRole === 'worker' || scope.actionRole === 'viewer') {
+          throw new Error(t('conversation_ui.participants.unavailable'))
+        }
+        const preview = await sessionsApi.executionContext(conversationId, scope)
+        if (scope.signal?.aborted || submissionEpoch !== sessionEpoch() || draftRef.current !== submittedDraft) return
+        const plan = prepareParticipantInstruction(command, detail.agent_members, preview, choices?.selected)
+        if (!plan) throw new Error(t('conversation_ui.participants.unavailable'))
+        if ('choices' in plan) {
+          setParticipantChoices({ sessionId: conversationId, text: composer.text, choices: plan.choices })
+          return
+        }
+        const updated = await sessionsApi.initializeExecution(conversationId, plan.request, scope)
+        if (scope.signal?.aborted || submissionEpoch !== sessionEpoch()) return
+        if (pending.accept()) {
+          setRestoredDraft(null)
+          setResetToken(value => value + 1)
+        }
+        setParticipantChoices(undefined)
+        window.dispatchEvent(new CustomEvent('conversation-settings-saved', { detail: { sessionId: updated.session_id, spaceId: scope.spaceId } }))
+        toast.success(t('conversation_ui.participants.updated'))
+        await loadMessages()
+        return
+      }
       let effectiveInputParts = inputParts.filter(part => !implicitInputResource || !sameCurrentFilePart(part, implicitInputResource))
       if (implicitInputResource) {
         const resource = await implicitInputResource.flushForSend()
@@ -1513,7 +1626,7 @@ function ConversationSurfaceContent({
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [reportActivity, quotaSpaceId, activeDiscussion, beginSubmission, composer, composerRoute, configuredBackendsFor, conversationId, newDraftDestination, draftPromotedTo, discussionSendMode, executionReady, focusRefs, implicitInputResource, inputParts, pastedText, draftRef, loadMessages, managerAgentId, recipientPreset, joinDiscussionId, onReferencesRejected, references, detail?.agent_members, roomId, variant, watchRuns, scope, savingSettings, recoverVoiceTranscript, scrolling, settingsDraft, t])
+  }, [choices, detail?.viewer_can_write, reportActivity, quotaSpaceId, activeDiscussion, beginSubmission, composer, composerRoute, configuredBackendsFor, conversationId, newDraftDestination, draftPromotedTo, discussionSendMode, executionReady, focusRefs, implicitInputResource, inputParts, pastedText, draftRef, loadMessages, managerAgentId, recipientPreset, joinDiscussionId, onReferencesRejected, references, detail?.agent_members, roomId, variant, watchRuns, scope, savingSettings, recoverVoiceTranscript, scrolling, settingsDraft, t])
 
   // A changed draft is a different send: a pending choice no longer applies to it. Everything that
   // decides whether and where the text could go counts — its words, route, attachments, references,
@@ -1778,7 +1891,7 @@ function ConversationSurfaceContent({
   }
   // One workspace summary per request group, under its main Agent's final
   // reply, once every Run in it has settled; each batch once (see
-  // planTurnSummaries). Pending work leaves out only what a summary displays.
+  // planTurnSummaries). The session owns failed merges and their progress.
   const { presented: presentedChangeSetIds, report: reportPresented } = usePresentedChanges()
   const collaborationReminder = messagesReady ? messages.filter(isCollaborationReminder).pop() : undefined
   const reminderDismissalKey = `rainver:collaboration-reminder:${JSON.stringify([userId, quotaSpaceId, roomId, conversationId])}`
@@ -1786,9 +1899,14 @@ function ConversationSurfaceContent({
   const settledReplyRunIds = new Set(timelineMessages.flatMap(message =>
     message.run_id && isSettledRoomReply(message) ? [message.run_id] : []))
   const turnGroups = roomTurnGroups(messages, runs)
-  const summaryByAnchor = planTurnSummaries(turnGroups, runs)
-  // Held here, keyed by batch, so a release outlives the summary that showed it.
-  const mergeHolds = useMergeHolds(useBusyChangeSets(runs))
+  const busyChanges = useBusyChangeSets(runs)
+  const pendingConversation = detail?.room.project_id && messagesReady ? conversationId ?? null : null
+  const pendingWork = useConversationPendingWork(pendingConversation,
+    `${messages.length}:${settledRunCount}:${workspaceLiveRevision}`, presentedChangeSetIds, busyChanges)
+  // A turn regaining ownership must confirm the batch after the handoff,
+  // just as it does after a later Run releases the batch.
+  const mergeHolds = useMergeHolds(new Set([...busyChanges, ...(pendingWork.sessionMerges ?? [])]))
+  const summaryByAnchor = planTurnSummaries(turnGroups, runs, pendingWork.sessionMerges)
   const activityRuns = currentRoomActivity(
     timelineMessages.filter(message => !discussionNoticeOf(message) && !messageReference(message.metadata_json)),
     turnGroups, runs, allDelegatedRunIds,
@@ -1882,12 +2000,15 @@ function ConversationSurfaceContent({
     const summary = includeSummary ? renderWorkspaceSummary(message) : undefined
     const runIds = message.role === 'assistant' ? messageRunIds(message) : []
     const liveRunId = runIds.find(id => liveTurns[id])
+    const silent = isSilentFailure(message, runs, liveRunId === undefined ? undefined : liveTurns[liveRunId], handledRunIds)
     return (
       <Fragment key={message.id}>
-        <RoomMessageView
+        {!silent && <RoomMessageView
           message={message}
           picked={picked.includes(message.id)}
-          pickable={canPick}
+          // A notice is the server's record, not something anybody said. One picked before its Run
+          // loaded keeps its control, so the person can take it out; the server refuses it anyway.
+          pickable={canPick && (picked.includes(message.id) || !roomRunNotice(message, runs))}
           onPickedChange={next => setPicked(current => next
             ? [...current, message.id]
             : current.filter(id => id !== message.id))}
@@ -1898,13 +2019,14 @@ function ConversationSurfaceContent({
           turn={liveRunId === undefined ? undefined : liveTurns[liveRunId]}
           runIds={runIds}
           delegatedRunIds={[...allDelegatedRunIds]}
+          handledRunIds={handledRunIds}
           runs={runs}
           projectId={detail?.room.project_id ?? null}
           onRetry={readOnly ? undefined : retryRun}
           retryBlockFor={retryBlockFor}
           onActionDecision={readOnly ? undefined : continueAfterDecision}
           footer={message.role === 'assistant' && summary ? summary : undefined}
-        />
+        />}
         {/*
           Pending turns in one explicit delegation group share the latest
           visible group message, independent of Agent role.
@@ -1912,7 +2034,7 @@ function ConversationSurfaceContent({
         */}
         {includeAnchoredRuns && renderAnchoredRuns(message.id)}
         {/* A turn that wrote no main reply (it failed) keeps its summary after its own turn. */}
-        {summary && message.role !== 'assistant' && <div className="flex w-full justify-start pr-6">{summary}</div>}
+        {summary && (silent || message.role !== 'assistant') && <div className="flex w-full justify-start pr-6">{summary}</div>}
       </Fragment>
     )
   }
@@ -1943,7 +2065,9 @@ function ConversationSurfaceContent({
       const ids = message ? messageRunIds(message) : []
       const liveRunId = ids.find(id => liveTurns[id])
       const turn = liveRunId === undefined ? undefined : liveTurns[liveRunId]
-      if (message && canFoldDelegatedReply(message, ids, runs, turn, ids.some(id => allDelegatedRunIds.has(id)))
+      if (message && isSilentFailure(message, runs, turn, handledRunIds) && !summaryByAnchor.has(message.id)
+        && !liveRunAnchors.get(message.id)?.some(id => !currentTailIds.has(id))) continue
+      if (message && canFoldDelegatedReply(message, ids, runs, turn, ids.some(id => allDelegatedRunIds.has(id)), handledRunIds)
         && !isWorkspaceIntegrationNotice(message) && !discussionNoticeOf(message) && !messageReference(message.metadata_json)
         && !decidableByViewer(metadataActionPreviews(message.metadata_json), userId).some(isInlineActionPreview)) {
         batch.push(message)
@@ -1982,14 +2106,21 @@ function ConversationSurfaceContent({
       id: agent.id,
       name: agent.name,
       options: option?.session_config_options ?? [],
-      unavailableReason: backendErrors[agent.id] ?? (!option || option.usable === false ? option?.reason ?? t('conversation_ui.settings.unavailable') : undefined),
+      modelSources: option?.model_sources,
+      boundService: Boolean(option?.model_name) || option?.model_sources?.current === 'service',
+      runtimeKey: option?.runtime_key,
+      onRetryModelList: modelListRecovery.retryNow,
+      retryingModelList: modelListRecovery.retrying,
+      unavailableReason: backendErrors[agent.id] ?? (!option || option.usable === false ? localizedWorkspaceReason(option?.reason, t) ?? t('conversation_ui.settings.unavailable') : undefined),
       value: sessionConfig[agent.id] ?? [],
       persistedValue: catalog?.session_config,
       allowQuotaModelSwitch: catalog?.allow_quota_model_switch ?? false,
       quotaModelSwitchAvailable: catalog?.allow_quota_model_switch === true || (option?.session_config_options ?? []).some(option => option.category === 'model' && option.type === 'select' && option.options.length > 1),
       onReload: async () => {
+        backendCatalogSeqRef.current += 1
         const catalog = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId: conversationId! })
         if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) throw new DOMException('Conversation scope changed', 'AbortError')
+        backendCatalogSeqRef.current += 1
         const bound = catalog.binding ?? catalog.options.find(option => option.usable !== false)
         const options = catalog.options.find(option => option.runtime_profile_id === bound?.runtime_profile_id)?.session_config_options ?? []
         setSessionConfig(current => ({ ...current, [agent.id]: mergeSessionConfig(options, catalog.session_config ?? []) }))
@@ -1997,13 +2128,43 @@ function ConversationSurfaceContent({
         return mergeSessionConfig(options, catalog.session_config ?? [])
       },
       onChange: (value: SessionConfigSelection[]) => setSessionConfig(current => ({ ...current, [agent.id]: value })),
+      backendChange: catalog?.backend_change,
+      backendSwitchDisabled: settingsLocked || executionActive,
+      onAdoptBackend: conversationId && backend && !readOnly && detail?.viewer_can_write && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async (adopt_backend: ConversationBackendIdentity) => {
+        setSavingSettings(current => current + 1)
+        try {
+          await agentsApi.adoptConversationBackend(agent.id, { session_id: conversationId, runtime_profile_id: backend.runtime_profile_id, adopt_backend }, scope)
+          if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
+          const next = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId: conversationId })
+          if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
+          const options = next.options.find(option => option.runtime_profile_id === next.binding?.runtime_profile_id)?.session_config_options ?? []
+          setSessionConfig(current => ({ ...current, [agent.id]: mergeSessionConfig(options, next.session_config ?? []) }))
+          setLoadedBackendCatalogs(current => ({ ...current, [agent.id]: next }))
+          window.dispatchEvent(new CustomEvent('conversation-settings-saved', { detail: { sessionId: conversationId, spaceId: scope.spaceId } }))
+        } finally { setSavingSettings(current => current - 1) }
+      } : undefined,
+      onSwitchModelSource: conversationId && backend && !readOnly && detail?.viewer_can_write && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async (model_source) => {
+        setSavingSettings(current => current + 1)
+        try {
+          await agentsApi.switchConversationModelSource(agent.id, { session_id: conversationId, runtime_profile_id: backend.runtime_profile_id, model_source }, scope)
+          if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
+          const next = await agentsApi.conversationBackends(agent.id, { ...scope, sessionId: conversationId })
+          if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
+          const options = next.options.find(option => option.runtime_profile_id === next.binding?.runtime_profile_id)?.session_config_options ?? []
+          setSessionConfig(current => ({ ...current, [agent.id]: mergeSessionConfig(options, next.session_config ?? []) }))
+          setLoadedBackendCatalogs(current => ({ ...current, [agent.id]: next }))
+          window.dispatchEvent(new CustomEvent('conversation-settings-saved', { detail: { sessionId: conversationId, spaceId: scope.spaceId } }))
+        } finally { setSavingSettings(current => current - 1) }
+      } : undefined,
       onSave: conversationId && backend && option?.usable !== false && !backendErrors[agent.id] && !settingsLocked && !readOnly && detail?.viewer_can_write ? async (value: SessionConfigSelection[], allowQuotaModelSwitch?: boolean) => {
+        backendCatalogSeqRef.current += 1
         setSavingSettings(current => current + 1)
         try {
           const saved = await agentsApi.saveConversationSessionConfig(agent.id, {
             session_id: conversationId, runtime_profile_id: backend.runtime_profile_id, session_config: value, ...(allowQuotaModelSwitch !== undefined ? { allow_quota_model_switch: allowQuotaModelSwitch } : {}),
           }, scope)
           if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
+          backendCatalogSeqRef.current += 1
           setSessionConfig(current => ({...current, [agent.id]: saved?.session_config ?? value}))
           window.dispatchEvent(new CustomEvent('conversation-settings-saved',{detail:{sessionId:conversationId,spaceId:scope.spaceId}}))
           setLoadedBackendCatalogs(current => ({ ...current,
@@ -2048,7 +2209,7 @@ function ConversationSurfaceContent({
         aria-label={t('conversation_ui.surface.messages')}
         aria-live="polite"
       >
-        <ConversationContent scrollClassName="overscroll-y-contain" className={compact ? 'gap-3 px-2 py-3' : 'gap-4 px-3 py-4'}>
+        <ConversationContent scrollClassName="overscroll-y-contain" className={compact ? 'gap-3 px-2 py-3' : 'gap-2 px-3 py-2 lg:gap-4 lg:py-4'}>
         {messagesLoading && (
           <div className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" />{t('conversation_ui.surface.loading')}
@@ -2119,11 +2280,9 @@ function ConversationSurfaceContent({
         />
           {pendingControls}
           {currentTail.map(renderAgentTurn)}
-          {conversationId && detail?.room.project_id && !messagesLoading && (
+          {pendingConversation && (
             <ConversationPendingWork
-              conversationId={conversationId}
-              presented={presentedChangeSetIds}
-              refreshToken={`${messages.length}:${settledRunCount}:${workspaceLiveRevision}`}
+              work={pendingWork}
               agentName={agentId => labelAgents.find(agent => agent.id === agentId)?.name}
             />
           )}
@@ -2131,15 +2290,17 @@ function ConversationSurfaceContent({
         <ConversationScrollButton className="absolute bottom-3 left-1/2 -translate-x-1/2" />
       </Conversation>
       <ConversationActivity
+        key={`activity:${conversationId ?? roomId}`}
+        sessionId={conversationId}
         runs={activityRuns}
         turns={liveTurns}
         agentName={agentNameForRun}
         allowCommands={!readOnly}
-        onChanged={run => setRuns(current => ({ ...current, [run.id]: run }))}
+        onChanged={run => setRuns(current => (conversationId && run.session_id && run.session_id !== conversationId ? current : { ...current, [run.id]: run }))}
       />
       {collaborationReminder && <ConversationCollaborationReminder key={reminderDismissalKey}
         message={collaborationReminder} dismissalKey={reminderDismissalKey} />}
-      {!readOnly && <div data-conversation-composer className={compact ? 'min-h-0 max-h-[45dvh] shrink-0 overflow-y-auto overscroll-contain space-y-2 border-t border-border p-3' : 'space-y-3 border-t border-border bg-card px-5 py-3'}>
+      {!readOnly && <div data-conversation-composer className={compact ? 'min-h-0 max-h-[calc(45dvh-var(--composer-clearance,0px))] shrink-0 overflow-y-auto overscroll-contain space-y-2 border-t border-border p-3' : 'space-y-1.5 border-t border-border bg-card px-3 py-1.5 lg:space-y-3 lg:px-5 lg:py-3'}>
         {/* A draft has to be visible to be a draft. Name the pick and give it
             a way to drop. On the same condition the send uses, not merely
             "there are picks". Do not show a banner for content the send
@@ -2195,6 +2356,14 @@ function ConversationSurfaceContent({
               setLiveChoice(null)
             }} />
         )}
+        {conversationId && (managerAgentId || chair?.chair_unavailable) && <p className="truncate text-xs text-muted-foreground">
+          {chair?.chair_unavailable || !agentName(managerAgentId)
+            ? t('conversation_ui.participants.chair_unavailable')
+            : t('conversation_ui.participants.chair', { name: agentName(managerAgentId) })}
+        </p>}
+        {choices && <Select ariaLabel={t('conversation_ui.participants.choose_runtime')}
+          options={[{ value: '', label: t('conversation_ui.participants.pick') }, ...choices.choices]}
+          value={choices.selected ?? ''} onChange={selected => setParticipantChoices({ ...choices, selected })} />}
         <ConversationComposer
           pastedText={pastedText} onPastedTextChange={setPastedText}
           voiceDestination={draftDestination}
@@ -2301,7 +2470,7 @@ function isSettledRoomReply(message: RoomMessage): boolean {
 
 function RoomMessageView({
   message, compact, picked, pickable, onPickedChange,
-  viewerUserId, agents, humans, turn, runIds, delegatedRunIds, runs, projectId, onRetry, retryBlockFor, onActionDecision, footer,
+  viewerUserId, agents, humans, turn, runIds, delegatedRunIds, handledRunIds, runs, projectId, onRetry, retryBlockFor, onActionDecision, footer,
 }: {
   message: RoomMessage
   compact: boolean
@@ -2311,6 +2480,7 @@ function RoomMessageView({
    * Whether it may be picked at all. False for a conversation that does not
    * exist yet: a reference names the conversation its messages came from, and
    * there is no transcript to select from before a draft has been opened.
+   * False too for the server's own failure or pause notice.
    */
   pickable: boolean
   onPickedChange: (picked: boolean) => void
@@ -2324,6 +2494,8 @@ function RoomMessageView({
   projectId?: string | null
   /** Child Runs an Agent delegated: shown live, never retried as a recipient. */
   delegatedRunIds: string[]
+  /** Failed Runs whose work somebody else has (see handledFailures). */
+  handledRunIds: ReadonlySet<string>
   onRetry?: (runId: string) => Promise<void>
   retryBlockFor?: (runId: string) => 'completed' | 'unsettled' | undefined
   onActionDecision?: (preview: ChatActionPreview, action: ActionDecision) => Promise<void>
@@ -2341,17 +2513,21 @@ function RoomMessageView({
     : agents.find(agent => agent.id === message.sender_agent_id)?.name ?? t('conversation_ui.surface.agent')
   // Explicit delegation only: parent_run_id alone also marks serial queueing.
   const delegated = message.role === 'assistant' && runIds.some(id => delegatedRunIds.includes(id))
-  const foldReply = canFoldDelegatedReply(message, runIds, runs, turn, delegated)
+  const foldReply = canFoldDelegatedReply(message, runIds, runs, turn, delegated, handledRunIds)
   const previews = metadataActionPreviews(message.metadata_json)
   const previewRunId = message.run_id ?? (runIds.length === 1 ? runIds[0] : null)
   // The reply's producing launch, recorded when it was saved: before its turn
   // loads, and after the saved text replaces the streamed one, its output
   // links still open that launch's files only.
   const replyOutputRef = messageOutputRef(message.metadata_json)
-  const reply = <>
+  const notice = roomRunNotice(message, runs)
+  const reply = notice ? (turn
+    ? <ConversationTurn turn={noticeTurn(turn, notice)} className="max-w-none" />
+    : <p className="text-sm">{notice.kind === 'failed' ? runFailureText(t, notice.error_code, notice.detail)
+      : t(message.metadata_json?.attention_kind === 'authorization' ? 'conversation_ui.turn.review_authorization' : 'conversation_ui.turn.review')}</p>) : <>
     <ConversationInputPartsView parts={message.input_parts} text={message.content} />
     {isWorkspaceIntegrationNotice(message)?<WorkspaceIntegrationNotice message={message}/>:turn
-      ? <ConversationTurn turn={settledTurn(turn, turn.state, message.content, replyOutputRef)!} runHref={`/runs/${turn.run_id}`} className="max-w-none" />
+      ? <ConversationTurn turn={settledTurn(turn, turn.state, message.content, replyOutputRef)!} className="max-w-none" />
       : mine ? <ConversationUserText text={message.content} />
       : message.content && (previewRunId && !system ? <ConversationFilePreview key={previewRunId} runId={previewRunId}><MarkdownOutputScope outputRef={replyOutputRef ?? undefined}><MessageResponse>{message.content}</MessageResponse></MarkdownOutputScope></ConversationFilePreview> : <MessageResponse>{message.content}</MessageResponse>)}
   </>
@@ -2359,7 +2535,7 @@ function RoomMessageView({
     // Who said it has to be readable at a glance in a column of mixed-language
     // text, so the two sides differ in alignment, fill and edge at once.
     <div
-      className={`group ${mine ? 'flex justify-end pl-6' : 'flex w-full justify-start pr-6'} ${picked ? 'bg-accent/40' : ''}`}
+      className={`group ${mine ? 'flex justify-end pl-6' : 'flex w-full justify-start lg:pr-6'} ${picked ? 'bg-accent/40' : ''}`}
       data-role={system ? 'system' : mine ? 'user' : 'agent'}
       data-message-id={message.id}
     >
@@ -2380,9 +2556,9 @@ function RoomMessageView({
         <div className={system
           ? 'min-w-0 max-w-full rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-muted-foreground'
           : mine
-          ? 'min-w-0 max-w-full rounded-2xl rounded-br-sm bg-primary px-3 py-2 text-primary-foreground'
-          : 'w-fit min-w-0 max-w-full rounded-2xl rounded-bl-sm border border-border bg-muted/60 px-3 py-2'}>
-          <div className={`mb-1 flex min-w-0 items-center gap-2 text-[11px] font-medium ${mine ? 'text-primary-foreground/70' : 'text-muted-foreground'}`}>
+          ? 'min-w-0 max-w-full rounded-2xl rounded-br-sm bg-accent px-4 py-3 text-foreground'
+          : 'w-fit min-w-0 max-w-full rounded-2xl rounded-bl-sm bg-muted/40 px-3 py-2'}>
+          <div className="mb-1 flex min-w-0 items-center gap-2 text-[11px] font-medium text-muted-foreground">
             {!mine && <Bot className="size-3.5 shrink-0" />}
             <span className="truncate">{label}</span>
             <time dateTime={message.created_at} title={formatDateTime(message.created_at)} className="min-w-0">
@@ -2415,7 +2591,7 @@ function RoomMessageView({
             testId={`previews-${message.id}`}
           />
         </div>
-        {runIds.filter(runId => runs[runId]).map(runId => (
+        {runIds.filter(runId => runs[runId] && !handledRunIds.has(runId)).map(runId => (
           <ConversationRunControls
             key={runId}
             runId={runId}
@@ -2467,9 +2643,12 @@ function RoomAgentTurn({ runId, sessionId, spaceId, turn, agentName, delegatedBy
   })
   const hasWork = run?.started_at && turn?.parts.some(part => part.type !== 'reasoning' && part.type !== 'action_preview'
     && (part.type !== 'text' || Boolean(part.text.trim())))
+  // Until the first output, the name, working indicator and stop action can share a line.
+  const inline = !delegatedBy && !turn?.model_selection && !turn?.parts.length
+    && (run?.status === 'queued' || (run?.status === 'running' && turn?.state === 'working'))
   return (
-    <div className="group flex w-full justify-start pr-6" data-role="agent" data-testid={`turn-${runId}`}>
-      <div className="w-full min-w-0">
+    <div className="group flex w-full justify-start lg:pr-6" data-role="agent" data-testid={`turn-${runId}`}>
+      <div className={`w-full min-w-0 ${inline ? 'max-lg:flex max-lg:flex-wrap max-lg:items-center max-lg:gap-x-2 max-lg:[&>*]:my-0 max-lg:[&>*]:w-auto max-lg:[&>:last-child]:ml-auto' : ''}`}>
         <div className="mb-1 flex min-w-0 items-center gap-2 text-[11px] font-medium text-muted-foreground">
           <Bot className="size-3.5 shrink-0" />
           <span className="truncate">{agentName ?? t('conversation_ui.surface.agent')}</span>
@@ -2485,12 +2664,12 @@ function RoomAgentTurn({ runId, sessionId, spaceId, turn, agentName, delegatedBy
               {t('conversation_ui.surface.work_before_wait')}
             </summary>
             <div className="mt-1">
-              <ConversationTurn turn={turn} runHref={`/runs/${runId}`} className="max-w-none" paused />
+              <ConversationTurn turn={turn} className="max-w-none" paused />
             </div>
           </details>
         )}
         {!waiting && (turn
-          ? <ConversationTurn turn={turn} runHref={`/runs/${runId}`} className="max-w-none" />
+          ? <ConversationTurn turn={turn} className="max-w-none" />
           // A summary-only Run's turn is never read, and a refused one is not
           // read again, so nothing is loading: say that its work is withheld
           // rather than wait for it forever.
@@ -2625,13 +2804,34 @@ function uniqueMessages(messages: RoomMessage[]): RoomMessage[] {
 
 
 /** Reuse the same settled-reply rule for both levels of disclosure. */
-function canFoldDelegatedReply(message: RoomMessage, runIds: string[], runs: Record<string, Run>, turn: RunTurn | undefined, delegated: boolean) {
+function canFoldDelegatedReply(message: RoomMessage, runIds: string[], runs: Record<string, Run>, turn: RunTurn | undefined, delegated: boolean, handled: ReadonlySet<string>) {
   return message.role === 'assistant' && delegated && !message.metadata_json?.awaiting_answer
     && !runIds.some(id => {
       const run = runs[id]
-      return run && (!isTerminalRunStatus(run.status) || ['failed', 'cancelled', 'orphaned', 'waiting_for_review'].includes(run.status))
+      return run && !handled.has(id) && (!isTerminalRunStatus(run.status) || ['failed', 'cancelled', 'orphaned', 'waiting_for_review'].includes(run.status))
     })
-    && (turn ? turn.state === 'done' : runIds.some(id => ['succeeded', 'degraded'].includes(runs[id]?.status)))
+    && (runIds.some(id => handled.has(id)) || (turn ? turn.state === 'done' : runIds.some(id => ['succeeded', 'degraded'].includes(runs[id]?.status))))
+}
+
+/** The server's own failure or pause text under this Agent's name, if that is what the message is. */
+function roomRunNotice(message: RoomMessage, runs: Record<string, Run>): RunNotice | null {
+  const run = message.run_id ? runs[message.run_id] : undefined
+  const code = run?.status === 'failed' ? run.error_json?.error_code : null
+  return runNotice(message, typeof code === 'string' ? code : null)
+}
+
+/** A turn that never recorded its failure tells it from the notice; anything else it has is kept. */
+function noticeTurn(turn: RunTurn, notice: RunNotice): RunTurn {
+  if (notice.kind !== 'failed' || turnFailure(turn)) return turn
+  return { ...turn, parts: [...turn.parts, { type: 'diagnostic', level: 'error', text: notice.detail, error_code: notice.error_code,
+    index: turn.parts.reduce((max, part) => Math.max(max, part.index), -1) + 1 }] }
+}
+
+/** A handled failure that left nothing to read: no reply, nothing said, nothing to decide. */
+function isSilentFailure(message: RoomMessage, runs: Record<string, Run>, turn: RunTurn | undefined, handled: ReadonlySet<string>) {
+  return Boolean(message.run_id && handled.has(message.run_id)) && roomRunNotice(message, runs)?.kind === 'failed'
+    && !message.metadata_json?.awaiting_answer && !metadataActionPreviews(message.metadata_json).some(isInlineActionPreview)
+    && !turn?.parts.some(part => part.type === 'text' && part.text.trim())
 }
 
 /** A failed attempt without a proposal can live with the settled reply's execution details. */

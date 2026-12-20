@@ -77,6 +77,18 @@ export function usageFromAcp(value: Record<string, unknown>): CanonicalUsage | n
     : null;
 }
 
+/** Only positive writes with an explicit, balanced duration breakdown
+ * establish a cache lifetime. A mixed result uses the shorter lifetime. */
+export function claudeCacheLifetime(value: Record<string, unknown>): 300 | 3600 | undefined {
+  const creation = value.cache_creation;
+  if (!creation || typeof creation !== "object" || Array.isArray(creation)) return;
+  const buckets = creation as Record<string, unknown>;
+  const hour = nonNegativeInteger(buckets.ephemeral_1h_input_tokens ?? 0);
+  const short = nonNegativeInteger(buckets.ephemeral_5m_input_tokens ?? 0);
+  if (hour === null || short === null || hour + short === 0 || hour + short !== value.cache_creation_input_tokens) return;
+  return short > 0 ? 300 : 3600;
+}
+
 /** Numeric usage of a Claude SDK result for the prompt that produced it. */
 export function usageFromClaudeResult(value: Record<string, unknown>): CanonicalUsage | null {
   const input = nonNegativeInteger(value.input_tokens);

@@ -12,7 +12,7 @@ import type {
 } from '../types/api'
 import { operationAt } from './operations'
 import type { RequestOptions } from './transport'
-import { _spaceId, ACCOUNT_SWITCHED_HEADER, accountFetch, accountHeaders, ApiRequestError, BASE, formatApiErrorMessage, get, noteAccountSwitched, signalAuthRequired } from './transport'
+import { _spaceId, ACCOUNT_SWITCHED_HEADER, accountFetch, accountHeaders, ApiRequestError, BASE, formatApiErrorMessage, get, noteAccountSwitched, requestSessionCheck } from './transport'
 import type { OperationOutput } from '@rainver/protocol'
 
 // ── Personal Memory Grants ─────────────────────────────────────────────────
@@ -92,7 +92,7 @@ async function downloadArtifactExport(
   const startedIn = sessionEpoch()
   const r = await accountFetch(url, { method: 'GET', headers, signal: options.signal })
   assertCurrent()
-  if (r.status === 401) signalAuthRequired(startedIn)
+  if (r.status === 401) requestSessionCheck(startedIn)
   noteAccountSwitched(r.status, r.headers.get(ACCOUNT_SWITCHED_HEADER), startedIn, options.signal)
   if (r.status === 404) throw new ApiRequestError('Artifact not found or not exportable', 404)
   if (!r.ok) {

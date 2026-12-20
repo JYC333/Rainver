@@ -66,6 +66,8 @@ const PluginItemSchema=z.object({descriptor:z.record(z.unknown()),effective:z.re
 const AcpAgentSchema=z.object({id:z.string().min(1),runtime_key:z.string().min(1),installed_on:z.array(z.object({host_id:id,name:z.string()}).strict())}).passthrough();
 const CatalogRowSchema=z.object({id:z.string().min(1),status:z.string().min(1)}).passthrough();
 const provider={provider_id:id};
+/** One CLI copy on a Host: the unit a plan usage link is kept for. */
+const cliCopy={host_id:id,runtime_key:z.string().trim().min(1).max(64),installation:z.string().trim().min(1).max(64)};
 
 export const SETTINGS_COMMAND_OPERATION_SCHEMAS={
   'provider.test':{input:z.object(provider).strict(),output:SystemCommandReceiptSchema},
@@ -90,6 +92,8 @@ export const SETTINGS_DIRECT_OPERATION_SCHEMAS={
   'provider.task_policy.delete':{input:z.object({task:key}).strict(),output:deleted({task:key,deleted:z.literal(true)})},
   'provider.subscription_quota_policy.set':{input:z.object({warn_pct:z.number().int().min(1).max(100),reserve_pct:z.number().int().min(1).max(100)}).strict().refine(p=>p.warn_pct<=p.reserve_pct,{message:'warn_pct must not be above reserve_pct',path:['warn_pct']}),output:SubscriptionQuotaPolicySchema},
   'provider.subscription.disconnect':{input:z.object(provider).strict(),output:ModelProviderDTOSchema},
+  'provider.plan_usage.link.set':{input:z.object({...provider,...cliCopy}).strict(),output:z.object({...provider,...cliCopy,space_id:id,linked:z.literal(true)}).strict()},
+  'provider.plan_usage.link.delete':{input:z.object(cliCopy).strict(),output:deleted({...cliCopy,unlinked:z.literal(true)})},
   'network_profile.create':{input:NetworkProfileCreateRequestSchema.strict(),output:NetworkProfileDTOSchema},
   'network_profile.update':{input:NetworkProfileUpdateRequestSchema.extend({profile_id:id}).strict(),output:NetworkProfileDTOSchema},
   'network_profile.delete':{input:z.object({profile_id:id}).strict(),output:deleted({profile_id:id,deleted:z.literal(true)})},
@@ -128,6 +132,8 @@ export const SETTINGS_OPERATION_TITLES:Record<SettingsCommandOperationId|Setting
   'provider.task_policy.delete':'Remove an auxiliary task Provider chain',
   'provider.subscription_quota_policy.set':"Set a Space's subscription quota lines",
   'provider.subscription.disconnect':'Disconnect a managed subscription',
+  'provider.plan_usage.link.set':"Link a CLI copy to my API plan's usage",
+  'provider.plan_usage.link.delete':"Unlink a CLI copy from my API plan's usage",
   'network_profile.create':'Create a network profile',
   'network_profile.update':'Update a network profile',
   'network_profile.delete':'Delete a network profile',

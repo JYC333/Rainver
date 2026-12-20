@@ -9,6 +9,11 @@ import { useAppTranslation } from '../../i18n'
 import { acceptRefusalKey } from '../memory/acceptOutcome'
 import type { ChatActionPreview } from '../../types/api'
 import { GmailApplicationExecutionChoice, gmailApplicationExecutionAcceptable, type GmailApplicationExecutionState } from '../sources/gmail/GmailApplicationExecutionChoice'
+import { GmailMonitorMailboxChoice, gmailMonitorMailboxAcceptable, type GmailMonitorMailboxState } from '../sources/gmail/GmailMonitorMailboxChoice'
+import { ScheduleRequestChoice, scheduleRequestAcceptable, type ScheduleRequestChoiceState } from './ScheduleRequestChoice'
+import { OwnMonitoringStatusPanel } from './OwnMonitoringStatusPanel'
+import { INFORMATION_FOLLOW_ACTION, InformationFollowCardDetails, informationFollowOutcome, informationFollowRefusal, informationFollowTitle } from '../information_center/InformationFollowCardDetails'
+import type { InformationFollowCard } from '@rainver/protocol'
 
 export type ActionDecision = 'accept' | 'reject'
 /**
@@ -23,6 +28,10 @@ const WITHDRAWN_GMAIL_ACTIONS: ReadonlySet<string> = new Set(['source.gmail.priv
 const OWNER_GMAIL_CARD_PREFIX = 'source.gmail.'
 /** Owner cards that set up application updates: the Agent and model are chosen on the card itself (ADR 0036). */
 const APPLICATION_EXECUTION_ACTIONS: ReadonlySet<string> = new Set(['source.gmail.application_updates.propose', 'source.gmail.setup.propose'])
+/** A monitor card drafted where others read: its owner chooses the mailbox on the card (never named to the Agent). */
+const MONITOR_ACTION = 'source.gmail.monitor.propose'
+/** A schedule request for one of the person's own items, drafted where others read: its item is chosen on the card. */
+const SCHEDULE_REQUEST_ACTION = 'schedule.request_own'
 
 /*
  * Not AI Elements' `Confirmation`, deliberately.
@@ -56,7 +65,10 @@ export function ActionPreviewCards({
   if (cards.length === 0) return null
   return (
     <div className="mt-2 space-y-2" data-testid={testId}>
-      {cards.map((preview, index) => (
+      {cards.map((preview, index) => preview.owner_view ? (
+        // The asking person's own status, only for them (`decidableByViewer`), read live when they open it.
+        <OwnMonitoringStatusPanel key={`owner_view:${preview.tool_call_id ?? index}`} projectId={typeof preview.scope?.project_id === 'string' ? preview.scope.project_id : null} />
+      ) : (
         <ActionPreviewCard
           key={`${preview.action_id}:${preview.proposal_id ?? index}`}
           preview={preview}
@@ -77,16 +89,20 @@ export function ActionPreviewCards({
  * model and revision are chosen and accepted on the card itself, never through
  * a Proposal entry that cannot show them.
  */
-const STANDALONE_OWNER_ACTIONS = new Set(['source.gmail.digest.propose'])
+const STANDALONE_OWNER_ACTIONS = new Set(['source.gmail.digest.propose', MONITOR_ACTION])
 
-/** Completed actions belong to the Run audit; personal proposals stay private. */
+/**
+ * Completed actions belong to the Run audit; personal proposals stay private. A person's own status panel
+ * (`owner_view`) is the one completed entry shown, and only to that person.
+ */
 export function decidableByViewer(
   previews: readonly ChatActionPreview[],
   viewerUserId: string | null | undefined,
 ): ChatActionPreview[] {
-  return previews.filter(preview =>
-    preview.status !== 'completed'
-    && (!preview.decidable_by_user_id || preview.decidable_by_user_id === viewerUserId))
+  return previews.filter(preview => preview.owner_view
+    ? Boolean(viewerUserId) && preview.decidable_by_user_id === viewerUserId
+    : preview.status !== 'completed'
+      && (!preview.decidable_by_user_id || preview.decidable_by_user_id === viewerUserId))
 }
 
 function ActionPreviewCard({
@@ -111,25 +127,46 @@ function ActionPreviewCard({
   const [execution, setExecution] = useState<GmailApplicationExecutionState | null>(null)
   const [executionReload, setExecutionReload] = useState(0)
   const [liveSummary, setLiveSummary] = useState<string | null>(null)
+  const [mailbox, setMailbox] = useState<GmailMonitorMailboxState | null>(null)
+  const [item, setItem] = useState<ScheduleRequestChoiceState | null>(null)
+  // An Information follow card's details, read from its owner's own Proposal: shown localized instead of the summary.
+  const [followCard, setFollowCard] = useState<InformationFollowCard | null>(null)
+  const [followOutcome, setFollowOutcome] = useState<string | null>(null)
+  const followAction = preview.action_id === INFORMATION_FOLLOW_ACTION
   const withdrawn = WITHDRAWN_GMAIL_ACTIONS.has(preview.action_id)
-  const gmailCard = preview.action_id.startsWith(OWNER_GMAIL_CARD_PREFIX)
+  // Owner-only cards decided by their owner alone: the decision never continues the Agent's turn.
+  const gmailCard = preview.action_id.startsWith(OWNER_GMAIL_CARD_PREFIX) || preview.action_id === SCHEDULE_REQUEST_ACTION
   const decidable = !withdrawn && (standaloneDecision || Boolean(onDecision)) && !pendingPatch && !checkingStatus && status === 'proposed' && Boolean(preview.proposal_id)
   const choosesExecution = decidable && APPLICATION_EXECUTION_ACTIONS.has(preview.action_id) && Boolean(preview.decidable_by_user_id)
   // Accepting needs the configuration and model saved on the card, shown on both levels, and the revision it shows; until
   // the choice is known, while another configuration waits for its model and while a choice is still being saved,
   // nothing can be accepted (the server also refuses any other revision).
-  const acceptBlocked = choosesExecution && !gmailApplicationExecutionAcceptable(execution)
+  const choosesMailbox = decidable && preview.action_id === MONITOR_ACTION && Boolean(preview.decidable_by_user_id)
+  const choosesItem = decidable && preview.action_id === SCHEDULE_REQUEST_ACTION && Boolean(preview.decidable_by_user_id)
+  const revision = choosesExecution ? execution?.revision : choosesMailbox && mailbox?.applies ? mailbox.revision : choosesItem ? item?.revision : null
+  const acceptBlocked = (choosesExecution && !gmailApplicationExecutionAcceptable(execution)) || (choosesMailbox && !gmailMonitorMailboxAcceptable(mailbox))
+    || (choosesItem && !scheduleRequestAcceptable(item))
+  const onItem = (next: ScheduleRequestChoiceState) => {
+    setItem(next)
+    if (next.summary) setLiveSummary(next.summary)
+  }
+  const onMailbox = (next: GmailMonitorMailboxState) => {
+    setMailbox(next)
+    if (next.summary) setLiveSummary(next.summary)
+  }
   const onExecution = (next: GmailApplicationExecutionState) => {
     setExecution(next)
     // The server redraws the whole card (every part of a combined card) for what is chosen now.
     if (next.summary) setLiveSummary(next.summary)
   }
   const canContinue = !withdrawn && !gmailCard && !standaloneDecision && continueAfterDecision && Boolean(onDecision) && (status === 'auto_applied' || status === 'rejected') && !resultMessage
-  const appliedDescription = preview.action_id === 'project.propose_definition'
+  const appliedDescription = followOutcome ?? (preview.action_id === SCHEDULE_REQUEST_ACTION
+    ? t('schedule_rule.request.applied')
+    : preview.action_id === 'project.propose_definition'
     ? t('mixed_surfaces.action_preview.action_project_definition_saved')
     : preview.action_id === 'inquiry.promote_knowledge'
       ? t('mixed_surfaces.action_preview.action_knowledge_promoted')
-      : t('mixed_surfaces.action_preview.action_change_saved')
+      : t('mixed_surfaces.action_preview.action_change_saved'))
   const statusLabels: Record<ActionDisplayStatus, string> = {
     proposed: t('mixed_surfaces.action_preview.status_proposed'),
     auto_applied: t('mixed_surfaces.action_preview.status_auto_applied'),
@@ -160,22 +197,23 @@ function ActionPreviewCard({
       if (cancelled) return
       const live = proposalStatus(proposal)
       setStatus(withdrawn && live === 'proposed' ? 'expired' : live);if(proposal.status==='accepted')setResultMessage(null)
+      if (followAction) setFollowCard(proposal.information_follow ?? null)
     }).catch(() => { /* retain the auditable snapshot when refresh is unavailable */ })
       .finally(() => {
         if (!cancelled) setCheckingStatus(false)
       })
     return () => { cancelled = true }
-  }, [preview.proposal_id, scope, withdrawn])
+  }, [preview.proposal_id, scope, withdrawn, followAction])
 
-  const continueAfterDecisionAction = async (action: ActionDecision) => {
+  const continueAfterDecisionAction = async (action: ActionDecision, applied = appliedDescription) => {
     if (!onDecision) return
     setResultMessage(action === 'accept'
-      ? t('mixed_surfaces.action_preview.continuing_after_accept', { action: appliedDescription })
+      ? t('mixed_surfaces.action_preview.continuing_after_accept', { action: applied })
       : t('mixed_surfaces.action_preview.continuing_after_reject'))
     try {
       await onDecision(preview, action)
       setResultMessage(action === 'accept'
-        ? t('mixed_surfaces.action_preview.continued_after_accept', { action: appliedDescription })
+        ? t('mixed_surfaces.action_preview.continued_after_accept', { action: applied })
         : t('mixed_surfaces.action_preview.continued_after_reject'))
     } catch (continuationError) {
       setResultMessage(null)
@@ -185,26 +223,35 @@ function ActionPreviewCard({
 
   const decide = async (action: ActionDecision) => {
     if (!decidable || !preview.proposal_id || (action === 'accept' && acceptBlocked)) return
+    let outcome: string | null = null
     setBusy(true)
     setError(null)
     try {
-      if (action === 'accept'){const out=await proposalsApi.accept(preview.proposal_id,{...scope,...(choosesExecution&&execution?.revision?{expectedRevision:execution.revision}:{})});if(out?.result_type==='code_patch_pending'){setPendingPatch(['pending','applying','compensating','compensation_failed'].includes(out.result.status));setResultMessage(t(`mixed_surfaces.code_patch_${out.result.status === 'pending' ? 'queued' : out.result.status}`));return;}
+      if (action === 'accept'){const out=await proposalsApi.accept(preview.proposal_id,{...scope,...(revision?{expectedRevision:revision}:{})});if(out?.result_type==='code_patch_pending'){setPendingPatch(['pending','applying','compensating','compensation_failed'].includes(out.result.status));setResultMessage(t(`mixed_surfaces.code_patch_${out.result.status === 'pending' ? 'queued' : out.result.status}`));return;}
         // HTTP 200 can still be a decision that applied nothing (superseded / expired): show the
         // Proposal's actual state and never continue as if the change took effect.
         const refusal = out ? acceptRefusalKey(out) : null
-        if (refusal) { if (!scope.signal?.aborted) { setStatus(proposalStatus(out.proposal)); setResultMessage(t(refusal)) } return }}
+        if (refusal) { if (!scope.signal?.aborted) { setStatus(proposalStatus(out.proposal)); setResultMessage(t(refusal)) } return }
+        // What a follow card actually did (an equivalent topic accepted first, a paused one, an unchanged frequency).
+        outcome = followAction ? informationFollowOutcome(out, t) : null
+        if (outcome && !scope.signal?.aborted) setFollowOutcome(outcome)}
       else await proposalsApi.reject(preview.proposal_id, scope)
       if (scope.signal?.aborted) return
       setStatus(action === 'accept' ? 'auto_applied' : 'rejected')
       if (!standaloneDecision && !gmailCard) {
-        if (continueAfterDecision) await continueAfterDecisionAction(action)
+        if (continueAfterDecision) await continueAfterDecisionAction(action, outcome ?? appliedDescription)
         else await onDecision?.(preview, action)
       }
     } catch (decisionError) {
-      const changed = choosesExecution && action === 'accept' && refusalCode(decisionError) === 'proposal_revision_changed'
-      setError(changed ? t('gmail_ui.execution.card_changed') : errMsg(decisionError))
+      const code = action === 'accept' ? refusalCode(decisionError) : null
+      const changed = (choosesExecution || choosesMailbox || choosesItem) && code === 'proposal_revision_changed'
+      // A monitor card older than a pause of the same monitor never resumes it: say why and what to do instead.
+      setError(changed ? t(choosesItem ? 'schedule_rule.request.card_changed' : 'gmail_ui.execution.card_changed') : choosesMailbox && code === 'gmail_monitor_card_outdated' ? t('gmail_ui.monitors.card_outdated')
+        : (followAction ? informationFollowRefusal(code ?? null, t) : null) ?? errMsg(decisionError))
       // A refused acceptance of a card chosen on: show it again as it stands now before anything else is accepted.
       if (choosesExecution && action === 'accept') { setExecution(null); setExecutionReload(n => n + 1) }
+      if (choosesMailbox && action === 'accept') { setMailbox(null); setExecutionReload(n => n + 1) }
+      if (choosesItem && action === 'accept') { setItem(null); setExecutionReload(n => n + 1) }
       // A refused decision (404 after expiry or another member's decision) shows the live state.
       await proposalsApi.get(preview.proposal_id, scope).then(p => { if (!scope.signal?.aborted) setStatus(proposalStatus(p)) }).catch(() => undefined)
     } finally {
@@ -227,13 +274,16 @@ function ActionPreviewCard({
   return (
     <div className="rounded-md border border-border bg-background p-3 text-foreground">
       <div className="flex items-center justify-between gap-2">
-        <span className="min-w-0 break-words text-xs font-medium">{preview.title ?? preview.proposal_type ?? preview.action_id}</span>
+        <span className="min-w-0 break-words text-xs font-medium">{preview.action_id === SCHEDULE_REQUEST_ACTION ? t('schedule_rule.request.title') : followCard ? informationFollowTitle(followCard, t) : preview.title ?? preview.proposal_type ?? preview.action_id}</span>
         <span className="shrink-0 whitespace-nowrap text-[10px] uppercase text-muted-foreground">
           {checkingStatus ? t('mixed_surfaces.action_preview.checking_status') : statusLabels[status]}
         </span>
       </div>
-      {(liveSummary ?? preview.summary) && <p className="mt-1 whitespace-pre-line text-xs text-muted-foreground">{liveSummary ?? preview.summary}</p>}
+      {followCard ? <InformationFollowCardDetails card={followCard} pending={status === 'proposed'} />
+        : (liveSummary ?? preview.summary) && <p className="mt-1 whitespace-pre-line break-words text-xs text-muted-foreground">{liveSummary ?? preview.summary}</p>}
       {choosesExecution && preview.proposal_id && <GmailApplicationExecutionChoice proposalId={preview.proposal_id} scope={scope} onState={onExecution} reloadKey={executionReload} />}
+      {choosesMailbox && preview.proposal_id && <GmailMonitorMailboxChoice proposalId={preview.proposal_id} scope={scope} onState={onMailbox} reloadKey={executionReload} />}
+      {choosesItem && preview.proposal_id && <ScheduleRequestChoice proposalId={preview.proposal_id} scope={scope} onState={onItem} reloadKey={executionReload} />}
       {riskLabel && <span className="mt-1 block text-[11px] text-muted-foreground">{riskLabel}</span>}
       {decidable && (
         <div className="mt-2 flex gap-2">

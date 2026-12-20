@@ -23,6 +23,7 @@ const ALLOWED_BARE = new Set(["fastify", "fast-xml-parser", "undici", "yaml", "z
  * beneath it.
  */
 const ALLOWED_BARE_BY_FILE = new Map<string, string | string[]>([
+  ["yjs", join("src", "modules", "knowledge", "offlineBody.ts")],
   ["fflate", join("src", "modules", "archives", "zip.ts")],
   ["pg", join("src", "db")],
   ["@earendil-works/pi-ai", join("src", "modules", "providers", "invocation", "piAiChat.ts")],
@@ -46,10 +47,11 @@ const ALLOWED_BARE_BY_FILE = new Map<string, string | string[]>([
   // query layer — repositories keep writing hand-written SQL through `pg`.
   // See .agent/architecture/DATABASE_AND_TRANSACTIONS.md, "Schema Authoring".
   ["drizzle-orm", join("src", "db", "schema")],
-  // Cron expression parsing and next-run computation — confined to the
-  // schedule façade so no second hand-rolled cron/DST implementation grows
-  // elsewhere. See REUSE_AND_DEPENDENCY_POLICY.md's canonical mechanism row.
-  ["cron-parser", join("src", "modules", "automations", "schedule.ts")],
+  // Cron expression parsing and next-run computation — confined to the one
+  // ScheduleSpec engine (automations/schedule.ts is the configuration façade
+  // over it) so no second hand-rolled cron/DST implementation grows elsewhere.
+  // See REUSE_AND_DEPENDENCY_POLICY.md's canonical mechanism row.
+  ["cron-parser", join("src", "modules", "scheduler", "scheduleSpec.ts")],
   ["shell-quote", join("src", "modules", "runs", "verification", "commandArgv.ts")],
   // Argon2id is the password policy implementation and must not spread into
   // unrelated server modules.

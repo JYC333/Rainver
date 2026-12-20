@@ -1,3 +1,5 @@
+import {roomConversationPath} from '../../core/spacePath'
+import { sourceWorkPath } from '../agent_work/workLinks'
 import {useCallback,useEffect,useRef,useState,type ReactNode} from 'react'
 import type {AgentWorkspaceDetail,AgentWorkspaceItem,AgentWorkspaceState} from '@rainver/protocol'
 import {agentWorkspacesApi,ApiRequestError} from '../../api/client'
@@ -68,7 +70,7 @@ export function WorkspaceRow({projectId,item,onChanged,nested=false,children}:{p
  refreshDetail.current=()=>{void quietDetail()}
  useProjectLiveRefresh(projectId,quietDetail,open&&detailError!=='denied')
  const title=item.conversation?.title||item.task?.title||t(`agent_workspaces_ui.owner.${item.owner_kind}`)
- const conversationHref=item.conversation?.room_id?`/rooms/${encodeURIComponent(item.conversation.room_id)}?conversation=${encodeURIComponent(item.conversation.id)}`:null
+ const conversationHref=item.conversation?.room_id?roomConversationPath(projectId,item.conversation.room_id,item.conversation.id):null
  const Shell=nested?'div':Card
  return <Shell className={nested?'space-y-2 border-t border-border pt-2':'space-y-2 p-3 sm:p-4'} data-testid={`agent-workspace-${item.workspace_id}`}>
   <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
@@ -89,14 +91,14 @@ export function WorkspaceRow({projectId,item,onChanged,nested=false,children}:{p
    <Button size="sm" variant="outline" aria-expanded={open} onClick={()=>setOpen(value=>!value)}>{t(open?'agent_workspaces_ui.hide_details':'agent_workspaces_ui.details')}</Button>
    {conversationHref&&<Button size="sm" variant="ghost" asChild><SpaceLink to={conversationHref}>{t('agent_workspaces_ui.open_conversation')}</SpaceLink></Button>}
    {item.task&&<Button size="sm" variant="ghost" asChild><SpaceLink to={`/projects/${projectId}/tasks/${item.task.id}`}>{t('agent_workspaces_ui.open_task')}</SpaceLink></Button>}
-   <Button size="sm" variant="ghost" asChild><SpaceLink to={`/runs/${item.run.id}`}>{t('agent_workspaces_ui.open_run')}</SpaceLink></Button>
+   {!conversationHref&&!item.task&&<Button size="sm" variant="ghost" asChild><SpaceLink to={sourceWorkPath(item.run.id)}>{t('work_ui.view_source')}</SpaceLink></Button>}
   </div>
   {open&&<div className="space-y-3 border-t border-border pt-3">
    {detailLoading&&!detail?<p role="status" className="text-xs text-muted-foreground">{t('agent_workspaces_ui.loading')}</p>
     :detailError?<div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">{t(`agent_workspaces_ui.error.${detailError}.title`)}{detailError==='failed'&&<Button size="sm" variant="outline" onClick={()=>setRefresh(n=>n+1)}>{t('agent_workspaces_ui.retry')}</Button>}</div>
     :detail&&detail.items.length===0&&!detail.next_cursor?<p className="text-xs text-muted-foreground">{t('agent_workspaces_ui.no_visible_batches')}</p>
     :detail&&<>
-     <WorkspaceChangeList entries={detail.items.map(entry=>({change:entry.change,runId:entry.run.id,runSucceeded:entry.run.status==='succeeded',runActive:workspaceRunActive(entry.run.status)}))} onChanged={()=>{setRefresh(n=>n+1);onChanged()}} showRunLink/>
+     <WorkspaceChangeList entries={detail.items.map(entry=>({change:entry.change,runId:entry.run.id,runSucceeded:entry.run.status==='succeeded',runActive:workspaceRunActive(entry.run.status)}))} onChanged={()=>{setRefresh(n=>n+1);onChanged()}}/>
      {detail.next_cursor&&<div className="flex flex-wrap items-center gap-2">
       <Button size="sm" variant="outline" disabled={detailLoading} onClick={()=>void loadDetail(detail.next_cursor!)}>{detailLoading?t('agent_workspaces_ui.loading'):t('agent_workspaces_ui.load_more')}</Button>
       {moreError&&<span role="alert" className="text-xs text-destructive">{t('agent_workspaces_ui.error.failed.title')}</span>}

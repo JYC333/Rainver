@@ -9,7 +9,7 @@ import type {SystemActionDispatchContext} from '../systemActions/gateway.js';
 import {pluginRoleAgentRefusal} from '../plugins/agentRoleAdmission.js';
 import {managedExecutionPolicyFromContract} from '../policy/managedExecutionPolicy.js';
 import {assertProjectReadable} from '../projects/access.js';
-import {hasEgressRestrictedPluginRead, holdsRestrictedOrdinarySource, readRunContextTaint} from '../runs/contextTaint.js';
+import {holdsRestrictedOrdinarySource, readRunContextTaint} from '../runs/contextTaint.js';
 import {readerContentFromFetchedText} from './contentParsing.js';
 import {extractPdfReaderContent} from './pdfExtract.js';
 import {fetchSource} from './sourceFetch.js';
@@ -41,7 +41,7 @@ export async function readPublicOriginal(db: Queryable, config: ServerConfig, ru
       "SELECT source_role_id FROM agents WHERE space_id=$1 AND id=$2 AND status='active'", [space, agent],
     );
     if (role.rows[0]?.source_role_id !== 'phd_application.assistant'
-      || await pluginRoleAgentRefusal(db, config, run, role.rows[0].source_role_id) || hasEgressRestrictedPluginRead(taint)
+      || await pluginRoleAgentRefusal(db, config, run, role.rows[0].source_role_id)
       || holdsRestrictedOrdinarySource(taint, user)) {
       throw new HttpError(403, 'Public original read is no longer authorized');
     }

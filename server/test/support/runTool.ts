@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../src/config.js";
+import type { RunToolDelivery } from "../../src/modules/runs/runToolRequest.js";
 import { dispatchRunTool, resolveRunToolScope } from "../../src/modules/runs/runToolService.js";
 
 /** Exercise the shared Run tool authority in tests concerned with domain behavior. */
 export async function runTool(
   config: ServerConfig, runId: string, token: string, actionId?: string, args?: object, key: string = randomUUID(),
-  delivery: { imageFiles?: boolean } = {},
+  delivery: RunToolDelivery = {},
 ): Promise<{ statusCode: number; body: string; json(): any }> {
   const scope = await resolveRunToolScope(config, runId, token);
   const result = !("run" in scope) ? scope : !actionId

@@ -1,5 +1,10 @@
 import type { NoteCollection, NoteTreeEntry } from '../../../types/api'
 
+type FolderOrder = Pick<NoteCollection, 'sort_order' | 'name' | 'id'>
+export function compareFolders(a: FolderOrder, b: FolderOrder) {
+  return a.sort_order - b.sort_order || a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
+}
+
 export interface CollectionNode extends NoteCollection {
   children: CollectionNode[]
 }
@@ -16,7 +21,7 @@ export function buildCollectionTree(collections: NoteCollection[]): CollectionNo
   })
 
   const sortNodes = (items: CollectionNode[]) => {
-    items.sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name))
+    items.sort(compareFolders)
     items.forEach(item => sortNodes(item.children))
   }
   sortNodes(roots)
@@ -336,7 +341,6 @@ export function planCollectionMove(
     ? collection.parent_id == null || !known.has(collection.parent_id)
     : collection.parent_id === parentId
   const sourceParentId = dragged.parent_id ?? null
-  const byLayerOrder = (a: NoteCollection, b: NoteCollection) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
   // A sibling that is only drawn in this layer keeps its own parent; the one
   // being dragged takes the target's.
   const placed = (collection: NoteCollection, parentId: string | null, sortOrder: number) => ({
@@ -346,7 +350,7 @@ export function planCollectionMove(
   })
   const targetSiblings = allCollections
     .filter(c => c.id === draggedId || inLayer(c, targetParentId))
-    .sort(byLayerOrder)
+    .sort(compareFolders)
   const byId = new Map(allCollections.map(collection => [collection.id, collection]))
   const orderedTargetIds = reorderedSiblingIds(targetSiblings.map(c => c.id), draggedId, beforeId)
   const targetUpdates = orderedTargetIds.map((id, sortOrder) => placed(byId.get(id)!, targetParentId, sortOrder))
@@ -354,7 +358,7 @@ export function planCollectionMove(
 
   const sourceUpdates = allCollections
     .filter(c => c.id !== draggedId && inLayer(c, sourceParentId))
-    .sort(byLayerOrder)
+    .sort(compareFolders)
     .map((collection, sortOrder) => placed(collection, sourceParentId, sortOrder))
   return [...sourceUpdates, ...targetUpdates]
 }

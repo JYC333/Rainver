@@ -97,7 +97,7 @@ export function ConversationQuotaLine({
     return t(freshness === 'stale' ? 'conversation_ui.quota.checked_stale' : 'conversation_ui.quota.checked_at', { time })
   }
   return (
-    <div className="flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 py-1 pl-2 pr-1 text-xs text-amber-800 dark:text-amber-300" data-testid="conversation-quota-line">
+    <div className="flex items-center gap-1 rounded border border-warning/30 bg-warning/10 py-1 pl-2 pr-1 text-xs text-warning" data-testid="conversation-quota-line">
       <div className="min-w-0 flex-1 space-y-0.5 py-0.5">
         {shown.map(login => (
           <p key={login.login_key} className="flex items-start gap-1.5" data-testid="conversation-quota-login">
@@ -148,7 +148,7 @@ export function ConversationQuotaLine({
           type="button"
           variant="ghost"
           size="icon-sm"
-          className="shrink-0 text-current hover:bg-amber-500/20 hover:text-current"
+          className="shrink-0 text-current hover:bg-warning/20 hover:text-current"
           aria-label={t('conversation_ui.quota.dismiss')}
           title={t('conversation_ui.quota.dismiss_hint')}
           onClick={dismiss}

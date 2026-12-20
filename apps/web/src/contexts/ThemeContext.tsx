@@ -13,6 +13,7 @@ const ThemeContext = createContext<ThemeContextValue | null>(null)
 const STORAGE_KEY = 'rainver:theme'
 
 function applyTheme(t: Theme) {
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t === 'light' ? '#f3f3f5' : '#161619')
   if (t === 'light') {
     document.documentElement.classList.add('theme-light')
   } else {

@@ -1009,6 +1009,11 @@ describe("Leaf domain repository behavior", () => {
       const norm = sql.replace(/\s+/g, " ");
       if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
       if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
+      if (norm.startsWith("SELECT 1 FROM provenance_links pl")) {
+        expect(norm).toContain("pl.evidence_json ? 'reader_artifact_id' LIMIT 1");
+        expect(params).toEqual(["space-1", ["note-1"]]);
+        return [{ present: 1 }];
+      }
       if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) {
         expect(params).toEqual(["space-1", ["note-1"], "user-1"]);
         return [];
@@ -1052,7 +1057,7 @@ describe("Leaf domain repository behavior", () => {
       const norm = sql.replace(/\s+/g, " ");
       if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
       if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
-      if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) return [];
+      if (norm.startsWith("SELECT 1 FROM provenance_links pl")) return [];
       if (norm.includes("FROM notes n")) return [noteRow()];
       // The one write check reads the object's own visibility and owner before
       // any update: readable is not writable.
@@ -1080,7 +1085,7 @@ describe("Leaf domain repository behavior", () => {
       const norm = sql.replace(/\s+/g, " ");
       if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
       if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
-      if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) return [];
+      if (norm.startsWith("SELECT 1 FROM provenance_links pl")) return [];
       if (norm.includes("FROM notes n")) return [noteRow()];
       if (norm.includes("SELECT so.visibility, so.owner_user_id, so.primary_project_id")) {
         return [{ visibility: "space_shared", owner_user_id: null, primary_project_id: null, effective_access_level: "full" }];

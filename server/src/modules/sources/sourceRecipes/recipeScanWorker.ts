@@ -10,20 +10,15 @@ import { enqueueItemsForAnnotation } from "../../sourceAnnotation/index.js";
 import { fetchCustomSourceEndpointHtml } from "../customSources/customSourceEndpointFetch.js";
 import type { OutboundGuard } from "../outboundUrlSafety.js";
 import { cleanupSourceExecutionFiles } from "../sourceExecutionPolicy.js";
-import {
-  listDueSourceChannelScanTasks,
-  rescheduleSourceChannelScanAfterRun,
-} from "../sourceConnectionScheduler.js";
+import { recordChannelScanCompletion } from "../sourceConnectionScheduler.js";
 import { runSourceRecipe } from "./recipeInterpreter.js";
-import { enqueueChannelScanIfDue, type DueChannelScanRow } from "../scanSchedule.js";
 
 /**
- * Live scan path for Level 2 recipe sources. Mirrors the built-in
- * (`scanSchedule.ts`) and Custom Source (`customSourceScanSchedule.ts` /
- * `customSourceScanWorker.ts`) split: an enqueue pass turns due
- * `handler_kind = 'recipe'` connections into `extraction_jobs` rows tagged
+ * Live scan path for Level 2 recipe sources. The shared scan admission
+ * (`PgSourcesRepository.scanChannel`, used by a scan now and by the goal
+ * scheduler's channel topics) queues `extraction_jobs` rows tagged
  * `metadata_json.implementation = 'recipe'` and the active
- * `recipe_version_id`, and a worker pass claims those jobs, executes that
+ * `recipe_version_id`, and this worker pass claims those jobs, executes that
  * recipe version in scan mode, and materializes validated output through the
  * shared Source materializer (no
  * `source_handler_runs` row — recipes are not handlers; run history surfaces
@@ -31,29 +26,6 @@ import { enqueueChannelScanIfDue, type DueChannelScanRow } from "../scanSchedule
  */
 
 export const RECIPE_SCAN_JOB_IMPLEMENTATION = "recipe";
-
-/** The recipe implementation of the shared locked Channel scan enqueue (scanSchedule.ts). */
-export async function enqueueDueSourceRecipeScans(db: Queryable, batchLimit = 25): Promise<number> {
-  const now = new Date().toISOString();
-  const tasks = await listDueSourceChannelScanTasks(db, now, batchLimit);
-  let enqueued = 0;
-  for (const task of tasks) {
-    const queued = await enqueueChannelScanIfDue<DueChannelScanRow & { active_recipe_version_id: string }>(db, task, now, {
-      columns: ["sc.active_recipe_version_id"],
-      conditions: `sc.handler_kind = 'recipe'
-          AND sc.active_recipe_version_id IS NOT NULL
-          AND sc.repair_status <> 'disabled'`,
-      metadata: (row) => ({
-        created_by: "source_recipe_scheduler",
-        source_channel_id: row.channel_id,
-        implementation: RECIPE_SCAN_JOB_IMPLEMENTATION,
-        recipe_version_id: row.active_recipe_version_id,
-      }),
-    });
-    if (queued) enqueued += 1;
-  }
-  return enqueued;
-}
 
 const STUCK_SCAN_AFTER_SECONDS = 600;
 
@@ -68,7 +40,7 @@ export async function reclaimStuckSourceRecipeScans(
   stuckAfterSeconds = STUCK_SCAN_AFTER_SECONDS,
 ): Promise<number> {
   const now = new Date().toISOString();
-  const stuck = await db.query<{ id: string; source_channel_id: string | null }>(
+  const stuck = await db.query<{ id: string; source_channel_id: string | null; created_by: string | null }>(
     `UPDATE extraction_jobs
         SET status = 'failed', completed_at = $1, error_code = 'stuck_reclaimed'
       WHERE status = 'running'
@@ -76,11 +48,11 @@ export async function reclaimStuckSourceRecipeScans(
         AND COALESCE(metadata_json->>'implementation', '') = $3
         AND started_at IS NOT NULL
         AND started_at <= $1::timestamptz - make_interval(secs => $2)
-      RETURNING id, metadata_json->>'source_channel_id' AS source_channel_id`,
+      RETURNING id, metadata_json->>'source_channel_id' AS source_channel_id, metadata_json->>'created_by' AS created_by`,
     [now, stuckAfterSeconds, RECIPE_SCAN_JOB_IMPLEMENTATION],
   );
   for (const row of stuck.rows) {
-    if (row.source_channel_id) await rescheduleSourceChannelScanAfterRun(db, { channelId: row.source_channel_id, completedAt: now });
+    if (row.source_channel_id) await recordChannelScanCompletion(db, { channelId: row.source_channel_id, completedAt: now });
   }
   return stuck.rows.length;
 }
@@ -282,9 +254,9 @@ async function runOne(db: Queryable, config: ServerConfig, job: PendingRecipeJob
   } catch (error) {
     await failJob(db, job, error instanceof Error ? error.message : String(error));
   } finally {
-    // Always advance the schedule, even on failed runs — otherwise a
-    // permanently broken source would be re-enqueued on every tick.
-    await rescheduleSourceChannelScanAfterRun(db, {
+    // Record the last run, also of a failed scan. The next collection is the
+    // channel topic's tick, already moved on when this scan was admitted.
+    await recordChannelScanCompletion(db, {
       channelId: job.source_channel_id,
       completedAt: new Date().toISOString(),
     });

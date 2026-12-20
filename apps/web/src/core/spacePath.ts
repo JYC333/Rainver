@@ -2,7 +2,7 @@
  * Top-level paths that are NOT inside a Space, so they never get a `/spaces/:id` prefix.
  * Home is user-scoped (cross-space); Settings/Time/Cards are neutral system surfaces.
  */
-const USER_SCOPED_PREFIXES = ['/home', '/agent-work', '/my-agents', '/settings', '/connectors', '/instance-settings', '/time', '/cards', '/evolution', '/login']
+const USER_SCOPED_PREFIXES = ['/home', '/my-notes', '/agent-work', '/my-agents', '/settings', '/connectors', '/instance-settings', '/time', '/cards', '/evolution', '/login']
 
 function isUserScopedPath(path: string): boolean {
   // A query or fragment (`/evolution?asset=…`) does not move a path into a Space.
@@ -32,4 +32,13 @@ export function spacePath(spaceId: string | null | undefined, to: string): strin
 export function spaceHref(spaceId: string | null | undefined, to: string): string | null {
   if (!spaceId && typeof to === 'string' && to.startsWith('/') && !to.startsWith('/spaces/') && !isUserScopedPath(to)) return null
   return spacePath(spaceId, to)
+}
+
+/**
+ * The page of one Room conversation. A Room lives inside its Project's shell (there is no global
+ * Rooms route), so a conversation whose Project is not shown to this person has no page: null.
+ */
+export function roomConversationPath(projectId: string | null | undefined, roomId: string, conversationId: string): string | null {
+  if (!projectId) return null
+  return `/projects/${encodeURIComponent(projectId)}/rooms?room=${encodeURIComponent(roomId)}&conversation=${encodeURIComponent(conversationId)}`
 }

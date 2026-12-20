@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../agent_work/workLinks'
 import { useCallback, useEffect, useMemo, useState, useRef, useSyncExternalStore } from 'react'
 import { useMountedSession } from '../../hooks/useMountedSession'
 import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
@@ -26,6 +27,9 @@ import { proposalTitle } from './proposalTitle'
 import { useAppTranslation } from '../../i18n'
 import { evolutionAssetPath } from '../evolution/paths'
 import { GmailApplicationExecutionChoice, gmailApplicationExecutionAcceptable, type GmailApplicationExecutionState } from '../sources/gmail/GmailApplicationExecutionChoice'
+import { GmailMonitorMailboxChoice, gmailMonitorMailboxAcceptable, type GmailMonitorMailboxState } from '../sources/gmail/GmailMonitorMailboxChoice'
+import { cardChoiceKind } from './cardChoice'
+import { ScheduleRequestChoice, scheduleRequestAcceptable, type ScheduleRequestChoiceState } from '../conversation/ScheduleRequestChoice'
 import { ApiRequestError } from '../../api/transport'
 
 export default function ProposalDetailPage() {
@@ -50,6 +54,8 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
   const [busy, setBusy] = useState(false)
   const [acceptedAsset, setAcceptedAsset] = useState<{ proposalId: string; assetId: string } | null>(null)
   const [execution, setExecution] = useState<GmailApplicationExecutionState | null>(null)
+  const [mailbox, setMailbox] = useState<GmailMonitorMailboxState | null>(null)
+  const [item, setItem] = useState<ScheduleRequestChoiceState | null>(null)
   const [executionReload, setExecutionReload] = useState(0)
   const executionScope = useMemo(() => ({ spaceId: activeSpaceId ?? undefined }), [activeSpaceId])
   const { t } = useAppTranslation()
@@ -88,11 +94,20 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
   const canDecide = !!p && decisionOpenOutsideConversation(p) && !patchBusy
   // A maintenance update waits for the person's revision before it can be accepted.
   const awaitingRevision = Boolean(p?.operator_revision && !p.operator_revision.edited_by_user_id)
-  // ADR 0036: a card whose Agent and model are chosen on it shows the same two-level choice here, for its owner, and is
-  // accepted only on the revision it shows — never before it loaded, while another configuration waits for its model,
-  // nor while a choice is being saved.
-  const choosesExecution = canDecide && p?.chosen_on_card === true && Boolean(userId) && p.owner_user_id === userId
-  const executionBlocked = Boolean(p?.chosen_on_card) && (!choosesExecution || !gmailApplicationExecutionAcceptable(execution))
+  // ADR 0036: a card with a choice made on it shows the same choice here, for its owner, and is accepted only on the
+  // revision it shows — never before it loaded, while another configuration waits for its model, nor while a choice is
+  // being saved. What is chosen depends on the card: an application-update card's Agent and model, or a Gmail monitor
+  // card's mailbox (the owner's own, listed only to them).
+  const choice = p ? cardChoiceKind(p) : null
+  const ownsChoice = canDecide && choice !== null && Boolean(userId) && p?.owner_user_id === userId
+  const choosesExecution = ownsChoice && choice === 'execution'
+  const choosesMailbox = ownsChoice && choice === 'mailbox'
+  const choosesItem = ownsChoice && choice === 'schedule_item'
+  const executionBlocked = choice !== null && (!ownsChoice
+    || (choosesExecution && !gmailApplicationExecutionAcceptable(execution))
+    || (choosesMailbox && !gmailMonitorMailboxAcceptable(mailbox))
+    || (choosesItem && !scheduleRequestAcceptable(item)))
+  const expectedRevision = choosesExecution ? execution?.revision : choosesMailbox && mailbox?.applies ? mailbox.revision : choosesItem ? item?.revision : null
 
   async function decide(action: 'accept' | 'reject') {
     if (!p || busy || !inScope()) return
@@ -102,7 +117,7 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
     let readReason: 'saved' | 'refresh' = 'saved'
     try {
       if (action === 'accept') {
-        const out: ProposalAcceptOut = await proposalsApi.accept(p.id, { ...options, ...(choosesExecution && execution?.revision ? { expectedRevision: execution.revision } : {}) })
+        const out: ProposalAcceptOut = await proposalsApi.accept(p.id, { ...options, ...(expectedRevision ? { expectedRevision } : {}) })
         if (!inScope()) return
         const refusal = acceptRefusalKey(out)
         if (refusal) {
@@ -150,9 +165,12 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
       const message = errMsg(e)
       const code = e instanceof ApiRequestError ? (e.payload?.error as { metadata?: { code?: unknown } } | undefined)?.metadata?.code : undefined
       // A refused acceptance of a card chosen on: show it again as it stands now before anything else is accepted.
-      if (choosesExecution && action === 'accept') { setExecution(null); setExecutionReload(n => n + 1) }
-      if (choosesExecution && action === 'accept' && code === 'proposal_revision_changed') {
-        toast.error(t('gmail_ui.execution.card_changed'))
+      if (ownsChoice && action === 'accept') { setExecution(null); setMailbox(null); setExecutionReload(n => n + 1) }
+      if (ownsChoice && action === 'accept' && code === 'proposal_revision_changed') {
+        toast.error(t(choosesMailbox ? 'gmail_ui.monitors.card_changed' : 'gmail_ui.execution.card_changed'))
+      } else if (choosesMailbox && action === 'accept' && code === 'gmail_monitor_card_outdated') {
+        // A monitor card older than a pause of the same monitor never resumes it: say why and what to do instead.
+        toast.error(t('gmail_ui.monitors.card_outdated'))
       } else if (message.includes('GrantingUserApprovalRequired') || message.includes('egress_granting_user')) {
         toast.error('Granting-user approval is required before this can be applied.')
       } else if (
@@ -210,7 +228,6 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
               <p>{t(`mixed_surfaces.code_patch_${p.code_patch_decision.status}`)}</p>
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" disabled={busy} onClick={() => void load('refresh')}>{t('mixed_surfaces.code_patch_refresh')}</Button>
-                <Button size="sm" variant="outline" asChild><Link to="/jobs">{t('mixed_surfaces.code_patch_jobs')}</Link></Button>
               </div>
             </div>
           )}
@@ -245,8 +262,8 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
             )}
             {p.preview && <PreviewBadge />}
             {p.created_by_run_id && (
-              <Link to={`/runs/${p.created_by_run_id}`} className="text-xs text-accent-foreground hover:underline">
-                Open run
+              <Link to={sourceWorkPath(p.created_by_run_id)} className="text-xs text-accent-foreground hover:underline">
+                {t('work_ui.view_source')}
               </Link>
             )}
           </div>
@@ -263,8 +280,14 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
           {choosesExecution && (
             <GmailApplicationExecutionChoice proposalId={p.id} scope={executionScope} onState={setExecution} reloadKey={executionReload} />
           )}
-          {p.chosen_on_card && canDecide && !choosesExecution && (
-            <p className="text-xs text-muted-foreground">{t('gmail_ui.execution.owner_only')}</p>
+          {choosesMailbox && (
+            <GmailMonitorMailboxChoice proposalId={p.id} scope={executionScope} onState={setMailbox} reloadKey={executionReload} />
+          )}
+          {choosesItem && (
+            <ScheduleRequestChoice proposalId={p.id} scope={executionScope} onState={setItem} reloadKey={executionReload} />
+          )}
+          {choice !== null && canDecide && !ownsChoice && (
+            <p className="text-xs text-muted-foreground">{t(choice === 'mailbox' ? 'gmail_ui.monitors.owner_only' : choice === 'schedule_item' ? 'schedule_rule.request.owner_only' : 'gmail_ui.execution.owner_only')}</p>
           )}
           {p.operator_revision
             ? <MemoryRevisionEditor proposal={p} onRevised={(revised) => {
@@ -272,12 +295,12 @@ function ProposalDetail({ proposalId }: { proposalId: string }) {
               setP(revised)
               if (revised.id !== p.id) navigate(`/proposals/${revised.id}`, { replace: true, state })
             }} />
-            : <p className="text-sm whitespace-pre-wrap">{(choosesExecution && execution?.summary) || p.proposed_content}</p>}
+            : <p className="text-sm whitespace-pre-wrap">{(choosesExecution && execution?.summary) || (choosesMailbox && mailbox?.summary) || (choosesItem && item?.summary) || p.proposed_content}</p>}
           {p.proposal_type === 'retrieval_maintenance_packet' && (
             <div className="rounded-md border border-border bg-muted/30 p-3 text-sm">
               <p className="font-medium">Maintenance packet</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Accepting this packet creates child Knowledge relation proposals where supported. Review the linked maintenance report artifact from the producing run or Artifacts page for full findings.
+                Accepting this packet creates child Knowledge relation proposals where supported. Review the linked maintenance report artifact on the Artifacts page for full findings.
               </p>
             </div>
           )}

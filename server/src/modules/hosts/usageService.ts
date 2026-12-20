@@ -1,9 +1,8 @@
-import { HostUsageQuotaSchema, type HostUsageQuota } from "@rainver/protocol";
+import { HostUsageQuotaSchema, subscriptionUsageProbe, type HostUsageQuota } from "@rainver/protocol";
 import type { Pool } from "../../db/pool.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { sharedHostConnectionRegistry, type HostConnectionRegistry } from "./connectionRegistry.js";
 import { hasSubscriptionQuota, normalizeHostCapabilities } from "./capabilities.js";
-export { hasSubscriptionQuota };
 import { acpRuntimeProbe } from "./runtimeProbes.js";
 import { accountQuota, quotaWindows, subscriptionPoolId } from "./subscriptionUsage.js";
 import { withTransaction } from "../../db/tx.js";
@@ -56,7 +55,7 @@ interface HostUsageRow {
 /**
  * The automatic real-quota cadence: every fifteen minutes the scheduler asks
  * each logged-in copy on each online host once (`refreshAllHostUsage`). This is
- * the only automatic probe. Conversations, discussion headers and host cards
+ * complemented by a reset-only pass for Claude. Conversations and host cards
  * read the cache (`host_runtime_usage`); a read never probes, so however many
  * conversations run on one login, its provider is asked once per pass. The
  * Usage page and per-pool refresh are explicit probes, and the Room admission
@@ -212,30 +211,25 @@ async function probeAndCache(
   force: boolean,
 ): Promise<HostUsageRow> {
   const generation = loginGenerations.get(loginScope(hostId, runtimeKey, installation)) ?? 0;
-  const quota = hasSubscriptionQuota(runtimeKey)
-    ? await registry.requestUsageProbe(hostId, {
-      ...(force && runtimeKey === "claude_code" ? { force: true } : {}),
-      runtime_key: runtimeKey,
-      installation,
-      // The adapter spec is the source for where a runtime keeps its
-      // credential; a managed copy's manifest has it too, but the machine's
-      // own installation has no manifest to read it from.
-      login: acpRuntimeProbe(runtimeKey)?.login ?? null,
-      state: acpRuntimeProbe(runtimeKey)?.state ?? null,
-    })
-    : {
-      available: false,
-      session_pct: null,
-      session_resets: null,
-      week_pct: null,
-      week_resets: null,
-      error: `${runtimeKey} reports no subscription quota.`,
-    };
+  // Every caller gates on the declared reader first. A runtime without one is
+  // refused here too, so nothing launches its CLI or writes a row for it.
+  const reader = subscriptionUsageProbe(runtimeKey);
+  if (!reader) throw new HttpError(422, `Runtime adapter '${runtimeKey}' reports no subscription quota`);
+  const quota = await registry.requestUsageProbe(hostId, {
+    ...(force && reader.force_refresh ? { force: true } : {}),
+    runtime_key: runtimeKey,
+    installation,
+    // The adapter spec is the source for where a runtime keeps its
+    // credential; a managed copy's manifest has it too, but the machine's
+    // own installation has no manifest to read it from.
+    login: acpRuntimeProbe(runtimeKey)?.login ?? null,
+    state: acpRuntimeProbe(runtimeKey)?.state ?? null,
+  });
   if (!quota.available && !usageFailureEndsReading(quota)) {
     const kept = await markReadingUnrefreshed(pool, hostId, runtimeKey, installation, quota.error, generation);
     if (kept) return kept;
   }
-  if (runtimeKey === "claude_code" && quota.available) {
+  if (reader.model_windows === "retain" && quota.available) {
     const cached = (await readHostUsage(pool, hostId)).find(row => row.runtime_key === runtimeKey && row.installation === installation);
     const reported = new Set(quota.windows?.map(item => item.id) ?? []);
     const sameAccount = cached?.quota.account && quota.account
@@ -276,6 +270,34 @@ function sweepMeasuredAt(row: HostUsageRow): number {
     if (Number.isFinite(clock)) oldest = Math.min(oldest, clock);
   }
   return oldest;
+}
+
+/** A boundary is visited once, even if the provider keeps returning an expired
+ * reading. The regular sweep owns retries. Read just the Claude copies here,
+ * never issuing a command per viewer or bypassing the daemon's backoff. */
+export async function refreshResetClaudeUsage(
+  pool: Pool, since: number, now: number, registry: HostConnectionRegistry = sharedHostConnectionRegistry,
+): Promise<number> {
+  const copies = await pool.query<{
+    host_id: string; installation: string; quota_json: unknown; checked_at: Date; capabilities_json: unknown;
+  }>(`SELECT u.host_id, u.installation, u.quota_json, u.checked_at, h.capabilities_json
+       FROM host_runtime_usage u JOIN hosts h ON h.id = u.host_id
+      WHERE u.runtime_key = 'claude_code' AND h.status = 'online'`);
+  let probed = 0;
+  for (const row of copies.rows) {
+    if (!registry.isOnline(row.host_id)) continue;
+    const quota = quotaOf(row.quota_json);
+    if (!quota.available || !quotaWindows(quota).some(window => {
+      const end = Date.parse(window.resets?.replace(/^Resets\s+/i, "") ?? "");
+      const measured = quota.window_checked_at?.[window.id] ?? row.checked_at;
+      return end > since && end <= now && new Date(measured).getTime() < end;
+    })) continue;
+    const installations = normalizeHostCapabilities(row.capabilities_json).installations.claude_code;
+    if (!installations?.some(copy => copy.id === row.installation && copy.logged_in !== false)) continue;
+    await refreshHostUsage(pool, row.host_id, "claude_code", row.installation, registry);
+    probed++;
+  }
+  return probed;
 }
 
 /**
@@ -398,7 +420,8 @@ export async function mergeRunQuota(pool: Pool, input: {
     : input.quota.rate_limit_type === "seven_day"
       ? "week"
       : null;
-  const modelWindow = input.runtimeKey === "claude_code" && /^(five_hour|seven_day)_[a-z0-9_]+$/.test(input.quota.rate_limit_type);
+  const modelWindow = subscriptionUsageProbe(input.runtimeKey)?.model_windows === "retain"
+    && /^(five_hour|seven_day)_[a-z0-9_]+$/.test(input.quota.rate_limit_type);
   if (!window && !modelWindow) return;
   if (!Number.isFinite(input.quota.utilization) || input.quota.utilization < 0) return;
   const cached = (await readHostUsage(pool, input.hostId))

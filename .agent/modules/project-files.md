@@ -34,6 +34,10 @@ filesystem directly.
   per-Folder snapshot retention overrides. File revisions and Code Patch
   snapshots resolve each setting independently when storing the rollback image,
   using the Folder override, the Space default, then 7 days or 20 entries.
+  The page initially loads the Folder, its Workspace Locations, and the Project
+  in parallel. If any read fails, the page shows an error toast and the heading
+  **Project Folder not found**, with the settings form hidden. The page has no
+  retry control for this failure.
 - Files & Code backend read APIs (tree, file content, git status, git diff)
 - Files & Code draft/save/revision APIs (the only human write path is Save to Folder)
 - The PhD Materials Files tab browses the same authorized trees and routes
@@ -50,9 +54,10 @@ filesystem directly.
   path without fetching the file or current draft. A pending upload holds its
   folder across subtab switches. Other uploads use create-only semantics,
   and a conflicting draft or destination surfaces a conflict. The neighbouring
-  PDF & Word tab stores and opens [Artifact originals](../architecture/ARTIFACTS.md#project-document-originals).
-  Folder and Agent
-  workspace management remain available in Files & Code.
+  **PDF & Word** tab lists [Artifact originals](../architecture/ARTIFACTS.md#project-document-originals)
+  by title and offers **Download original** for exportable entries. Project
+  writers can add a PDF or DOCX with **Upload document**.
+  Folder and Agent workspace management remain available in Files & Code.
 - File tabs with individual close controls, CodeMirror editor lifecycle, draft autosave controller, and contextual history/restore UI
 - Project Folder CRUD (create via managed dir / clone / connect existing, update, archive,
   unregister, scan)
@@ -150,12 +155,12 @@ guide](knowledge-base.md) for the shared backlink contract.
   Files & Code edits a bounded text file in a recovery draft; Save to Folder
   stores the preimage in `project_file_revisions` and then removes only the exact
   saved draft version. There is no direct browser-content write or user-facing
-  rollback route. History offers Restore as draft, which never mutates the
-  Project Folder; it answers the draft store's refusals as Save does (409
-  `draft_version_conflict`, 413 `draft_quota_exceeded`), will not take the
-  person's one new-file draft slot while an unsaved new file holds it, and
-  refuses a revision larger than a draft may be. Revision rows stay readable,
-  including their stored status values.
+  rollback route. History offers Restore as draft, which writes only a private
+  draft. It preserves any unsaved new-file draft in the person's one new-file
+  slot and refuses revisions that exceed the draft size limit. See
+  [Operation-core metadata controls](#operation-core-metadata-controls) for
+  restore receipts and error codes. Revision rows stay readable, including
+  their stored status values.
 - A file read (`readFolderFile` in `@rainver/folder-read`, used by the server
   for a local Location and by the daemon for a remote one) validates the path
   lexically with `PathPolicy` once and then never uses the name again: the
@@ -266,10 +271,12 @@ guide](knowledge-base.md) for the shared backlink contract.
   changes, app navigation flushes the draft and keeps the editor open if the
   flush fails. Leaving the site with those changes triggers the browser warning.
 - File admission is strict and byte-honest. UTF-8 (including BOM and LF/CRLF
-  metadata) is writable; mixed endings are reported; UTF-16 BOM files are
-  read-only until the explicit `convert=utf8` preview action; malformed or
-  binary/unknown bytes, including NUL-containing UTF-8, return an empty
-  read-only body rather than replacement characters or guessed encoding.
+  metadata) is writable, and mixed endings are reported. A normal read of valid
+  BOM-marked UTF-16 returns encoding metadata with an empty read-only body.
+  The explicit `convert=utf8` preview returns the decoded text and keeps the
+  original UTF-16 encoding in the response. Files & Code then allows editing
+  the preview as UTF-8. Malformed or binary/unknown bytes, including
+  NUL-containing UTF-8, return an empty read-only body.
 - Files & Code tree/file/status/diff reads enforce `project_folder.read` before data is returned.
 - The active remote Location is authorized on the server (including an audit
   record with `host_id`) and served live over the `folder_read` channel by the
@@ -358,11 +365,17 @@ guide](knowledge-base.md) for the shared backlink contract.
   as `.env*` except committed env templates (`.env.*.example`, `.env.sample`, `.env.template`), private keys,
   `.ssh`, `.aws`, and secrets directories.
 - Git operations must be scoped to the Folder root; no `..` traversal allowed.
-- Full git diff output is bounded. Full diff, protected-Folder, external-root,
-  protected/restricted, and secret-like read attempts force policy audit records.
-- Secret-like diff values are redacted. Diffs touching secret-like paths are denied;
-  a whole-Folder diff is denied when any file it shows would be refused by PathPolicy
-  as a single-file read.
+- [B19A](../BOUNDARIES.md#project-folder-boundaries) requires durable audits for
+  full-diff, protected-Folder, external-root, restricted/protected and secret-like
+  reads. The [repository's four audit reasons](policy.md#wired-enforcement-points)
+  have no separate external-root or restricted condition. Some local paths
+  fail validation before this policy audit. Remote reads force recording
+  when they reach policy.
+- Every diff path must meet single-file read restrictions. For nonempty diffs,
+  the per-file check applies PathPolicy only to names returned by the separate
+  Git listing. It ignores the listing's exit code.
+  [Diff safeguards](../architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#10-project-folder-and-artifact-path-safety)
+  also bound patch output, reject secret-like header matches and redact matching values.
 - The file editor ignores late revision previews and errors after the user
   closes History or switches files or Folders. Draft and revision state remain
   with the displayed file if opening the next file fails.
@@ -426,9 +439,13 @@ owner-only `GET /api/v1/projects/{projectId}/folder-io/{intentId}` returns typed
 status/result metadata after current Project/Folder/Host authority checks. It
 also exposes branch alignment status and the resulting commits. The
 browser polls that receipt without resubmitting, then reads current Folder/file/
-draft content in the receipt Space and pinned Location. A later draft stays open
-after saving an older accepted version. No Agent surface, grant or production
-approval mapping is added by these Folder controls.
+draft content in the receipt Space and pinned Location. An accepted restore can
+settle as `status: failed` in the HTTP 200 status response. The browser maps
+`error.code` values `draft_quota_exceeded` and `draft_revision_too_large` to
+422 client errors, and `draft_version_conflict` to a 409 client error. Quota
+metadata reports the used, requested and allowed bytes. A later draft stays
+open after saving an older accepted version. No Agent surface, grant or
+production approval mapping is added by these Folder controls.
 
 The existing JobWorker owns external IO. Short authority/audit transactions
 surround private preparation and final canonical DB writers; external Host/Git/
@@ -523,7 +540,7 @@ an applied-file result. The Proposal stays pending/accepted respectively until
 actual effects and the final canonical DB transaction complete. Proposal GET
 exposes only the requesting user's sanitized receipt after the existing content/
 Room gate; it never exposes persisted preimages, root paths or raw exceptions.
-The Review detail page refreshes that receipt and links to the existing Job Queue.
+The Review detail page refreshes that receipt in place.
 Room cards do not continue the conversation on enqueue.
 
 The worker reuses Evolution's `codePatchEffects` boundary and the same per-Folder
@@ -652,8 +669,9 @@ refs are in the row's collapsed technical details.
 
 ### Agent workspace overview
 
-Files & Code has a secondary **Agent workspaces** entry under the Folder's
-Files/Changes tabs (and in the no-Folder empty state). It opens
+Files & Code has a secondary **Agent workspaces** entry below the Folder's
+Files/Changes tabs, in the no-Folder empty state, and alongside the Folder list
+error when no Folders are loaded. It opens
 `/projects/:projectId/files/workspaces`, served by
 `GET /api/v1/projects/:projectId/agent-workspaces?view=current|history&cursor&limit`
 (`workspaceOverview.ts`). One row per workspace generation shows the
@@ -699,7 +717,7 @@ same commit are listed once (`same_commit_count`). Running/merging workspaces'
 open batches are their current state, not unconfirmed. A group is *current*
 when any visible member is; grouping, counting and paging use only the visible
 rows above, and the cursor names only a group the reader was shown. Each entry
-folds its execution history: `agent-workspaces?view=all&group=<key>` pages every
+folds its earlier changes: `agent-workspaces?view=all&group=<key>` pages every
 visible generation of that group (delegations, older generations, reclaims),
 rendered with the per-workspace rows and batch details below. Files:
 `AgentWorkspaceGroupCard.tsx` (entry and history), `AgentWorkspaceRow.tsx`
@@ -809,7 +827,7 @@ Ordinary retries share the same adoption proof before rebuilding conflicts.
 A successful saved standalone batch with no file differences closes automatically
 as `no_changes`, with durable cleanup. Waiting/failed/pending work, submitted
 commit intents and delegated families are excluded. The conversation's turn
-summary omits `no_changes` rows; Run details and the Agent workspace overview
+summary omits `no_changes` rows; the Outputs drawer and the Agent workspace overview
 retain history. Independent commits are resolved and submitted by
 the Agent through the same completion operation. Cleanup failures remain visible. Older real failures never become
 success merely because another batch or a local IDE test succeeded.

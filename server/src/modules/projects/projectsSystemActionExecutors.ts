@@ -1,4 +1,5 @@
 import { ProjectMonitoringService } from "./monitoring/service.js";
+import { MonitoringTargetChoice } from "./monitoring/monitorings.js";
 import type { SystemActionId } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
@@ -24,12 +25,18 @@ export function registerProjectsSystemActionExecutors(
 
   executors.set('project.monitoring.propose',async(input)=>{
     if(!run.project_id)throw new Error('Project-scoped run required');
-    const result=await new ProjectMonitoringService(db,config).propose(identity,run.project_id,input,{agentId:run.agent_id,runId:run.id,visibility:runVisibility(run.visibility),proposalKind:"scope"});
+    let result;
+    try{result=await new ProjectMonitoringService(db,config).propose(identity,run.project_id,input,{agentId:run.agent_id,runId:run.id,visibility:runVisibility(run.visibility),proposalKind:"scope"});}
+    // Several monitorings and none named (or an unknown id): nothing drafted, the candidates go back to ask the person.
+    catch(error){if(error instanceof MonitoringTargetChoice)return {modelResult:error.choice,summary:{tool_name:'project.monitoring.propose',ok:false,error:error.choice.error}};throw error;}
     return {modelResult:{ok:true,...result},summary:{tool_name:'project.monitoring.propose',ok:true}};
   });
   executors.set('project.monitoring.propose_details',async(input)=>{
     if(!run.project_id)throw new Error('Project-scoped run required');
-    const result=await new ProjectMonitoringService(db,config).propose(identity,run.project_id,input,{agentId:run.agent_id,runId:run.id,visibility:runVisibility(run.visibility),proposalKind:'details'});
+    let result;
+    try{result=await new ProjectMonitoringService(db,config).propose(identity,run.project_id,input,{agentId:run.agent_id,runId:run.id,visibility:runVisibility(run.visibility),proposalKind:'details'});}
+    // Several monitorings and none named (or an unknown id): nothing drafted, the candidates go back to ask the person.
+    catch(error){if(error instanceof MonitoringTargetChoice)return {modelResult:error.choice,summary:{tool_name:'project.monitoring.propose_details',ok:false,error:error.choice.error}};throw error;}
     return {modelResult:{ok:true,...result},summary:{tool_name:'project.monitoring.propose_details',ok:true}};
   });
   executors.set('project.monitoring.read',async()=>{

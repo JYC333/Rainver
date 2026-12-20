@@ -217,7 +217,7 @@ it('shows an empty state for each tab when neither source has anything', async (
     items: [], total: 0, limit: 100, offset: 0, viewer_can_write: true,
   } as never)
   renderPage()
-  expect(await screen.findByText('No conversations yet')).toBeInTheDocument()
+  expect(await screen.findByText('No room conversations yet')).toBeInTheDocument()
   await userEvent.click(screen.getByRole('tab', { name: 'Imported conversations' }))
   expect(await screen.findByText('No imported conversations yet')).toBeVisible()
 })

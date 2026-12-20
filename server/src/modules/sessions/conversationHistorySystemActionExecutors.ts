@@ -1,3 +1,4 @@
+import { boundStatements, type StatementLimits } from "../../db/boundStatements.js";
 import type { SystemActionId } from "@rainver/protocol";
 import { historyRecordWithheld, personalHistoryWithheldForRun, PERSONAL_HISTORY_WITHHELD_TEXT, recordHistoryRelease, verifiedOutputRefs, type PersonalHistoryFilter } from "../agents/personalModelSources.js";
 import { launchDestinationFor, recordedLaunchRun } from "../agents/personalSourceRelease.js";
@@ -7,6 +8,7 @@ import { escapeLikePattern, HttpError, withQueryableTransaction, type Queryable 
 import type { RunRecord } from "../runs/repository.js";
 import { runToolRequest } from "../runs/runToolRequest.js";
 import type { SystemActionExecutor } from "../systemActions/gateway.js";
+import { OperationError } from "../systemActions/operations/errors.js";
 import { visibleMessagePathSql } from "./messagePath.js";
 import { readImportedConversationHistory, wholeImportIdSql } from "./importedConversationHistory.js";
 
@@ -28,6 +30,7 @@ import { readImportedConversationHistory, wholeImportIdSql } from "./importedCon
  * stopped. Nothing here writes, except that the personal Assistant's Session
  * records the Personal Space as a source when a reply drawing on it is given
  * back, with the Source dependencies that reply carries (`recordHistoryRelease`).
+ * Each call is bounded (`CONVERSATION_HISTORY_LIMITS`).
  */
 const EXCERPT_RADIUS = 160;
 const READ_TOTAL_CHARS = 24_000;
@@ -85,6 +88,45 @@ function historyStart(since: string | undefined): string | null {
   return since?.length === 10 ? `${since}T00:00:00Z` : since ?? null;
 }
 
+/** Search scope shared by the result query and `searchCandidateRuns`: `$1` Space, `$2` Session, `$3` pattern, `$4`/`$5` window. */
+const SEARCH_MESSAGES_WHERE = `message.space_id = $1 AND message.session_id = $2
+          AND message.content ILIKE $3 ESCAPE '\\'
+          ${historyTimeWindow("message.created_at")}
+          AND ${visibleMessagePathSql({ alias: "message", spaceParam: "$1", sessionParam: "$2" })}`;
+const SEARCH_EVENTS_FROM = `host_thread_events event
+         JOIN host_threads thread ON thread.id = event.host_task_thread_id
+         CROSS JOIN LATERAL (
+           SELECT candidate.text
+             FROM (VALUES (1, event.text), (2, event.tool_input_summary), (3, event.tool_result_summary))
+                  AS candidate(priority, text)
+             WHERE candidate.text ILIKE $3 ESCAPE '\\'
+             ORDER BY candidate.priority
+             LIMIT 1
+         ) matched`;
+const SEARCH_EVENTS_WHERE = `thread.space_id = $1 AND thread.session_id = $2 AND thread.container_kind = 'conversation'
+          AND event.event_type IN ('assistant_text', 'tool_activity_started', 'tool_activity_finished')
+          ${historyTimeWindow("event.created_at")}`;
+
+/** The messages a read selects, in order and with its limit; shared by `read` and `readCandidateRuns`. */
+function readSelection(spaceId: string, sessionId: string, request: ReadInput): [string, unknown[]] {
+  if (request.after_record_id) throw new HttpError(422, "after_record_id requires imported_session_id");
+  if (!request.message_ids?.length && !request.since && !request.until) {
+    throw new HttpError(422, "conversation.read needs message_ids, or a since/until window");
+  }
+  return [
+    `SELECT message.id, to_char(message.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at, message.role, message.user_id, message.sender_agent_id, message.content,
+              ${wholeImportIdSql("message")} AS imported_session_id, message.run_id, message.metadata_json->>'output_ref' AS output_ref
+         FROM messages message
+        WHERE message.space_id = $1 AND message.session_id = $2
+          AND ($3::text[] IS NULL OR message.id = ANY($3::text[]))
+          ${historyTimeWindow("message.created_at")}
+          AND ${visibleMessagePathSql({ alias: "message", spaceParam: "$1", sessionParam: "$2" })}
+        ORDER BY message.path_depth ASC, message.id ASC
+        LIMIT $6`,
+    [spaceId, sessionId, request.message_ids?.length ? request.message_ids : null, historyStart(request.since), request.until ?? null, request.max_messages + 1],
+  ];
+}
+
 export class ConversationHistoryService {
   constructor(private readonly db: Queryable) {}
 
@@ -114,10 +156,7 @@ export class ConversationHistoryService {
       `SELECT message.id, to_char(message.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at, message.role, message.sender_agent_id, message.content,
               ${wholeImportIdSql("message")} AS imported_session_id, message.run_id
          FROM messages message
-        WHERE message.space_id = $1 AND message.session_id = $2
-          AND message.content ILIKE $3 ESCAPE '\\'
-          ${historyTimeWindow("message.created_at")}
-          AND ${visibleMessagePathSql({ alias: "message", spaceParam: "$1", sessionParam: "$2" })}
+        WHERE ${SEARCH_MESSAGES_WHERE}
           AND ${keptSql("message", "message.role = 'user'", "message.metadata_json->>'output_ref'")}
         ORDER BY message.created_at DESC
         LIMIT $6`,
@@ -126,21 +165,10 @@ export class ConversationHistoryService {
     const events = await this.db.query<{ id: string; at: string; event_type: string; agent_id: string | null; text: string; run_id: string }>(
       `SELECT event.id, to_char(event.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at, event.event_type, thread.agent_id,
               matched.text, event.run_id
-         FROM host_thread_events event
-         JOIN host_threads thread ON thread.id = event.host_task_thread_id
-         CROSS JOIN LATERAL (
-           SELECT candidate.text
-             FROM (VALUES (1, event.text), (2, event.tool_input_summary), (3, event.tool_result_summary))
-                  AS candidate(priority, text)
-             WHERE candidate.text ILIKE $3 ESCAPE '\\'
-             ORDER BY candidate.priority
-             LIMIT 1
-         ) matched
-        WHERE thread.space_id = $1 AND thread.session_id = $2 AND thread.container_kind = 'conversation'
-          AND event.event_type IN ('assistant_text', 'tool_activity_started', 'tool_activity_finished')
+         FROM ${SEARCH_EVENTS_FROM}
+        WHERE ${SEARCH_EVENTS_WHERE}
           AND ($7::boolean IS NOT TRUE OR event.event_type = 'assistant_text')
           AND ${keptSql("event", "false", "event.launch_id")}
-          ${historyTimeWindow("event.created_at")}
         ORDER BY event.created_at DESC
         LIMIT $6`,
       [spaceId, sessionId, pattern, since, until, limit, !!personal, withheldRuns ?? [], withheldAll, verified],
@@ -160,24 +188,36 @@ export class ConversationHistoryService {
     return { hits: page.map(row => row.hit), truncated: rows.length > request.max_results, runIds: page.map(row => row.run_id) };
   }
 
+  /**
+   * The Runs whose replies or Agent text this search could return, before any
+   * withholding: only these need a personal or scoped release judged. A record
+   * committed after this read names a Run left unjudged, which stays withheld.
+   */
+  async searchCandidateRuns(input: { spaceId: string; sessionId: string; request: SearchInput }): Promise<Set<string>> {
+    const { spaceId, sessionId, request } = input;
+    const { rows } = await this.db.query<{ run_id: string }>(
+      `SELECT message.run_id FROM messages message
+        WHERE ${SEARCH_MESSAGES_WHERE} AND message.role <> 'user' AND message.run_id IS NOT NULL
+       UNION
+       SELECT event.run_id FROM ${SEARCH_EVENTS_FROM}
+        WHERE ${SEARCH_EVENTS_WHERE} AND event.event_type = 'assistant_text' AND event.run_id IS NOT NULL`,
+      [spaceId, sessionId, `%${escapeLikePattern(request.query)}%`, historyStart(request.since), request.until ?? null],
+    );
+    return new Set(rows.map(row => row.run_id));
+  }
+
+  /** The Runs of the replies this read selects (`searchCandidateRuns`). */
+  async readCandidateRuns(input: { spaceId: string; sessionId: string; request: ReadInput }): Promise<Set<string>> {
+    const [sql, params] = readSelection(input.spaceId, input.sessionId, input.request);
+    const { rows } = await this.db.query<{ run_id: string }>(
+      `SELECT DISTINCT selected.run_id FROM (${sql}) selected WHERE selected.role <> 'user' AND selected.run_id IS NOT NULL`, params);
+    return new Set(rows.map(row => row.run_id));
+  }
+
   async read(input: { spaceId: string; sessionId: string; request: ReadInput; personal?: PersonalHistoryFilter | null }): Promise<{ messages: ReadMessage[]; truncated: boolean; runIds: (string | null)[] }> {
     const { spaceId, sessionId, request, personal } = input;
-    if (request.after_record_id) throw new HttpError(422, "after_record_id requires imported_session_id");
-    if (!request.message_ids?.length && !request.since && !request.until) {
-      throw new HttpError(422, "conversation.read needs message_ids, or a since/until window");
-    }
-    const rows = await this.db.query<{ id: string; at: string; role: string; user_id: string | null; sender_agent_id: string | null; content: string; imported_session_id: string | null; run_id: string | null; output_ref: string | null }>(
-      `SELECT message.id, to_char(message.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at, message.role, message.user_id, message.sender_agent_id, message.content,
-              ${wholeImportIdSql("message")} AS imported_session_id, message.run_id, message.metadata_json->>'output_ref' AS output_ref
-         FROM messages message
-        WHERE message.space_id = $1 AND message.session_id = $2
-          AND ($3::text[] IS NULL OR message.id = ANY($3::text[]))
-          ${historyTimeWindow("message.created_at")}
-          AND ${visibleMessagePathSql({ alias: "message", spaceParam: "$1", sessionParam: "$2" })}
-        ORDER BY message.path_depth ASC, message.id ASC
-        LIMIT $6`,
-      [spaceId, sessionId, request.message_ids?.length ? request.message_ids : null, historyStart(request.since), request.until ?? null, request.max_messages + 1],
-    );
+    const [sql, params] = readSelection(spaceId, sessionId, request);
+    const rows = await this.db.query<{ id: string; at: string; role: string; user_id: string | null; sender_agent_id: string | null; content: string; imported_session_id: string | null; run_id: string | null; output_ref: string | null }>(sql, params);
     const messages: ReadMessage[] = [];
     const runIds: (string | null)[] = [];
     let total = 0;
@@ -219,7 +259,9 @@ export function registerConversationHistoryExecutors(
         summary: { tool_name: "conversation.search", ok: true, imported_session_id: request.imported_session_id, truncated: output.truncated },
       };
     }
-    const { runIds: _released, ...output } = await personalHistory(db, config, run, (service, personal) => service.search({ ...scope, request, personal }));
+    const { runIds: _released, ...output } = await personalHistory(db, config, run,
+      service => service.searchCandidateRuns({ ...scope, request }),
+      (service, personal) => service.search({ ...scope, request, personal }));
     return {
       modelResult: { ok: true, tool: "conversation.search", ...output },
       summary: { tool_name: "conversation.search", ok: true, hit_count: output.hits.length, truncated: output.truncated },
@@ -234,7 +276,9 @@ export function registerConversationHistoryExecutors(
         summary: { tool_name: "conversation.read", ok: true, imported_session_id: request.imported_session_id, truncated: output.truncated },
       };
     }
-    const { runIds: _released, ...output } = await personalHistory(db, config, run, (service, personal) => service.read({ ...scope, request, personal }));
+    const { runIds: _released, ...output } = await personalHistory(db, config, run,
+      service => service.readCandidateRuns({ ...scope, request }),
+      (service, personal) => service.read({ ...scope, request, personal }));
     return {
       modelResult: { ok: true, tool: "conversation.read", ...output },
       summary: { tool_name: "conversation.read", ok: true, message_count: output.messages.length, truncated: output.truncated },
@@ -243,35 +287,82 @@ export function registerConversationHistoryExecutors(
 }
 
 /**
- * One history call in its own transaction. For the personal Assistant's
- * Session: its lock first, then only the Run's current launch, still running
- * and not stopped, may read (a stop committed first is seen; one after waits
- * for this commit); the filter is judged with the Personal Space's settings
- * pinned, and a released reply that drew on it is recorded as this Run's
- * source before the result leaves. A caller that went away commits nothing.
+ * Bounds of one history call, end to end: from before its transaction starts
+ * until its last statement (the person's lock, Project/Room/Session/Run rows,
+ * Source and route rows, the judgement of every earlier Run and receipt, the
+ * result query and the source record it writes) it has `deadlineMs`. Each
+ * statement waits for a lock at most `lockTimeoutMs` and runs at most
+ * `statementTimeoutMs`, both cut to what is left of the deadline when the
+ * statement is sent (`boundStatements`). Hitting any bound rolls the call back
+ * and answers a retryable 503, so it never holds the Session, Room or Run rows
+ * a send or stop waits for beyond the deadline.
+ */
+export const CONVERSATION_HISTORY_LIMITS: StatementLimits = {
+  lockTimeoutMs: 5_000,
+  statementTimeoutMs: 15_000,
+  deadlineMs: 30_000,
+};
+let limitsOverride: Partial<StatementLimits> | null = null;
+/** Tests shorten the bounds; `null` restores them. */
+export function __setConversationHistoryLimitsForTests(limits: Partial<StatementLimits> | null): void {
+  limitsOverride = limits;
+}
+
+const HISTORY_BUSY = "Conversation history is busy right now (its records are locked by other work). Nothing was changed; retry the same call shortly.";
+
+/**
+ * A history call that reached one of its bounds: the existing retryable
+ * `operation_temporarily_unavailable` (503). It names no record, Run or Source.
+ */
+export class HistoryBusy extends OperationError {
+  constructor() {
+    super("operation_temporarily_unavailable", 503, true, "conversations");
+    this.message = HISTORY_BUSY;
+  }
+  override body(requestId: string) {
+    const body = super.body(requestId);
+    body.error.message = HISTORY_BUSY;
+    return body;
+  }
+}
+
+/**
+ * One history call in its own bounded transaction (`CONVERSATION_HISTORY_LIMITS`).
+ * For the personal Assistant's Session: its lock first, then only the Run's
+ * current launch, still running and not stopped, may read (a stop committed
+ * first is seen; one after waits for this commit); the filter is judged with
+ * the Personal Space's settings pinned, only for the Runs whose records the
+ * call could return (`candidates`), and a released reply that drew on it is
+ * recorded as this Run's source before the result leaves. A caller that went
+ * away, or a call past a bound, commits nothing.
  */
 async function personalHistory<T extends { runIds: (string | null)[] }>(
-  db: Queryable, config: ServerConfig, run: RunRecord, call: (service: ConversationHistoryService, personal: PersonalHistoryFilter | null) => Promise<T>,
+  db: Queryable, config: ServerConfig, run: RunRecord,
+  candidates: (service: ConversationHistoryService) => Promise<ReadonlySet<string>>,
+  call: (service: ConversationHistoryService, personal: PersonalHistoryFilter | null) => Promise<T>,
 ): Promise<T> {
   const caller = runToolRequest();
-  return withQueryableTransaction(db, async tx => {
+  const limits = { ...CONVERSATION_HISTORY_LIMITS, ...limitsOverride };
+  const deadline = Date.now() + limits.deadlineMs;
+  return await withQueryableTransaction(db, tx => boundStatements(tx, limits, deadline, () => new HistoryBusy(), async () => {
     const personal = await personalHistoryWithheldForRun(tx, run, tx => launchActive(tx, run, caller?.launchId ?? null, caller?.signal),
       async tx => {
         // Replies are judged for this launch: its Agent and where its model call goes (`launchDestinationFor`).
         const recorded = caller?.launchId ? await recordedLaunchRun(tx, run.space_id, run.id, { lock: true }) : null;
         return recorded && {
-          agentId: recorded.agent_id, config,
+          runId: run.id, agentId: recorded.agent_id, config,
           // The lease judged must still be this launch's when the given-back history commits.
           destination: launchDestinationFor(tx, recorded, { launchId: caller!.launchId!, providerId: recorded.model_provider_id }, { lock: true, guardCommit: true }),
         };
-      });
+      },
+      { candidates: tx => candidates(new ConversationHistoryService(tx)) });
     const output = await call(new ConversationHistoryService(tx), personal);
     if (personal) {
       await recordHistoryRelease(tx, personal, run, output.runIds);
       caller?.signal?.throwIfAborted();
     }
     return output;
-  });
+  }, { signal: caller?.signal }));
 }
 
 /** Whether `launchId` is the Run's current launch, running and not asked to stop; its rows held until commit. */

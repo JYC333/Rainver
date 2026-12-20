@@ -793,6 +793,31 @@ describe("host_threads owner constraints", () => {
     await expect(repository.listHostExecutionTargets(SPACE, PROJECT, OWNER)).resolves.toEqual([]);
   });
 
+  it("says which version a copy really runs, whether its login reaches an Agent, and how many models it listed itself", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const saved = await db.pool.query(`SELECT capabilities_json FROM hosts WHERE id = $1`, [HOST]);
+    const choice = (value: string) => ({ value, name: value });
+    await db.pool.query(`UPDATE hosts SET last_heartbeat_at = now(), capabilities_json = $2 WHERE id = $1`, [HOST, JSON.stringify({
+      runtimes: ["opencode"], versions: {},
+      installations: { opencode: [
+        { id: "managed:2.5.1", version: "opencode-acp 0.1.0", runtime_version: "2.5.1", logged_in: null, login_unshareable: true,
+          options: { models: null, modes: null, config_options: [
+            { id: "model", name: "Model", category: "model", type: "select", current_value: "free/a", options: [choice("free/a"), choice("free/b")] },
+          ] } },
+        { id: "own", version: "1.4.0", logged_in: false, options: null },
+      ] },
+    })]);
+    try {
+      const [target] = await new PgWorkspaceLocationRepository(db.pool).listHostExecutionTargets(SPACE, PROJECT, OWNER);
+      expect(target!.runtimes).toEqual([{ runtime_key: "opencode", display_name: "OpenCode", installations: [
+        { id: "managed:2.5.1", version: "opencode-acp 0.1.0", logged_in: null, runtime_version: "2.5.1", login_unshareable: true, native_model_count: 2 },
+        { id: "own", version: "1.4.0", logged_in: false, native_model_count: null },
+      ] }]);
+    } finally {
+      await db.pool.query(`UPDATE hosts SET capabilities_json = $2 WHERE id = $1`, [HOST, saved.rows[0].capabilities_json]);
+    }
+  });
+
   it("counts an online paired host with a logged-in CLI as an eligible Assistant backend", async (ctx) => {
     if (!db.available) return ctx.skip();
     const { SpaceAssistantService } = await import("../src/modules/agents/spaceAssistantService.js");
@@ -1022,6 +1047,30 @@ describe("admitting a Run onto a Task thread", () => {
       ...execution,
     });
   }
+
+  it("withholds a stale existing-tab grant from a private Task dispatched through a Project Location", async () => {
+    const threadId = await seedDispatchableThread();
+    await db.pool.query("UPDATE tasks SET visibility='private',owner_user_id=$2 WHERE id=$1", [TASK, OWNER]);
+    const grant = randomUUID();
+    await db.pool.query(
+      `INSERT INTO browser_grants(id,user_id,agent_id,task_key,host_id,settings)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [grant, OWNER, AGENT, TASK, HOST, {
+        browser: "chrome", origin: "https://fixture.test", existing_tab: true, edit: true, task_scope: true,
+      }],
+    );
+    const run = await dispatch(threadId);
+    const persisted = await db.pool.query(
+      `SELECT visibility, capabilities_json, permission_snapshot_json, host_task_thread_id, workspace_location_id
+         FROM runs WHERE id=$1`, [run.id],
+    );
+    expect(persisted.rows[0]).toMatchObject({
+      visibility: "space_shared", host_task_thread_id: threadId, workspace_location_id: LOCATION,
+    });
+    expect(persisted.rows[0].capabilities_json).not.toContain("browser.page.use");
+    expect(persisted.rows[0].permission_snapshot_json.tool_grants.map((tool: { action_id: string }) => tool.action_id))
+      .not.toContain("browser.page.use");
+  });
 
   it("refuses dry-run Task dispatch and delays a live dispatch Job until scheduled", async () => {
     const threadId = await seedDispatchableThread();
@@ -1951,7 +2000,10 @@ describe('durable workspace integration',()=>{
   if(!db.available)return ctx.skip();
   const {run,w,mergeId}=await integration();
   await db.pool.query('DELETE FROM jobs WHERE payload_json->>\'merge_id\'=$1',[mergeId]);
-  await db.pool.query('DELETE FROM task_merges WHERE id=$1',[mergeId]);
+  // Retry a batch blocked after its first candidate went stale, as well as starting a new integration.
+  if(mode==='publishes')await db.pool.query(`UPDATE task_merges SET status='failed',
+   detail_json='{"error":"workspace_egress_review_required","publication":{"strategy":"rebase","chain_tip":"${'b'.repeat(40)}","chain_length":3},"publication_plan":{"strategy":"rebase","target_ref":null}}' WHERE id=$1`,[mergeId]);
+  else await db.pool.query('DELETE FROM task_merges WHERE id=$1',[mergeId]);
   await db.pool.query(`UPDATE hosts SET last_heartbeat_at=now(),capabilities_json=capabilities_json||'{"native_workspace_integration":true,"native_workspace_rebase":true}'::jsonb WHERE id=$1`,[HOST]);
   await new PgRoomRepository(db.pool).addAgentMember({space_id:SPACE,room_id:roomId,agent_id:AGENT,role:'member'});
   await db.pool.query(`INSERT INTO agent_runtime_profiles (id,space_id,agent_id,name,runtime_key,backend_mode,execution_host_id,
@@ -1960,7 +2012,7 @@ describe('durable workspace integration',()=>{
   const grants=['workspace.change.get','workspace.change.complete','workspace.integration.retry'];
   await db.pool.query(`UPDATE runs SET status='succeeded',ended_at=now(),runtime_key='claude_code',runtime_profile_id=$2,requested_runtime_profile_id=$2,
    permission_snapshot_json=$3::jsonb WHERE id=$1`,[run.id,DISPATCH_PROFILE,JSON.stringify({tool_grants:grants.map(action_id=>({action_id}))})]);
-  const {revision}=(await db.pool.query("UPDATE workspace_change_sets SET state='open',completion_basis=NULL WHERE id=$1 RETURNING revision",[w.changeSetId])).rows[0]!;
+  const {revision}=(await db.pool.query("UPDATE workspace_change_sets SET state=$2,completion_basis=NULL WHERE id=$1 RETURNING revision",[w.changeSetId,mode==='publishes'?'blocked':'open'])).rows[0]!;
   const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
   const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js');
   const {sessionActor,runActor}=await import('../src/modules/systemActions/operations/actor.js');
@@ -2004,7 +2056,8 @@ describe('durable workspace integration',()=>{
    const binding=await ensureExecutionWorkspace(db.pool,live,HOST,LOCATION);
    expect(binding.workspace.id).toBe(w.workspace.id);
    expect(binding.changeSetId).not.toBe(w.changeSetId);
-   const base='b'.repeat(40),candidate='c'.repeat(40),onto='d'.repeat(40);
+   const base='b'.repeat(40);
+   let journal='',candidate='c'.repeat(40),onto='d'.repeat(40);
    await db.pool.query('UPDATE execution_workspace_runs SET launch_sequence=1 WHERE run_id=$1',[continuation]);
    await db.pool.query('UPDATE workspace_change_sets SET base_commit=$2 WHERE id=$1',[binding.changeSetId,base]);
    const originalRequest=hosts.requestTaskBranch,originalCommand=hosts.runHostCommand;
@@ -2013,16 +2066,36 @@ describe('durable workspace integration',()=>{
     if(type==='execution_workspace_command')return {ok:true,commit:base,launch_info:{...binding.ref,
      branch:'rainver/workspace',start_commit:base,target_ref:'refs/heads/dev',workspace_location_id:LOCATION,launch_sequence:1}};
     if(f.action==='native_prepare'){
-     expect(f).toMatchObject({publication_strategy:'rebase',submitted_commit:base,submitted_base:'a'.repeat(40),base_commit:base});
+     const tip=journal?'c'.repeat(40):base;
+     expect(f).toMatchObject({publication_strategy:'rebase',submitted_commit:tip,submitted_base:(journal?'d':'a').repeat(40),base_commit:tip});
+     if(mode==='publishes'){
+      // Every step of one merge works in that merge's own integration, whatever the conversation read.
+      journal=merge.id;
+      expect(f.workspace.execution_workspace.integration_id).toBe(journal);
+     }
      return {ok:true,outcome:'rebased',source_commit:candidate,base_commit:onto,
       publication:{strategy:'rebase',chain_tip:candidate,chain_length:1},candidate_commit:candidate,onto_commit:onto,conflicted_files:[]};
     }
     expect(f).toMatchObject({action:'native_publish',target_ref:'refs/heads/dev',verified_commit:candidate,publication_chain_tip:candidate});
+    if(mode==='publishes'){
+     expect(f.workspace.execution_workspace.integration_id).toBe(journal);
+     if(candidate==='c'.repeat(40))return {ok:true,outcome:'main_moved',candidate_commit:candidate,onto_commit:onto,conflicted_files:[]};
+    }
     return {ok:true,outcome:'merged',candidate_commit:candidate,onto_commit:onto,conflicted_files:[]};
    };
    hosts.runHostCommand=async()=>({ok:true,exit_code:0,timed_out:false,stdout:'',stderr:'',error:null}) as any;
    try{
     const agent=await runActor(db.pool,live);
+    if(mode==='publishes'){
+     // Prior browser and mail reads follow the conversation into the user's saved-batch merge without stopping it.
+     await db.pool.query('UPDATE runs SET has_context_taint=true,context_taint_json=$2 WHERE id=$1',[continuation,
+      {schema_version:1,narrowest_visibility:'private',input_owner_user_ids:[OWNER],non_instructing_owner_user_ids:[],personal_memory_grant_ids:[],
+       plugin_reads:[{plugin_id:'core:browser_page',data_class:'sensitive',owner_user_id:OWNER},
+        {plugin_id:'core:gmail',data_class:'sensitive',owner_user_id:OWNER}]}]);
+     const {workspaceActionApplicability}=await import('../src/modules/projectFolders/workspaceActionRules.js');
+     const actions=await workspaceActionApplicability(db.pool,w.changeSetId,agent);
+     expect(actions.find(a=>a.action==='prepare')?.available).toBe(true);
+    }
     const denied=await engine.execute('workspace.change.complete',{change_set_id:binding.changeSetId,
      expected_revision:binding.changeRevision,summary:'Outside the selected batch',action:'prepare'},agent,randomUUID(),randomUUID());
     expect(denied.http_status).toBe(404);
@@ -2067,6 +2140,12 @@ describe('durable workspace integration',()=>{
      return;
     }
     await complete('publish');
+    if(mode==='publishes'){
+     expect(await row(merge.id)).toMatchObject({detail_json:{native_progress:{status:'target_moved'}}});
+     candidate='e'.repeat(40);onto='f'.repeat(40);
+     await complete('prepare');
+     await complete('publish');
+    }
     expect(await row(merge.id)).toMatchObject({status:'merged',merged_commit:candidate});
     expect(await advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE)).toEqual({skipped:true});
     expect((await db.pool.query('SELECT role,metadata_json FROM messages WHERE session_id=$1',[CONVERSATION])).rows)
@@ -2979,7 +3058,7 @@ describe('durable workspace integration',()=>{
   expect(results).toHaveLength(1);expect(results[0]).toMatchObject({verifier_type:'output_schema',status:'failed'});
  });
 
- it.for(['normal','conflict','target_moved','cancelled','tainted','old_retry','historical_retry','historical_superseded','ended_prepared','private_checkpoint','frozen_chain','lost_receipt','transient_inspect','busy_target','busy_target_no_session','busy_target_moved','busy_target_cancelled','busy_target_tree_changed','busy_target_moved_at_finish','busy_target_moved_retry_admitted','busy_target_conflict'] as const)('finishes native integration through unified operations in the active session: %s',async(mode,ctx)=>{
+ it.for(['normal','conflict','target_moved','cancelled','tainted','old_retry','historical_retry','historical_superseded','ended_prepared','private_checkpoint','frozen_chain','lost_receipt','transient_inspect','busy_target','busy_target_no_session','busy_target_moved','busy_target_cancelled','busy_target_tree_changed','busy_target_moved_at_finish','busy_target_moved_retry_admitted','busy_target_moved_background','busy_target_conflict'] as const)('finishes native integration through unified operations in the active session: %s',async(mode,ctx)=>{
   if(!db.available)return ctx.skip();
   const {run,w,mergeId}=await integration(),config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
   await db.pool.query(`UPDATE hosts SET capabilities_json=capabilities_json || '{"execution_workspaces":{"version":2},"native_workspace_integration":true,"native_workspace_rebase":true}'::jsonb WHERE id=$1`,[HOST]);
@@ -3175,7 +3254,9 @@ describe('durable workspace integration',()=>{
 
     const prepareConflict=mode==='busy_target_conflict';
     const retryAdmitted=mode==='busy_target_moved_retry_admitted';
-    const moved=mode==='busy_target_moved'||retryAdmitted,cancelled=mode==='busy_target_cancelled',changedTree=mode==='busy_target_tree_changed';
+    const background=mode==='busy_target_moved_background';
+    if(background)await db.pool.query("UPDATE task_merges SET detail_json=detail_json||jsonb_build_object('background_merge_run_id',$2::text) WHERE id=$1",[m.id,run.id]);
+    const moved=mode==='busy_target_moved'||retryAdmitted||background,cancelled=mode==='busy_target_cancelled',changedTree=mode==='busy_target_tree_changed';
     const onto=(moved?'f':'a').repeat(40),prepared='e'.repeat(40);
     const controlled:string[]=[];
     let checkoutBusy=true;
@@ -3221,6 +3302,14 @@ describe('durable workspace integration',()=>{
     }
     if(moved||prepareConflict||mode==='busy_target_moved_at_finish'){
      expect(await jobState()).toEqual({status:'pending',attempts:0});
+     if(background){
+      expect(repair).toHaveBeenCalledWith(expect.anything(),expect.anything(),config,expect.anything(),expect.anything(),expect.anything(),[],'start');
+      const next=await row(m.id);
+      expect(next).toMatchObject({status:'queued',task_commit:null,detail_json:{native_target_retry_used:true,
+       background_merge_run_id:continuationId,publication:{chain_tip:candidate}}});
+      expect(next!.detail_json).not.toHaveProperty('native_publication_handoff');
+      return;
+     }
      await due();await worker.processOne();
      expect(await jobState()).toEqual({status:'pending',attempts:0});
      const retryStatus=mode==='busy_target_moved_at_finish'||prepareConflict?'succeeded':'failed';

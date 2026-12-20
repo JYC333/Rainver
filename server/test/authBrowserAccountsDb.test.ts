@@ -2,6 +2,7 @@ import { join } from "node:path";
 import type { FastifyRequest } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createConfigSnapshot, loadConfig, type ServerConfig } from "../src/config.js";
+import { closeDbPool, getDbPool } from "../src/db/pool.js";
 import { migrate } from "../src/db/migrator.js";
 import { createBetterAuth } from "../src/modules/auth/betterAuth.js";
 import { authModule } from "../src/modules/auth/index.js";
@@ -123,6 +124,43 @@ async function issuedFor(runtime: AuthRuntime, email: string): Promise<string[]>
 }
 
 describe("browser accounts", () => {
+  it("keeps the same signed session across a temporary failure reading the session table", async () => {
+    const config = authConfig();
+    const userId = await account(config, "a@example.test");
+    // This suite's own database. Limit every new application connection,
+    // including the replacement pg opens after a timed-out query.
+    await closeDbPool(db.connectionUri);
+    const pool = getDbPool(db.connectionUri);
+    pool.on("connect", client => { void client.query("SET lock_timeout = '100ms'"); });
+    const app = buildModuleServer(config, [authModule]);
+    const browser = new Browser();
+    const blocker = await db.pool.connect();
+    try {
+      expect((await signIn(app, browser, "a@example.test")).statusCode).toBe(200);
+      const headers = { cookie: browser.header() };
+      const read = (url: string) => app.inject({ method: "GET", url, headers });
+      expect((await read("/api/v1/me")).json().id).toBe(userId);
+      await blocker.query("BEGIN");
+      try {
+        await blocker.query("SET LOCAL idle_in_transaction_session_timeout = '5s'");
+        await blocker.query("LOCK TABLE user_sessions IN ACCESS EXCLUSIVE MODE");
+        for (const path of ["/api/v1/me", "/api/v1/me/spaces", "/api/v1/auth/browser-accounts"]) {
+          const response = await read(path);
+          expect(response.statusCode).toBe(503);
+          expect(response.headers["set-cookie"]).toBeUndefined();
+          expect(response.body).not.toContain("lock timeout");
+        }
+      } finally { await blocker.query("ROLLBACK"); }
+      expect((await read("/api/v1/me")).json().id).toBe(userId);
+      expect((await read("/api/v1/me/spaces")).statusCode).toBe(200);
+      expect(await sessionCount(userId)).toBe(1);
+    } finally {
+      blocker.release();
+      await app.close();
+      await closeDbPool(db.connectionUri);
+    }
+  });
+
   it("parses browser JSON when migrating and saving a keyboard shortcut", async () => {
     if (!db.available) return;
     const config = authConfig();

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import React from 'react'
 import { renderToString } from 'react-dom/server'
@@ -26,8 +26,10 @@ vi.mock('../../../api/client', () => ({
   },
 }))
 
+const viewer = vi.hoisted(() => ({ admin: true }))
+vi.mock('../../../contexts/AuthContext', () => ({ useIsInstanceAdmin: () => viewer.admin }))
 vi.mock('../../../core/spaceNav', () => ({
-  SpaceLink: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
+  SpaceLink: ({ to, children, ...rest }: { to: string; children: React.ReactNode }) => <a href={to} {...rest}>{children}</a>,
 }))
 
 function Harness({ initialValue = null, optionalDefaultFolder = false }: { initialValue?: HostExecutionSelection | null; optionalDefaultFolder?: boolean }) {
@@ -53,10 +55,23 @@ const SERVER_TARGET = {
   runtimes: [{ runtime_key: 'opencode', display_name: 'OpenCode', installations: [{ id: 'managed:1.0.0', version: '1.0.0', logged_in: true }] }],
 }
 
-function renderServerPicker() {
+type Targets = { targets: Array<{ runtimes: Array<{ installations: object[] }> }> }
+
+/** The same targets once every copy on them is signed in. */
+function signedInTargets({ targets }: Targets): Targets {
+  return { targets: targets.map(target => ({ ...target, runtimes: target.runtimes.map(runtime => ({ ...runtime, installations: runtime.installations.map(copy => ({ ...copy, logged_in: true })) })) })) }
+}
+
+/** The Host list is closed until its targets are read. */
+async function openHosts(): Promise<void> {
+  await waitFor(() => expect(screen.getByLabelText('Execution host')).toBeEnabled())
+  fireEvent.click(screen.getByLabelText('Execution host'))
+}
+
+function renderServerPicker(backendMode: 'runtime_native' | 'model_provider' = 'model_provider') {
   return render(<HostExecutionTargetPicker
     projectId={null}
-    backendMode="model_provider"
+    backendMode={backendMode}
     value={{ host_id: 'server-host', workspace_location_id: null, workspace_mode: 'managed', runtime_key: 'opencode', installation: 'managed:1.0.0' }}
     onChange={() => undefined}
   />)
@@ -111,7 +126,7 @@ describe('HostExecutionTargetPicker', () => {
     })
     mockedApi.listRuntimeDefinitions.mockResolvedValueOnce({ items: [] })
     render(<HostExecutionTargetPicker projectId="" value={null} onChange={() => undefined} />)
-    fireEvent.click(await screen.findByLabelText('Execution host'))
+    await openHosts()
     fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
     expect(await screen.findByLabelText('Workspace mode')).toHaveTextContent('Managed workspace on this host')
     expect(screen.queryByLabelText('Execution Location')).not.toBeInTheDocument()
@@ -131,7 +146,7 @@ describe('HostExecutionTargetPicker', () => {
   it('selects a Project Location and exposes the host copy login flow', async () => {
     render(<Harness />)
 
-    fireEvent.click(await screen.findByLabelText('Execution host'))
+    await openHosts()
     fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
 
     await waitFor(() => expect(screen.getByLabelText('Execution Location')).toHaveTextContent('Financial System'))
@@ -145,9 +160,83 @@ describe('HostExecutionTargetPicker', () => {
     expect(mockedApi.loginStream).not.toHaveBeenCalled()
   })
 
+  it('sends a person to sign in without leaving the draft, and reads the copy again when they come back', async () => {
+    render(<Harness />)
+    await openHosts()
+    fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
+    const link = await screen.findByRole('link', { name: /Sign in from Command Center \(opens in a new tab\)/ })
+    expect(link).toHaveAttribute('target', '_blank')
+    mockedApi.executionTargets.mockResolvedValueOnce(signedInTargets(await mockedApi.executionTargets.mock.results.at(-1)!.value))
+    fireEvent.focus(window)
+    await waitFor(() => expect(screen.queryByText('Account not signed in')).toBeNull())
+    expect(screen.getByLabelText('Execution host')).toHaveTextContent('Workstation · online')
+    expect(screen.getByLabelText('Execution Location')).toHaveTextContent('Financial System')
+    // Nothing left to fix: coming back again asks nothing, from the moment the note is gone.
+    const reads = mockedApi.executionTargets.mock.calls.length
+    fireEvent.focus(window)
+    expect(mockedApi.executionTargets.mock.calls).toHaveLength(reads)
+  })
+
+  it('stops asking in the same commit that takes the note away', async () => {
+    render(<Harness optionalDefaultFolder />)
+    await openHosts()
+    fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
+    expect(await screen.findByText('Account not signed in')).toBeInTheDocument()
+    const signedIn = signedInTargets(await mockedApi.executionTargets.mock.results.at(-1)!.value)
+    let answer!: (value: unknown) => void
+    mockedApi.executionTargets.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+    fireEvent.focus(window)
+    const reads = mockedApi.executionTargets.mock.calls.length
+    // A focus event in the very task the DOM changed in, before React runs any later effect.
+    await new Promise<void>(resolve => {
+      const observer = new MutationObserver(() => {
+        if (screen.queryByText('Account not signed in')) return
+        observer.disconnect()
+        window.dispatchEvent(new Event('focus'))
+        resolve()
+      })
+      observer.observe(document.body, { childList: true, subtree: true })
+      answer(signedIn)
+    })
+    expect(mockedApi.executionTargets.mock.calls).toHaveLength(reads)
+  })
+
+  it('never lets an earlier return overwrite what a later one read', async () => {
+    render(<Harness optionalDefaultFolder />)
+    await openHosts()
+    fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
+    expect(await screen.findByText('Account not signed in')).toBeInTheDocument()
+    const before = await mockedApi.executionTargets.mock.results.at(-1)!.value as Targets
+    const answers: Array<(value: unknown) => void> = []
+    mockedApi.executionTargets.mockImplementation(() => new Promise(resolve => { answers.push(resolve) }))
+    fireEvent.focus(window)
+    fireEvent.focus(window)
+    expect(answers).toHaveLength(2)
+    // Still signed out, so both reads are current: only their order tells which is newer.
+    await act(async () => { answers[1]!({ targets: before.targets.map(target => ({ ...target, host_online: false })) }) })
+    expect(screen.getByLabelText('Execution host')).toHaveTextContent('Workstation · offline')
+    await act(async () => { answers[0]!(before) })
+    expect(screen.getByLabelText('Execution host')).toHaveTextContent('Workstation · offline')
+  })
+
+  it("drops a read sent for the Project it no longer shows, and keeps loading the new one's", async () => {
+    const answers: Array<(value: unknown) => void> = []
+    mockedApi.executionTargets.mockImplementation(() => new Promise(resolve => { answers.push(resolve) }))
+    const host = (name: string) => ({ targets: [{ host_id: name, host_name: name, host_kind: 'remote', host_online: true, managed_workspace_available: true, locations: [], runtimes: [] }] })
+    const { rerender } = render(<HostExecutionTargetPicker projectId="project-1" value={null} onChange={() => undefined} />)
+    rerender(<HostExecutionTargetPicker projectId="project-2" value={null} onChange={() => undefined} />)
+    expect(answers).toHaveLength(2)
+    await act(async () => { answers[0]!(host('First')) })
+    expect(screen.getByLabelText('Execution host')).toBeDisabled()
+    await act(async () => { answers[1]!(host('Second')) })
+    fireEvent.click(screen.getByLabelText('Execution host'))
+    expect(screen.getByRole('option', { name: 'Second · online' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'First · online' })).toBeNull()
+  })
+
   it('starts without a default Folder and lets the Profile choose one', async () => {
     render(<Harness optionalDefaultFolder />)
-    fireEvent.click(await screen.findByLabelText('Execution host'))
+    await openHosts()
     fireEvent.click(await screen.findByRole('option', { name: /Workstation/ }))
     const workspace = await screen.findByLabelText('Default Folder (optional)')
     expect(workspace).toHaveTextContent('No default Folder')
@@ -189,7 +278,7 @@ describe('HostExecutionTargetPicker', () => {
     })
     mockedApi.installRuntime.mockResolvedValue({ ok: true, installation: 'managed:1.0.0', error: null })
     render(<Harness />)
-    fireEvent.click(await screen.findByLabelText('Execution host'))
+    await openHosts()
     fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
 
     expect(await screen.findByText('No copy of this runtime is installed on this host.')).toBeInTheDocument()
@@ -222,7 +311,7 @@ describe('HostExecutionTargetPicker', () => {
       runtime_key: 'claude_code', installation: 'managed:1.0.0',
     }} />)
 
-    fireEvent.click(await screen.findByLabelText('Execution host'))
+    await openHosts()
     fireEvent.click(screen.getByRole('option', { name: 'Laptop · online' }))
 
     expect(await screen.findByLabelText('Execution host')).toHaveTextContent('Laptop · online')
@@ -258,7 +347,31 @@ describe('HostExecutionTargetPicker', () => {
     const note = await screen.findByTestId('server-runtime-provisioning')
     expect(note).toHaveTextContent('failed')
     expect(note).toHaveTextContent('npm registry unreachable')
-    expect(within(note).getByRole('link', { name: /retry provisioning/i })).toHaveAttribute('href', '/command-center?host=server-host&section=runtime')
+    const retry = within(note).getByRole('link', { name: /retry provisioning/i })
+    expect(retry).toHaveAttribute('href', '/command-center?host=server-host&section=runtime')
+    expect(retry).toHaveAttribute('target', '_blank')
+    mockedApi.serverRuntimeProvisioning.mockResolvedValue(provisioning())
+    fireEvent.focus(window)
+    await waitFor(() => expect(screen.queryByTestId('server-runtime-provisioning')).toBeNull())
+  })
+
+  it('sends a viewer who cannot manage the instance to an administrator instead of a page that would refuse them', async () => {
+    viewer.admin = false
+    try {
+      mockedApi.executionTargets.mockResolvedValue({ targets: [{ ...SERVER_TARGET, runtimes: SERVER_TARGET.runtimes.map(runtime => ({ ...runtime, installations: runtime.installations.map(copy => ({ ...copy, logged_in: false })) })) }] })
+      mockedApi.serverRuntimeProvisioning.mockResolvedValue(provisioning({ state: 'failed', active_version: null, error: 'npm registry unreachable' }))
+      renderServerPicker('runtime_native')
+      expect(await screen.findByText('Ask an instance administrator to check it.')).toBeInTheDocument()
+      expect(await screen.findByText('Ask an instance administrator to sign in on this Host.')).toBeInTheDocument()
+      expect(screen.queryByRole('link')).toBeNull()
+    } finally { viewer.admin = true }
+  })
+
+  it('shows the CLI version that runs, and never asks to sign in where a login cannot reach an Agent', async () => {
+    mockedApi.executionTargets.mockResolvedValue({ targets: [{ ...SERVER_TARGET, runtimes: SERVER_TARGET.runtimes.map(runtime => ({ ...runtime, installations: runtime.installations.map(copy => ({ ...copy, runtime_version: 'opencode 2.5.1', logged_in: null, login_unshareable: true })) })) }] })
+    renderServerPicker('runtime_native')
+    await waitFor(() => expect(screen.getByLabelText('Runtime installation')).toHaveTextContent('managed:1.0.0 · 2.5.1 · accounts not shared with Agents'))
+    expect(screen.queryByText('Account not signed in')).toBeNull()
   })
 
   it('stays quiet when the pinned Server Runtime copy is healthy', async () => {
@@ -275,12 +388,12 @@ describe('HostExecutionTargetPicker', () => {
     // reaches `high`. Do not offer the Host without saying so. The Profile
     // saves and then dies `route_no_candidate`.
     render(<Harness />)
-    fireEvent.click(await screen.findByLabelText('Execution host'))
+    await openHosts()
     fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
 
-    const note = await screen.findByText(/On a paired Host only its owner's own Runs route/)
+    const note = await screen.findByText(/On a paired Host only its owner’s own work routes/)
     expect(note).toHaveTextContent(/up to medium risk/)
-    expect(note).toHaveTextContent(/another member's Run and any high or critical risk Agent will not route here/)
+    expect(note).toHaveTextContent(/Use the Server Runtime for other members’ work and for high or critical risk Agents/)
   })
 
   it('does not put the paired-Host trust warning on the Server Runtime', async () => {
@@ -288,7 +401,7 @@ describe('HostExecutionTargetPicker', () => {
     renderServerPicker()
 
     expect(await screen.findByLabelText('Runtime installation')).toHaveTextContent('managed:1.0.0')
-    expect(screen.queryByText(/On a paired Host only its owner's own Runs route/)).toBeNull()
+    expect(screen.queryByText(/On a paired Host only its owner’s own work routes/)).toBeNull()
   })
 
   it('offers a managed workspace without a Project Location', async () => {
@@ -297,7 +410,7 @@ describe('HostExecutionTargetPicker', () => {
       return <HostExecutionTargetPicker projectId={null} value={value} onChange={setValue} />
     }
     render(<SpaceLevel />)
-    fireEvent.click(await screen.findByLabelText('Execution host'))
+    await openHosts()
     fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
     fireEvent.change(await screen.findByLabelText('Workspace mode'), { target: { value: 'managed' } })
     expect(await screen.findByLabelText('Runtime installation')).toHaveTextContent('own')

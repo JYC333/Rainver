@@ -6,7 +6,6 @@ import {HttpError,type Pool,type Queryable,type SpaceUserIdentity} from '../../r
 import type {OperationRegistration,ResolvedOperation} from '../../systemActions/operations/types.js';
 import {OperationRefusal,hidden} from '../../systemActions/operations/errors.js';
 import {assertProjectWriterForMutation,canWriteProject} from '../../projects/access.js';
-import {contentDecisionFromDb} from '../../access/contentAccessQuery.js';
 import {PgJobQueueRepository} from '../../jobs/repository.js';
 import {RunBudgetExceededError} from '../../runs/budgetEnforcement.js';
 import {assertGoalAnalysisManagement,requireGoal} from './access.js';
@@ -18,16 +17,26 @@ import {editSourceGoal} from './edit.js';
 import {requestGoalCheck} from './collectionQueue.js';
 import {queueSourceGoalAgent} from './agent.js';
 import {confirmBindingSource} from './reconfirm.js';
-import {mapLegacyGoal,rollbackGoalCompatibility} from './compatibility.js';
 import {stopCancellingGoalRuns} from './activation.js';
 import {lockGoal} from './transaction.js';
+import {setGoalSourcePreference,undoGoalSourceChange} from './sourcePreferences.js';
 
 const person=(a:OperationActor):SpaceUserIdentity=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 const CREATION=new Set<SourceGoalOperationId>(['source.goal.setup.begin','source.goal.create']);
 const THEME=new Set<SourceGoalOperationId>(['source.goal.theme.configure','source.goal.theme.retry','source.goal.theme.cancel']);
 /** Fields the URL (or a domain-specific key) names; the owning service never receives them as body. */
-const TARGETS=['goal_id','binding_id','repair_id','round_id'] as const;
+const TARGETS=['goal_id','binding_id','repair_id','round_id','change_id'] as const;
 type Raw=Record<string,unknown>;
+/**
+ * When a Project topic collects is the Project's to set (ADR 0039 §1): any current writer of its Project pauses,
+ * resumes, runs a check, slows it down or gives it a rule within the limit its owner approved. The topic still
+ * collects on its owner's Source and Agent (their resource, offered to the Project when they followed it), so these
+ * steps run the domain checks as that owner, who must still write in the Project; the writer is the operator the
+ * command records. Everything else (content, scope, the limit itself, deletion) stays the owner's.
+ */
+const SHARED_TIMING=new Set<SourceGoalOperationId>(['source.goal.pause','source.goal.resume','source.goal.check']);
+const sharedTiming=(id:SourceGoalOperationId,raw:unknown)=>SHARED_TIMING.has(id)
+  ||id==='source.goal.feedback'&&['schedule','slow_down'].includes(String((raw as Raw).kind));
 const body=(raw:unknown)=>Object.fromEntries(Object.entries(raw as Raw).filter(([k])=>!(TARGETS as readonly string[]).includes(k)));
 const targets=(raw:unknown)=>Object.fromEntries(Object.entries(raw as Raw).filter(([k])=>(TARGETS as readonly string[]).includes(k)));
 
@@ -38,10 +47,15 @@ const targets=(raw:unknown)=>Object.fromEntries(Object.entries(raw as Raw).filte
  * compatibility and activation paths take the Project row FOR UPDATE inside the
  * domain, so it is taken that way here first.
  */
-async function lockManagedGoal(db:Queryable,a:OperationActor,goalId:string,deletion=false){
+async function lockManagedGoal(db:Queryable,a:OperationActor,goalId:string,deletion=false,shared=false){
   await lockGoal(db,goalId,'update',a.space_id);
-  const row=(await db.query<{project_id:string|null;status:string}>('SELECT project_id,status FROM source_goals WHERE id=$1 AND space_id=$2',[goalId,a.space_id])).rows[0];
+  const row=(await db.query<{project_id:string|null;status:string;owner_user_id:string}>('SELECT project_id,status,owner_user_id FROM source_goals WHERE id=$1 AND space_id=$2',[goalId,a.space_id])).rows[0];
   if(!row)throw hidden();
+  if(shared&&row.project_id&&row.owner_user_id!==a.on_behalf_of_user_id){
+    await assertProjectWriterForMutation(db,a.space_id,row.project_id,a.on_behalf_of_user_id!);
+    await requireGoal(db,person(a),goalId);
+    return requireGoal(db,{spaceId:a.space_id,userId:row.owner_user_id},goalId,true);
+  }
   // A deleted goal admits only the replay of its own deletion (a new key is then refused by the owner).
   if(deletion&&row.status==='deleted')return assertGoalManager(db,a,goalId);
   if(row.project_id)await assertProjectWriterForMutation(db,a.space_id,row.project_id,a.on_behalf_of_user_id!);
@@ -49,15 +63,16 @@ async function lockManagedGoal(db:Queryable,a:OperationActor,goalId:string,delet
 }
 
 /** A receipt is released only to the goal's current manager (a deleted goal's receipt included). */
-async function assertGoalManager(db:Queryable,a:OperationActor,goalId:string){
+async function assertGoalManager(db:Queryable,a:OperationActor,goalId:string,shared=false){
   const g=(await db.query<{owner_user_id:string;project_id:string|null}>('SELECT owner_user_id,project_id FROM source_goals WHERE id=$1 AND space_id=$2',[goalId,a.space_id])).rows[0];
-  if(!g||g.owner_user_id!==a.on_behalf_of_user_id||g.project_id&&!await canWriteProject(db,a.space_id,g.project_id,a.on_behalf_of_user_id!))throw hidden();
+  if(!g||(g.owner_user_id!==a.on_behalf_of_user_id&&!(shared&&g.project_id))||g.project_id&&!await canWriteProject(db,a.space_id,g.project_id,a.on_behalf_of_user_id!))throw hidden();
 }
 
-/** The Monitor a legacy mapping names: owned, managed and fully readable by the caller. */
-async function assertLegacySource(db:Queryable,a:OperationActor,channelId:string){
-  const c=(await db.query<{id:string;owner_user_id:string}>('SELECT sc.id,sc.owner_user_id FROM source_connections sc JOIN source_channels ch ON ch.source_connection_id=sc.id AND ch.space_id=sc.space_id WHERE ch.id=$1 AND sc.space_id=$2 AND sc.deleted_at IS NULL',[channelId,a.space_id])).rows[0];
-  if(!c||c.owner_user_id!==a.on_behalf_of_user_id||await contentDecisionFromDb(db,person(a),'source_connection',c.id,{includeOversight:false})!=='full')throw hidden();
+/** Who the domain steps run as: the topic's owner for a Project writer's timing change, otherwise the caller. */
+async function goalIdentity(db:Queryable,a:OperationActor,goalId:string,shared:boolean):Promise<SpaceUserIdentity>{
+  if(!shared)return person(a);
+  const g=(await db.query<{owner_user_id:string;project_id:string|null}>('SELECT owner_user_id,project_id FROM source_goals WHERE id=$1 AND space_id=$2',[goalId,a.space_id])).rows[0];
+  return g?.project_id?{spaceId:a.space_id,userId:g.owner_user_id}:person(a);
 }
 
 /** Commands never execute a Source: provider and Agent work is a Job or a queued Run. */
@@ -88,7 +103,7 @@ export function classifySourceGoalError(error:unknown):OperationRefusal|undefine
 }
 
 /**
- * The 21 retained Goal URLs as core commands over the existing owners
+ * The 19 retained Goal URLs as core commands over the existing owners
  * (SourceGoalService, SourceGoalConversation, compatibility, edit, check,
  * repair, reconfirmation and theme analysis). Each runs in the core
  * transaction: Agent planning is the existing queued Run + `agent_run` Job
@@ -105,7 +120,6 @@ export function sourceGoalRegistrations(config:ServerConfig,definitions:Readonly
       async resolve(db,raw,a):Promise<ResolvedOperation>{
         const input=raw as Raw;
         if(CREATION.has(id)){const project=typeof input.project_id==='string'?input.project_id:null;return {authority:`source_goal_creation:${a.space_id}:${project??'personal'}`,targets:{project_id:project},resourceType:'source_goal',resourceId:null};}
-        if(id==='source.goal.setup.legacy'){const channel=String(input.channel_id);await assertLegacySource(db,a,channel);return {authority:`source_channel:${channel}`,targets:{channel_id:channel},resourceType:'source_channel',resourceId:channel};}
         const goal=String(input.goal_id);
         if(!(await db.query('SELECT 1 FROM source_goals WHERE id=$1 AND space_id=$2',[goal,a.space_id])).rows.length)throw hidden();
         return {authority:`source_goal:${goal}`,targets:targets(raw),resourceType:'source_goal',resourceId:goal};
@@ -117,18 +131,17 @@ export function sourceGoalRegistrations(config:ServerConfig,definitions:Readonly
           await db.query('SELECT id FROM projects WHERE id=$1 AND space_id=$2 FOR UPDATE',[input.project_id,a.space_id]);
           await assertProjectWriterForMutation(db,a.space_id,input.project_id,a.on_behalf_of_user_id!);
         }return;}
-        if(id==='source.goal.setup.legacy'){await assertLegacySource(db,a,String(input.channel_id));return;}
-        await lockManagedGoal(db,a,String(input.goal_id),id==='source.goal.delete');
+        await lockManagedGoal(db,a,String(input.goal_id),id==='source.goal.delete',sharedTiming(id,raw));
         if(THEME.has(id))await assertGoalAnalysisManagement(db,config,person(a),String(input.goal_id));
       },
       async authorizeResult(db,raw,a){
         const out=raw as {id:string;space_id:string;goal_id?:string|null};
         if(out.space_id!==a.space_id)throw hidden();
-        if(id==='source.goal.setup.legacy'){await assertLegacySource(db,a,out.id);if(out.goal_id)await assertGoalManager(db,a,out.goal_id);return;}
-        await assertGoalManager(db,a,out.id);
+        await assertGoalManager(db,a,out.id,sharedTiming(id,raw));
       },
       async execute(db,raw,a){
-        const p=person(a),input=raw as Raw,goal=String(input.goal_id),rest=body(raw);
+        const input=raw as Raw,goal=String(input.goal_id),rest=body(raw);
+        const p=CREATION.has(id)?person(a):await goalIdentity(db,a,goal,sharedTiming(id,raw));
         const base={id:goal,space_id:a.space_id};
         switch(id){
           case 'source.goal.setup.begin':{
@@ -140,12 +153,6 @@ export function sourceGoalRegistrations(config:ServerConfig,definitions:Readonly
             const sent=await new SourceGoalConversation(db as unknown as Pool,config).sendIn(db,p,goal,rest as OperationInput<'source.goal.setup.message'>);
             return {...base,session_id:sent.session_id,run_id:sent.run_id};
           }
-          case 'source.goal.setup.legacy':{
-            const {channel_id,dry_run}=raw as OperationInput<'source.goal.setup.legacy'>;
-            const out=await mapLegacyGoal(db,p,channel_id,dry_run===true) as {goal?:{id:string};created:boolean;dry_run:boolean;source_connection_id?:string;intent?:string};
-            return {id:channel_id,space_id:a.space_id,goal_id:out.goal?.id??null,created:out.created,dry_run:out.dry_run,...(out.goal?{}:{source_connection_id:out.source_connection_id,intent:out.intent})};
-          }
-          case 'source.goal.setup.compatibility_rollback':{const out=await rollbackGoalCompatibility(db,p,goal);return {...base,status:'legacy',changed:out.changed};}
           case 'source.goal.edit':{const out=await editSourceGoal(db,config,p,goal,rest);return {...base,version_id:out.id,revision:out.revision};}
           case 'source.goal.explore':{const out=await queueSourceGoalAgent(db,config,p,goal,'explore') as {run_id:string;job_id?:string};return {...base,run_id:out.run_id,...(out.job_id?{job_id:out.job_id}:{}),status:'queued'};}
           case 'source.goal.preview.request':{
@@ -154,7 +161,7 @@ export function sourceGoalRegistrations(config:ServerConfig,definitions:Readonly
             return {...base,preview_id:previewId,job_id:job.id,status:'pending'};
           }
           case 'source.goal.save':{const out=await service(db).saveSampleIn(db,p,goal,rest);return {...base,version_id:out.version_id,status:out.status};}
-          case 'source.goal.follow':{const out=await service(db).followIn(db,p,goal,rest);return {...base,status:out.status,activated:out.activated,prepare:out.prepare};}
+          case 'source.goal.follow':{const out=await service(db).followIn(db,p,goal,rest,{runId:a.principal.kind==='agent'?a.run_id??null:null,agentId:a.principal.kind==='agent'?a.agent_id??null:null});return {...base,status:out.status,activated:out.activated,prepare:out.prepare,...(out.source_requests?{source_requests:out.source_requests}:{})};}
           case 'source.goal.feedback':{const out=await service(db).feedbackIn(db,p,goal,rest);return {...base,...out};}
           case 'source.goal.check':{const out=await requestGoalCheck(db,config,p,goal,rest);return {...base,status:out.status,...(out.job_id?{job_id:out.job_id}:{})};}
           case 'source.goal.resume':{const v=(raw as OperationInput<'source.goal.resume'>).version_id;const out=await service(db).resumeIn(db,p,goal,v??'');return {...base,...out};}
@@ -173,6 +180,8 @@ export function sourceGoalRegistrations(config:ServerConfig,definitions:Readonly
             const out=await new SourceGoalRepairService(db as unknown as Pool,config,NO_EXECUTION).publish(p,goal,String(input.repair_id),false);
             return {...base,repair_id:out.repair_id,status:'published',revision:out.revision};
           }
+          case 'source.goal.source_preference.set':return setGoalSourcePreference(db,p,await requireGoal(db,p,goal,true),rest);
+          case 'source.goal.source_preference.undo':return undoGoalSourceChange(db,p,await requireGoal(db,p,goal,true),String(input.change_id));
           case 'source.goal.theme.configure':{
             const {configureThemeAnalysis}=await import('../../informationDigest/index.js');
             const out=await configureThemeAnalysis(db,config,p,goal,rest) as {analysis:{enabled:boolean;version_id:string}};

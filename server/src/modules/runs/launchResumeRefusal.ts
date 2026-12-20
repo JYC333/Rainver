@@ -1,3 +1,4 @@
+import type { ScopedReleaseSink } from "../agents/scopedNoteContext.js";
 import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { personalResumeStale, type ContinuationSink, type ResumeLaunch } from "../agents/personalModelSources.js";
@@ -32,13 +33,15 @@ export async function launchResumeRefusal(
     launch?: ResumeLaunch;
     /** In the bind: receives what the personal Assistant's judgement released, recorded once bound (`launchBindGuard`). */
     continued?: ContinuationSink;
+    scoped?: ScopedReleaseSink;
     /** The running server's configuration, by which a plugin Role the context received is judged again. */
     config?: ServerConfig;
   },
   inBind = false,
 ): Promise<LaunchResumeRefusal | null> {
   if (db && await personalResumeStale(db, input.run, {
-    lock: inBind, config: input.config, ...(input.launch && { launch: input.launch }), ...(inBind && input.continued && { continued: input.continued }),
+    scoped: inBind ? input.scoped : undefined,
+    vendor: input.sessionId, lock: inBind, config: input.config, ...(input.launch && { launch: input.launch }), ...(inBind && input.continued && { continued: input.continued }),
   })) return "model_sources_changed";
   if (input.sensitive) {
     return input.threadId && db && await sensitiveThreadResumable(db, input.threadId,

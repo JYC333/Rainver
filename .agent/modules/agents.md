@@ -17,12 +17,15 @@ ProviderTask        — separate bounded server-side model invocation authority
 See [`runtime-adapters.md`](runtime-adapters.md) for the ACP registry and
 execution boundary.
 
-User-created Agents and role instances use the access-owned creation
-resolver. A Project entry point writes `agents.project_id` and
-`visibility=space_shared` in that Project's Space; an unbound creation lands
-private in Personal Space. Direct Run and chat creation applies the same rule,
-including the Session and Run rows. System-managed Agents are derived system
-resources and keep their explicitly declared scope.
+The access resolver places user-created standard Agents (including Role
+instances) in the selected Project's Space with `visibility=space_shared`,
+or privately in Personal Space when no Project is selected. For a
+[reusable Agent](#reusable-agent-identity-and-project-boundaries), the selected
+Project sets `agents.access_project_id` for content and policy, while
+`agents.project_id` stays NULL. Visibility does not select a deployment.
+Sessions and Runs retain their own Project context. System-managed Agents
+are derived system resources and keep their declared scope. Managed
+Assistants retain `agents.project_id` where Project-owned.
 
 ## Owns
 
@@ -99,24 +102,9 @@ Rules:
   `required_run_outputs` entry; a context override can never expand `allowed_input_contexts`
   (and `default_input_contexts` is clamped to that ceiling). The same clamps apply to the owner
   config edit path.
-- Seeded system roles (idempotent, global, no space/owner) —
-  five **public** reusable specialized factories, plus the `personal_assistant` **internal** seed
-  spec (`visibility=system_internal`, hidden from the library; see below). **There is no
-  `general_chat` role** and no product-level DirectChat.
-  - `personal_assistant` (category `assistant`, `visibility=system_internal`) — NOT a normal
-    reusable role. It is the provenance seed spec for a space's `system_assistant`-kind
-    Agent, the anchor for Assistant preferences settings (see below). It is excluded from the
-    public Role Library and from user create-from-role; a space is not guaranteed to
-    have an instance.
-  - `activity_reflector` (category `reflection`) — processes captures/activity into typed
-    proposals + a reflection summary; `classification_mode: model_selects`.
-  - `memory_reflector` (category `memory`) — proposal-only memory update/merge/delete; can never
-    write memory directly.
-  - `knowledge_curator` (category `knowledge`) — proposes semantic KnowledgeItem types, relations,
-    and source links (a source is not an item type; an answer is a relation).
-  - `research_reader` (category `research`) — reads selected sources only; no web search/crawl.
-  - `coding_reviewer` (category `workspace`) — read-only review/report outputs; no file write,
-    no shell, no patch apply. There is no code-writing `coding_task_agent`.
+- The [built-in Roles](#built-in-roles-no-built-in-concrete-agents) include
+  five public reusable Roles, the internal `personal_assistant` seed for managed
+  Assistants and the Project-scoped plugin Role `phd_application.assistant`.
 - **Output policy uses `allowed_output_types`** (never a misleading `default_outputs`/`allowed_outputs`).
   The set is a ceiling; the model selects which output(s) to emit per run
   (`classification_mode: model_selects`), bounded by `allow_multiple_outputs_per_run` /
@@ -138,63 +126,56 @@ Rules:
   the job lanes. Missing local process state never confirms a persisted Host
   launch's exit, and finalization contention defers completion without another
   model attempt. See [RUNS_AND_OUTPUTS](../architecture/RUNS_AND_OUTPUTS.md).
-  A `system_assistant`-kind Agent (system/space-owned, `owner_user_id` NULL,
-  minted lazily from the internal `personal_assistant` seed when someone first
-  opens a Conversation draft in one of the Project's Rooms) is the immutable
-  manager execution identity for Room turns. There
-  is **one instance per Project**, plus a Space-level slot: two partial
-  unique indexes, `uq_agents_system_assistant_per_space` (`project_id IS NULL`)
-  and `uq_agents_system_assistant_per_project` — one composite index over
-  `(space_id, project_id)` would not do, because a NULL `project_id` does not
-  collide and the Space-level row would be unconstrained. A Project's instance
-  is named `<Project name> Assistant`. Room provisioning always passes the
-  Room's Project, so nothing creates a new Space-level instance; an existing
-  one is still reconciled, keeps *Personal Assistant* in personal spaces and
-  *Space Assistant* in shared ones, and is the one the
-  `agent.default_assistant.settings` pointer names — provisioning a Project's
-  instance must never repoint it.
 
-  Every instance is materialized from the same seed, so they start identical
-  and diverge only as each Project is worked with: its own memory, its own
-  token attribution, its own evolution target. `agent_versions.follows_seed_key`
-  records which seed a version materializes. Reconciliation re-materializes a
-  version carrying the current seed key, adopts an unmarked version whose
-  content is already identical to what the seed produces (provably untouched),
-  and leaves anything else alone rather than overwrite work it cannot account
-  for. No path authors a version for a `system_assistant`.
-  `requireAgent` excludes the kind, and `publishSystemManagedPrompt` refuses it.
-  Do not add a path that leaves the mark set. The unmarked column *is* the
-  record of divergence; nothing writes a
-  second copy of that fact. A left-alone instance still has its runtime profiles
-  reconciled, and routing builds its candidates from `agent_runtime_profiles`
-  rather than from the version, so declining to republish an instance's prompt
-  does not also stop it working.
+  The internal `personal_assistant` seed supplies system-owned
+  `system_assistant` Agents (`owner_user_id` NULL), hidden from ordinary Agent
+  CRUD. Two partial unique indexes allow at most one active Assistant per
+  scope.
 
+  - **Space** (`uq_agents_system_assistant_per_space`, `project_id IS NULL`).
+    Reading [personal Assistant](#account-personal-assistant) model options
+    only looks up the existing Agent. Sending a personal message or saving a
+    model choice via Web or WeChat can provision it in the account's personal
+    Space. Space-level provisioning sets the Space's
+    `agent.default_assistant.settings` pointer to this Agent. Project
+    provisioning leaves that pointer alone.
+  - **Project** (`uq_agents_system_assistant_per_project` on
+    `(space_id, project_id)` where `project_id IS NOT NULL`). Opening a Conversation
+    draft in a Room missing its manager creates or reuses the Project's
+    `<Project name> Assistant` as the immutable manager. Dedicated
+    [PhD Application setup](#adopting-a-new-role-release) provisions the
+    mainline manager during Project creation alongside a separate Role member.
   - **`agents.project_id` is `ON DELETE NO ACTION`.** Projects are
     archived, never deleted. Do not delete the Project's Assistant. Archive
     it: a non-`active` status frees the partial-unique slot. The row owns
     Run and token-usage history.
-  - **An Assistant's name follows its Project's and is refreshed on the next
-    reconcile**, so a Project renamed between Room creations carries the old
-    name until then, and two Projects sharing a name give their Assistants the
-    same name. Ambiguous, not an error.
+  - Reconciliation refreshes the Assistant's name after a Project rename.
 
-  **Seed changes reach existing instances at boot.**
-  `reconcileSeedFollowersForAllSpaces` runs once on start (and daily as a
-  backstop) over every instance whose current version follows the seed,
-  re-materializing it as the Project owner would by creating a Room — so a
-  changed seed prompt lands on every Assistant that already exists,
-  not only on the next Project to start a conversation. It is idempotent, and
-  an instance whose Project has no eligible backend for its owner is skipped
-  and logged rather than failed on.
+  **Seed reconciliation.** The first version carries
+  `agent_versions.follows_seed_key = 'personal_assistant'`.
+  [Resource-only edits](#editing-autonomous-resources) copy the current
+  marker to the new version. Before comparing or publishing seed content,
+  the repository preserves the current `context_policy_json.system_resources`
+  if present, including empty lists. Otherwise the seed supplies the policy. A matching marker
+  allows a new version only if the resulting content differs. Reconciliation
+  marks an unmarked version only on an exact match and leaves divergent
+  unmarked versions and other seed lineages untouched. Identity and runtime
+  profiles can still be reconciled independently of a version change.
 
-  An Assistant is hidden from ordinary
-  Agent CRUD surfaces; `GET /api/v1/agents/default-assistant/settings` exposes only the
-  soft preference layer, and its managed-identity pointer stays null while no
-  Space-level instance exists. The shared
-  Run admission boundary rejects this identity for every non-Room run producer; only the
-  Room dispatch path supplies the internal Room authority marker for root, grouped, and
-  delegated Runs.
+  At startup and every 24 hours, the scheduler calls
+  `reconcileSeedFollowersForAllSpaces` with a configured database. It selects
+  only active Project Assistants whose current version follows
+  `personal_assistant` and whose Project has an owner and `deleted_at IS NULL`.
+  It reconciles as that owner, logging and skipping individual failures.
+  Space-level Assistants and unmarked versions are outside this sweep.
+
+  **Run admission.** `runs/repository.ts` rejects a managed Assistant unless
+  the internal caller sets `allow_system_assistant: true`. Examples include
+  Room-backed Agent Group dispatch, personal turns after account and Session
+  checks, and unattended Gmail application updates in a private Project
+  conversation after `project_now` checks the Project's own Assistant.
+  Ordinary direct chat excludes managed Assistants. The flag grants no
+  access to a Project, Session or runtime.
 
 Room-backed execution has one additional, deliberately narrow access path for
 private or `selected_users` specialist Agents. `room_agent_access_grants` is
@@ -223,9 +204,10 @@ preserve history after a specialist or human member is removed.
   Runtime Context typed acquisition, Delivery, and safe Invocation Snapshot and
   never mutates an `AgentVersion`.
 - **Roles do not select a runtime or model.** New Agents receive a default
-  Runtime Profile from the Space provisioning template when present, otherwise
-  Server Runtime + OpenCode + `runtime_native`. A ModelProvider is used only
-  when an explicit provisioning template selects `model_provider`.
+  Runtime Profile from the creation's own `runtime` when the person chose one,
+  else from the Space provisioning template when present, otherwise
+  Server Runtime + OpenCode + `runtime_native`. See
+  [Creating an Agent](#creating-an-agent-one-flow).
 
 ## Agent Runtime Profiles
 
@@ -281,12 +263,12 @@ Rules:
 - Profiles own `runtime_key`, `backend_mode`, Provider/model when applicable,
   execution Host/installation, workspace selection, and runtime-specific
   options. Credentials themselves are never stored on a Profile.
-- Each Agent Run records its execution kind and AgentVersion. Routing selects
-  an eligible Profile; before dispatch it stamps the selected Profile id,
-  runtime key, and immutable Profile snapshot. AgentVersion never supplies a
-  runtime/model fallback. A disabled/unavailable Profile fails closed.
-- Editing a Profile affects future route selection only. An initialized
-  Conversation/Host thread retains its pinned execution snapshot.
+- Each Agent Run records its execution kind and AgentVersion. Successful
+  routing writes the selected Profile id, runtime key and Profile snapshot
+  before dispatch. AgentVersion never supplies a runtime/model fallback.
+  A disabled/unavailable Profile fails closed.
+- See [Run snapshots and pinned Conversations](../architecture/AGENT_RUNTIME_AUTHORITY.md#run-authority-and-snapshots)
+  for retry behavior and the scope of Profile edits.
 - Disabled non-Assistant Agents retain Profile read access and allow edits to
   existing Profiles under the usual Agent permissions. Run admission still
   requires an active Agent.
@@ -327,7 +309,8 @@ opened — with
 `GET /api/v1/agents/runtime-default` (shared with the personal Assistant as
 `agents.runtime_default`, attributed to the Space) reports `state` and `state_reason` for the
 same condition; `PUT` with `backend_mode: "runtime_native"` is the repair and
-the reset to the product default.
+the reset to the product default. `GET /api/v1/agents/runtime-default/target`
+answers what that template comes to right now, with the installed copy.
 
 ### Conversation development controls
 
@@ -340,9 +323,17 @@ workspace. A changed Host still needs a new Conversation. Git state is not a sen
 context's initialization-time `git_*` snapshot and the Run-start
 `git_snapshot` are audit inputs, and the CLI reads the checkout itself.
 
-`ConversationRunControls` reuses `PATCH /api/v1/runs/{runId}/stop` for active
-turns and renders cancellation with retained partial output. Terminal
-Host-backed turns look up the exact `remote_diff` Artifact for that Run,
+`ConversationRunControls` stops active turns through the shared Run command
+adapter, which sends a keyed `POST /api/v1/actions/run.stop`. The retained
+`PATCH /api/v1/runs/{runId}/stop` routes to the same command. Both return an
+HTTP 200 receipt on success. A retry with the same key and input replays that
+receipt after current authorization checks. The receipt can still say
+`cancelling` after the Run has reached `cancelled`. The controls reread Run
+detail in the source Space after the command. When that read reports
+`cancelling`, the controls keep polling detail until cancellation settles and
+render the cancelled state with retained partial output.
+
+Terminal Host-backed turns look up the exact `remote_diff` Artifact for that Run,
 including managed workspaces, and link back to Files & Code for the current
 Project view. Direct chat offers idempotent manual retry for failed execution.
 A Room retry requires failed execution by every current recipient. The retry reuses the persisted user input and pinned execution context while
@@ -584,10 +575,18 @@ Each result in that continuation carries its `run_id`, the result summary
 whole task). The same clip applies to the task in a `ready` tool result. A run
 that waits again — `own_delegations` lists every delegation it ever made —
 records the results it was handed in `waiting_for_results.delivered_run_ids`,
-kept across later parks. Its next continuation names those by agent, `run_id`
-and status only and says `agent.wait_for_results` with `scope: run_ids` reads
-one again. Resending every earlier task and result on each resume once pushed
-a long review loop's prompt past Codex's 1,048,576-character input limit.
+kept across later parks. Immediate reads of completed `own_delegations`
+claim authorized results atomically per receiver. A mixed batch delivers
+its fresh results on wake. The next continuation names at most four earlier
+results with a count of the rest. Use `scope: run_ids` for an explicit reread.
+Large batches share a 36,000-character allowance for optional excerpts.
+IDs, outcomes, change references and new human instructions remain available.
+A parked session with launch evidence already has the original task.
+
+The same-task handoff follows Orca's
+[worker follow-up](https://github.com/stablyai/orca/blob/e28abbea41d3c783cafb7c9104f0d104d2fd53f9/src/main/runtime/rpc/methods/orchestration/messaging/worker-follow-up.ts)
+and [bounded earlier work](https://github.com/stablyai/orca/blob/e28abbea41d3c783cafb7c9104f0d104d2fd53f9/src/main/runtime/rpc/methods/orchestration/worker/follow-up/worker-earlier-work.ts).
+Rainver applies its own placement, audience and provenance checks.
 
 **Hand-over of long material.** The `agent.delegate` instruction's own
 description tells the delegating Agent to refer to what the target can
@@ -613,11 +612,12 @@ Every new live or structured delegation must declare `workspace_access` as
 write access. Independent research/review without workspace edits uses `read`;
 workspace changes use `write`. The service validates before policy preflight
 and creation, enforces the parent's read ceiling, and snapshots the selected
-value on the child. The parent delegates all independent readers then yields;
-the existing FIFO admits compatible readers together and keeps writers
-exclusive. Tool results expose the selected access/concurrency, and
-`agent.list_runs` adds access and current scheduling waits without prompts or
-results. See [execution contracts](../architecture/EXECUTION_MODEL.md#explicit-read-only-review-delegation).
+value on the child. Delegate all independent readers before yielding.
+[Room admission](rooms.md#isolated-delegated-execution) uses reader/writer
+FIFO for legacy, shared or mixed siblings. Fully isolated siblings can all
+seek admission, including writers, once parent checkpoint requirements are met.
+See [execution contracts](../architecture/EXECUTION_MODEL.md#explicit-read-only-review-delegation)
+for live receipts and `agent.list_runs` scheduling evidence.
 
 In an isolated Location-backed Room, an explicit code review uses
 `workspace_access: "read"` and `review: {}`.
@@ -644,6 +644,22 @@ quarter of its window. Other follow-ups start fresh. Independent writes omit
 the continuation field. The ordinary write lease, checkpoint and publication
 rules still apply. `model_override_json.delegated_write.session` records the
 dispatch decision.
+
+For a declared Task collaboration, the same writer can automatically receive
+its latest authorized report and saved commit in the same open batch. The
+server matches the admitted Task on both the delegation and the writer Run.
+An explicit previous Run can also identify a saved report across turns.
+A new coordinator Run or an implicit task match always gets a fresh native
+session. The prior coordinator must have succeeded on the visible path with
+the same Agent version and instructor. The batch contributors must be
+readable. A resumed writer receives only the new instruction when its exact
+fallback and standing prefix have been verified.
+
+Isolated Location-backed writers receive the Agent identity and compact
+implementation rules covering scope, permissions, action evidence, targeted
+checks and reporting. On return from a code delegation, the coordinator is
+asked to batch remaining fixes and review changes and unresolved findings.
+A fresh follow-up review still checks its current basis and dependencies.
 
 The web Agent Rooms surface is the Projects module's `rooms` route
 (`/projects/:projectId/rooms`, `apps/web/src/modules/agent_groups/AgentGroupsPage.tsx`).
@@ -860,7 +876,11 @@ non-Project context cannot infer one from a Location. Candidate Profiles hide
 Locations outside the Conversation's Project. For a draft direct chat,
 `GET /agents/:id/conversation-backends?project_id=` carries a read-checked
 Project until a Session exists; thereafter the Session is authoritative, and a
-mismatched Project is refused. Dispatch and retry retain
+mismatched Project is refused. For an existing binding,
+`GET /agents/:id/conversation-backends?session_id=…&catalog=local` returns
+Host options, configured models and the saved selection without contacting
+the provider. Omitting `catalog` keeps the live settings lookup. Drafts
+without a pinned binding still load the full options. Dispatch and retry retain
 the Run/Location Project check. Existing initialized Conversations keep their
 pins after link removal; live Project and Agent content authority is rechecked
 before queued execution. New direct Conversation setup resolves its explicitly
@@ -1148,22 +1168,19 @@ with no Project or Room. A Project's Agent list is a separate, Project-owned
 reference (`project_agent_links`, [PROJECTS](../architecture/PROJECTS.md#project-agents)):
 the same Agent can be on several Projects' lists and in several Rooms without
 being copied, and each Room conversation keeps its own Conversation × Agent
-host thread and CLI state (see [rooms](rooms.md)). Being on a Project's list
-is what lets a person start a direct conversation with the Agent placed in
-that Project (the Agent's first turn in a Project-placed direct session —
-new, or created empty beforehand — returns 409 otherwise; the Project's
-managed Assistant is exempt; a session where the Agent already ran keeps
-going). That conversation is a direct session with Project context — it is in
+host thread and CLI state (see [rooms](rooms.md)). Ordinary direct chat in a
+Project excludes managed Assistants and follows the
+[Project Agent admission rules](../architecture/PROJECTS.md#project-agents).
+That conversation is a direct session with Project context — it is in
 no Room, carries no Room transcript, and its Run gets the same Project tool
 allowance as other Project-placed direct turns. On a Host it is its own
-Conversation container (thread, managed cwd, runtime profile and archive keyed
-by the Session; see [PROJECTS](../architecture/PROJECTS.md#project-agents)),
-never the Agent × person direct container that non-Project direct chats share.
-Agent creation from a Project's Agents page or a Room's members carries a
-validated `return_to` (`projects/agentCreationReturn.ts`) and comes back with
-the new Agent named for one explicit add; **Work history** opens the Space
-Runs page filtered by the Agent (`/runs?agent_id=`), and an old
-`/agents/:id?tab=runs` link redirects there.
+Conversation container keyed by the Session (see
+[Host container selection](hosts.md#direct-chat-containers-and-archives)).
+After creation, a validated `return_to` (`projects/agentCreationReturn.ts`)
+carries `created_agent` back to the [Project Agents page](../architecture/PROJECTS.md#project-agents)
+or Room members. Adding the Agent to the Room still requires an explicit
+roster action. An Agent page has no list of executions; its work is read in
+Conversations, Tasks and Projects, where an old `/runs` link also leads.
 
 ## My Agents (cross-Space list)
 
@@ -1177,9 +1194,10 @@ none, so a direct open, a refresh or a Space the person left never refuses it;
 a signed-in person with no active Space gets an empty page (`resolvePerson`),
 while a missing, invalid or expired session is still refused.
 An Agent name links to its detail page when the person can open that page.
-The page keeps the Agents scene navigation (desktop sidebar, mobile tabs); while
-no Space is known its in-Space entries and the Roles/New agent buttons are
-inert rather than links that land on Home. It refreshes quietly while visible:
+The page keeps the Agents scene navigation (desktop sidebar, mobile tabs).
+Its in-Space scene entries and Roles/New agent buttons follow the shell's
+[preferred Space and unavailable-link rules](../architecture/FRONTEND_INFORMATION_ARCHITECTURE.md#3-home-and-space-scope-model).
+It refreshes quietly while visible:
 the refresh re-reads the whole loaded range in server-sized pages (so more
 than 200 loaded entries are never cut back). Each page carries the `revision`
 of the whole filtered list, computed in the same statement as the page and
@@ -1270,6 +1288,19 @@ is not a stop. Archiving a Project takes the same kind of boundary for Room Runs
 
 ## Frontend Agent Configuration Surfaces
 
+Runtime environment has one model-source control
+([provider policy](provider-policy.md#one-model-source-control)); the Profile's
+backend mode follows from it and is not a separate choice. Below it
+`RuntimeTrialPanel.tsx` re-runs the free check whenever the draft changes or
+the window regains focus, and shows the source and who may be charged before
+the separate button that sends a real trial message. A changed source marks an
+earlier result no longer valid. Links to Host, Model Services and Retrieval
+settings open in this Space in a new tab, so the draft stays; the Host
+picker's own links do too, and it re-reads the Host on return. Where the viewer
+cannot change that setting (the built-in Host without instance administration,
+outside sending without Space administration) the panel names who can instead. See
+[Checking and trying a model source](../architecture/AGENT_RUNTIME_AUTHORITY.md#checking-and-trying-a-model-source).
+
 The React `agents` module (`apps/web/src/modules/agents/`) renders the product-level UI over
 the backend role → AgentVersion model. No mock/hardcoded role or agent data
 remains; every card is backed by an API call.
@@ -1287,10 +1318,9 @@ remains; every card is backed by an API call.
 - **Role Detail** (`RoleDetailPage.tsx`, `/agents/roles/:id`) — read-only Inputs/
   Outputs/Schedule/Safety views of the current role version; deployment
   backend is provisioned separately from the role.
-- **Create from Role** (`CreateFromRolePage.tsx`, `/agents/roles/:id/use`) — shows
-  the selected role-version summary, lets the user set name/description and
-  Agent-definition overrides (including prompt and schedule settings), then calls
-  `POST /agent-roles/{id}/agents` and navigates to the new Agent detail page.
+- **Create from Role** (`/agents/roles/:id/use`) — the New Agent form with the
+  Role's defaults filled in; it creates through `agent.role.instantiate`. See
+  [Creating an Agent](#creating-an-agent-one-flow).
 - **Agent Detail** (`AgentDetailPage.tsx`, `/agents/:id`) — Stop/Restore and every
   editing control only when `can_manage`, otherwise read-only with who manages it
   (view controls such as Profile switching, raw JSON, version configs and catalog
@@ -1453,10 +1483,8 @@ remains; every card is backed by an API call.
   **Schedule** (editable), **Version history** (history + restore) and
   **Assistant preferences** (the managed Assistant only, read and written on
   that Assistant's own Project via `?project_id=`, or the Space's for the
-  Space's own; `can_configure` decides editing). **Work history**
-  opens the Space Runs page filtered by this Agent; when the active Agent list
-  omits it (stopped, past the first page, an Assistant) the filter names it
-  through the same `GET /agents/{id}` read, never a raw id.
+  Space's own; `can_configure` decides editing). There is no
+  per-Agent list of executions.
 - **Policy → product mapping** (`policyMap.ts`, rendered by `ConfigCards.tsx`) is the single
   source of truth that translates `context_policy_json` → input cards (capture inbox / approved
   memory / previous reflection summaries / sessions / Project Folder), `output_policy_json` → output
@@ -1475,9 +1503,88 @@ create/publish endpoints; roles are catalog files and the Agents UI does
 not author custom roles.
 
 
-## Creating an Agent (one flow)
+<a id="creating-an-agent-one-flow"></a>
 
-Every user-initiated creation goes through `/agents/new` (`AgentFormPage`). It is reached from My Agents, a Project's Agents page and a Room's "Create a new Agent…" with `?project=&return_to=`. A **Start from** card offers **Blank** or an official catalog Role. A plugin's Role is a Project-specific assistant: it is offered and created only from that plugin's page in a Project where the plugin is bound and enabled, never from New Agent or the Role library, and the server refuses it without a Project, in an archived Project (which also lists no plugin Role), unbound, not enabled or without Project write. Creation takes bind's lock order (plugin scope shared, then the Project, then the binding row) and re-reads enablement and binding after those locks, so a concurrent disable or unbind either commits first and the Role is gone, or waits until the Agent exists ([OFFICIAL_OPTIONAL_MODULES](../architecture/OFFICIAL_OPTIONAL_MODULES.md), Agent Roles). Choosing a Role keeps the Project and the return path (`/agents/roles/:roleId/use`); Cancel, like Create, goes back to an accepted `return_to`. The Role form reads the Project list like the blank one (a Role page opened directly keeps its carried Project) and sends `project_id`; "start blank instead" returns to the same component with every Role-derived field and policy cleared. A Role that cannot be read here (removed, or a plugin's) shows that it is unavailable with a link to the blank form, never a form that would submit to it. An Agent created from a plugin's Role runs only where that plugin is set up ([OFFICIAL_OPTIONAL_MODULES](../architecture/OFFICIAL_OPTIONAL_MODULES.md), Companion Agent admission). A plugin's own setup (`PluginAgentSetup`) lists its Role with its Project (`?project_id=`) and uses the same `agent.role.instantiate` with that Project, reusing an authorized Agent and the ordinary Room add with its share confirmation; there is no separate form. There are no per-Project×Agent settings, sub-agents or custom Role publication. A Project preference an Agent learns is proposed as Project memory through the existing approval.
+## Creating an Agent
+
+**Blank Agents and official Roles.** Both use `AgentFormPage`. My Agents
+opens `/agents/new` without query parameters. A Project's Agents page and
+a Room's **Create a new Agent…** open it with `project` and `return_to`.
+The **Start from** card offers **Blank** or an official catalog Role.
+Choosing a Role carries the query to `/agents/roles/:roleId/use`. The Role
+Library and Role Detail pages can open that route directly.
+
+Both routes load the Project list and submit `project_id`. A direct Role
+link keeps any carried Project. **Start blank instead** clears all
+Role-derived fields and policies. If the Role is unavailable here (for
+example, a removed or plugin Role), the page offers a link to the blank
+form and cannot submit to that Role. An accepted `return_to` is a way back for
+an Agent of that Project only. **Create** follows it when the Agent was made
+for the Project it belongs to, judged by what was submitted, also when the
+answer was lost and asked for again; with another Project or none it opens the
+Agent instead. **Cancel** returns to where the form was opened from, unless
+another Space is open by then. Creation automatically links a standard Agent to
+the selected Project. On return with `created_agent`, the
+[Project Agents page](../architecture/PROJECTS.md#project-agents) may prompt
+Project writers to add the Agent only if it is absent from the loaded list.
+Adding the Agent to a Room still requires a separate roster action.
+
+**Where its model comes from.** The form shows the default of the Space the
+Agent will be placed in (the Project's, else the person's Personal Space,
+whatever Space is open) and names that Space. Nothing has to be chosen: what
+is shown, tried and created with is the copy the server would bind
+([`runtime-default/target`](../architecture/AGENT_RUNTIME_AUTHORITY.md)), sent as
+`expected_default_runtime`. While that runtime is being installed or upgraded
+the default can be neither tried nor created with; the form says so, asks again
+every five seconds, and offers a source of its own meanwhile. A default that
+changed since it was shown is refused, read again and kept for the person to
+confirm.
+**Choose for this Agent** opens the [model source
+control](provider-policy.md#one-model-source-control) and the Host picker,
+starting from the default, and sends `runtime` (runtime, Host, installed copy
+and an optional service with its model). `useNewAgentSource.ts` holds both.
+Services are read from, and added to, the placement Space. When a changed
+Project moves the Agent to another Space, a service that Space lacks is taken
+back and has to be chosen again. A Host page link
+(`?host=&runtime=&installation=`) preselects that copy; it is a suggestion,
+checked against the person's own execution targets, and falls back to the
+default when they cannot use it. The [free check and the
+trial](../architecture/AGENT_RUNTIME_AUTHORITY.md#checking-and-trying-a-model-source)
+work before anything is created. A trial still running when the form is left or
+moves to another Space is stopped where it was started, and a notice says
+whether it may be charged; another Project of the same Space goes on with it.
+
+**Create once, lose nothing.** Only the two buttons create; Enter in a field
+does nothing. **Create and start chatting** opens the conversation (a Project's
+Agent in that Project); **Create agent** opens its page. With `return_to` only
+**Create agent** is offered. A refusal keeps every entry, and the next press is
+a new command. When the answer is lost the entries are locked and **Ask again**
+sends the same command with the same key, so it finds or makes that one Agent.
+A creation that succeeded but could not be read back continues from its
+receipt. The draft lives in the page: leaving or reloading it discards it.
+
+**Plugin Roles.** New Agent and the Role Library exclude plugin Roles.
+The plugin's own page in the Project uses `PluginAgentSetup` to list Roles
+with `?project_id=`. It reuses an authorized Agent or creates one
+through `agent.role.instantiate` with that Project. It then calls
+`room.agent.add` separately, with Room sharing confirmation when required.
+
+Creating a plugin Agent requires Project write access in an active Project where the
+plugin is bound and enabled for the person. Archived Projects list no
+plugin Role. The server takes locks in binding order (shared plugin scope,
+Project, binding row), then rechecks enablement and binding. A concurrent
+disable or unbind either commits first and hides the Role or waits until
+the Agent exists. The Agent runs only where the plugin is set up. See
+[OFFICIAL_OPTIONAL_MODULES](../architecture/OFFICIAL_OPTIONAL_MODULES.md),
+Agent Roles and Companion Agent admission.
+
+**Room presets.** The Room roster uses `room.agent.add_preset` to create
+and add a private Agent. See [Room-only sharing and preset confirmation](rooms.md#mutable-roster-and-room-only-privacy).
+
+The [Project Agent link](../architecture/PROJECTS.md#project-agents) can
+store a default model for that Project and Agent. There are no sub-agents
+or custom Role publication. A Project preference an Agent learns is
+proposed as Project memory through the existing approval.
 
 ## Editing autonomous resources
 
@@ -1526,60 +1633,60 @@ automatically, because those resolve at run time by id and key.
 
 ## Built-in Roles (no built-in concrete agents)
 
-There are no eagerly seeded per-space concrete Agents. Built-in product behavior comes from system
-roles (factories), while a Project's hidden managed Assistant is provisioned lazily
-and only when someone first opens a Conversation draft in one of its Rooms. Keeping it off Room
-creation is what lets a Project be created with its mainline Room without a
-Space's backend configuration being able to fail the Project
-([ADR 0018](../decisions/0018-room-as-visibility-boundary.md) decision 4).
+The catalog supplies Role definitions without pre-creating an Agent in each
+Space. The public Role Library offers five reusable Roles. Each requires
+proposals for durable changes.
 
-Built-in **roles** (global factories read from
-`catalog/agent_roles/<key>/role.yaml`; nothing is seeded into the database). Five are **public** reusable specialized factories; the sixth,
-`personal_assistant`, is an **internal seed spec** (`visibility=system_internal`) for the
-per-Project `system_assistant`-kind Agent — hidden from the public library and not
-user-instantiable.
-**`general_chat` is intentionally not seeded** and there is no generic product-level DirectChat.
-The host-bound Agent chat surface is a constrained exception: it is still an
-explicit Agent, owner-only, and uses the Agent's host profile/container rather
-than a space-wide default:
-- `personal_assistant` (`assistant`, `system_internal`) — provenance seed spec for the
-  per-Project `system_assistant`-kind Agent; dynamic per-invocation selection via Runtime
-  Context; `chat_message` + proposal-only task/idea/memory/knowledge. Not a reusable
-  role. A Project's concrete Assistant is created transactionally when the first
-  Conversation draft is opened in one of that Project's Rooms; a boot-time reconcile brings every
-  seed-following instance up to a changed `personal_assistant/role.yaml` afterwards.
-- `activity_reflector` (`reflection`) — model-only; processes captures/activity into typed
-  proposals + reflection summary; `classification_mode: model_selects`; proposal-only durables
-- `memory_reflector` (`memory`) — model-only; memory update/merge/delete proposals only (+ noop);
-  never writes/merges/deletes memory directly
-- `knowledge_curator` (`knowledge`) — proposes semantic KnowledgeItem types, relations, and source
-  links; source is not an item type, an answer is a relation; proposal-only
-- `research_reader` (`research`) — reads selected sources only; no web search / crawling; produces
-  source summaries, questions, and knowledge proposals
-- `coding_reviewer` (`workspace`) — read-only review/report outputs; no file write, no shell, no
-  patch apply. There is no code-writing `coding_task_agent`.
+- `activity_reflector` (`reflection`) — model-only. The model classifies captures
+  and activity (`classification_mode: model_selects`) and can emit typed
+  proposals. Processing activities requires a run-level reflection summary.
+- `memory_reflector` (`memory`) — model-only. It can propose updates, merges
+  or deletions, or return `noop`. It never writes memory directly.
+- `knowledge_curator` (`knowledge`) — proposes knowledge items, relations and
+  source links. `answer` is a `knowledge_kind`. Sources remain separate from items.
+- `research_reader` (`research`) — summarizes selected sources, raises open
+  questions and proposes knowledge with source links. No web search or crawling.
+- `coding_reviewer` (`workspace`) — read-only review, reports and suggestions.
+  No file writes, shell commands or patch application.
 
-Why no `general_chat` or generic DirectChat: a generic session-only chat object would be a naked
-conversation with no Agent identity or space-aware policy. Every Room conversation, and every
-host-bound direct chat, instead targets an explicit, space-scoped `Agent` — carrying that Agent's
-context policy and proposal-only output policy — resolved through the conversation backend
-binding (`modules/rooms.md`). Host-bound direct chat is owner-only, uses one direct container per
-Agent × owner, and exposes reset/archive/opt-in restore semantics; it does not make arbitrary
-Agents into a global default. These role ids are not seeded:
-`coding_task_agent`, `research_scout`, `source_processor`,
-`weekly_planner`, `finance_reviewer`, `health_reviewer`, `task_manager`.
+Two other catalog entries have different access rules.
 
-There is **no** single global "default agent" that runs implicitly. Every `Run` targets an
-explicit `Agent`, and execution config resolves from the Run's snapshotted runtime profile plus
-`Agent.current_version_id` → `AgentVersion`.
-A `system_assistant`-kind Agent is system-owned, hidden from ordinary Agent list/detail/create
-surfaces, and limited to one active instance per Project (plus a Space-level slot the schema
-allows and nothing newly fills). Opening a Room's first Conversation draft lazily provisions the Project's instance from the
-internal `personal_assistant` prompt seed and uses it as the immutable Room manager. Its
-runtime profiles remain shared definitions; the speaking user's API eligibility or CLI credential
-is resolved per conversation binding. It also anchors soft Assistant **preferences**
-(`agent.default_assistant.settings`) without allowing those preferences to change the core prompt
-or hard policy.
+- `personal_assistant` (`assistant`, `system_internal`) supplies the seed for
+  managed Space and Project Assistants. The public library and user creation
+  flow exclude it. Its output policy allows `chat_message`, `noop` and proposals
+  for follow-up tasks, memory updates and knowledge creation.
+- `phd_application.assistant` (`applications`) is a plugin Role. It requires a
+  readable, active Project with the plugin enabled for the viewer and bound
+  to that Project. [Creating an Agent](#creating-an-agent) from this
+  Role also requires Project write access.
+
+Ordinary Project and Room creation stays independent of Assistant backend
+configuration ([ADR 0018, decision 4](../decisions/0018-room-as-visibility-boundary.md)).
+Opening a Conversation draft in a Room without a manager creates or reuses
+the managed Project Assistant as its immutable manager. Dedicated
+[PhD Application setup](#adopting-a-new-role-release) provisions that manager
+during Project creation and adds the plugin Role's Agent as a separate,
+replaceable mainline member.
+
+See the [Agent Role Model](#agent-role-model-factory--instance) for personal
+Space provisioning, the limits of scheduled seed reconciliation, Run admission
+and who can configure each Assistant. Preferences (`agent.default_assistant.settings`)
+shape defaults only. They cannot change the core prompt or hard policy.
+
+There is no `general_chat` Role, generic DirectChat or implicit global Agent.
+Each Agent Run pins an Agent and its version. Dispatch requires a runtime
+profile snapshot. Undispatched Agent Runs may lack one, including coordinators
+that finish without starting execution. ProviderTask Runs have neither an
+Agent nor a runtime profile.
+
+Room speakers share the initialized
+[Conversation × Agent binding](rooms.md#conversation-backend). For ordinary
+Host-bound direct chat, see [container selection, reset and archive](hosts.md#direct-chat-containers-and-archives).
+In ordinary direct chat, `directTurnVisibility` sets Run visibility on send,
+while `retryTurn` always queues a new `private` Run for an accepted retry.
+
+The catalog also omits `coding_task_agent`, `research_scout`, `source_processor`,
+`weekly_planner`, `finance_reviewer`, `health_reviewer` and `task_manager`.
 
 Memory reflection (`POST /api/v1/sessions/:sessionId/reflect`) writes a
 `memory_create` proposal from the recent transcript. It does not run a
@@ -1611,7 +1718,7 @@ by routing and the Host daemon.
 - Context snapshots captured at run creation stay immutable
 - No vendor adapter is the source of truth for memory, policy, or audit
 - `agent_version_id` on `Run` is immutable per row — historical runs stay reproducible after edits to `Agent`
-- `runtime_profile_snapshot_json` on `Run` is immutable per row — historical runs keep the selected runtime binding after profile edits
+- Profile edits leave historical Runs intact. [Later routing](../architecture/AGENT_RUNTIME_AUTHORITY.md#run-authority-and-snapshots) can overwrite `runtime_profile_snapshot_json` on the same Run.
 - `AgentVersion` is append-only — prior rows are not rewritten in place
 - Public post-create execution config mutation is owner-direct. `PATCH
   /agents/{agent_id}` and `POST /agents/{agent_id}/config` append an
@@ -1676,7 +1783,13 @@ routes by default") and closes the panel so the Room's composer is in view. It
 is only a link. Nothing of the Assistant conversation, its attachments or the
 model's output is carried, and the choice is not remembered. The Assistant's
 model and Runs neither choose nor start the Room's work, and the Assistant has
-no `agent.delegate`. The person writes and sends the message in the Room; its
+no `agent.delegate`. A person can also use **Share selected context** before
+opening an existing Room conversation. Write a summary, select any eligible
+text from the loaded private history and review the exact message, destination,
+chair, Host and audience. **Authorize and send once** starts the addressed
+Room turn. A new chat or a Room with no initialized conversation needs setup
+in the Room first. See [personal excerpts](rooms.md#personal-assistant-excerpts).
+For either way of sending, the Room's
 audience, participants and admission decide the Run, and the reply stays in
 the Room. Coverage: `RoomHandoff.test.tsx`, `AgentGroupsPage.test.tsx`, the
 `room-handoff.browser.mjs` journey (both widths, through the send, a second
@@ -2464,6 +2577,27 @@ preference is used until the owner saves a preference in that Session.
   with the Sources those replies carried (`recordHistoryRelease`), so a later
   revocation retires that session and keeps the receiving Run's own replies
   out too.
+  For a pending Room resume the execution claim performs the queued check
+  once under its admission locks. A timeout rolls back the prompt, thread
+  decision and attempt together and leaves the pending marker for retry.
+  Each independently owned resume check (queued Run, Host preflight,
+  launch bind) has a 10 s transaction budget, 2 s lock limit and 5 s
+  statement limit (`withResumeCheck`). A timeout defers a queued Run for
+  5 s. During preflight or bind it stops launch with `resume_check_busy`
+  and keeps the earlier vendor session. Each bind retry judges its own
+  Note release under lock before recording it for that launch. The Session
+  stores unique proofs and receipt/proof pairs in `scoped_note_index`.
+  `scopedNoteInputs` resolves only the ranges inherited by the requested
+  Runs and verifies their original events. An unchanged release adds no
+  copies. Migration 0059 requires the offline upgrade in [COMMANDS](../COMMANDS.md).
+  Both tools judge only the Runs whose records the call could return (other
+  Runs stay withheld unjudged), reuse one call's scoped-Note verdicts per
+  receipt (`ScopedReleaseMemo`), and run bounded end to end
+  (`CONVERSATION_HISTORY_LIMITS`: every statement of the call, judgement and
+  source write included, is cut to the 30 s deadline; a call past a bound
+  rolls back and answers the retryable `operation_temporarily_unavailable`
+  503, which the Run tool channel returns as HTTP 503 and Run degradation
+  does not count). See `architecture/CONVERSATION.md`.
   The person still sees every reply. WeChat neither continues such a Session
   nor sends its replies while any marker says its model context received
   account or search content (`PERSONAL_CONTEXT_MARKED_SQL`: the retrieval
@@ -2799,8 +2933,7 @@ preference is used until the owner saves a preference in that Session.
   proposals with their details, one Task's linked Artifacts, proposals,
   evaluations and Inquiry Threads, its Plan (and the Space's Plans by id or
   as a list, `plans.get` / `plans.list`), Runs, progress view and work
-  event history, the Space's Runs (`runs.list`, as the Runs page lists
-  them) and one Run's page (`runs.get`, `GET /api/v1/runs/:runId`) its status (`runs.status`, `GET /api/v1/runs/:runId/status`) and its attempts with the supervisor's retry decisions (`runs.attempts`, `GET /api/v1/runs/:runId/attempts`), its verification results (`runs.verifications`, `GET /api/v1/runs/:runId/verifications`, also served at `/verification`), its evaluations (`runs.evaluations`, `GET /api/v1/runs/:runId/evaluations`), its finalizations (`runs.finalizations`, `GET /api/v1/runs/:runId/finalizations`), the latest of each (`runs.evaluation`, `runs.finalization`, the singular routes: the same Run gate, row and model copy, or a 404 while the Run has none; each attributed to the record it gives — its `run_evaluation` or `run_finalization` pointer is the row's root in the ledger and notice and what the owner's read log counts — with the Run its path names as the read's gate alone (`pathGated`: in the ledger and named beside the record, pinned through the Run's own gate at summary level with `path: true`, no lineage of its output, never counted as read), `personReadsDb` "attributes a Run's latest evaluation or finalization"), its latest route decision (`runs.route_decision`, `GET /api/v1/runs/:runId/route-decision`) and the proposals it created (`runs.proposals`, `GET /api/v1/runs/:runId/proposals`), the Agents Runs page (`agents.runs.list`, `GET /api/v1/agents/runs`) and one Agent Run there (`agents.runs.get`, `GET /api/v1/agents/runs/:runId`), one Agent's Runs (`agents.agent_runs`, `GET /api/v1/agents/:agentId/runs`), the Space's Notes — list or tree, one
+  event history, the Space's Runs (`runs.list`) and one Run's page (`runs.get`, `GET /api/v1/runs/:runId`) its status (`runs.status`, `GET /api/v1/runs/:runId/status`) and its attempts with the supervisor's retry decisions (`runs.attempts`, `GET /api/v1/runs/:runId/attempts`), its verification results (`runs.verifications`, `GET /api/v1/runs/:runId/verifications`, also served at `/verification`), its evaluations (`runs.evaluations`, `GET /api/v1/runs/:runId/evaluations`), its finalizations (`runs.finalizations`, `GET /api/v1/runs/:runId/finalizations`), the latest of each (`runs.evaluation`, `runs.finalization`, the singular routes: the same Run gate, row and model copy, or a 404 while the Run has none; each attributed to the record it gives — its `run_evaluation` or `run_finalization` pointer is the row's root in the ledger and notice and what the owner's read log counts — with the Run its path names as the read's gate alone (`pathGated`: in the ledger and named beside the record, pinned through the Run's own gate at summary level with `path: true`, no lineage of its output, never counted as read), `personReadsDb` "attributes a Run's latest evaluation or finalization"), its latest route decision (`runs.route_decision`, `GET /api/v1/runs/:runId/route-decision`) and the proposals it created (`runs.proposals`, `GET /api/v1/runs/:runId/proposals`), the Agents Runs page (`agents.runs.list`, `GET /api/v1/agents/runs`) and one Agent Run there (`agents.runs.get`, `GET /api/v1/agents/runs/:runId`), one Agent's Runs (`agents.agent_runs`, `GET /api/v1/agents/:agentId/runs`), the Space's Notes — list or tree, one
   Note, its links and backlinks, its revisions, the Knowledge items
   promoted from it and the Projects it is shared into, the Note folders —
   its Knowledge items and
@@ -4078,11 +4211,14 @@ source Space or is marked unattributed, so either marker alone keeps the reply o
 Browser and WeChat text share the account lock, persisted runtime binding,
 and Run enqueue path. The browser path works independently of a WeChat
 binding. WeChat handles Room routing and its own release confirmation and
-egress policy. Standard Session routes and Agent Work keep the account Session
-hidden. A runtime question ends its turn, and the owner answers as the next
+egress policy. Standard Session routes and the attention projection exclude the
+account Session. The pinned personal assistant in Conversations and the
+floating panel present the same composer through the owner-only
+`/me/assistant` API. Changing the open Web conversation has no effect on
+WeChat routing. A runtime question ends its turn, and the owner answers as the next
 message in the same Session. **Stop** uses the existing Run stop operation in
-the Run's Personal Space. **Run details** opens the existing approval and
-proposal surfaces, whose own authorization checks apply. The assistant
+the Run's Personal Space. A turn that needs a review says so and points to
+Conversations, whose own authorization checks apply. The assistant
 dialog does not submit approval decisions.
 
 Previously stored connector model preferences are read as a fallback until
@@ -4090,3 +4226,115 @@ a preference is saved to the Session. No schema or data migration is needed
 for forward compatibility. A rollback to a version that reads only connector
 preferences uses the old connector value. The preference saved in the Session
 remains available when returning to this version.
+
+### Additional Web assistant conversations
+
+The **Chat with an agent** picker beside Personal assistant uses the authorized
+My Agents directory and lists only rows with `can_direct_chat`. It opens the
+existing direct chat in the Agent's Space with no Session, transcript or draft
+from the current conversation. This does not add the Agent to the account
+assistant's conversation.
+
+In Conversations → Personal assistant, **New chat** creates an empty, project-free
+Session. The selector restores the last choice on this browser after listing the
+owner's active Sessions. The floating launcher always opens the original chat.
+Switching keeps separate in-memory drafts, attachments and request ids. Text follow-ups wait on the server per conversation. A successful reply from the specified Run releases the next send, including a complete reply from a degraded Run. Stopping or failure leaves the text for review.
+Reloading restores validated drafts from tab storage without scheduling sends. History and Run status live on
+the server.
+
+* GET `/api/v1/me/assistant/threads` lists additional conversations and the
+  optional primary with their current placement and activity. POST creates
+  a Web chat (empty JSON object or an explicit `source_id`, idempotency key,
+  person-only operation receipt). See the [account commands](client-server-protocol.md#private-placement-and-reviewed-room-messages).
+* GET `/api/v1/me/assistant` and POST `/api/v1/me/assistant/turns` take an optional
+  session_id in the query and body respectively. Omission always addresses
+  the primary. An inaccessible explicit id fails closed. Model preferences are
+  account-wide. Account reads and model source gates remain in force.
+* The deployed wechat_personal marker keeps all these Sessions outside direct
+  chat and account history search. assistant_web_only additionally excludes a
+  Session from primary resolution and WeChat delivery, including before the
+  first primary turn. No connector binding moves.
+
+### Personal organization and separate work
+
+In Conversations → Personal assistant, **Change project** on a saved chat
+selects a readable active Project. Choose another to move the entry or
+**No project** to unlink. The heading still says **Only you**. In the Project
+conversation switcher or All conversations, the private entry opens the same
+personal chat. Other readers get neither the entry nor any private history.
+Use the normal composer for follow-ups. **Start separate chat** opens a blank
+Web conversation with a **From** link. An existing Run or waiting message
+continues in the source. No message or execution is cloned.
+
+### Private Note access
+
+In My agents, open an Agent, Advanced settings, Tools & permissions. Choose
+Off, Read only or Read and write. The folder selection limits access to
+direct entries in one folder. Save access explicitly. After another tab saves
+a change, reload before trying to save again.
+
+Migration 0030 initializes unconfigured private standard Agents belonging to
+the creator of their Personal Space. Creation applies the same default for
+self-created Agents. Both exclude Project placement, Project access scope
+and plugin roles. The owner alone sees the setting. Each save increments
+the revision. A turn records the revision and each tool checks it again.
+Removing and restoring access cannot restore an old turn's permission.
+WeChat and unattended turns do not acquire these tools from the setting.
+
+Off uses the normal direct workspace and supports restoring its archive
+unless another private-data rule requires isolation. Read and write use a
+Session workspace. The private participant also stays in its own Session.
+A grant alone permits ordinary continuation there. Reading a Note or receiving
+a related passage causes the next turn to start with a fresh model context.
+Switching off cannot restore that Session through a direct workspace archive.
+The direct chat panel hides shared restore on a Note-enabled chat and waits
+for a Session before offering its reset.
+
+### Participants and waiting messages in private Web chats
+
+In the main conversation or an additional Web chat, type “把 Ada 拉进来”
+or “Invite Ada to this conversation” and press Enter or Send. The composer
+indicates when sending will update the roster. Pasted, dropped, quoted and
+dictated instructions remain messages. A short removal such as “移除 Ada”
+requires a current guest of that name. An invitation without a matching
+personal Agent, such as “把昨天的会议纪要拉进来”, stays ordinary text.
+Use the unique name of an
+active standard Agent you own in your Personal Space, outside Projects. The
+Agent needs one usable managed runtime (or one default among several) on the
+conversation Host. Up to eight guests may participate. “Make Ada the chair”
+routes ordinary messages to Ada. “Make Assistant the chair” restores the
+personal Assistant. Change chair before removing it with “Remove Ada from
+this conversation”. Guests stay until explicitly removed. Changing the chair
+keeps the Host. With no guests the Assistant follows account model changes and fallback.
+The first invitation uses the Host selected by the current account model,
+even if the last completed turn used a different Host.
+WeChat always addresses the personal Assistant in the original primary Session.
+Web chair and address routing never apply to the connector.
+
+An opening address like `@Ada @Assistant Review this` schedules the person's
+text once per named member in order (up to three). The longest exact
+name wins. Unmatched prefixes such as `@types/node` stay in the message.
+Addressing a member leaves the chair unchanged. The composer shows the
+recipients before sending. Type the opening names yourself. Pasting a log,
+attaching text or dictating the rest keeps those names, including after
+draft recovery. Pasted and dictated names alone leave delivery with the
+displayed chair. Deleting a Skill reference before a paste keeps the pasted
+text as a message, even if it starts with a name or a removal instruction.
+Editing, cancelling or removing a text attachment leaves the main draft's
+typed addresses intact. After undo or redo in the main editor, check the
+recipient preview. The editor clears the typed prefix when the browser
+reports a history edit. Retype the opening address to direct the message.
+The queue shows each recipient chosen at send time. Other mentions and Agent
+output do not schedule work. Only text can go to guests or wait in the queue.
+The owner sees replies together. Each invitation creates a fresh private
+Session and conversation-scoped managed Host thread. The member receives
+its own addressed turns, conversation history tools and any Note tools its
+owner has enabled for that Agent. It works without the parent transcript, personal account
+reader, WeChat routing or any other member's workspace. A removed member's
+earlier messages stay readable by the owner. A later invitation starts fresh.
+
+**Send after this reply** persists the text on the server. Closing the page
+does not cancel it. Pending sends wait for the preceding turn to deliver a successful reply.
+If that turn failed, stopped or changed, the owner can review the unsent text. Withdraw a pending request to
+cancel its remaining deliveries. Later sends still wait for the last non-withdrawn predecessor. A failed release is visible and never silently
+retargeted. Membership edits require an idle chat with no queued deliveries.

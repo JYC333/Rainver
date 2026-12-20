@@ -29,6 +29,7 @@ export async function wechatModelSettings(
         WHERE i.user_id=$1 AND i.status='accepted' AND r.project_id IS NULL
           AND s.status='active' AND s.room_id IS NULL AND s.project_id IS NULL
           AND s.metadata_json->'wechat_personal'='true'::jsonb
+          AND s.metadata_json->'assistant_web_only' IS DISTINCT FROM 'true'::jsonb
           AND btrim(m.content)<>''
         ORDER BY i.created_at DESC,i.id DESC LIMIT 1`, [userId, spaceId],
     )).rows[0] ?? null : null;

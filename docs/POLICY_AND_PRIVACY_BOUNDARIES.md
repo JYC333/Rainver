@@ -48,147 +48,213 @@ Location: `server/src/modules/policy/gateway.ts`
 
 ### 4. Enforcement (`enforce` / `enforceProposalApply`)
 
-Main service entry points for sensitive actions. They compute the decision,
-persist the PolicyDecisionRecord when required, and return an `EnforceResult`
-(`status: "allow" | "blocked" | "error"` with an `error_code`).
+Business code must use the [policy service](../server/src/modules/policy/service.ts)
+for sensitive actions. Use `enforce()` for direct enforcement and
+`enforceProposalApply()` for proposal application. Both attempt required audit
+writes and return an `EnforceResult` with status `allow`, `blocked` or `error`.
+Only `blocked` and `error` carry an `error_code`. Business code must never use
+`computeDecision`, `engineCheck` or `checkHardInvariants` directly to authorize
+or perform a sensitive action.
 
-Location: `server/src/modules/policy/service.ts`
+**Read-only policy simulations.** Two callers in `server/src` outside the
+policy package currently call `computeDecision()` directly. Neither simulation
+performs the action or writes a `PolicyDecisionRecord`. This inventory grants
+no permission for new direct calls.
 
-Business code enforcing wired sensitive actions must use `enforce()` or, for
-proposal application, `enforceProposalApply()`. Do not call `computeDecision`,
-`engineCheck`, or `checkHardInvariants` directly to authorize or perform a
-sensitive action.
+- [Automation preflight](#automation-policy-preflight) uses
+  [`AutomationService.runPreflight()`](../server/src/modules/automations/service.ts)
+  for `agent_run` and `workflow` during configuration and firing. Callers can
+  [store preflight snapshots](#policy-decision-tracing). Execution still uses
+  the policy service.
+- [Deep Reading cancellation eligibility](../server/src/modules/sources/deepReading/routes.ts)
+  uses `GET /api/v1/spaces/:spaceId/projects/:projectId/reading/deep-reads/:operationId/cancel-eligibility`.
+  The route sets `Cache-Control: private, no-store` and calls
+  [`introspectIdentity()`](../server/src/modules/auth/identity.ts) for the path
+  Space. This can refresh session cookies. The route preserves a 401 denial,
+  maps other denials and Space mismatches to 404, and returns 503 when
+  identity is unavailable. These responses precede the eligibility check.
 
-**Non-mutating simulation exception:** one location calls `computeDecision`
-directly for preflight simulation — it is not an enforcement point and must not
-persist `PolicyDecisionRecord`. Runtime execution goes through
-`enforce()`.
-- `AutomationService.runPreflight` (`server/src/modules/automations/service.ts`) —
-  read-only policy preflight simulation for a manual or scheduled Automation
-  fire, reached through `preflightAgentRun` / `preflightWorkflow`. It reads the
-  Agent's enabled default `AgentRuntimeProfile` and simulates
-  `runtime.use_credential` only when that Profile's `model_provider_id` is set.
+For a matching Space, the route passes `sessionActor(identity)` to
+[`canRequestDeepReadingCancel()`](../server/src/modules/sources/deepReading/operations.ts).
+It checks the Space and input schema, then [validates the session actor](../server/src/modules/systemActions/operations/actor.ts),
+including active user and Space membership. It calls `assertOperationGrant()`,
+which checks Run tool grants only for Agents and returns immediately for this
+user. The registration calls
+[`ownedDeepReading()`](../server/src/modules/sources/deepReading/service.ts)
+to verify the user's operation and its linked Run in that Space and Project
+without requiring continued Source access. The helper builds the
+[registered policy request](../server/src/modules/systemActions/operations/registrationSteps.ts)
+and returns a boolean. Neither `ownedDeepReading()` nor `canRequestDeepReadingCancel()`
+checks whether the Run is terminal. A `true` value for `can_request_cancel`
+means the current policy decision is `allow`. It does not mean the Run can
+still be stopped. Other decisions yield `false`. The route also returns `false`
+for 403/404 errors caught during registration lookup or eligibility checking.
+Other caught errors, including a missing registration,
+go to `sendRouteError`.
 
-All other business code performing enforcement must call `enforce()` or
-`enforceProposalApply()`; direct `computeDecision`, `engineCheck`, or
-`checkHardInvariants` usage outside that one location is a boundary violation.
-No automated check enforces this. It is a review rule.
+The GET neither requests cancellation nor guarantees that a later request
+will succeed. The sibling `POST …/deep-reads/:operationId/cancel` uses the
+[registered](../server/src/modules/systemActions/operations/runtime.ts)
+`reading.deep_read.cancel` command. The [executor](../server/src/modules/systemActions/operations/executor.ts)
+rechecks the actor and applicable grants, invokes the registration’s domain
+authorization and calls `enforce()` with mandatory audit in the command
+transaction. The registration requests cancellation in `execute` and runs
+stop handling in `afterCommit`. A stop request alone does not prove Host exit.
 
 #### PolicyCheckRequest field semantics
 
 | Field | Role |
 |-------|------|
-| `context` | **Decision inputs** consumed by the hard invariants and engine rules. Keys are flattened into the guard context. Fields such as `agent_status`, `tool_name`, `trigger_origin`, `derived_from_personal_memory_grant`, `raw_private_memory_included`, `target_visibility`, and `target_space_id` must appear here. |
-| `metadata_json` | **Audit-only metadata** written to `PolicyDecisionRecord`. It never grants permission or satisfies approval. Forbidden sentinel fields in this audit bag may still trigger defensive hard DENY, such as `personal_context_block` or approval-proof flags. Dangerous fields are stripped by `sanitizePolicyMetadata()`. |
-| `payload` | Proposal payload. Only the hard invariants read it (approval-proof flag check for `proposal.apply`). Not a decision input for any other action. |
+| `context` | Supply decision fields as needed for the action, such as `risk_level` or `target_visibility`. For `wired_direct` actions, the [gateway](../server/src/modules/policy/gateway.ts) merges them into guard and engine inputs and also gives the guard the original `context` object. |
+| `metadata_json` | Audit metadata never enters the engine or proves approval. The [general guard](#hard-invariants) can deny on applicable keys before sanitization. For each dangerous key it processes, [`sanitizePolicyMetadata()`](../server/src/modules/policy/sanitizer.ts) replaces the value with `[REDACTED]`. The key budget can omit later keys. |
+| `payload` | The general guard checks this field for approval flags only on `proposal.apply`. The dedicated [`enforceProposalApply()`](../server/src/modules/policy/service.ts) passes only `action`, `space_id` and `proposal_payload` as `payload` to its guard. It handles metadata separately for audit and passes neither `metadata_json` nor `context` to that guard. |
 
 ### 5. PolicyDecision fields
 
-Every `PolicyDecision` returned by the enforcement entry points, the engine, or
-the hard invariants carries three stable machine-readable codes:
+[`PolicyDecisionSchema`](../packages/protocol/src/policy.ts) requires
+`decision` and `message`. It defaults `risk_level` to `low` and `policy_source`
+to `builtin`. Each field below can be absent or null. For example, the
+[registry fallback](../server/src/modules/policy/decisionCore.ts) sets
+`reason_code` and `policy_rule_id` to `registry_default` and omits `audit_code`.
 
-| Field | Purpose | Example |
+| Field | Purpose | Space boundary example |
 |-------|---------|---------|
-| `reason_code` | Stable, machine-readable code for the decision outcome. Consumers can branch on it without parsing `message`. | `"space_boundary"`, `"approved_owner"`, `"hard_invariant_cross_space_memory"` |
-| `policy_rule_id` | Identifies the specific rule or invariant that produced this decision. Useful for per-rule analytics. | `"proposal_apply_owner_allow"`, `"hard_invariant_cross_space_memory"` |
-| `audit_code` | Stable durable search token persisted in `PolicyDecisionRecord`. Used for audit queries. | `"cross_space_access_denied"`, `"policy_action_not_implemented"` |
-
-**`reason_code` is NOT persisted in `PolicyDecisionRecord`.**
-Durable audit relies on `audit_code` (searchable in DB) and `policy_rule_id`
-(also stored in `policy_rule_id` column). `reason_code` is an ephemeral
-in-process field for runtime branching only.
+| `reason_code` | Lets consumers branch on the outcome without parsing `message`. | `space_boundary` |
+| `policy_rule_id` | Identifies the rule or invariant that produced the decision. | `space_boundary` |
+| `audit_code` | Provides a search key for committed audit records. | `cross_space_access_denied` |
 
 ### 6. PolicyDecisionRecord
 
-Append-only durable evidence of sensitive policy decisions. Persisted for:
-- Actions with `audit_required=True`
-- Any DENY decision
-- Any REQUIRE_APPROVAL decision
-- Caller-forced records
+The append-only [`policy_decision_records` table](../server/src/db/schema/policy.ts)
+has nullable `audit_code` and `policy_rule_id` columns and no dedicated
+`reason_code` column. Neither policy service audit mapping automatically copies
+`decision.reason_code` into the record, even when its value matches
+`audit_code`. Callers can record it [independently](#policy-decision-tracing).
 
-Stores `audit_code` and `policy_rule_id` for durable audit queries.
-Does **not** store `reason_code` — that is an ephemeral in-process field.
+**Policy service writes**
 
-**Never stores**: raw memory content, `personal_context_block`, credentials,
-API keys, prompts, patch bodies, stdout/stderr, full file content.
-Metadata is sanitized via `sanitizePolicyMetadata()` before persistence.
-Records required by enforcement are written exactly once through
-`writePolicyAudit()` (`policy/auditWriter.ts`) on its own pool connection,
-independent of the caller's transaction. A blocking decision returns
-`status: "blocked"` (`error_code` `policy_denied` or `policy_requires_approval`)
-and its record is written best-effort — the denial stands either way. A
-fail-closed ALLOW whose durable write fails returns `status: "error"`
-(`policy_audit_persist_failed`), so the sensitive action cannot proceed. No
-business object is committed solely to commit policy audit evidence.
+For DENY or REQUIRE_APPROVAL, [`enforce()`](../server/src/modules/policy/service.ts)
+attempts one audit write per call and returns `blocked` even if the write
+fails (`policy_denied` or `policy_requires_approval`, respectively). This
+branch returns before `resolveFailureMode()`. The [ALLOW rules](#record_failure_mode-policyrecordfailuremodeenum-in-packagesprotocolsrcpolicyts)
+govern only the remaining branch of `enforce()`.
 
-Database table: `policy_decision_records`
+The separate [proposal application gate](../.agent/modules/policy.md#proposalapply-gate-wired)
+uses `enforceProposalApply()`. It attempts a write for every decision and
+keeps refusals blocked on write failure. A failed ALLOW write returns
+`error` (`policy_audit_persist_failed`). This gate returns no record ID.
+
+Only a committed insert leaves a durable row. Even an ID returned by
+`enforce()` can refer to a rolled-back insert. See [audit transactions and recovery](../.agent/modules/policy.md#audit-transactions-and-recovery).
+
+**Policy service metadata**
+
+- [`buildAuditEnvelope()`](../server/src/modules/policy/gateway.ts) sanitizes
+  `req.metadata_json` alone for the general audit metadata. It maps
+  `actor_ref_json` separately from `req.actor_ref ?? decision.actor_ref ?? null`.
+- [`enforceProposalApply()`](../server/src/modules/policy/service.ts) starts
+  with `input.metadata_json`. On invariant denial it overlays `proposal_type`
+  and `decision_source: "hard_invariant_guard"`. Otherwise it overlays the
+  gate's decision metadata, then sets `decision_source: "check_proposal_apply_policy"`.
+  It sanitizes the merged object and uses it as `decision.metadata_json`
+  for the audit.
+
+[`sanitizePolicyMetadata()`](../server/src/modules/policy/sanitizer.ts)
+replaces a value with `[REDACTED]` when its key contains a listed dangerous
+substring (case-insensitive). It limits depth to 4, object keys to 128 in total,
+array entries to 32 per array and strings to 512 UTF-16 code units. It can
+omit keys and cannot detect arbitrary sensitive values under other names.
+
+**Other writers**
+
+These paths assemble their own `metadata_json` without `sanitizePolicyMetadata()`.
+Their audit writes are separate from the checks that authorize the operation.
+
+- Retrieval [query rewriting](../server/src/modules/retrieval/queryRewriteProvider/providerQueryRewriter.ts),
+  [synthesis](../server/src/modules/retrieval/synthesisProvider/providerSynthesizer.ts),
+  [reranking](../server/src/modules/retrieval/rerankProvider/providerReranker.ts),
+  [embedding backfill](../server/src/modules/retrieval/embedding/job.ts) and
+  [public summary generation](../server/src/modules/projects/publicSummaryGenerator.ts)
+  can send ALLOW records with model and count fields directly to
+  [`writePolicyAudit()`](../server/src/modules/policy/auditWriter.ts).
+  The writer performs no redaction.
+- After scope checks, [Runtime Context policy changes](../server/src/modules/policy/runtimeContextPolicyRepository.ts)
+  and [Work Context Setup changes](../server/src/modules/runtimeContext/workContextService.ts)
+  insert ALLOW records directly via SQL. The former records scope type and ID.
+  The latter records the work scope ID, base version and `input.reason`.
+
+Keep raw memory content, `personal_context_block`, credentials,
+API keys, prompts, patch bodies, stdout/stderr, other raw output and full
+file content out of all audit fields, events and logs.
 
 ---
 
 ## Action Registry
 
-Every sensitive action is registered in `packages/protocol/src/policy.ts` and
-loaded by `server/src/modules/policy/actionRegistry.ts`. The
-registry defines:
-- `default_decision` — authoritative when no rule matches
+[`POLICY_ACTION_REGISTRY`](../packages/protocol/src/policy.ts) defines core policy
+actions. [`loadActionRegistry(config)`](../server/src/modules/policy/actionRegistry.ts)
+builds a fresh map from the cached core and the plugin policies registered
+for that server configuration. [`pluginPolicies(config)`](../server/src/modules/plugins/operationRegistry.ts)
+supplies definitions for plugin operations and Jobs. Without a configuration
+or registered contributions, the map contains only core definitions.
+
+Each definition includes the following fields.
+
+- `default_decision` — fallback when no rule decides
 - `default_risk_level`
 - `audit_required`
 - `approval_capability`
 - `default_required_approver_role`
-- `current_enforcement_point` — real module path for wired actions; `"not_implemented"` for reserved
-- `lifecycle_status` — three states (see below)
-- `record_failure_mode` — `PolicyRecordFailureModeEnum`: `best_effort` | `fail_closed` (see below)
+- `current_enforcement_point` — declared path or label (`"not_implemented"` for reserved names)
+- `lifecycle_status` — how the gateway treats a standalone request
+- `record_failure_mode` — `best_effort` or `fail_closed`
 
 ### lifecycle_status
 
-| Value | Meaning |
-|-------|---------|
-| `wired_direct` | Action has a direct `enforce()` call site in business code. |
-| `wired_via_proposal` | Action is protected via `enforceProposalApply()` only. |
-| `reserved` | Registered for vocabulary completeness; no enforcement point. Always fails closed with DENY regardless of `default_decision`. |
+The [gateway](../server/src/modules/policy/gateway.ts) returns DENY
+(`unknown_policy_action`) for a name absent from the loaded registry.
+For registered names, `computeDecision` follows these rules.
 
-Unknown actions fail closed with DENY (`audit_code="unknown_policy_action"`).
+| Value | Standalone request |
+|-------|--------------------|
+| `wired_direct` | Check hard invariants, then evaluate rules and defaults if the checks pass. Verify actual callers separately. |
+| `wired_via_proposal` | DENY (`policy_action_via_proposal_only`). Acceptance goes through `enforceProposalApply()` under `proposal.apply`. |
+| `reserved` | DENY (`policy_action_not_implemented`) regardless of the default decision. |
 
 ### record_failure_mode (`PolicyRecordFailureModeEnum` in `packages/protocol/src/policy.ts`)
 
-| Value | Behavior when PolicyDecisionRecord persistence fails |
-|-------|-----------------------------------------------------|
-| `best_effort` | Continue — action is not blocked. |
-| `fail_closed` | `enforce()` returns `status: "error"` (`policy_audit_persist_failed`) — the sensitive action must not proceed. |
+For ALLOW, [`enforce()`](../server/src/modules/policy/service.ts) uses the
+[gateway](../server/src/modules/policy/gateway.ts) to decide whether to write
+and, only if a write is required, how to handle failure. Read the first
+matching row. An automated trigger means `req.context.trigger_origin` is
+`automation` or `autonomous`. Critical risk means `decision.risk_level` is
+`critical`.
 
-The per-action mode lives in `POLICY_ACTION_REGISTRY` (`packages/protocol/src/policy.ts`),
-which is authoritative. `fail_closed` actions include `runtime.use_credential`,
-`artifact.persist`, `proposal.apply`,
-`project_folder.write_patch`, `project_folder.apply_patch`, `run.spawn_child`,
-`automation.create` / `update` / `fire`, `input_resource.read` / `search`,
-`runtime_context_policy.change`, `work_context_setup.change`,
-`authorization.request.create`, `capability.enable` / `disable` / `update`,
-`skill.import` / `convert`, `runtime_skill.binding_update`, the retrieval
-actions, and the Task / inquiry System Actions.
+| ALLOW condition | Audit attempt | Service result if the write fails |
+|---|---|---|
+| `force_record: true` or the definition sets `record_failure_mode: "fail_closed"` | Required | `fail_closed` → `error` (`policy_audit_persist_failed`) |
+| The definition sets `audit_required: true` and either the trigger is automated or risk is critical | Required | `fail_closed` → `error` (`policy_audit_persist_failed`) |
+| `audit_required: true` alone, or an automated trigger or critical risk with `audit_required: false` | Required | `best_effort` → `allow` with a null record ID |
+| Otherwise | Skipped | No write to fail |
 
-Dynamic escalation to `fail_closed` (regardless of per-action default):
-- `trigger_origin` `"automation"` or `"autonomous"` + `audit_required=true` on the action — **regardless of ALLOW/DENY/REQUIRE_APPROVAL**.
-- `risk_level=critical` + `audit_required=true` on the action — **regardless of ALLOW/DENY/REQUIRE_APPROVAL**.
-- `trigger_origin` `"automation"` or `"autonomous"` + non-ALLOW on non-audit-required actions.
-- `risk_level=critical` + non-ALLOW on non-audit-required actions.
-
-**Business-boundary error conversion** — durable audit failures must block
-sensitive operations. Callers treat any `EnforceResult.status` other than
-`allow` as a refusal: `RunOrchestrationService` fails Run preparation before
-credential resolution, context rendering, or adapter invocation; proposal apply
-leaves the proposal pending with no side effects; Project Folder code patch
-apply writes no files; `RunMaterializationService` writes no file or Artifact
-row.
+`force_record: false` leaves the other conditions in effect. A fail-closed
+error stops the protected action. An `allow` result passes this gate only.
+The [operation executor](../server/src/modules/systemActions/operations/executor.ts)
+requires a record ID before dispatch. For REQUIRE_APPROVAL, a matching
+approval mapping can lead to a pending proposal. Even a returned ID does
+not guarantee persistence. See [audit transactions and recovery](../.agent/modules/policy.md#audit-transactions-and-recovery).
 
 ### WIRED_VIA_PROPOSAL clarification
 
-`memory.create`, `memory.update` and `memory.archive` are **WIRED_VIA_PROPOSAL**. This means:
+The [proposal actions](#wired_via_proposal-actions) classify policy checks
+at acceptance. For example, `memory.archive` is a proposal-only policy name.
+The public command of the same name uses `memory.own.status` and can archive
+directly for an eligible owner. When it creates a proposal, the Memory
+repository checks `proposal.create` before insertion and acceptance requires
+the fail-closed `proposal.apply` gate.
 
-- There is **no direct** sensitive-action enforcement call for `memory.create`, `memory.update` or `memory.archive`.
-- Protection is achieved through `enforceProposalApply()` in proposal apply acceptance.
-- `proposal.apply` is the fail_closed audit and approval gate for all of these actions.
-- Automation preflight calls `computeDecision` directly for non-mutating simulation — it does not write `PolicyDecisionRecord` rows. Real enforcement is exclusively in `RunOrchestrationService`.
-- Automation supports manual and schedule-triggered fire. Its create/update/fire service paths use `enforce()` for automation management; create/fire then run runtime preflight and policy preflight simulation. Schedule ticks invoke the same `AutomationService.fire()` path; no external event trigger is implemented. Scheduled automations can carry same-space `AutomationCredentialGrant` pre-authorization.
+- [Automation management](../.agent/architecture/POLICY_ENFORCEMENT_INVENTORY.md#wired_direct-action-inventory) uses `enforce()` for create, update and fire. [Preflight](#automation-policy-preflight) varies by target. Only `agent_run` and `workflow` use `computeDecision()` for read-only policy simulation.
+- Automations support manual and scheduled fire only, with no external event triggers. [Scheduled admission](../.agent/modules/automations.md#trigger-model) starts in `scanAndFire()`, which calls `prepareFire()` before enqueueing an `automation_fire` Job. The worker calls `fire()` to repeat admission before execution.
 
 ---
 
@@ -196,27 +262,47 @@ row.
 
 These invariants are enforced unconditionally and cannot be overridden:
 
-1. **Space isolation** — cross-space memory reads require an explicit
-   PersonalMemoryGrant. No Policy row can open cross-space access.
+1. **Space isolation** — for `context.inject_memory` and `context.render_for_runtime`,
+   [`hard_invariant_cross_space_memory`](../.agent/modules/policy.md#cross-space-memory-reads)
+   denies when both effective Space IDs are truthy and differ.
+   `has_personal_memory_grant === true` skips only this check.
+   `ruleSpaceBoundary` still denies the mismatch. The gateway rejects
+   `context.use_personal_grant` as `reserved` before checking invariants.
+   No Policy row can open cross-Space access.
 
 2. **Targeted publication does not grant source access** — target Spaces receive
    immutable snapshots and imports, never a live source read.
 
 3. **personal_context_block is ephemeral** — it must never be persisted.
-   Any persistence action with `personal_context_block` in metadata or
-   context is denied.
+   For actions in [`PERSISTENCE_ACTIONS`](../server/src/modules/policy/decisionCore.ts),
+   the general guard denies if this key is present at the top level of
+   `metadata_json` or `context`, regardless of value. This check does not inspect
+   `payload`. The [dedicated apply guard](#policycheckrequest-field-semantics)
+   receives neither of the two objects checked here.
 
-4. **raw_private_memory_included=true blocks egress** — any egress-sensitive
-   action with this flag is denied.
+4. **Raw private Memory must never leave the personal Space.** Checks 4, 5
+   and 7 apply to [`EGRESS_SENSITIVE_ACTIONS`](../server/src/modules/policy/decisionCore.ts)
+   (`artifact.export`, `artifact.persist`, `proposal.apply`,
+   `context.use_personal_grant`). Check 4 denies when
+   `raw_private_memory_included === true` on the guard input or its
+   `context` object. The string `"true"` does not trigger it.
 
-5. **Public target visibility blocks grant-derived output** — artifacts and
-   proposals derived from personal memory grants cannot have public visibility.
+5. **Public visibility for grant-derived output** — deny when the guard input
+   has `derived_from_personal_memory_grant === true` and a string
+   `target_visibility` equal to `public` after lowercasing, without trimming.
 
-6. **Payload metadata is not approval proof** — flags like `approved_by_user`,
-   `auto_approved`, `pre_approved` in payload/metadata are ignored as approval
-   evidence and cause denial.
+6. **Payload metadata is not approval proof** — caller-supplied flags can never
+   establish approval. Only for `proposal.apply`, the general guard denies
+   if any [`APPROVAL_PROOF_FLAGS`](../server/src/modules/policy/decisionCore.ts) key
+   (such as `approved_by_user`, `auto_approved` or `pre_approved`) is present at
+   the top level of `payload`, `metadata_json` or `context`, even if set to `false`.
+   [`enforceProposalApply()`](#policycheckrequest-field-semantics) checks these
+   keys only at the top level of the proposal payload.
 
-7. **Unknown target space in egress-sensitive path fails closed** — DENY.
+7. **Target Space field** — missing, `undefined` or `null` `target_space_id`
+   skips this check. Deny any other non-string or a string empty after
+   trimming. This check does not verify that a nonblank ID exists. See
+   [which fields reach these checks](#personal-memory-grant-egress-guard).
 
 ---
 
@@ -238,34 +324,37 @@ Role helpers: `server/src/modules/policy/decisionCore.ts`
 
 ## Wired Sensitive Actions
 
-`enforce()` is the **only enforcement** entry point for `wired_direct` sensitive
-actions. `computeDecision`, `engineCheck`, and `checkHardInvariants` must not be
-called directly to authorize or perform them. See the non-mutating simulation
-exception in the Enforcement section above for the allowed preflight-only site.
+Business code must use `enforce()` for `wired_direct` sensitive actions.
+The [read-only checks in §4](#4-enforcement-enforce--enforceproposalapply)
+cannot authorize execution.
 
 ### WIRED_DIRECT Actions
 
-The core actions are below; `POLICY_ACTION_REGISTRY` lists every `wired_direct`
-action with its `current_enforcement_point`, including `run.spawn_child`,
-`project_folder.read`, `input_resource.*`, the
-`source.*` / `evidence.*` route actions, the retrieval actions, and the
-System Actions dispatched through `systemActions/systemActionDispatcher.ts`.
-`agent.config_update` is registered and has no call site: owner agent routes
-append an `AgentVersion` directly.
+The table shows selected core actions. Verify callers against the
+[command mappings](../packages/protocol/src/systemActions.ts) and owning
+services. For example, the legacy `agent.config_update` entry declares a route
+but has no business caller. The human commands `agent.update` and
+`agent.config.update` use [`agent.definition.manage`](../server/src/modules/agents/operations.ts)
+with fail-closed audit. Neither creates an `agent_config_update` proposal.
+An `agent.update` limited to `name`, `description`, `role_instruction` or
+`status` changes the `agents` row
+without creating a version. Versioned configuration changes through either
+command append an immutable [`AgentVersion`](THREAT_MODEL.md#threat-8-agent-self-modification--privilege-escalation).
 
 | Action | Enforcement Point | Decision inputs (context) | Behavior |
 |--------|------------------|-----------------------------|----------|
-| `runtime.execute` | `RunOrchestrationService` before runtime execution | `agent_status`, `tool_name`, `trigger_origin`, `runtime_key`, risk/sandbox fields | DENY/REQUIRE_APPROVAL prevents execution; records PolicyDecisionRecord + RunEvent; `best_effort` record mode |
+| `runtime.execute` | `RunOrchestrationService` (see [three request paths](../.agent/modules/policy.md#wired-enforcement-points)) | Run execution sends `runtime_key`, `command_source`, `risk_level`, `required_sandbox_level` | [Run preparation](../.agent/architecture/EXECUTION_MODEL.md#runtime-policy-gates) accepts a matching grant. DENY and returned errors trigger failure handling. Current built-in rules and the default do not request approval here. If an enforcer requested approval with a decision, orchestration would report `waiting_for_review` even if the row remained `queued`. ALLOW audit is `best_effort` except at critical risk (`fail_closed`) on this path. |
 | `runtime.use_credential` | `authorizeCredentialSpend`, before any ModelProvider key is resolved or proxy lease minted (provider invocation, lease minting, and the Run executor) | `trigger_origin` of the person, the root Run, or an unattended setup; the live Automation grant; `resource_space_id` | DENY prevents credential resolution; unattended spend with no authorization record is denied, not sent for approval. A CLI runtime resolves no credential here — its login is held by its copy on the execution host (ADR 0016). **fail_closed**. |
-| `context.inject_memory` | Runtime Context acquisition (`runtimeContext/productionAcquisition.ts`) via `enforce()` before context assembly | `trigger_origin` | Cross-space DENY; records PolicyDecisionRecord on DENY |
-| `context.render_for_runtime` | `runtimeContext/invocationSnapshotService.ts` before adapter execution | `has_context_taint` | Cross-space DENY; records PolicyDecisionRecord on DENY |
-| `artifact.persist` | `RunMaterializationService` via `enforce()` before file/row write | `artifact_type`, `visibility`, workspace/project IDs, storage shape | DENY/REQUIRE_APPROVAL blocks file and Artifact row; **fail_closed** durable audit. |
-| `proposal.create` | Proposal creation services and Project Folder code patch collection via `enforce()` | `target_visibility`, `target_scope` | Code patch collection uses `force_record=True`. |
-| `proposal.apply` | proposal apply acceptance via `enforceProposalApply()` | `payload` scanned for approval-proof flags | Unsupported types deny; role/risk matrix determines supported actions. **fail_closed**. |
+| `context.inject_memory` | [Automation preflight only](#automation-policy-preflight) | Same requesting and resource Space, `trigger_origin`, `has_context_taint: false` | Non-allow fails preflight (422). Simulation writes no `PolicyDecisionRecord`. |
+| `context.render_for_runtime` | [Automation preflight only](#automation-policy-preflight) | Same requesting and resource Space, `trigger_origin`, `has_context_taint: false` | Non-allow fails preflight (422). Simulation writes no `PolicyDecisionRecord`. |
+| `artifact.persist` | [Run materialization](../.agent/architecture/EXECUTION_MODEL.md#runtime-policy-gates) after file copy or inline preparation, before INSERT | `artifact_type`, `title`, `mime_type`, derived `visibility`, `project_folder_id`, `project_id`, `storage_path`, `content_inline`. Policy `metadata_json` contains only `artifact_type`, `visibility` and `project_folder_id`. | `force_record: true`. ALLOW audit failure returns `error` (`fail_closed`). DENY and REQUIRE_APPROVAL remain blocked if audit fails. Either outcome stops this item before INSERT. See [egress inputs](#personal-memory-grant-egress-guard). |
+| `proposal.create` | [Mapped commands, Memory proposal repository, Run output materialization and Project Folder patch collection](../.agent/modules/policy.md#proposal-creation-and-application) | The Memory repository supplies `target_visibility` and `target_scope`. Run paths supply `proposal_type`. | Mapped commands and both Run paths set `force_record: true`. The inner Memory check uses normal audit rules. |
+| `proposal.apply` | [Acceptance and code patch rollback](../.agent/modules/policy.md#proposalapply-gate-wired) via `enforceProposalApply()` | The guard gets only `action`, `space_id` and `payload`. The [approval checks](../.agent/modules/policy.md#proposal-apply-gate) use registered types, declared risk, effective role, required role and the server-derived private-owner flag. | Approval flags deny at critical risk before the registration check. Registered types use a high default when unmapped. Membership and required rank precede the private-owner exception and ordinary risk ceilings. ALLOW audit failure stops execution (**fail_closed**). |
+| `project_folder.read` | [Folder repository read order and path checks](../.agent/modules/policy.md#wired-enforcement-points) | `read_kind`, `relative_path`, `audit_reasons` and remote `host_id` also go into policy `metadata_json`. Only `context` adds `folder_protected` and `folder_system_managed`. | Ordinary low-risk ALLOW skips audit. Any audit reason or remote Location forces `fail_closed` ALLOW audit. The [repository](../server/src/modules/projectFolders/repository.ts) throws [`ProjectFolderFileRefusal`](../server/src/modules/projectFolders/operationErrors.ts) with an internal `safeCode` (no public response field guaranteed). A `blocked` read carries 403 (`operation_not_found`) even if its audit fails. A forced ALLOW audit failure returns `error` and leads to 500 (`operation_audit_unavailable`). The [Folder I/O worker](../server/src/modules/projectFolders/ioWorker.ts) rethrows the latter. For a blocked read, retry and write state determine whether `terminal()` attempts `failed` or `needs_attention`. Before updating the intent, `terminal()` forces a separate audit of `project_folder.apply_patch` for `save_draft` or `project.folder.command` otherwise. On audit status `error` it throws `operation_audit_unavailable` and skips this update. On `blocked` it proceeds to the update. |
 | `project_folder.write_patch` | `projectFolders/codePatch.ts` via `enforce()` before any file writes | `proposal_id`, `proposal_type`, `proposal_apply_allowed` | Safe patch summary only; **fail_closed**. |
-| `automation.create` | `AutomationService.create()` | membership role and trigger metadata | Creates manual or schedule automations. **fail_closed** audit before creation; then runtime preflight and policy preflight must pass before the Automation row is written. Schedule automations receive an `AutomationCredentialGrant`. |
-| `automation.update` | `AutomationService.update()` | membership role | Updates manual or schedule automations. **fail_closed** audit before mutation. |
-| `automation.fire` | `AutomationService.fire()` | membership role and `trigger_origin="automation"` | Queues a run for manual or schedule trigger. **fail_closed** audit before queuing; reruns runtime preflight and policy preflight before creating the queued Run. Scheduled automations may use active same-space `AutomationCredentialGrant` pre-authorization. |
+| `automation.create` | [Configuration operation](../server/src/modules/automations/operations.ts), then `create()` or `enableAutonomy()` | Service context includes `membership_role`, `agent_id`, `target_type`, `project_id`, `project_writer` and `trigger_type`. Only the dedicated tick path adds `actor_is_owner: true`. | Requires a readable Agent. Generic creation admits selectable targets only, with Project write access for bound `agent_run` or `workflow`. The dedicated command upserts the caller's scheduled tick. [Digest provisioning](../server/src/modules/informationDigest/automationProvisioning.ts) supplies its own snapshot directly to the repository. See [snapshot storage](#policy-decision-tracing). |
+| `automation.update` | Configuration operation, then `update()` | Service sends the same role, Agent, target and Project facts plus `actor_is_owner`, omitting trigger fields. | Owner edits require write access to affected Projects. Other callers must be Space admin/owner and supply only a pause or archive status. [Conditional preflight](#automation-policy-preflight) leaves the stored snapshot intact. |
+| `automation.fire` | [Manual operation](../server/src/modules/automations/fireRequests.ts) and shared `prepareFire()` | Service adds actual `trigger_type`, [derived](../server/src/modules/automations/targetSupport.ts) `trigger_origin` and live same-Space grant status (`automation_pre_authorized`) to the update facts. | Requires active status, personal ownership or Project read and write access, and [policy allow](../.agent/modules/policy.md#stateless-engine-rules). Manual acceptance returns HTTP 202 with a pending [Job receipt](../packages/protocol/src/automationOperations.ts). Execution follows separately. |
 
 ### Persisted Policy Effect Contract
 
@@ -274,18 +363,58 @@ There is no `PolicyEffectCatalog`. The engine stays stateless and does not load
 no applier and fails closed, so no row can claim to change a decision that
 nothing enforces. Runtime Context Policy versions are the persisted policy
 that governs runs.
-Cross-space memory denial is `hard_invariant_cross_space_memory` in
-`decisionCore.ts`.
+The [Space checks](#hard-invariants) run independently of persisted Policy rows.
 
 ### Automation Policy Preflight
 
-`AutomationService.runPreflight` is a simulation-only preflight layer for
-manual and schedule-triggered automations. It dry-runs the policy decisions that would be
-encountered before adapter invocation for `runtime.execute`,
-`runtime.use_credential`, `context.inject_memory`, and
-`context.render_for_runtime`.
+The [operation and service checks](../.agent/architecture/POLICY_ENFORCEMENT_INVENTORY.md#wired_direct-action-inventory)
+enforce management policy independently of target preflight.
+`create()` and `enableAutonomy()` run the selected target’s preflight and store its snapshot.
+Ordinary owner updates run it only for a resulting active target other than
+`agent_run` when the caller supplies non-null `config_json`, changes the
+Project binding or switches to active. Configuration preflight uses
+`automation` origin and assumes pre-authorization for schedules.
+The [repository](../server/src/modules/automations/repository.ts) issues a
+same-Space credential grant when inserting a new schedule, including a new
+tick. Archiving revokes grants. An owner who passes the update checks can
+reactivate an archived Automation through `update()`. Neither reactivation
+nor reconfiguration of a non-archived tick issues a replacement grant.
 
-It does **not** call `enforce()`, does **not** write
+Each `prepareFire()` reads the current same-Space grant status, enforces
+`automation.fire` and passes that status to target preflight. An observe-only
+tick can proceed without a grant. For `automation` origin, the
+`runtime.use_credential` simulation denies access without a grant.
+Actual provider spend has its own
+[authorization](../.agent/modules/policy.md#wired-enforcement-points).
+
+[`fireResponsibility`](../server/src/modules/automations/targetSupport.ts)
+selects `manual` and the caller only for a manual fire with a supplied
+`prompt` or `instruction` that remains nonempty after trimming. Otherwise
+it selects `automation` and the Automation owner, including for schedules.
+This drives service fire context, Agent simulation and the `agent_run` Run
+or Workflow root. The firing user remains `triggered_by_user_id` on those
+AutomationRun rows. The [manual API](../packages/protocol/src/automationOperations.ts)
+accepts either text field and only a manual trigger. The [Automations page](../apps/web/src/modules/automations/AutomationsPage.tsx)
+supplies neither field, so its button selects `automation` even on a manual trigger.
+
+For `agent_run`, [`runPreflight()`](../server/src/modules/automations/service.ts)
+checks runtime readiness and simulates `runtime.execute`, conditionally
+`runtime.use_credential`, and the two context actions. `workflow` first
+resolves the Workflow version and adds `workflow_preflight` to the Agent
+snapshot. For `context.inject_memory` and `context.render_for_runtime`,
+`runPreflight()` calls `computeDecision()` with equal
+`space_id` and `resource_space_id`,
+the supplied `trigger_origin` and a fixed `has_context_taint: false`.
+Any decision other than `allow` fails preflight with HTTP 422.
+
+The [registry](../packages/protocol/src/policy.ts) marks both context actions
+`wired_direct`. Their `current_enforcement_point` values name
+`productionAcquisition.ts` and `invocationSnapshotService.ts` respectively.
+Those descriptions do not establish a call to `enforce()`. In `server/src`
+only Automation preflight selects these actions. [Run context authorization](#run-context-isolation)
+operates independently.
+
+The simulation does **not** call `enforce()`, does **not** write
 `PolicyDecisionRecord`, does **not** decrypt credentials, and does **not** mutate
 Run, Automation, MemoryEntry, Proposal, Policy, Credential, or Artifact rows.
 For `runtime.execute` and `runtime.use_credential`, preflight decides from the
@@ -302,54 +431,74 @@ reads it. There is no runtime-requirements registry and no
 `runtime_requirements_missing` failure; an Agent with no enabled default Profile
 fails preflight on that, not on a missing requirements entry.
 
-Policy preflight is not enforcement. Real runtime enforcement, durable audit, and
-terminal run failure semantics remain in `RunOrchestrationService`. Automation has
-manual and schedule-triggered fire, but no external event trigger or direct
-execution path.
+The other [targets](../.agent/modules/automations.md#native-target-authority)
+use their own checks and snapshots. [Retrieval maintenance](../server/src/modules/retrieval/automationTarget.ts)
+and [Context review](../server/src/modules/contextOps/automationTarget.ts)
+require Space admin/owner. [Information Digest](../server/src/modules/informationDigest/automationTarget.ts)
+checks membership, scope and any Project binding and write authority.
+All three record an AutomationRun with a null Run ID.
+[Autonomy](../server/src/modules/autonomy/automationTarget.ts) in observe-only
+mode records a tick without an AutomationRun. Launch requires pre-authorization
+and a budget policy. Its [coordinator](../server/src/modules/autonomy/service.ts)
+uses `automation` and records an AutomationRun. Admitted children use `autonomous`.
+
+[`scanAndFire()`](../server/src/modules/automations/service.ts) prepares as the
+owner and commits the single-attempt `automation_fire` Job and advancement of
+the matching due slot together. Failed admission can also advance a still
+current slot. The [worker](../server/src/modules/automations/fireRequests.ts)
+repeats admission for manual and scheduled Jobs, rejects a hash mismatch and
+rechecks its claim at effect boundaries. [Target execution](../.agent/modules/automations.md#trigger-model)
+uses separate transactions. `agent_run` queues a Run and an `agent_run` Job.
+`workflow` starts a WorkflowExecution. Runtime enforcement remains separate.
 
 ### WIRED_VIA_PROPOSAL Actions
 
-These actions are enforced exclusively via the `proposal.apply` gate
-(`enforceProposalApply()`). The registry also routes `knowledge.*`, `claim.*`,
-`object_profile.*`, `object_relation.*`, the maintenance/diagnostics packets,
-`capability.enable` / `disable` / `update`, `skill.import` / `convert`,
-`runtime_skill.binding_update`, `source.backfill.start`, and
-`source.connection.activate` through proposal application.
+At acceptance, [`enforceProposalApply()`](../server/src/modules/policy/service.ts)
+checks the proposal under `proposal.apply` before dispatch to the applier.
+The table pairs selected core policy names with their proposal types.
 
-| Action | Protected via | Behavior |
-|--------|--------------|----------|
-| `memory.create` | `proposal.apply` gate | Memory writes require proposal approval |
-| `memory.update` | `proposal.apply` gate | Memory updates require proposal approval |
-| `memory.archive` | `proposal.apply` gate | Memory archive requires proposal approval |
+| Policy action | Proposal type | Scope |
+|---------------|---------------|-------|
+| `memory.create` | `memory_create` | Apply an approved new entry |
+| `memory.update` | `memory_update` | Apply an approved revision |
+| `memory.archive` | `memory_archive` | Apply an approved archive request |
+| `skill.import` | `skill_import_approve` | Review an imported Skill package |
+| `runtime_skill.binding_update` | `runtime_skill_binding_update` | Change a scoped binding to an immutable reviewed package |
+
+The [Memory applier](../.agent/modules/memory.md#ownership-and-invariants)
+also handles bounded Agent writes, permitted owner actions and manual
+publication imports directly. Human content edits through the Memory API
+still require proposals.
 
 ---
 
 ## Reserved Actions (lifecycle_status=RESERVED, not wired to enforcement)
 
-These actions are registered in the action registry with `lifecycle_status=RESERVED` and
-`current_enforcement_point="not_implemented"`. Policy enforcement always denies reserved actions
-(DENY with `reason_code="policy_action_not_implemented"`, `audit_code="policy_action_not_implemented"`),
-regardless of `default_decision`.
-They are **not** wired to any business code call site.
-Deployment jobs are instance-admin only (ADR 0020) and do not use
-`deployment.propose` / `deployment.execute`.
+The [nine core reserved names](../.agent/modules/policy.md#reserved-actions--lifecycle_statusreserved)
+have `lifecycle_status="reserved"` and `current_enforcement_point="not_implemented"`.
+The gateway always denies them with `policy_action_not_implemented` as both
+`reason_code` and `audit_code`. This status applies to the policy name alone.
 
-| Action | Notes |
-|--------|-------|
-| `tool_binding.enable` | Tool binding lifecycle not wired |
-| `context.use_personal_grant` | personal_memory_grants/ does not call `enforce()` |
-| `artifact.export` | Artifact export surface not wired |
-| `proposal.approve` | Explicit approval row recording not wired |
-| `memory.read_private` | Private memory read path not wired |
-| `memory.promote_shared` | Memory visibility promotion not wired |
-| `runtime_skill.execute` | Runtime skill execution not wired |
-| `evidence.export` | Evidence export not wired |
-| `note.link.create` | Note linking not wired |
-| `deployment.propose` | Reserved; deployment jobs do not use this action |
-| `deployment.execute` | Reserved; deployment jobs are instance-admin only (ADR 0020) |
+| Area | Reserved core policy names |
+|------|----------------------------|
+| Tools and context | `tool_binding.enable`, `context.use_personal_grant` |
+| Export | `artifact.export`, `evidence.export` |
+| Proposals | `proposal.approve` |
+| Memory | `memory.read_private`, `memory.promote_shared` |
+| Deployment | `deployment.propose`, `deployment.execute` |
 
-Actions completely absent from the registry (`agent.delegate`) fail
-closed via `unknown_policy_action` DENY if passed to policy evaluation.
+For example, proposal acceptance uses `proposal.apply`. Instance admins create
+deployment jobs through the separate [deployment path](../.agent/decisions/0020-instance-update-through-deployer-pull.md).
+
+Human [Note link, unlink and jot commands](../packages/protocol/src/sourceObjectOperations.ts)
+use `note.link.create` (`wired_direct`, low risk, default allow, fail-closed
+audit). [Note operations](../server/src/modules/knowledge/noteLinkOperations.ts)
+retain object and Project access checks and grant no Agent authority.
+
+The [Room System Action](../.agent/modules/policy.md#room-system-actions-and-policy-actions)
+`agent.delegate` maps to `run.spawn_child` in `AgentGroupRunService`.
+Submitting the literal name `agent.delegate` as a policy action yields
+`unknown_policy_action`.
 
 ---
 
@@ -366,23 +515,63 @@ that Space's creation-time mode grants it.
 
 ### Run context isolation
 
-Runtime Context acquisition and memory retrieval enforce `space_id` as a hard filter.
-Cross-space memory reads are denied even when the same user instructed both runs.
+[Production acquisition](../server/src/modules/runtimeContext/productionAcquisition.ts)
+limits retrieval to the execution control snapshot's readable scope and Work
+Context settings. The [Memory adapter](../server/src/modules/memory/retrievalAdapter.ts)
+checks viewer access and sensitivity and excludes Agent Memory, inactive or
+deleted entries, and entries outside the Run’s Space even for the same user.
 
-Enforcement: `server/src/modules/runtimeContext/`, `server/src/modules/memory/`, and
-`server/src/modules/policy/decisionCore.ts`
+Before rendering and recording a Delivery, [`InvocationSnapshotService`](../server/src/modules/runtimeContext/invocationSnapshotService.ts)
+calls the [live authorizer](../server/src/modules/runtimeContext/gateway.ts).
+It rechecks setup, Agent, Project and egress, and rejects retrieved items
+whose access, version or text no longer matches. Delivery metadata and safe
+snapshots provide a record separate from policy preflight.
+
+For a [Run-scoped grant](PERSONAL_MEMORY_GRANT.md#runtime-behavior), execution
+planning loads an aggregate without consuming the grant. The [public filter](../packages/protocol/src/personalMemoryGrantOperations.ts)
+allows only `max_items` (1–50). [Acquisition](../server/src/modules/runtimeContext/acquisitionRepository.ts)
+summarizes the limited result set (default 10, maximum 20).
+Preview and execution without a matching grant omit the item. Once loaded,
+even a no-entries summary is required. Planning fails with `invalid_context_item`
+unless the destination is `local_runtime` and the ceiling permits `highly_restricted`.
+The [current Agent CLI paths](PERSONAL_MEMORY_GRANT.md#current-limitations),
+including dynamic ACP, resolve to `local_cli` or `model_provider` in the code.
+Delivery locks the grant and recomputes the aggregate. A failed recheck
+refuses Delivery even if a fresh plan could proceed without the grant.
 
 ### Personal memory grant egress guard
 
-When a run includes grant-derived personal context:
-- `personal_context_block` is injected at runtime only — never persisted
-- Exact echoes of the block are redacted from run output before persistence
-- Grant-derived artifact/proposal persistence in non-personal spaces requires
-  an `egress_review` proposal with explicit granting-user approval
-- `raw_private_memory_included=true` always blocks egress (hard invariant)
+The [registry](../packages/protocol/src/policy.ts) and the calling path
+determine which [hard invariants](#hard-invariants) can fire. The
+[general gateway](../server/src/modules/policy/gateway.ts) merges request
+`context` into the guard input. Checks 4, 5 and 7 do not search
+`metadata_json` or `payload` for those fields or inspect output text.
 
-Enforcement: proposal apply egress checks in `server/src/modules/proposals/applyService.ts`
-and run artifact/materialization egress checks in `server/src/modules/runs/`.
+| Policy action | Enforcement path |
+|---|---|
+| `artifact.export`, `context.use_personal_grant` | Both are `reserved`. The gateway denies them before the guard. Runtime Context authorizes grant use separately at Delivery. |
+| `artifact.persist` | `wired_direct`. [Run materialization](../server/src/modules/runs/materializationService.ts) supplies `visibility` and the Run's Space as `space_id` and `resource_space_id`. It omits both egress flags, `target_visibility` and `target_space_id`. |
+| `proposal.apply` | Also `wired_direct`. [Proposal acceptance](../server/src/modules/proposals/applyService.ts) uses [`enforceProposalApply()`](../server/src/modules/policy/service.ts). Its guard receives only `action`, `space_id` and `payload`. Payload approval flags can trigger check 6, but payload fields cannot trigger 4, 5 or 7. |
+
+Run proposal creation uses `proposal.create`, outside this set.
+[Taint-based visibility narrowing](PERSONAL_MEMORY_GRANT.md#egress-review-status)
+here applies to Artifacts and Proposals saved by `RunMaterializationService`.
+The [Host repository](../server/src/modules/hosts/repository.ts) inserts
+`remote_output` and `remote_diff` directly as `space_shared` without that
+taint metadata. Reply text also follows a separate path.
+[Room audience and content access checks](../server/src/modules/access/contentAccessSql.ts)
+still apply. These differences alone do not demonstrate disclosure.
+
+Saving a restricted output does not itself require an `egress_review`.
+Widening access can require separate [content-owner approvals](PERSONAL_MEMORY_GRANT.md#proposal-approval-rows).
+Proposal acceptance and [Artifact publication](../server/src/modules/proposals/egressReviewApplier.ts)
+require `grant_id IS NULL` for each required owner's approval. Grant-specific
+consent cannot substitute for those rows. No approval permits raw private Memory egress.
+
+Runtime Context supplies the [aggregate](PERSONAL_MEMORY_GRANT.md#runtime-behavior)
+as `reference_data`. It does not inject a `personal_context_block`. Check 3
+guards that key. Neither it nor Run materialization compares output against
+the summary to redact exact echoes or detect paraphrases.
 
 ### Targeted publication
 
@@ -395,9 +584,32 @@ does not delete existing copies.
 
 ## Policy Decision Tracing
 
-Structured policy decision traces are emitted through the server logger
-(JSON format). PolicyDecisionRecord provides durable persistence for
-audit-required decisions.
+The [policy service](../server/src/modules/policy/service.ts) returns a
+structured result and follows the [audit write rules](#6-policydecisionrecord).
+It does not emit a server JSON log line for each decision. The server can
+[log route errors](../server/src/gateway/errorEnvelope.ts) independently.
 
-Traces never include: memory content, `personal_context_block`, credentials,
-or raw output.
+For example, two callers copy `reason_code` (or null) outside the policy audit table.
+
+- In [Agent Groups](../server/src/modules/agentGroups/service.ts), only a
+  `blocked` result that reaches `appendRunEvent()` in `spawnChildRunInTransaction()`
+  adds it to the parent Run's `delegation_policy_denied` event.
+  An `error` result raises HTTP 503 earlier. If the
+  [Dispatcher's delegation preflight](../server/src/modules/systemActions/systemActionDispatcher.ts)
+  refuses the request, the [Gateway](../server/src/modules/systemActions/gateway.ts)
+  stops before execution. Neither path emits this event.
+  [`appendRunEvent()`](../server/src/modules/runs/repository.ts) applies
+  `sanitizeEvidenceJson()` before inserting `run_events.metadata_json`.
+- [Automation `runPreflight()`](../server/src/modules/automations/service.ts) includes
+  it in `policy_preflight.checks[]`. The simulation writes no policy audit
+  record. A non-allow check raises HTTP 422 before the snapshot can return.
+  On success the [repository](../server/src/modules/automations/repository.ts)
+  can store the snapshot in `automations.preflight_snapshot_json` on creation
+  or `automation_runs.preflight_snapshot_json` when recording a fire.
+
+On success, `enableAutonomy()` passes a [target-specific snapshot](../server/src/modules/autonomy/automationTarget.ts)
+with `autonomy_preflight` and no `policy_preflight.checks[]` to
+`upsertAutonomyAutomation()`. The repository writes `automations.preflight_snapshot_json`
+on creation and replaces it when reconfiguring an existing non-archived
+`autonomous_tick`. Ordinary `update()` leaves that column unchanged even
+when it runs preflight.

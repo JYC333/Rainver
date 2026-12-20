@@ -7,10 +7,10 @@ function jsonResponse(body: unknown, status: number): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
-function listenForSignOut() {
+function listenForCheck() {
   const heard = vi.fn()
-  window.addEventListener('auth:required', heard)
-  return { heard, stop: () => window.removeEventListener('auth:required', heard) }
+  window.addEventListener('auth:check', heard)
+  return { heard, stop: () => window.removeEventListener('auth:check', heard) }
 }
 
 afterEach(() => {
@@ -90,9 +90,9 @@ describe('a 401 from the API', () => {
     ])
   })
 
-  it('signs the browser out when the session is missing', async () => {
+  it('requests verification when an endpoint reports a missing session', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code: 'authentication_required', message: 'Authentication required' }, 401)))
-    const { heard, stop } = listenForSignOut()
+    const { heard, stop } = listenForCheck()
     try {
       await expect(notesApi.get('note-1')).rejects.toBeInstanceOf(ApiRequestError)
       expect(heard).toHaveBeenCalledTimes(1)
@@ -104,7 +104,7 @@ describe('a 401 from the API', () => {
   it('leaves the session alone when only the authentication step failed', async () => {
     // A mistyped password at re-authentication: the session is still valid.
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code: 'operation_unavailable', message: 'The authentication operation could not be completed' }, 401)))
-    const { heard, stop } = listenForSignOut()
+    const { heard, stop } = listenForCheck()
     try {
       await expect(authApi.reauth('wrong password')).rejects.toMatchObject({ status: 401, code: 'operation_unavailable' })
       expect(heard).not.toHaveBeenCalled()
@@ -115,7 +115,7 @@ describe('a 401 from the API', () => {
 
   it('leaves any existing session alone when password sign-in is refused', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code: 'invalid_credentials', message: 'Invalid email or password' }, 401)))
-    const { heard, stop } = listenForSignOut()
+    const { heard, stop } = listenForCheck()
     try {
       await expect(authApi.passwordLogin({ email: 'owner@example.test', password: 'incorrect', rememberMe: false }))
         .rejects.toMatchObject({ status: 401, code: 'invalid_credentials' })

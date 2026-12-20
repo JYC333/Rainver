@@ -4,9 +4,10 @@ import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import {AUTOMATION_FIRE_JOB} from '@rainver/protocol';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
-import {seedSpaceOwnerProject,seedAgentWithVersion,seedServerRuntimeProfile} from './support/domainSeeds.js';
+import {seedSpaceOwnerProject,seedSpaceMember,seedAgentWithVersion,seedServerRuntimeProfile} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {loadConfig} from '../src/config.js';
+import {withTransaction} from '../src/db/tx.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {registerRoutes} from '../src/modules/automations/routes.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
@@ -213,3 +214,205 @@ describe('formal durable automation.fire',()=>{
  });
 
 });
+
+it('holds one due slot for an offline browser and expires it with one private notice',async()=>{
+  const service=new AutomationService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}),new PgAutomationRepository(db.pool));
+  const settings={browser:'chrome',origin:'https://fixture.test',scheduled:true,automation_id:id,share_counts:true,
+    catch_up_minutes:60,unknown_effects:false,navigate:false,capture:false,edit:false};
+  await db.pool.query(`INSERT INTO browser_grants(id,user_id,agent_id,task_key,host_id,settings)
+    VALUES($1,$2,$3,'*',$4,$5)`,[randomUUID(),owner,agent,randomUUID(),JSON.stringify(settings)]);
+  await db.pool.query("UPDATE scheduler_tasks SET next_run_at=now()-interval '2 minutes' WHERE task_type='automation' AND task_key=$1",[id]);
+  for(let i=0;i<2;i++) expect(await service.scanAndFire()).toBe(0);
+  expect((await db.pool.query("SELECT title FROM activity_records WHERE user_id=$1 AND title LIKE 'Browser check%'",[owner])).rows)
+    .toEqual([{title:'Browser check waiting'}]);
+  await db.pool.query("UPDATE automations SET config_json=jsonb_set(config_json,'{cron}',to_jsonb($1::text)) WHERE id=$2",
+    ['0 '+((new Date().getUTCHours()+12)%24)+' * * *',id]);
+  await db.pool.query("UPDATE browser_grants SET settings=jsonb_set(settings,'{catch_up_minutes}','1') WHERE agent_id=$1",[agent]);
+  expect(await service.scanAndFire()).toBe(0);
+  expect((await db.pool.query("SELECT title FROM activity_records WHERE user_id=$1 AND title LIKE 'Browser check%'",[owner])).rows)
+    .toEqual([{title:'Browser check expired'}]);
+  await expectNoTargetWork();
+});
+
+it('rechecks connection and consumes only the latest browser slot once after reconnect',async()=>{
+  const {PgHostRepository}=await import('../src/modules/hosts/repository.js');
+  const {sharedHostConnectionRegistry:hosts}=await import('../src/modules/hosts/connectionRegistry.js');
+  const remote=await new PgHostRepository(db.pool).issuePairingCode(owner,'Schedule browser');
+  if(!('host_id' in remote)) throw Error(remote.detail);
+  const host=remote.host_id;
+  const service=new AutomationService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}),new PgAutomationRepository(db.pool));
+  await db.pool.query("UPDATE hosts SET status='online' WHERE id=$1",[host]);
+  await db.pool.query(`INSERT INTO browser_grants(id,user_id,agent_id,task_key,host_id,settings)
+    VALUES($1,$2,$3,'*',$4,$5)`,[randomUUID(),owner,agent,host,JSON.stringify({
+    browser:'chrome',origin:'https://fixture.test',scheduled:true,automation_id:id,share_counts:true,
+    catch_up_minutes:120,unknown_effects:false,navigate:false,capture:false,edit:false})]);
+  await db.pool.query("UPDATE scheduler_tasks SET next_run_at=now()-interval '6 hours' WHERE task_type='automation' AND task_key=$1",[id]);
+  expect(await service.scanAndFire()).toBe(0);
+  const sink:import('../src/modules/hosts/connectionRegistry.js').HostFrameSink={close(){},send(frame){
+    if(frame.type==='browser_request' && frame.request.kind==='monitor')
+      hosts.browserReply(host,frame.request_id,{status:'connected',active:0,paused:0});
+  }};
+  hosts.registerConnection(host,sink);
+  try{
+    expect(await service.scanAndFire()).toBe(1);
+    expect(await service.scanAndFire()).toBe(0);
+    const jobs=(await db.pool.query('SELECT payload_json FROM jobs WHERE job_type=$1',[AUTOMATION_FIRE_JOB])).rows;
+    expect(jobs).toHaveLength(1);
+    expect(Date.now()-Date.parse(jobs[0].payload_json.schedule_slot)).toBeLessThan(3601000);
+    expect((await work()).status).toBe('completed');
+    const run=(await db.pool.query('SELECT capabilities_json FROM runs')).rows[0];
+    expect(run.capabilities_json).toContain('browser.page.use');
+  }finally{hosts.unregisterConnection(host,sink)}
+});
+
+it('commits other due plans while a secondary browser monitor is unresponsive', async () => {
+  const { PgHostRepository } = await import('../src/modules/hosts/repository.js');
+  const { sharedHostConnectionRegistry: hosts } = await import('../src/modules/hosts/connectionRegistry.js');
+  const remote = await new PgHostRepository(db.pool).issuePairingCode(owner, 'Slow synthetic browser');
+  if (!('host_id' in remote)) throw Error(remote.detail);
+  const host = remote.host_id;
+  const service = new AutomationService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), new PgAutomationRepository(db.pool));
+  const folder = (await db.pool.query('SELECT project_folder_id FROM automations WHERE id=$1', [id])).rows[0].project_folder_id;
+  const another = await send(base(), { name: 'Other schedule', agent_id: agent, project_id: project,
+    project_folder_id: folder, trigger_type: 'schedule',
+    config_json: { target_type: 'agent_run', prompt: 'Other', cron: '0 * * * *' },
+  });
+  expect(another.statusCode, another.body).toBe(201);
+  const other = another.json().data.id;
+  await db.pool.query("UPDATE hosts SET status='online' WHERE id=$1", [host]);
+  await db.pool.query(`INSERT INTO browser_grants(id,user_id,agent_id,task_key,host_id,settings)
+    VALUES($1,$2,$3,'*',$4,$5)`, [randomUUID(), owner, agent, host, {
+      browser: 'chrome', origin: 'https://primary.test', scheduled: true, automation_id: id, share_counts: true,
+      catch_up_minutes: 120, unknown_effects: false, navigate: false, capture: false, edit: false,
+      sites: [{ browser: 'msedge', origin: 'https://secondary.test' }],
+    }]);
+  await db.pool.query("UPDATE scheduler_tasks SET next_run_at=now()-interval '2 minutes' WHERE task_type='automation'");
+  const monitored = new Set();
+  const sink: import('../src/modules/hosts/connectionRegistry.js').HostFrameSink = {
+    close() {},
+    send(frame) {
+      if (frame.type !== 'browser_request' || frame.request.kind !== 'monitor') return;
+      monitored.add(frame.request.browser);
+      if (frame.request.browser === 'chrome')
+        hosts.browserReply(host, frame.request_id, { status: 'connected', active: 0, paused: 0 });
+    },
+  };
+  hosts.registerConnection(host, sink);
+  try {
+    const pending = Promise.all([service.scanAndFire(), service.scanAndFire()]);
+    const jobs = async () => (await db.pool.query('SELECT payload_json FROM jobs WHERE job_type=$1', [AUTOMATION_FIRE_JOB])).rows;
+    await expect.poll(async () => (await jobs()).map(row => row.payload_json.input.automation_id), { timeout: 900 }).toEqual([other]);
+    expect((await pending).reduce((a, b) => a + b, 0)).toBe(1);
+    expect(monitored).toEqual(new Set(['chrome', 'msedge']));
+    expect(await jobs()).toHaveLength(1);
+  } finally {
+    hosts.unregisterConnection(host, sink);
+  }
+});
+
+it.each([403, 422])('consumes a permanently refused %s slot and leaves a dismissed alert dismissed', async status => {
+  const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+  const repo = new PgAutomationRepository(db.pool);
+  const scanner = new AutomationService(config, repo);
+  const due = () => db.pool.query(
+    "UPDATE scheduler_tasks SET next_run_at=now()-interval '5 days' WHERE task_type='automation' AND task_key=$1", [id],
+  );
+  if (status === 403) {
+    const projectOwner = randomUUID();
+    await seedSpaceMember(db.pool, { space, user: projectOwner, role: 'owner' });
+    await db.pool.query('UPDATE projects SET owner_user_id=$2 WHERE id=$1', [project, projectOwner]);
+    await db.pool.query("UPDATE space_memberships SET role='member' WHERE space_id=$1 AND user_id=$2", [space, owner]);
+    await db.pool.query(
+      `INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at)
+       VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, owner],
+    );
+  } else {
+    await db.pool.query("UPDATE automations SET config_json=jsonb_set(config_json,'{target_type}','\"retired_target\"') WHERE id=$1", [id]);
+  }
+  await expect(withTransaction(db.pool, tx =>
+    AutomationService.forFireAdmissionTransaction(config, tx).prepareFire({
+      spaceId: space, automationId: id, actorUserId: owner, triggerType: 'schedule',
+    }),
+  )).rejects.toMatchObject({ statusCode: status });
+  await due();
+  expect(await Promise.all([scanner.scanAndFire(), scanner.scanAndFire()])).toEqual([0, 0]);
+  const nextSlot = (await repo.get(space, id))!.next_run_at!;
+  expect(Date.parse(nextSlot)).toBeGreaterThan(Date.now());
+  const alerts = () => db.pool.query(
+    "SELECT id,status,visibility,owner_user_id,content FROM activity_records WHERE aggregate_key=$1",
+    ['operational_alert:automation_fire_failed:' + id],
+  );
+  const alert = (await alerts()).rows;
+  expect(alert).toEqual([{
+    id: expect.any(String), status: 'raw', visibility: 'private', owner_user_id: owner,
+    content: expect.stringContaining(status === 403 ? 'Requires project writer' : 'Unsupported automation target_type'),
+  }]);
+  expect(await scanner.scanAndFire()).toBe(0);
+  expect((await repo.get(space, id))?.next_run_at).toBe(nextSlot);
+  await db.pool.query("UPDATE activity_records SET status='archived' WHERE id=$1", [alert[0].id]);
+  await due();
+  expect(await scanner.scanAndFire()).toBe(0);
+  expect((await alerts()).rows).toEqual([{ ...alert[0], status: 'archived' }]);
+  expect((await db.pool.query('SELECT id FROM jobs WHERE job_type=$1', [AUTOMATION_FIRE_JOB])).rows).toEqual([]);
+  await expectNoTargetWork();
+});
+
+it('bounds a large sweep and retries a slot after a connection-class enqueue failure', async () => {
+  const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+  const repo = new PgAutomationRepository(db.pool);
+  const scanner = new AutomationService(config, repo);
+  const folder = (await db.pool.query('SELECT project_folder_id FROM automations WHERE id=$1', [id])).rows[0].project_folder_id;
+  const total = 24;
+  for (let i = 1; i < total; i++) {
+    const result = await send(base(), {
+      name: 'Due ' + i, agent_id: agent, project_id: project, project_folder_id: folder,
+      trigger_type: 'schedule', config_json: { target_type: 'agent_run', prompt: 'Sweep', cron: '0 * * * *' },
+    });
+    expect(result.statusCode, result.body).toBe(201);
+  }
+  await db.pool.query("UPDATE scheduler_tasks SET next_run_at=now()-interval '2 minutes' WHERE task_type='automation'");
+  const originalSlot = (await repo.get(space, id))?.next_run_at;
+  await db.pool.query(`
+    CREATE FUNCTION fail_one_fire_connection() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.job_type='automation_fire' THEN
+        IF NEW.payload_json#>>'{input,automation_id}' = TG_ARGV[0] THEN
+          RAISE EXCEPTION 'injected connection failure' USING ERRCODE='08006';
+        END IF;
+        PERFORM pg_sleep(0.05);
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER fail_one_fire_connection BEFORE INSERT ON jobs
+      FOR EACH ROW EXECUTE FUNCTION fail_one_fire_connection('${id}');
+  `);
+  const activeAdmissions = async () => Number((await db.pool.query(`
+    SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+      AND xact_start IS NOT NULL AND pid<>pg_backend_pid()
+  `)).rows[0].count);
+  const executions = async () => (await db.pool.query(
+    "SELECT payload_json#>>'{input,automation_id}' AS id FROM jobs WHERE job_type=$1", [AUTOMATION_FIRE_JOB],
+  )).rows.map(row => row.id);
+  const sweep = scanner.scanAndFire();
+  try {
+    await expect.poll(activeAdmissions).toBeGreaterThan(0);
+    expect(await activeAdmissions()).toBeLessThanOrEqual(4);
+    expect(await sweep).toBe(total - 1);
+    expect((await repo.get(space, id))?.next_run_at).toBe(originalSlot);
+    expect(await executions()).not.toContain(id);
+    const key = 'operational_alert:automation_fire_failed:' + id;
+    expect((await db.pool.query("UPDATE activity_records SET status='archived' WHERE aggregate_key=$1", [key])).rowCount).toBe(1);
+    expect(await scanner.scanAndFire()).toBe(0);
+    expect((await repo.get(space, id))?.next_run_at).toBe(originalSlot);
+    expect((await db.pool.query('SELECT status FROM activity_records WHERE aggregate_key=$1', [key])).rows)
+      .toEqual([{ status: 'archived' }]);
+  } finally {
+    await sweep;
+    await db.pool.query('DROP TRIGGER fail_one_fire_connection ON jobs; DROP FUNCTION fail_one_fire_connection()');
+  }
+  const retried = await Promise.all([scanner.scanAndFire(), scanner.scanAndFire()]);
+  expect(retried[0] + retried[1]).toBe(1);
+  expect(new Set(await executions()).size).toBe(total);
+  expect(await executions()).toHaveLength(total);
+  expect((await repo.get(space, id))?.next_run_at).not.toBe(originalSlot);
+}, 30_000);

@@ -97,7 +97,7 @@ export function SourceExecutionSettingsPanel() {
               <div className="text-sm font-medium">Runner availability</div>
               <p className="text-xs text-muted-foreground">Server-wide execution gate for Source Goals and declarative pipelines.</p>
             </div>
-            <label className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center">
+            <label className="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center has-disabled:cursor-not-allowed">
               <input
                 type="checkbox"
                 role="switch"
@@ -107,8 +107,8 @@ export function SourceExecutionSettingsPanel() {
                 disabled={loading || saving}
                 onChange={event => setDraftRunnerEnabled(event.target.checked)}
               />
-              <span className="h-6 w-11 rounded-full bg-muted transition-colors peer-checked:bg-primary peer-disabled:opacity-60" />
-              <span className="absolute left-0.5 size-5 rounded-full bg-background shadow-sm transition-transform peer-checked:translate-x-5" />
+              <span className="h-6 w-11 rounded-full bg-muted-foreground transition-colors peer-checked:bg-primary peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-background peer-disabled:opacity-75" />
+              <span className="absolute left-0.5 size-5 pointer-events-none rounded-full bg-background shadow-sm transition-transform peer-checked:translate-x-5" />
             </label>
           </div>
 

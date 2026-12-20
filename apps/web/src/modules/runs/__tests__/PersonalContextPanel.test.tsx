@@ -35,12 +35,12 @@ describe('PersonalContextPanel preview', () => {
   it('previews the full value of an expiry entered in exponent notation', async () => {
     render(<PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />)
 
-    const preview = await screen.findByRole('button', { name: 'Preview personal context attachment' })
+    const preview = await screen.findByRole('button', { name: 'Preview personal context' })
     const expiry = screen.getAllByRole('spinbutton')[1]!
     fireEvent.change(expiry, { target: { value: '7.2e3' } })
     fireEvent.click(preview)
 
-    expect(await screen.findByRole('button', { name: 'Allow personal context for this run' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Allow personal context for this work' })).toBeInTheDocument()
     expect(personalMemoryGrantsApi.previewPersonalMemoryGrant).toHaveBeenCalledWith(
       expect.objectContaining({ read_expires_in_seconds: 7200 }),
     )
@@ -54,26 +54,26 @@ describe('PersonalContextPanel preview', () => {
     previewApi.mockImplementationOnce(() => new Promise(resolve => { finishPreview = resolve }))
     render(<PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />)
 
-    const preview = await screen.findByRole('button', { name: 'Preview personal context attachment' })
+    const preview = await screen.findByRole('button', { name: 'Preview personal context' })
     fireEvent.click(preview)
     fireEvent.change(screen.getAllByRole('spinbutton')[0]!, { target: { value: '5' } })
     await act(async () => finishPreview(result))
-    expect(screen.queryByRole('button', { name: 'Allow personal context for this run' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Allow personal context for this work' })).not.toBeInTheDocument()
 
     fireEvent.click(preview)
-    expect(await screen.findByRole('button', { name: 'Allow personal context for this run' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Allow personal context for this work' })).toBeInTheDocument()
     expect(previewApi).toHaveBeenLastCalledWith(expect.objectContaining({ memory_filter: { max_items: 5 } }))
   })
 
   it('withdraws the preview, and Allow with it, when the parameters change afterwards', async () => {
     render(<PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Preview personal context attachment' }))
-    expect(await screen.findByRole('button', { name: 'Allow personal context for this run' })).toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button', { name: 'Preview personal context' }))
+    expect(await screen.findByRole('button', { name: 'Allow personal context for this work' })).toBeInTheDocument()
 
     // Max items is the first of the two number fields.
     fireEvent.change(screen.getAllByRole('spinbutton')[0]!, { target: { value: '5' } })
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Allow personal context for this run' })).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Allow personal context for this work' })).not.toBeInTheDocument())
     expect(personalMemoryGrantsApi.createPersonalMemoryGrant).not.toHaveBeenCalled()
   })
 })
@@ -98,15 +98,17 @@ const latest: PersonalMemoryGrantResponse = {
 
 it('shows the first of the newest grants for the current Run', async () => {
   vi.mocked(personalMemoryGrantsApi.listPersonalMemoryGrants).mockResolvedValue([
-    { ...latest, id: 'grant-older', created_at: '2026-10-03T09:00:00.000Z' },
+    { ...latest, id: 'grant-older', status: 'expired', created_at: '2026-10-03T09:00:00.000Z' },
     latest,
-    { ...latest, id: 'grant-latest-second' },
+    { ...latest, id: 'grant-latest-second', status: 'expired' },
     { ...latest, id: 'grant-other-run', target_run_id: 'run-2', created_at: '2026-10-03T10:30:00.000Z' },
   ])
 
   render(<PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />)
 
-  expect(await screen.findByText('grant-latest-first')).toBeInTheDocument()
+  fireEvent.click(await screen.findByRole('button', { name: 'View access history' }))
+  await waitFor(() => expect(personalMemoryGrantsApi.getPersonalMemoryGrantAudit).toHaveBeenCalledWith('grant-latest-first'))
+  expect(document.body.textContent).not.toMatch(/grant-|run-1/)
 })
 
 it('hides the previous Run grant when loading the next Run fails', async () => {
@@ -116,12 +118,12 @@ it('hides the previous Run grant when loading the next Run fails', async () => {
   const { rerender } = render(
     <PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />,
   )
-  expect(await screen.findByText(latest.id)).toBeInTheDocument()
+  expect(await screen.findByRole('button', { name: 'Revoke personal context access' })).toBeInTheDocument()
 
   rerender(
     <PersonalContextPanel run={{ ...run, id: 'run-2' }} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />,
   )
 
-  expect(await screen.findByRole('button', { name: 'Preview personal context attachment' })).toBeInTheDocument()
-  expect(screen.queryByText(latest.id)).not.toBeInTheDocument()
+  expect(await screen.findByRole('button', { name: 'Preview personal context' })).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Revoke personal context access' })).not.toBeInTheDocument()
 })

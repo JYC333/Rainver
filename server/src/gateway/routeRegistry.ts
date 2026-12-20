@@ -53,6 +53,7 @@ import { agentsModule } from "../modules/agents/index.js";
 import { agentGroupsModule } from "../modules/agentGroups/index.js";
 import { roomsModule } from "../modules/rooms/index.js";
 import { personalMemoryGrantsModule } from "../modules/personalMemoryGrants/index.js";
+import { informationCenterModule } from "../modules/informationCenter/index.js";
 import { memoryModule } from "../modules/memory/index.js";
 import { contextOpsModule } from "../modules/contextOps/index.js";
 import { askSpaceModule } from "../modules/askSpace/index.js";
@@ -150,6 +151,7 @@ export const SERVER_MODULES: readonly ServerModule[] = [
   agentGroupsModule,
   roomsModule,
   personalMemoryGrantsModule,
+  informationCenterModule,
   memoryModule,
   contextOpsModule,
   askSpaceModule,

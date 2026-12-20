@@ -33,9 +33,10 @@ describe('RunPluginDataPanel', () => {
 
   it('lists content-free reads and consents and revokes the Run in one confirmed step', async () => {
     render(<RunPluginDataPanel run={run} currentUserId="member-1" />)
-    expect(await screen.findByText('plugin.diary_probe.entry.list')).toBeVisible()
+    expect(await screen.findByText('diary probe')).toBeVisible()
+    expect(document.body.textContent).not.toMatch(/plugin\.|run-1|\bRuns?\b/)
     expect(screen.getByText(/2 records/)).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: "Revoke this Run's data access" }))
+    fireEvent.click(screen.getByRole('button', { name: "Revoke this work's data access" }))
     fireEvent.click(await screen.findByRole('button', { name: 'Revoke' }))
     await waitFor(() => expect(callOperation).toHaveBeenCalledWith('plugin_data_grant.revoke_run', { run_id: 'run-1' }, expect.any(String), { spaceId: 'team-1' }))
   })
@@ -44,12 +45,12 @@ describe('RunPluginDataPanel', () => {
     grantsForRun = [background]
     vi.mocked(callOperation).mockResolvedValue({ status: 'succeeded', data: { ...background, status: 'revoked' } } as never)
     render(<RunPluginDataPanel run={run} currentUserId="member-1" />)
-    expect(await screen.findByText('Your scheduled Runs')).toBeVisible()
+    expect(await screen.findByText('Your scheduled work')).toBeVisible()
     // One list query keyed by the Run; no separate Space-wide listing.
     expect(vi.mocked(queryOperation).mock.calls.map(call => call[0])).toEqual(['agent_data_read.list', 'plugin_data_grant.list'])
     fireEvent.click(screen.getByRole('button', { name: 'Stop background reads' }))
     await waitFor(() => expect(callOperation).toHaveBeenCalledWith('plugin_data_grant.revoke', { grant_id: 'g2' }, expect.any(String), { spaceId: 'team-1' }))
-    expect(screen.getByRole('button', { name: "Revoke this Run's data access" })).toBeVisible()
+    expect(screen.getByRole('button', { name: "Revoke this work's data access" })).toBeVisible()
   })
 
   it('labels Project Gmail consents with their Project scope, not private conversations only', async () => {

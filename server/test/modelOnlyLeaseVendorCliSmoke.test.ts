@@ -11,6 +11,9 @@ import { ProviderProxyLeaseRegistry, setProviderProxyBaseUrlForProcess } from ".
 import { startProviderProxyServer, type ProviderProxyServerHandle } from "../src/modules/providers/proxy/server.js";
 import { buildRemoteProviderBinding } from "../src/modules/runs/remoteProviderBinding.js";
 import type { AgentRunRecord } from "../src/modules/runs/repository.js";
+import type { ProviderProxyTrialEvent } from "../src/modules/providers/proxy/generationEvidence.js";
+import { RUNTIME_TRIAL_PROMPT } from "../src/modules/runs/runtimeTrial.js";
+import { boundModelEvidence } from "../src/modules/runs/trialModelEvidence.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { MODEL_CHANNEL_FORWARDER_SOURCE, startModelChannel } from "../../packages/host-daemon/src/modelChannel.js";
 import { materializeProviderBinding } from "../../packages/host-daemon/src/providerBinding.js";
@@ -28,7 +31,8 @@ import { materializeProviderBinding } from "../../packages/host-daemon/src/provi
  * same environment (`ANTHROPIC_*`, `CLAUDE_CONFIG_DIR`) and `config.toml`
  * (`CODEX_HOME`) as the ACP adapters the product launches; the ACP adapter
  * processes themselves are not part of this smoke. A CLI that is not installed
- * fails the smoke rather than being simulated.
+ * fails the smoke rather than being simulated. OpenCode is tried for the
+ * trial when `MODEL_ONLY_CLI_SMOKE_OPENCODE` names its binary.
  */
 const SMOKE = process.env.MODEL_ONLY_CLI_SMOKE === "1";
 const MODEL = "synthetic-model";
@@ -55,6 +59,12 @@ function answer(req: IncomingMessage, res: ServerResponse, raw: string): void {
   const text = (value: string) => value;
   if (req.url?.startsWith("/v1/messages")) {
     const history = JSON.stringify(body.messages ?? []);
+    if (history.includes(RUNTIME_TRIAL_PROMPT)) {
+      sse(res, [["message_start", { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } }],
+        ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }], ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "OK" } }],
+        ["content_block_stop", { type: "content_block_stop", index: 0 }], ["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }], ["message_stop", { type: "message_stop" }]]);
+      return;
+    }
     const start = { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } };
     const end = (reason: string): Array<[string, unknown]> => [["message_delta", { type: "message_delta", delta: { stop_reason: reason }, usage: { output_tokens: 1 } }], ["message_stop", { type: "message_stop" }]];
     const want = process.env.MODEL_ONLY_CLI_SMOKE_CLAUDE_TOOL ?? "Bash";
@@ -73,7 +83,9 @@ function answer(req: IncomingMessage, res: ServerResponse, raw: string): void {
   if (req.url === "/v1/responses") {
     const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } };
     const history = JSON.stringify(body.input ?? []);
-    const item = !history.includes("function_call_output")
+    const item = history.includes(RUNTIME_TRIAL_PROMPT)
+      ? { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "OK", annotations: [] }] }
+      : !history.includes("function_call_output")
       ? { type: "function_call", id: "fc_1", call_id: "call_1", name: "exec_command", arguments: JSON.stringify({ cmd: "echo LOCAL-TOOL-RAN" }), status: "completed" }
       : { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: history.includes("LOCAL-TOOL-RAN") ? "SYNTHETIC-OK after LOCAL-TOOL-RAN" : "SYNTHETIC-OK", annotations: [] }] };
     sse(res, [["response.created", { type: "response.created", response: { id: "resp_1", model: body.model, status: "in_progress", output: [] } }],
@@ -81,12 +93,20 @@ function answer(req: IncomingMessage, res: ServerResponse, raw: string): void {
       ["response.completed", { type: "response.completed", response: { id: "resp_1", model: body.model, status: "completed", output: [item], usage } }]]);
     return;
   }
+  if (req.url === "/v1/chat/completions") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const choice of [{ delta: { role: "assistant", content: "OK" } }, { delta: {}, finish_reason: "stop" }]) {
+      res.write(`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: body.model, choices: [{ index: 0, ...choice }] })}\n\n`);
+    }
+    res.end("data: [DONE]\n\n");
+    return;
+  }
   res.writeHead(404, { "content-type": "application/json" }).end("{}");
 }
 
 const run = { id: "run-smoke", space_id: "space-1", agent_id: "agent-1", session_id: null, project_id: null, project_folder_id: null, trigger_origin: "manual", instructed_by_user_id: "user-1", owner_user_id: "user-1" } as unknown as AgentRunRecord;
 
-async function launch(runtimeKey: "claude_code" | "codex_cli", argv: string[], tweak?: (files: { relative_path: string; contents: string }[]) => void) {
+async function launch(runtimeKey: "claude_code" | "codex_cli" | "opencode", argv: string[], tweak?: (files: { relative_path: string; contents: string }[]) => void, trial?: ProviderProxyTrialEvent[]) {
   const routeIsAnthropic = runtimeKey === "claude_code";
   __setProvidersDbPortForTests({ async getProvider() {
     return { id: "prov-1", name: "Synthetic", provider_type: routeIsAnthropic ? "anthropic" : "openai", default_model: MODEL, available_models: [MODEL],
@@ -97,6 +117,7 @@ async function launch(runtimeKey: "claude_code" | "codex_cli", argv: string[], t
     config: loadConfig({}), run, hostId: "host-server", runtimeKey, binding: { provider_id: "prov-1", model: MODEL },
     scope: { agent_id: "agent-1", container_kind: "agent", container_id: "agent-1" }, ttlSeconds: 120, leaseRegistry: leases, db: hostRow,
     enforcer: async () => ({ status: "allow" as const, policy_decision_record_id: null }), modelChannel: { loopback_port: 18790 },
+    ...(trial && { person: { user_id: "user-1", on_trial_event: (event: ProviderProxyTrialEvent) => { trial.push(event); } } }),
   });
   const runDir = await mkdtemp(join(root, `${runtimeKey}-`));
   const channel = await startModelChannel(runDir, binding.model_channel!);
@@ -205,6 +226,22 @@ describe.skipIf(!SMOKE)("model-only lease with the installed vendor CLIs (smoke)
       expect(request.authorization).toBe(`Bearer ${UPSTREAM_KEY}`);
     }
     console.info(`codex: relay forwarded ${result.stats.forwarded}, provider received ${seen.length}`);
+  });
+
+  for (const [runtimeKey, bin, args] of [
+    ["claude_code", "claude", ["-p", RUNTIME_TRIAL_PROMPT]],
+    ["codex_cli", "codex", ["exec", "--skip-git-repo-check", "-s", "read-only", RUNTIME_TRIAL_PROMPT]],
+    ["opencode", process.env.MODEL_ONLY_CLI_SMOKE_OPENCODE ?? "", ["run", RUNTIME_TRIAL_PROMPT]],
+  ] as const) it.skipIf(!bin)(`a person's trial on ${runtimeKey} is admitted by its lease and proven by the provider's own answer`, async () => {
+    expect(installed(bin), `${bin} must be installed for this smoke`).toBe(true);
+    seen.length = 0;
+    const events: ProviderProxyTrialEvent[] = [];
+    const result = await launch(runtimeKey, [bin, ...args], undefined, events);
+    expect(result.code, result.stderr.slice(-2000)).toBe(0);
+    expect(result.stdout).toContain("OK");
+    console.info(`${runtimeKey} trial: ${JSON.stringify(events)}`);
+    expect(events.filter((event) => event.kind === "refused")).toEqual([]);
+    expect(boundModelEvidence(MODEL, "OK", events)).toEqual({ verdict: "confirmed", model: MODEL });
   });
 
   it("Codex: the same lease refuses the CLI's default hosted web search when the config does not switch it off", async () => {

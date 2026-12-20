@@ -55,7 +55,7 @@ describe('Automation configuration formal operations',()=>{
   await expect(repository.get(space, automation.id)).resolves.toMatchObject({ status: 'paused' });
  });
 
- it('rolls back a status change on an administrator’s own restricted Automation', async () => {
+ it('lets an administrator who lost Project access only stop their own former Project Automation', async () => {
   const admin = randomUUID(), adminAgent = randomUUID();
   await db.pool.query("UPDATE spaces SET type = 'team' WHERE id = $1", [space]);
   await seedSpaceMember(db.pool, { space, user: admin, role: 'admin' });
@@ -81,10 +81,17 @@ describe('Automation configuration formal operations',()=>{
   expect(restricted.statusCode, restricted.body).toBe(200);
   expect(restricted.json()).toMatchObject({ access: 'ops', status: 'active', name: null });
 
+  // No longer a Project reader, the administrator no longer manages it: a rewrite or a resume is refused, the
+  // stop-loss pause is kept and answered in the operations view only.
+  const rewrite = await send('PATCH', url, { name: 'Renamed', status: 'paused' });
+  expect([403, 404], rewrite.body).toContain(rewrite.statusCode);
+  await expect(repository.get(space, automation.id)).resolves.toMatchObject({ status: 'active', name: 'Restricted automation' });
   const response = await send('PATCH', url, { status: 'paused' });
-  expect(response.statusCode, response.body).toBe(404);
-  expect(response.json()).toMatchObject({ error: { code: 'operation_not_found' } });
-  await expect(repository.get(space, automation.id)).resolves.toMatchObject({ status: 'active' });
+  expect(response.statusCode, response.body).toBe(200);
+  expect(response.json().data).toMatchObject({ access: 'ops', status: 'paused', name: null, current_user_can_manage: false });
+  const resume = await send('PATCH', url, { status: 'active' });
+  expect([403, 404], resume.body).toContain(resume.statusCode);
+  await expect(repository.get(space, automation.id)).resolves.toMatchObject({ status: 'paused' });
  });
 
  it('prepares fire under its caller transaction without executing a target or creating work',async()=>{

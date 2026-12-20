@@ -1,3 +1,5 @@
+import { noteOrganizerSpaces, noteOrganizerState } from "./noteOrganizerState.js";
+import type { MyNotesOrganizer, MyNotesFolder, MyNoteTarget } from "@rainver/protocol";
 import { NOTE_RELATION_LIMIT, noteCitationPaths, noteRelationProjection, inquiryCitationPattern, roomCitationPattern, matchesCitationPath } from "./noteRelationGraph.js";
 import { escapeBacklinkRegex, findNoteBlockBacklinks } from "./noteBlockBacklinks.js";
 import { assertArtifactReadable, assertDocumentReadable, readableArtifactCitationTitles, readableSourceItemsForDocument, readerOriginalContainsSelection } from "../reader/repository.js";
@@ -6,9 +8,12 @@ import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
 import { readableClaimSourceRows, readableKnowledgeSourceRefs } from "./claimEvidenceAccess.js";
 import { readableRelationRows } from "./relationAccess.js";
 import { readableObjectLineage } from "../retrieval/objectSourceConnections.js";
-import { NOTE_QUERY_RESULT_LIMIT, type NoteQueryRequest, type NoteQueryResult } from "@rainver/protocol";
+import { MY_NOTES_PAGE_SIZE, type MyNotesPage, type MyNotesQuery, type MyNoteRow, NOTE_QUERY_RESULT_LIMIT, type NoteQueryRequest, type NoteQueryResult } from "@rainver/protocol";
 import type { GraphProjectionNode, NoteBlockReference, NoteBlockReferenceRead } from "@rainver/protocol";
-import { referencedBlock } from "./noteBlockReferences.js";
+import { citationCandidates, myNoteGraph } from "./myNoteGraph.js";
+import { markdownToPm, normalizePmText, pmBlockText } from "./noteDocument.js";
+import type { MyNoteGraphQuery, MyNotePreviewQuery } from "@rainver/protocol";
+import { referencedBlock, stripNoteAtomPayloads } from "./noteBlockReferences.js";
 import { AffiliationDateSchema, affiliationDatesInOrder } from "@rainver/protocol";
 import {AffiliationArchiveDateError, KnowledgeProfileValidationError} from './knowledgeObjectErrors.js';
 import {NoteObjectError} from './noteObjectErrors.js';
@@ -55,6 +60,7 @@ import {
   page,
   requiredString,
   stringArray,
+  independentPoolOrNull,
   withQueryableTransaction,
   withReadSnapshot,
   type SpaceUserIdentity,
@@ -110,6 +116,7 @@ import {
   SOURCE_STATUSES,
   SOURCE_TYPES,
   bodyMatchSql,
+  spaceObjectAccessLevelSql,
   claimColumnsWithAccess,
   knowledgeItemColumnsWithAccess,
   noteColumnsWithAccess,
@@ -129,7 +136,6 @@ import {
 import { sourceLineageReadable, sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
 import { knowledgeRetrievalRegistry } from "./retrievalAdapter.js";
 import { isKnowledgeRetrievalObjectType } from "./retrievalObjectTypes.js";
-import { markdownToPm } from "./noteDocument.js";
 import { ensureProjectNotesFolder, projectOwningCollection } from "./noteProjectFolders.js";
 import { assertNoteEntryInvariant, lockNotesForPlacementChange } from "./notePlacementInvariant.js";
 import { NOTE_PROJECT_ROLE_DEFAULT_TITLES } from "./noteProjectRoles.js";
@@ -161,6 +167,10 @@ interface NoteListFilters {
   collectionIds: string[] | null;
   includeProjectNotes?: boolean;
   reviewSharedNotes?: boolean;
+  recallAudience?: readonly string[];
+  personalPage?: MyNotesQuery;
+  personalPlacement?: { folder: string; entries: Record<string, { removed: boolean; position: number }> };
+
   q: string | null;
   limit: number;
   offset: number;
@@ -1119,6 +1129,219 @@ export class PgKnowledgeRepository {
     await this.safeReindex((p) => p.reindex(identity.spaceId, "knowledge_item", itemId));
   }
 
+  /** One account snapshot, with the current read gates of each source. */
+  async personalGraph(userId: string, query: typeof MyNoteGraphQuery._output, frontend?: string) {
+    return this.inReadSnapshot(async repo => {
+      const { depth, root, citations, ...filters } = query;
+      if (citations && root) {
+        const lookup = async (starred: string[]) =>
+          (await repo.readMyNotes(userId, { starred, lookup: "all_states" }, true)).items.filter(row => row.status !== "deleted");
+        const [host] = await lookup([root]);
+        if (!host) throw new HttpError(404, "Note unavailable");
+        const spaces = await noteOrganizerSpaces(repo.db, userId);
+        const { incoming, ids } = await citationCandidates(repo.db, host, spaces.map(row => row.id), frontend);
+        return myNoteGraph(repo.db, [host, ...await lookup(ids.filter(id => id !== root))], root, depth, frontend, incoming);
+      }
+      const { items } = await repo.readMyNotes(userId, filters, true);
+      if (root) items.push(...(await repo.readMyNotes(userId, { ...filters, status: "archived" }, true)).items);
+      return myNoteGraph(repo.db, items, root, depth, frontend);
+    });
+  }
+
+  async personalPreview(userId: string, pointer: typeof MyNotePreviewQuery._output, validator?: string) {
+    return withQueryableTransaction(this.db, async db => {
+      if (independentPoolOrNull(this.db)) await db.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+      const { host, hostSpace, spaceId, noteId, version, sourceBlockId } = pointer;
+      const repo = new PgKnowledgeRepository(db);
+      const spaces = await noteOrganizerSpaces(db, userId);
+      const source = spaces.find(row => row.id === spaceId);
+      const denied = () => new HttpError(404, "Reference unavailable");
+      if (!source || !spaces.some(row => row.id === hostSpace)) throw denied();
+      const parent = await repo.getNoteRow({ userId, spaceId: hostSpace }, host, true);
+      if (parent?.effective_access_level !== "full") throw denied();
+      const target = host === noteId && spaceId === hostSpace ? parent : await repo.getNoteRow({ userId, spaceId }, noteId, true);
+      if (target?.effective_access_level !== "full" || target.status !== "active" || target.deleted_at || target.archived_at) throw denied();
+      const doc = version === null ? target.content_json : (await db.query<{ content_json: unknown }>(
+        "SELECT content_json FROM note_revisions WHERE space_id=$1 AND note_id=$2 AND version=$3",
+        [spaceId, noteId, version])).rows[0]?.content_json;
+      if (!doc) throw denied();
+      const block = sourceBlockId && referencedBlock(doc, sourceBlockId);
+      if (sourceBlockId && (!block || block.type === "noteQuery")) throw denied();
+      // Never return an executable document, query or nested reference.
+      const text = block ? pmBlockText(stripNoteAtomPayloads(block)) : normalizePmText(stripNoteAtomPayloads(doc as Record<string, unknown>));
+      const body = { title: target.title, space: source.name, text: version && host === noteId ? text : text.slice(0, 800) };
+      const etag = '"' + createHash("sha256").update(JSON.stringify([userId, target.owner_user_id, pointer, body])).digest("hex") + '"';
+      if (validator === etag) return { etag, body: null };
+      await recordDetailRead(db, { spaceId, viewerUserId: userId, resourceType: "space_object", resourceId: noteId });
+      return { etag, body };
+    });
+  }
+
+  async myNotes(userId: string, filter: MyNotesQuery): Promise<MyNotesPage> {
+    return this.readMyNotes(userId, filter, false);
+  }
+
+  async personalFolderOrder(userId: string, folder: string) {
+    return (await this.readMyNotes(userId, { personal_folder: folder }, true)).items;
+  }
+
+  private async readMyNotes(userId: string, filter: MyNotesQuery, ordering: boolean): Promise<MyNotesPage> {
+    return withReadSnapshot(this.db, async db => {
+      const state = await noteOrganizerState(db, userId);
+      const spaces = await noteOrganizerSpaces(db, userId);
+      const repo = new PgKnowledgeRepository(db);
+      const personal = spaces.find(space => space.personal);
+      const folder = filter.personal_folder;
+      if (folder && (!personal || !(await repo.myPersonalFolders(userId, personal.id)).some(row => row.id === folder))) {
+        return { items: [], has_more: false };
+      }
+      const favoriteIds = Object.keys(state.favorites ?? {}).filter(id => state.favorites?.[id]);
+      const starred = filter.view === "favorites" ? favoriteIds : filter.starred;
+      if (starred?.length === 0) return { items: [], has_more: false };
+      const count = ordering ? Infinity : MY_NOTES_PAGE_SIZE + 1;
+      const items: MyNoteRow[] = [];
+      for (const space of spaces) {
+        if (filter.source && filter.source !== space.id) continue;
+        const identity = { userId, spaceId: space.id };
+        const projects = await repo.myNoteProjects(identity);
+        const knownProjects = new Set(projects.map(project => project.id));
+        if (filter.project && !knownProjects.has(filter.project)) continue;
+        const collection = filter.folder && (await repo.listVisibleNoteCollectionRows(identity))
+          .find(row => row.id === filter.folder && !row.is_hidden);
+        if (filter.folder && !collection) continue;
+        const personalPlacement = folder ? { folder, entries: state.folders?.[folder] ?? {} } : undefined;
+        let kept = 0;
+        for (let offset = 0; kept < count;) {
+          // Filter lineage before pagination, including title-only matches.
+          const limit = Math.min(count, 100);
+          const { rows } = await this.readNoteRows<Omit<MyNoteRow, "space_name" | "favorite" | "can_edit">>(
+            db, identity, {
+              collectionId: collection ? collection.id : null, collectionIds: null,
+              projectId: filter.project ?? null, status: filter.status ?? "active",
+              q: filter.q || null, personalPage: { ...filter, starred }, personalPlacement, limit, offset,
+            }, "personal",
+          );
+          const readable = await sourceLineageReadableTargets(db, space.id, "note", rows.map(row => row.id), { viewerUserId: userId });
+          for (const row of rows) {
+            if (!readable.has(row.id)) continue;
+            items.push({
+              ...row, project_id: row.project_id && knownProjects.has(row.project_id) ? row.project_id : null,
+              space_name: space.name, favorite: state.favorites?.[row.id] === true, can_edit: false,
+            });
+            if (++kept === count) break;
+          }
+          if (rows.length < limit) break;
+          offset += rows.length;
+        }
+      }
+      items.sort((a, b) => {
+        if (folder && a.position !== b.position) return (a.position ?? 0) - (b.position ?? 0);
+        if (a.updated_at !== b.updated_at) return a.updated_at < b.updated_at ? 1 : -1;
+        return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+      });
+      if (ordering) return { items, has_more: false };
+      const page = items.slice(0, MY_NOTES_PAGE_SIZE);
+      for (const row of page) {
+        try {
+          await assertWritableSpaceObject(db, { userId, spaceId: row.space_id }, row.id, "Note not found");
+          row.can_edit = true;
+        } catch (error) {
+          if (!(error instanceof HttpError && [403, 404].includes(error.statusCode))) throw error;
+        }
+      }
+      return { items: page, has_more: items.length > MY_NOTES_PAGE_SIZE };
+    });
+  }
+
+  private async myNoteProjects(identity: SpaceUserIdentity) {
+    const { rows } = await this.db.query<{ id: string; name: string; space_id: string }>(
+      "SELECT id, name, space_id FROM projects WHERE space_id = $1 AND deleted_at IS NULL ORDER BY name, id",
+      [identity.spaceId],
+    );
+    const allowed = await accessibleProjectIds(this.db, identity.spaceId, identity.userId, rows.map(row => row.id));
+    return rows.filter(row => allowed.has(row.id));
+  }
+
+  async myPersonalFolders(userId: string, spaceId: string): Promise<MyNotesFolder[]> {
+    const rows = await this.listVisibleNoteCollectionRows({ userId, spaceId });
+    const children = new Map<string | null, NoteCollectionRow[]>();
+    for (const row of rows) {
+      if (row.is_hidden) continue;
+      const siblings = children.get(row.parent_id) ?? [];
+      siblings.push(row);
+      children.set(row.parent_id, siblings);
+    }
+    const folders: MyNotesFolder[] = [];
+    const walk = (parent: string | null, personalParent: string | null) => {
+      for (const row of children.get(parent) ?? []) {
+        if (row.project_id || row.system_role === "project") continue;
+        const ordinary = row.system_role === "normal";
+        if (ordinary) folders.push(myNotesFolder(row, null, personalParent));
+        walk(row.id, ordinary ? row.id : personalParent);
+      }
+    };
+    // System shelves have their own workbench views. Keep their ordinary
+    // descendants in the surrounding personal tree in the same order.
+    walk(null, null);
+    return folders;
+  }
+
+  async myNotesOrganizer(userId: string): Promise<MyNotesOrganizer> {
+    return withReadSnapshot(this.db, async db => {
+      const repo = new PgKnowledgeRepository(db);
+      const state = await noteOrganizerState(db, userId);
+      const spaces = await noteOrganizerSpaces(db, userId);
+      const personal = spaces.find(space => space.personal);
+      const folders = personal ? await repo.myPersonalFolders(userId, personal.id) : [];
+      const source_folders: MyNotesFolder[] = [];
+      let inbox: MyNotesFolder | undefined;
+      const projects: MyNotesOrganizer["projects"] = [];
+      for (const space of spaces) {
+        const identity = { userId, spaceId: space.id };
+        const visible = await repo.myNoteProjects(identity);
+        const visibleIds = new Set(visible.map(row => row.id));
+        const rows = await repo.listVisibleNoteCollectionRows(identity);
+        if (space.personal) {
+          const shelf = rows.find(row => row.system_role === "inbox" && !row.project_id && !row.is_hidden);
+          if (shelf) inbox = myNotesFolder(shelf, null, null);
+        }
+        const byId = new Map(rows.map(row => [row.id, row]));
+        for (const row of rows) {
+          if (row.is_hidden) continue;
+          let ancestor: NoteCollectionRow | undefined = row;
+          const visited = new Set<string>();
+          while (ancestor && !ancestor.is_hidden && !ancestor.project_id && !visited.has(ancestor.id)) {
+            visited.add(ancestor.id);
+            ancestor = ancestor.parent_id ? byId.get(ancestor.parent_id) : undefined;
+          }
+          if (!space.personal && !ancestor && ["normal", "inbox"].includes(row.system_role)) {
+            source_folders.push(myNotesFolder(row, null, row.parent_id));
+          }
+          if (!ancestor?.project_id || ancestor.is_hidden || !visibleIds.has(ancestor.project_id)) continue;
+          folders.push(myNotesFolder(row, ancestor.project_id, row.id === ancestor.id ? null : row.parent_id));
+        }
+        for (const row of visible) {
+          projects.push({ ...row, collapsed: false, hidden: false, pinned: false, shortcut: false, ...state.projects?.[row.id] });
+        }
+      }
+      return { inbox, source_folders, personal_space_id: personal?.id ?? null, spaces: spaces.map(({ id, name }) => ({ id, name })), folders, projects };
+    });
+  }
+
+  async isOrganizableNote(userId: string, target: MyNoteTarget): Promise<boolean> {
+    return Boolean(await this.getNoteRow({ userId, spaceId: target.space_id }, target.id));
+  }
+
+  async accessibleFavoriteImports(userId: string, ids: string[]): Promise<string[]> {
+    if (!ids.length) return [];
+    const candidates = await this.db.query<MyNoteTarget>(
+      "SELECT object_id AS id, space_id FROM notes WHERE object_id = ANY($1::varchar[])", [ids],
+    );
+    const allowed: string[] = [];
+    for (const row of candidates.rows) if (await this.isOrganizableNote(userId, row)) allowed.push(row.id);
+    return allowed;
+  }
+
   async listNotes(identity: SpaceUserIdentity, filters: NoteListFilters): Promise<Record<string, unknown>> {
     const db = this.db as Queryable & { connect?: unknown; release?: unknown };
     const ownsTransaction = typeof db.connect === "function" && typeof db.release !== "function";
@@ -1216,26 +1439,24 @@ export class PgKnowledgeRepository {
         tx, identity.spaceId, identity.userId, [definition.project_id],
       )).has(definition.project_id)) return { items: [], has_more: false };
 
-      const { rows } = await this.readNoteRows<NoteQueryResult["items"][number]>(tx, identity, {
-        status: definition.status,
-        projectId: definition.project_id,
-        collectionId: definition.collection_id,
-        collectionIds: null,
-        reviewSharedNotes: !('host_note_id' in definition),
-        q: definition.q,
-        limit: NOTE_QUERY_RESULT_LIMIT + 1,
-        offset: 0,
-      }, "summary");
-      const visibleRows = rows.slice(0, NOTE_QUERY_RESULT_LIMIT);
-      const lineage = await sourceLineageReadableTargets(tx, identity.spaceId, "note", visibleRows.map(row => row.id), {
-        viewerUserId: identity.userId,
-      });
-      return {
-        items: visibleRows.map(row => ({
-          id: row.id, title: row.title, excerpt: lineage.has(row.id) ? row.excerpt : null, status: row.status,
-        })),
-        has_more: rows.length > NOTE_QUERY_RESULT_LIMIT,
-      };
+      const hosted = "host_note_id" in definition;
+      const items: NoteQueryResult["items"] = [];
+      const limit = NOTE_QUERY_RESULT_LIMIT + 1;
+      for (let offset = 0; items.length < limit; offset += limit) {
+        const { rows } = await this.readNoteRows<NoteQueryResult["items"][number]>(tx, identity, {
+          status: definition.status, projectId: definition.project_id, collectionId: definition.collection_id,
+          collectionIds: null, reviewSharedNotes: !hosted, q: definition.q, limit, offset,
+        }, "summary");
+        const lineage = await sourceLineageReadableTargets(tx, identity.spaceId, "note", rows.map(row => row.id), {
+          viewerUserId: identity.userId,
+        });
+        for (const row of rows) {
+          if (hosted && !lineage.has(row.id)) continue;
+          items.push({ ...row, excerpt: lineage.has(row.id) ? row.excerpt : null });
+        }
+        if (rows.length < limit) break;
+      }
+      return { items: items.slice(0, NOTE_QUERY_RESULT_LIMIT), has_more: items.length > NOTE_QUERY_RESULT_LIMIT };
     });
   }
 
@@ -1287,10 +1508,11 @@ export class PgKnowledgeRepository {
     return { items, scanned: rows.length };
   }
 
-  private async readNoteRows<Row extends { id: string }>(db: Queryable, identity: SpaceUserIdentity, filters: NoteListFilters, projection: "page" | "summary") {
+  private async readNoteRows<Row extends { id: string }>(db: Queryable, identity: SpaceUserIdentity, filters: NoteListFilters, projection: "page" | "summary" | "personal") {
     const { where: scope, params } = buildNoteScope(identity, filters);
     const membershipJoin = noteMembershipJoin(filters);
     let where = scope;
+    if (projection === "summary" && !filters.reviewSharedNotes) where += ` AND (${spaceObjectAccessLevelSql("$2")}) = 'full'`;
     if (filters.q) {
       const slot = `$${params.push(`%${escapeLikePattern(filters.q)}%`)}`;
       const titleMatch = `so.title ILIKE ${slot} ESCAPE '\\'`;
@@ -1310,7 +1532,7 @@ export class PgKnowledgeRepository {
       const readable = await sourceLineageReadableTargets(db, identity.spaceId, "note", ids, { viewerUserId: identity.userId });
       const denied = ids.filter((id) => !readable.has(id));
       const lineage = denied.length ? ` AND n.object_id <> ALL($${params.push(denied)}::varchar[])` : "";
-      where = `${scope} AND (${titleMatch} OR (${bodyMatch}${lineage}))`;
+      where += ` AND (${titleMatch} OR (${bodyMatch}${lineage}))`;
     }
     const total = projection === "page" ? await db.query<{ total: string }>(
       `SELECT count(DISTINCT n.object_id)::text AS total
@@ -1319,7 +1541,13 @@ export class PgKnowledgeRepository {
         ${where}`,
       params,
     ) : null;
-    const columns = projection === "page" ? noteColumnsWithAccess("$2", false) : "n.object_id AS id, so.title, so.summary AS excerpt, n.status";
+    const columns = projection === "personal"
+      ? `n.object_id AS id, n.space_id, so.title, so.primary_project_id AS project_id, n.status, n.version,
+          (${spaceObjectAccessLevelSql("$2")}) = 'full' AS can_read_content,
+          CASE WHEN n.status_before_trash = 'archived' THEN 'archived' ELSE 'active' END AS restore_status,
+          ${filters.personalPlacement ? "personal_position.rank" : "NULL"} AS position,
+          to_char(so.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at`
+      : projection === "page" ? noteColumnsWithAccess("$2", false) : "n.object_id AS id, so.title, so.summary AS excerpt, n.status";
     const rows = await db.query<Row>(
       `SELECT ${columns}
          FROM ${NOTE_FROM}
@@ -1452,9 +1680,12 @@ export class PgKnowledgeRepository {
     identity: SpaceUserIdentity,
     collectionId: string,
     body: Record<string, unknown>,
+    expectedUpdatedAt?: string,
   ): Promise<Record<string, unknown>> {
     const current = await this.getNoteCollectionRow(identity, collectionId);
     if (!current) throw new HttpError(404, "Note collection not found");
+    if (expectedUpdatedAt !== undefined && dateIso(current.updated_at) !== expectedUpdatedAt)
+      throw new NoteObjectError(409, "Folder changed since it was downloaded");
     const currentProjectId = await projectOwningCollection(this.db, identity.spaceId, collectionId);
     if (currentProjectId) {
       await assertProjectWriter(this.db, identity.spaceId, currentProjectId, identity.userId);
@@ -1494,7 +1725,7 @@ export class PgKnowledgeRepository {
               name = COALESCE($4, name),
               sort_order = COALESCE($5::int, sort_order),
               is_hidden = COALESCE($6::boolean, is_hidden),
-              updated_at = $7
+              updated_at = GREATEST($7::timestamptz, updated_at + interval '1 millisecond')
         WHERE id = $1 AND space_id = $2
         RETURNING ${NOTE_COLLECTION_COLUMNS}`,
       [
@@ -1545,9 +1776,11 @@ export class PgKnowledgeRepository {
    * Runs inside the route's transaction: the note locks and the invariant
    * check have to see the same rows the delete removes.
    */
-  async deleteNoteCollection(identity: SpaceUserIdentity, collectionId: string): Promise<void> {
+  async deleteNoteCollection(identity: SpaceUserIdentity, collectionId: string, expectedUpdatedAt?: string) {
     const current = await this.getNoteCollectionRow(identity, collectionId);
     if (!current) throw new HttpError(404, "Note collection not found");
+    if (expectedUpdatedAt !== undefined && dateIso(current.updated_at) !== expectedUpdatedAt)
+      throw new NoteObjectError(409, "Folder changed since it was downloaded");
     const projectId = await projectOwningCollection(this.db, identity.spaceId, collectionId);
     if (projectId) {
       await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
@@ -1556,13 +1789,17 @@ export class PgKnowledgeRepository {
     // Folder rows before note rows (`notePlacementInvariant`): the folder and
     // the subfolders this moves, so a reorder or placement holding them
     // waits here rather than after this has taken the notes it needs.
-    await this.db.query(
-      `SELECT id FROM note_collections
+    const lockedFolders = await this.db.query<Pick<NoteCollectionRow, "id" | "updated_at">>(
+      `SELECT id, updated_at FROM note_collections
         WHERE space_id = $1 AND (id = $2 OR parent_id = $2)
         ORDER BY id ASC
         FOR UPDATE`,
       [identity.spaceId, collectionId],
     );
+    const timestamps = new Map(lockedFolders.rows.map(row => [row.id, dateIso(row.updated_at)]));
+    if (!timestamps.has(collectionId)) throw new HttpError(404, "Note collection not found");
+    if (timestamps.get(collectionId) !== dateIso(current.updated_at))
+      throw new NoteObjectError(409, "Folder changed since it was downloaded");
     const placed = await this.db.query<{ note_id: string }>(
       `SELECT note_id FROM note_collection_items WHERE space_id = $1 AND collection_id = $2`,
       [identity.spaceId, collectionId],
@@ -1570,9 +1807,10 @@ export class PgKnowledgeRepository {
     const lockedNotes = await lockNotesForPlacementChange(
       this.db, identity.spaceId, placed.rows.map((row) => row.note_id),
     );
-    await this.db.query(
-      `UPDATE note_collections SET parent_id = $3, updated_at = $4
-        WHERE space_id = $1 AND parent_id = $2`,
+    const reparented = await this.db.query<Pick<NoteCollectionRow, "id" | "project_id" | "updated_at">>(
+      `UPDATE note_collections SET parent_id = $3, updated_at = GREATEST($4::timestamptz, updated_at + interval '1 millisecond')
+        WHERE space_id = $1 AND parent_id = $2
+        RETURNING id, project_id, updated_at`,
       [identity.spaceId, collectionId, current.parent_id, new Date().toISOString()],
     );
     await this.db.query(
@@ -1580,11 +1818,15 @@ export class PgKnowledgeRepository {
       [collectionId, identity.spaceId],
     );
     await assertNoteEntryInvariant(this.db, identity.spaceId, lockedNotes);
+    // An independently owned Project root may be moved as a side effect
+    // even when the caller can only access its parent folder.
+    return reparented.rows.filter(row => !row.project_id)
+      .map(row => ({ id: row.id, before: timestamps.get(row.id)!, after: dateIso(row.updated_at) }));
   }
 
   /** `logRead: false` for a redisplay of a Note already read: its detail read is not logged again (B11). */
-  async getNote(identity: SpaceUserIdentity, noteId: string, options: { logRead?: boolean } = {}): Promise<Record<string, unknown> | null> {
-    const row = await this.getNoteRow(identity, noteId);
+  async getNote(identity: SpaceUserIdentity, noteId: string, options: { logRead?: boolean; editor?: "personal" | "project" } = {}): Promise<Record<string, unknown> | null> {
+    const row = await this.getNoteRow(identity, noteId, options.editor === "personal");
     if (!row) return null;
     if (options.logRead !== false) await recordDetailRead(this.db, {
       spaceId: identity.spaceId,
@@ -1592,12 +1834,21 @@ export class PgKnowledgeRepository {
       resourceType: "space_object",
       resourceId: noteId,
     });
-    return noteOut(row, identity.userId);
+    if (!options.editor) return noteOut(row, identity.userId);
+    if (row.effective_access_level !== "full") return { ...noteOut(row, identity.userId), current_user_can_edit: false };
+    let canEdit = false;
+    try {
+      await assertWritableSpaceObject(this.db, identity, noteId, "Note not found");
+      canEdit = true;
+    } catch (error) {
+      if (!(error instanceof HttpError && [403, 404].includes(error.statusCode))) throw error;
+    }
+    return { ...noteOut(row, identity.userId), current_user_can_edit: canEdit };
   }
 
-  async createNote(identity: SpaceUserIdentity, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async createNote(identity: SpaceUserIdentity, body: Record<string, unknown>, createdByRunId?: string): Promise<Record<string, unknown>> {
     const noteId = await withNoteWrites(this.db, async (scope) => {
-      const created = await scope.create(this.noteInsertFrom(identity, body));
+      const created = await scope.create({ ...this.noteInsertFrom(identity, body), createdByRunId });
       return created.id;
     });
     return (await this.getNote(identity, noteId))!;
@@ -1612,7 +1863,9 @@ export class PgKnowledgeRepository {
       summary: optionalString(body.excerpt) ?? undefined,
       visibility: body.visibility === "private" ? "private" : "space_shared",
       doc: optionalObject(body.content_json) ?? {},
-      plainText: optionalString(body.plain_text) ?? null,
+      // Preserve null for an empty ordinary Note. The writer always derives
+      // reference-bearing text from the sanitized document.
+      plainText: optionalString(body.plain_text) ?? (body.content_json && body.plain_text === undefined ? undefined : null),
       contentFormat: optionalString(body.content_format) ?? "markdown",
       contentSchemaVersion: numberValue(body.content_schema_version),
       primaryProjectId: optionalString(body.primary_project_id),
@@ -1650,6 +1903,24 @@ export class PgKnowledgeRepository {
     // locks the note row, and a folder named here is pinned before that.
     const collectionId = optionalString(body.collection_id);
     if (collectionId) await requireNoteCollectionRow(scope.db, identity.spaceId, collectionId);
+    const previous = status || Object.hasOwn(body, "primary_project_id")
+      ? (await lockNotesForPlacementChange(scope.db, identity.spaceId, [noteId]))[0] : undefined;
+    // A delete/restore or Project transition can leave the body version
+    // unchanged. Fence older offline bases even if the user later moves back.
+    if (previous && ((status && status !== previous.status) ||
+        (Object.hasOwn(body, "primary_project_id") && (optionalString(body.primary_project_id) ?? null) !== previous.primary_project_id))) {
+      await scope.db.query("UPDATE note_offline_bases SET generation=$2 WHERE note_id=$1 AND version=(SELECT MAX(version) FROM note_offline_bases WHERE note_id=$1)", [noteId, randomUUID()]);
+    }
+    const restoring = status && status !== "deleted" && (previous?.status === "deleted" || (previous?.status === "archived" && status === "active"));
+    if (restoring) {
+      if (Object.hasOwn(body, "primary_project_id") && optionalString(body.primary_project_id) !== previous.primary_project_id) {
+        throw new NoteObjectError(422, "Restore cannot change the owning Project");
+      }
+      if (collectionId && await projectOwningCollection(scope.db, identity.spaceId, collectionId) !== previous.primary_project_id) {
+        throw new NoteObjectError(422, "Choose a folder in the original Project");
+      }
+      if (previous.primary_project_id) await assertProjectWriter(scope.db, identity.spaceId, previous.primary_project_id, identity.userId);
+    }
     await scope.db.query(
       `WITH obj AS (
          UPDATE space_objects
@@ -1668,7 +1939,9 @@ export class PgKnowledgeRepository {
           RETURNING id
        )
        UPDATE notes
-          SET status = COALESCE($8::varchar(32), status),
+          SET status_before_trash = CASE WHEN $8::varchar(32) = 'deleted' AND status <> 'deleted' THEN status
+                                      WHEN $8::varchar(32) <> 'deleted' THEN NULL ELSE status_before_trash END,
+              status = COALESCE($8::varchar(32), status),
               content_format = COALESCE($4, content_format),
               content_schema_version = COALESCE($5::int, content_schema_version)
         WHERE object_id = $1 AND space_id = $2 AND EXISTS (SELECT 1 FROM obj)`,
@@ -1748,7 +2021,8 @@ export class PgKnowledgeRepository {
       }
     }
     if (collectionId) {
-      await moveNoteToCollection(scope.db, identity.spaceId, noteId, collectionId, { userId: identity.userId });
+      const file = restoring ? addNotePlacement : moveNoteToCollection;
+      await file(scope.db, identity.spaceId, noteId, collectionId, { userId: identity.userId });
     }
     // Rebinding the Project (an explicit `primary_project_id`) or filing the
     // note elsewhere must leave it with an entry in the Project that owns it.
@@ -1805,7 +2079,8 @@ export class PgKnowledgeRepository {
   private async jotToProjectInbox(
     identity: SpaceUserIdentity,
     body: Record<string, unknown>,
-    text: string,
+    /** A function composes the text inside the write transaction, after the Project lock (Project Reading lines). */
+    compose: string | ((db: Queryable) => Promise<string>),
   ): Promise<Record<string, unknown>> {
     const projectId = requiredString(body.project_id, "project_id");
     await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
@@ -1817,6 +2092,7 @@ export class PgKnowledgeRepository {
         `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
         [`note-jot-inbox:${identity.spaceId}:${projectId}`],
       );
+      const text = typeof compose === "string" ? compose : await compose(scope.db);
       const existing = await scope.db.query<{ object_id: string }>(
         `SELECT n.object_id
            FROM notes n
@@ -1948,7 +2224,7 @@ export class PgKnowledgeRepository {
    * already read: the detail read is not logged again (B11).
    */
   async listNoteRevisions(
-    identity: SpaceUserIdentity, noteId: string, limit?: number, options: { logRead?: boolean } = {},
+    identity: SpaceUserIdentity, noteId: string, limit?: number, options: { logRead?: boolean; version?: number } = {},
   ): Promise<Array<Record<string, unknown>>> {
     const note = await this.getNoteRow(identity, noteId);
     // Every revision is a whole body, so a summary-level reader gets the
@@ -1959,7 +2235,7 @@ export class PgKnowledgeRepository {
     if (options.logRead !== false) {
       await recordDetailRead(this.db,{spaceId:identity.spaceId,viewerUserId:identity.userId,resourceType:'space_object',resourceId:noteId});
     }
-    const rows = await listNoteRevisionRows(this.db, { spaceId: identity.spaceId, noteId, limit });
+    const rows = await listNoteRevisionRows(this.db, { spaceId: identity.spaceId, noteId, limit, version: options.version });
     const runIds = [...new Set(rows.map(row => row.created_by_run_id).filter((id): id is string => typeof id === "string" && id !== ""))];
     const readableRuns = runIds.length ? new Set((await this.db.query<{ id: string }>(
       `SELECT r.id FROM runs r WHERE r.space_id=$1 AND r.id=ANY($2::varchar[]) AND ${runBodyReadableSql("r", "$3")}`,
@@ -2089,6 +2365,11 @@ export class PgKnowledgeRepository {
       if (!await repo.getNoteRow(identity, created.id)) throw new HttpError(404, "Reader original not found");
       return created.id;
     });
+  }
+
+  /** Appends person-chosen Project Reading lines to the Project inbox; `compose` re-checks them in the write. */
+  async jotProjectReadingMaterials(identity: SpaceUserIdentity, projectId: string, compose: (db: Queryable) => Promise<string>): Promise<Record<string, unknown>> {
+    return this.jotToProjectInbox(identity, { project_id: projectId }, compose);
   }
 
   async jotNoteForObject(identity: SpaceUserIdentity, body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -2626,6 +2907,9 @@ export class PgKnowledgeRepository {
         WHERE nl.space_id = $1
           AND nl.status = 'active'
           AND ${backlinks ? "to_so.object_type = 'note' AND nl.to_object_id = $3" : "from_so.object_type = 'note' AND nl.from_object_id = $3"}
+          AND ${["from_so", "to_so"].map(alias => `(${alias}.object_type <> 'note' OR (${contentAccessLevelSql({
+            definition: contentResourceDefinition("space_object")!, alias, userExpr: "$2",
+          })}) = 'full')`).join(" AND ")}
           AND ${this.readableSpaceObjectClause("from_so")}
           AND ${this.readableSpaceObjectClause("to_so")}
         ORDER BY nl.created_at DESC, nl.id DESC`,
@@ -3276,13 +3560,15 @@ export class PgKnowledgeRepository {
    * all gate on this row's existence, so a caller cannot mutate a note it
    * cannot see.
    */
-  private async getNoteRow(identity: SpaceUserIdentity, noteId: string): Promise<WithAccessLevel<NoteRow> | null> {
+  private async getNoteRow(identity: SpaceUserIdentity, noteId: string, personal = false): Promise<WithAccessLevel<NoteRow> | null> {
     const result = await this.db.query<WithAccessLevel<NoteRow>>(
       `SELECT ${noteColumnsWithAccess("$3")}
          FROM ${NOTE_FROM}
          ${notePlacementsJoin("$3")}
         WHERE n.object_id = $1 AND n.space_id = $2
-          AND ${contentReadSql("space_object", "so", "$3")}`,
+          AND ${contentReadSql("space_object", "so", "$3", { includeOversight: !personal })}
+          ${personal ? `AND (${contentAccessLevelSql({ definition: contentResourceDefinition("space_object")!, alias: "so",
+            userExpr: "$3", includeOversight: false })}) = 'full'` : ""}`,
       [noteId, identity.spaceId, identity.userId],
     );
     const row = result.rows[0];
@@ -3406,6 +3692,13 @@ export class PgKnowledgeRepository {
   }
 }
 
+function myNotesFolder(row: NoteCollectionRow, projectId: string | null, parentId: string | null): MyNotesFolder {
+  return {
+    id: row.id, space_id: row.space_id, name: row.name, parent_id: parentId,
+    project_id: projectId, sort_order: Number(row.sort_order),
+  };
+}
+
 /**
  * The membership join exists only to answer "is this note in *that* folder,
  * and where in its order" — a single collection, so it contributes at most
@@ -3414,15 +3707,26 @@ export class PgKnowledgeRepository {
  * disagree for any note filed in two folders.
  */
 function noteMembershipJoin(filters: NoteListFilters): string {
-  return filters.collectionId
+  const personal = filters.personalPlacement ? `
+    LEFT JOIN note_collection_items personal_native
+      ON personal_native.note_id = n.object_id AND personal_native.space_id = n.space_id
+      AND personal_native.collection_id = $3
+    CROSS JOIN LATERAL (
+      SELECT CASE WHEN ($4::jsonb -> n.object_id ->> 'removed')::boolean IS TRUE THEN NULL
+        ELSE COALESCE(($4::jsonb -> n.object_id ->> 'position')::double precision, personal_native.sort_order)
+        END AS rank
+    ) personal_position` : "";
+  return personal + (filters.collectionId
     ? `LEFT JOIN note_collection_items nci_filter
          ON nci_filter.note_id = n.object_id
         AND nci_filter.space_id = n.space_id`
-    : "";
+    : "");
 }
 
 /** The Note list's order: a folder's own order, shared review Notes first, then newest. */
 function noteListOrder(filters: NoteListFilters): string {
+  if (filters.personalPage) return `${filters.personalPlacement ? "personal_position.rank ASC," : ""}
+    so.updated_at DESC, n.object_id COLLATE "C" DESC`;
   return `${filters.collectionId ? "nci_filter.sort_order ASC," : ""}
           ${filters.reviewSharedNotes ? "(n.project_role IS NOT NULL AND n.role_project_id = so.primary_project_id) DESC NULLS LAST," : ""}
           so.updated_at DESC, n.object_id DESC`;
@@ -3440,12 +3744,44 @@ function buildNoteScope(
   };
   // The list uses the same content gate as `getNoteRow`. A list that returns
   // what a detail read refuses would publish every note in the Space.
-  clauses.push(contentReadSql("space_object", "so", add(identity.userId)));
-  clauses.push(filters.status ? `n.status = ${add(filters.status)}` : "n.status <> 'deleted'");
+  clauses.push(contentReadSql("space_object", "so", add(identity.userId), { includeOversight: !filters.personalPage }));
+  if (filters.personalPlacement) {
+    params.push(filters.personalPlacement.folder, JSON.stringify(filters.personalPlacement.entries));
+    clauses.push("personal_position.rank IS NOT NULL");
+  }
+  const personal = filters.personalPage;
+  if (!personal?.lookup) clauses.push(filters.status ? `n.status = ${add(filters.status)}` : "n.status <> 'deleted'");
+  if (personal) clauses.push(`(${contentAccessLevelSql({
+    definition: contentResourceDefinition("space_object")!, alias: "so", userExpr: "$2", includeOversight: false,
+  })}) = 'full'`);
+  if (personal?.view === "recent") clauses.push("so.updated_at >= now() - interval '30 days'");
+  if (personal?.tag) {
+    const tag = personal.tag.replace(/^#/, "");
+    clauses.push(bodyMatchSql("n.plain_text", add(`%#${escapeLikePattern(tag)}%`), "$2"));
+    clauses.push(`n.plain_text ~* ${add(`(^|[^[:alnum:]_#-])#${tag}([^[:alnum:]_-]|$)`)}`);
+  }
+  if (personal?.starred) clauses.push(`n.object_id = ANY(${add(personal.starred)}::varchar[])`);
+  if (personal?.before) {
+    const date = `(so.updated_at, n.object_id COLLATE "C") < (${add(personal.before)}::timestamptz, ${add(personal.after_id)}::varchar)`;
+    if (personal.after_rank !== undefined && filters.personalPlacement) {
+      const rank = add(personal.after_rank);
+      clauses.push(`(personal_position.rank > ${rank} OR (personal_position.rank = ${rank} AND ${date}))`);
+    } else clauses.push(date);
+  }
   const projectScope = filters.projectId ? `so.primary_project_id = ${add(filters.projectId)}` : null;
   const combineProjectAndPlacements = projectScope && filters.includeProjectNotes && filters.collectionIds?.length;
   if (projectScope && !combineProjectAndPlacements) clauses.push(projectScope);
   if (filters.reviewSharedNotes) clauses.push("so.visibility = 'space_shared'");
+  if (filters.recallAudience) {
+    if (!projectScope) clauses.push("so.primary_project_id IS NULL AND so.visibility='private' AND so.owner_user_id=$2");
+    const audience = add(filters.recallAudience);
+    const level = contentAccessLevelSql({
+      definition: contentResourceDefinition("space_object")!, alias: "so",
+      userExpr: "reader.user_id", includeOversight: false,
+    });
+    clauses.push(`NOT EXISTS (SELECT 1 FROM unnest(${audience}::varchar[]) AS reader(user_id)
+      WHERE (${level}) IS DISTINCT FROM 'full')`);
+  }
   if (filters.collectionId) {
     clauses.push(`nci_filter.collection_id = ${add(filters.collectionId)}`);
     clauses.push(noteCollectionReadableSql("nci_filter.collection_id", "nci_filter.space_id", "$2"));

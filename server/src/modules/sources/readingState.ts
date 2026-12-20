@@ -60,6 +60,17 @@ export class SourceItemUserStateStore {
       ],
     );
   }
+  /** Sets the star. `favorited_at` dates the current star (a false→true change) and is cleared on unstarring; other
+   * state writes never move it, so it is the star's own time (recommendation evidence after a reset reads it). */
+  async setFavorite(identity: SpaceUserIdentity, itemId: string, favorite: boolean): Promise<void> {
+    await this.db.query(
+      `INSERT INTO source_item_user_states(id,space_id,source_item_id,user_id,favorite,favorited_at,created_at,updated_at)
+       VALUES($1,$2,$3,$4,$5,CASE WHEN $5::boolean THEN now() END,now(),now())
+       ON CONFLICT(space_id,source_item_id,user_id) DO UPDATE SET favorite=excluded.favorite,
+         favorited_at=CASE WHEN NOT excluded.favorite THEN NULL WHEN source_item_user_states.favorite THEN source_item_user_states.favorited_at ELSE now() END,
+         updated_at=now()`,
+      [randomUUID(), identity.spaceId, itemId, identity.userId, favorite]);
+  }
 }
 
 export class SourceReadingStateService {

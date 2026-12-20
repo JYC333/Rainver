@@ -13,9 +13,9 @@ import { enforce } from '../../policy/service.js';
 import { loadActionRegistry } from '../../policy/actionRegistry.js';
 import { sessionActor, assertCurrentActor, assertOperationGrant } from './actor.js';
 import { reserve, reconcile, canonical, fingerprint, requestScope, type RequestRow } from './repository.js';
-import { OperationError, OperationBusinessError, hidden } from './errors.js';
+import { OperationError, OperationBusinessError, hidden, policyDenied } from './errors.js';
 import type { OperationRegistration,ResolvedOperation } from './types.js';
-import { gmailDerivedPolicyRefusal, registeredPolicyRequest } from './registrationSteps.js';
+import { registeredPolicyRequest } from './registrationSteps.js';
 type LinkedRequest = RequestRow & {
   principal_kind: string;
   principal_id: string;
@@ -118,10 +118,8 @@ export function operationProposalDecisionHooks(config: ServerConfig, registratio
         await assertOperationGrant(port.db, frozen.actor, item.definition.id);
         resolved = await runOperationWork(()=>item.resolve(port.db, frozen.input, frozen.actor));
         await runOperationWork(()=>item.authorize(port.db, frozen.input, frozen.actor,resolved));
-        // The submission's own policy request, rebuilt for the frozen requester in this applying transaction:
-        // its sensitive-read egress facts come from the requester's Run as recorded now (never from the payload),
-        // and the grants admitting a Gmail-derived write are locked here until the approved effect commits.
-        request = await registeredPolicyRequest(port.db, item, frozen.input, frozen.actor, resolved, {space: row.space_id, metadata: {}});
+        // The submission's own policy request, rebuilt for the frozen requester in this applying transaction.
+        request = registeredPolicyRequest(item, frozen.input, frozen.actor, resolved, {space: row.space_id, metadata: {}});
         const proposal = (await db.query<{
           payload_json: unknown;
         }>('SELECT payload_json FROM proposals WHERE id=$1 AND space_id=$2', [id, row.space_id])).rows[0];
@@ -137,16 +135,7 @@ export function operationProposalDecisionHooks(config: ServerConfig, registratio
         ...config,
         auditTransaction: db
       }, await loadActionRegistry(config), {...request, proposal_id: id}, satisfied);
-      // A share revoked (or another restriction recorded) since submission: nothing applies, the request fails with
-      // the same public refusal its submission would now get, and the Proposal is decided as superseded.
-      const refusal = gmailDerivedPolicyRefusal(item.definition.id, frozen.actor, request, policy.decision);
-      if (refusal) {
-        if (policy.status === 'error' || !policy.policy_decision_record_id) throw new OperationError('operation_audit_unavailable', 503, true);
-        const body = refusal.body(randomUUID());
-        await db.query("UPDATE operation_idempotency SET state='failed',result_json=$2::jsonb,http_status=$3,terminal_at=now() WHERE id=$1 AND state='pending_approval'", [row.id, JSON.stringify(body), refusal.httpStatus]);
-        return {result_type: 'operation_failure', result: body as unknown as Record<string, unknown>, finalStatus: 'superseded'};
-      }
-      if (policy.decision?.decision === 'deny') throw hidden();
+      if (policy.decision?.decision === 'deny') throw policyDenied(policy.decision);
       if (policy.status === 'error' || !policy.policy_decision_record_id) throw new OperationError('operation_audit_unavailable', 503, true);
       if (policy.status !== 'allow') throw hidden();
       await db.query('SAVEPOINT operation_approved_work');

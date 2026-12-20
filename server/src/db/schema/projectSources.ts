@@ -111,3 +111,44 @@ export const projectSourceItemLinks = pgTable("project_source_item_links", {
 	unique("uq_project_source_item_links_binding_item").on(table.projectSourceBindingId, table.projectId, table.sourceItemId, table.spaceId),
 	check("ck_project_source_item_links_status", sql`(status)::text = ANY (ARRAY[('active'::character varying)::text, ('archived'::character varying)::text])`),
 ]);
+
+/**
+ * A person's private association of their own Library item with a Project they read
+ * (`sources/libraryLinks/`, `.agent/modules/library.md` "Saving links from a conversation").
+ *
+ * The item stays the person's personal original (`project_id` NULL); this row only lets that person find it in
+ * the Project's Reading as well. It is consulted solely with the row's own `user_id` as the reader, so it never
+ * reaches another member, a Project-wide synthesis or a shared copy, and it widens no access: a reader who loses
+ * the Project stops seeing it there but keeps their personal item.
+ */
+export const sourceItemPrivateProjectLinks = pgTable("source_item_private_project_links", {
+	id: varchar({ length: 36 }).primaryKey().notNull(),
+	spaceId: varchar("space_id", { length: 36 }).notNull(),
+	projectId: varchar("project_id", { length: 36 }).notNull(),
+	sourceItemId: varchar("source_item_id", { length: 36 }).notNull(),
+	userId: varchar("user_id", { length: 36 }).notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
+}, (table): PgTableExtraConfigValue[] => [
+	unique("uq_source_item_private_project_links_user_item_project").on(table.spaceId, table.userId, table.sourceItemId, table.projectId),
+	index("ix_source_item_private_project_links_project_user").using("btree", table.spaceId.asc().nullsLast(), table.projectId.asc().nullsLast(), table.userId.asc().nullsLast()),
+	foreignKey({
+		columns: [table.spaceId],
+		foreignColumns: [spaces.id],
+		name: "source_item_private_project_links_space_id_fkey",
+	}).onDelete("cascade"),
+	foreignKey({
+		columns: [table.projectId, table.spaceId],
+		foreignColumns: [projects.id, projects.spaceId],
+		name: "source_item_private_project_links_project_id_fkey",
+	}).onDelete("cascade"),
+	foreignKey({
+		columns: [table.sourceItemId, table.spaceId],
+		foreignColumns: [sourceItems.id, sourceItems.spaceId],
+		name: "source_item_private_project_links_source_item_id_fkey",
+	}).onDelete("cascade"),
+	foreignKey({
+		columns: [table.userId],
+		foreignColumns: [users.id],
+		name: "source_item_private_project_links_user_id_fkey",
+	}).onDelete("cascade"),
+]);

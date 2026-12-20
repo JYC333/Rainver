@@ -70,7 +70,6 @@ export const projectsApi = {
   members: (id: string) => get<ProjectMember[]>(`/projects/${encodeURIComponent(id)}/members`),
   addMember: async (id: string, body: ProjectMemberInput,key:string=crypto.randomUUID()) => {
     const receipt=await projectManagementCall('project.member.add',{...body,project_id:id},key);
-    if (receipt.pending_mailbox_approval) return {pending_mailbox_approval: true as const};
     const members=await get<ProjectMember[]>(`/projects/${encodeURIComponent(id)}/members`,{spaceId:receipt.space_id});
     const row=members.find(member=>member.id===receipt.id);if(!row)throw new Error('Project member no longer available');return row;
   },

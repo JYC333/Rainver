@@ -2,12 +2,11 @@
 
 A space-based, multi-user, agent-first system for personal, family, and small team use.
 The runtime target is **Linux / WSL / server + a browser UI**. Agent runs execute on a
-host daemon: on a **strict** host each Run gets its own rootless bubblewrap namespace with an
-explicit allowlist of binds, on a **trusted** (paired) host it runs natively. Risk level does not
-change containment for daemon Runs, and the `worktree` sandbox level is honoured by no daemon
-Run; git worktrees are used for Task branches only. One-shot Docker isolation is not wired into
-the current product path; a critical-risk CLI Run that requires it is refused instead of
-silently downgraded.
+host daemon. On a **strict** host each Run gets its own rootless bubblewrap namespace with an
+explicit bind allowlist. A **trusted** (paired) host normally runs Agents natively.
+Under normal routing, no current execution target meets the trust requirement for
+`high`- or `critical`-risk Agent Runs. The [`one_shot_docker` sandbox level](#sandbox-architecture)
+adds no isolation.
 PostgreSQL is the only supported server database.
 
 ## Concept
@@ -19,7 +18,7 @@ One deployment instance
   └── Team Space
 ```
 
-Each space has its own users, workspaces, memories, permissions, agents, and tool access.
+An account can belong to multiple Spaces. Each Space manages its own membership and permissions.
 
 ## Repository Layout
 
@@ -39,20 +38,22 @@ rainver/
 │   └── protocol/     # Wire contract types — single public entry point
 ├── catalog/          # Built-in system definitions
 │   ├── agent_roles/
-│   └── capabilities/
-├── plugins/official/ # Official optional plugins (installed via PluginHost)
+│   └── capabilities/ # capability.yaml manifests for read-only diagnostics
+├── plugins/official/ # Bundled official plugins (activated by PluginHost)
 │   ├── diary/
-│   └── finance_ledger/
+│   ├── finance_ledger/
+│   └── phd_application/
 ├── apps/web/         # React/Vite web frontend (PWA)
-├── deployer/         # Host-side deployer (holds the Docker socket; spawns sandbox containers)
-└── sandbox/          # Dockerfile for the agent execution sandbox image
+├── deployer/         # Privileged sidecar that polls for deployment jobs and runs updates
+└── sandbox/          # Dockerfile for sandbox-runner, the long-lived built-in execution Host
 ```
 
 Runtime data (DB, config, secrets, logs, workspaces, sandboxes) never lives in the repo.
 It lives under a host-side parent `RAINVER_ROOT` (default `~/.rainver-data`), one mode root per
-environment: `$RAINVER_ROOT/dev`, `$RAINVER_ROOT/test`, `$RAINVER_ROOT/prod`. Each mode root
-is bind-mounted into the containers as `RAINVER_HOME=/rainver`; the deployer sidecar is the
-exception and mounts it at its host path, because it hands those paths to Compose.
+environment: `$RAINVER_ROOT/dev`, `$RAINVER_ROOT/test`, `$RAINVER_ROOT/prod`. Compose mounts
+the mode root at `RAINVER_HOME=/rainver` in `server` and at its original host path in `deployer`
+so Compose can resolve host paths during updates. `sandbox-runner` mounts only `workspaces/`,
+`cache/builtin-host/` (read-only) and `cache/host-daemon/` from that root under `/runner/`.
 Local DB/system scripts use the same compose/env path as `ops/scripts/start.sh`: mode validation,
 `$RAINVER_ROOT/<mode>`, `$RAINVER_ROOT/<mode>/.env`, `RAINVER_MODE_ROOT`, compose project,
 and `docker compose --env-file ...` are centralized in `ops/scripts/lib/local-compose.sh`.
@@ -62,15 +63,40 @@ The local PostgreSQL containers use stable names: `rainver-dev-postgres`,
 ## Quick Start
 
 ```bash
-# 1. Start everything (creates ~/.rainver-data/dev/ and .env from template on first run)
-./ops/scripts/start.sh
-
-# 2. Add a model provider in the app
-#    Open the web app → Providers and paste your API key (stored encrypted; never in .env).
-#    ~/.rainver-data/dev/.env holds infra-only settings (e.g. POSTGRES_PASSWORD for --prod).
+# From the repository root, start the dev stack with Docker Compose.
+./ops/scripts/start.sh --dev --detach
 ```
 
-`start.sh` builds the dev images on first run, then starts frontend + server + sandbox-runner + deployer via Docker Compose. Data lives under **`~/.rainver-data/<mode>/`** (default mode `dev`). Browser API traffic reaches the TypeScript server through the frontend proxy.
+On first run, `start.sh` builds the dev images and starts the services in the
+background with `--detach`. Dev can start without `INSTANCE_ADMIN_EMAIL`, but
+the first registration requires it.
+
+1. For both new and existing instances, open `$RAINVER_ROOT/dev/.env` (default
+   `~/.rainver-data/dev/.env`). The script copies [the dev template](ops/env/.env.dev.example)
+   only if the file is missing. Edit the file in place to preserve existing settings
+   and secrets.
+2. For the default dev address, make sure the file contains an active
+   `PUBLIC_BASE_URL=http://localhost:3000` line. Uncomment it in a fresh copy.
+   If you use a custom address, keep or set `PUBLIC_BASE_URL` to the exact browser
+   origin (scheme, host and port, without a path). If unset, the server defaults
+   to `http://localhost:5173` and rejects registration POSTs with a different `Origin`.
+   For a private reverse proxy that forwards a custom hostname to Vite, also set
+   `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` in the same file to that one hostname
+   without scheme or port. The dev command in step 4 recreates the changed frontend.
+3. Before the first registration, uncomment or add `INSTANCE_ADMIN_EMAIL` and
+   set it to your own address (for example, `INSTANCE_ADMIN_EMAIL=owner@example.com`).
+4. If you changed any of these settings after startup, rerun `./ops/scripts/start.sh --dev --detach`
+   to apply the settings. The script regenerates `.server.env` and `.deployer.env`.
+   Leave those files and the tracked template untouched.
+5. Open [http://localhost:3000](http://localhost:3000) or the custom address
+   you set in `PUBLIC_BASE_URL`.
+   For the first account, choose **Set up administrator account** on the sign-in
+   page and register with the same email address and a password.
+6. To add a model provider, enter its API key under **Providers** in the app.
+   Rainver stores it encrypted. Keep provider keys out of `.env` and shell or CLI
+   environments.
+
+The frontend proxies browser API requests to the TypeScript server.
 
 ```
 Web UI:           http://localhost:3000   # Docker maps container 5173 → host 3000 (dev compose)
@@ -78,6 +104,9 @@ API:              http://localhost:3000/api/v1   # server entrypoint
 ```
 
 ### Options
+
+For either production install below, [configure the browser origin](#production-browser-origin)
+before signing in or registering, even at the default address.
 
 ```bash
 ./ops/scripts/start.sh           # Docker Compose — dev (default)
@@ -107,12 +136,9 @@ rainver stop                # stop the stack; keep data and containers
 rainver start               # start the existing containers
 rainver restart             # restart the stack without pulling images
 rainver restart server      # restart just the server
-rainver update              # fetch the current release, back up/migrate, and start
+rainver update              # deploy the latest stable bundle and run migrations
 rainver version             # installed bundle commit
 ```
-
-`start` and `restart` keep the installed image. Use `update` for a new release;
-it runs the verified standalone installer and the same production start path.
 
 The installer downloads a verified deployment bundle and calls `start.sh --prod`
 with the matching image commit. It updates the installed launcher after startup.
@@ -131,13 +157,40 @@ The bundle lives under `~/.local/share/rainver-prod`; instance data stays in
 another user, fix that specific directory on the host before retrying. Never
 recursively change ownership of PostgreSQL data.
 
-Production binds the web UI to `127.0.0.1:28400` and the provider proxy to
-`127.0.0.1:28421` by default, avoiding the development ports. Override
-`RAINVER_WEB_BIND`, `RAINVER_WEB_PORT`, `PROVIDER_PROXY_BIND`, or
-`PROVIDER_PROXY_PORT` in `$RAINVER_ROOT/prod/.env` when the deployment needs a
-different host mapping. Keep loopback binding for local WSL use. For domain access,
-use a TLS reverse proxy or tunnel and set `PUBLIC_BASE_URL` to the
-browser-facing origin.
+### Production browser origin
+
+Once setup creates `$RAINVER_ROOT/prod/.env` (default `~/.rainver-data/prod/.env`),
+edit it in place. Preserve the database password and other secrets. For the
+default address, uncomment or add **`PUBLIC_BASE_URL=http://localhost:28400`**.
+The [prod template](ops/env/.env.prod.example) comments it out. Without it the
+server falls back to `http://localhost:5173`, so the page can load while
+registration and sign-in POSTs from port 28400 get a 403.
+
+For a custom address, use the exact browser origin (scheme, hostname and
+non-default port, no path). Even `127.0.0.1` and `localhost` are different
+hosts. Production requires HTTPS for non-loopback origins. Use a private TLS
+reverse proxy or tunnel, for example `PUBLIC_BASE_URL=https://rainver.example`.
+The proxy can still forward to `127.0.0.1:28400`. Compose publishes the web UI
+there via `RAINVER_WEB_BIND` and `RAINVER_WEB_PORT`, independently of the browser
+origin. The provider proxy has its own mapping (`PROVIDER_PROXY_BIND` and
+`PROVIDER_PROXY_PORT`, default `127.0.0.1:28421`). Keep loopback bindings for
+local WSL use.
+
+**After an edit, check the target release before redeploying.** `rainver start`
+and `rainver restart` reuse containers and cannot apply the change. Both paths
+below regenerate `.server.env` and `.deployer.env` (leave them untouched), pull
+images, back up the database before applying pending migrations, and recreate
+changed containers. Following a channel can upgrade the instance.
+
+- **Checkout** — Check `RAINVER_IMAGE_TAG` in `prod/.env` and the shell first.
+  An exported value takes precedence. Choose `stable` (default), `edge`, or
+  `sha-<commit>` to pin a verified release. Then run
+  `./ops/scripts/start.sh --prod --detach` from the repo root.
+- **Standalone** — `rainver update` runs the installer for the latest stable bundle. To deploy
+  a specific release, first set `RAINVER_IMAGE_TAG=sha-<commit>` in the existing
+  `prod/.env`, then use `rainver update --sha <commit>` with the same 40-character
+  commit. Verify the running release before pinning. `rainver version` identifies
+  the installed bundle, which can differ from the running images after an in-app update.
 
 For Google login or Gmail authorization, register the corresponding callback URL
 with Google. The paths are `/api/v1/auth/callback/google` and
@@ -153,7 +206,9 @@ they leave already-running app stacks alone.
 
 ## Development
 
-Install all JavaScript dependencies once from the repository root:
+For local development, use Node.js 24 (`>=24 <25`). Corepack uses the pnpm
+version pinned by `packageManager` in the root [package.json](package.json).
+Run all commands below from the repository root.
 
 ```bash
 corepack enable
@@ -163,12 +218,15 @@ pnpm install --frozen-lockfile
 For server work:
 
 ```bash
-cd server
-pnpm run typecheck
-pnpm test
+pnpm --dir server run typecheck
+pnpm --dir server test
 ```
 
-Run explicit TS migrations through the ops wrapper:
+`start.sh` automatically applies pending committed migrations from
+[`server/migrations/`](server/migrations/) before starting the app services.
+It never generates migrations. You can also apply migrations manually to the
+dev database with the command below. If a pending maintenance migration requires
+downtime, both normal startup and this command stop before applying any migrations.
 
 ```bash
 ./ops/scripts/db/migrate.sh --mode dev
@@ -181,34 +239,51 @@ Desktop support is not part of the current product. Do not reimplement the backe
 
 ## Sandbox Architecture
 
-LLM agents can execute arbitrary shell commands. To protect the host:
+Compose runs the built-in **strict Host** daemon in the long-lived `sandbox-runner` container.
+For each Run the daemon creates a fresh rootless bubblewrap mount/PID namespace with an
+explicit bind allowlist (`packages/host-daemon/src/strictNamespace.ts`).
 
-- **Default — strict-host namespace**: on a strict host the daemon wraps every Run in a rootless
-  bubblewrap mount/PID namespace (`packages/host-daemon/src/strictNamespace.ts`) that exposes only
-  an explicit bind allowlist; a trusted paired host spawns natively. Risk level does not narrow
-  this, and the `worktree` sandbox level is recorded but honoured by no daemon Run (git worktrees
-  exist only for Task branches).
-- **High-risk — one-shot Docker**: runs that require `one_shot_docker` isolation are refused
-  until that product path is implemented. The sandbox image assets exist, but the app must not
-  present Docker isolation as active protection for high/critical-risk runs.
+A **trusted paired Host** normally executes commands natively with the local user's permissions.
+When a Run requires read-only workspace access, the daemon must enforce it with bubblewrap
+or refuse the Run.
 
-The **server does not mount the Docker socket** and does not spawn host containers directly.
-The privileged **deployer** sidecar has `/var/run/docker.sock` and a read-only `ops/`
-mount, but its Unix socket is private to that container. The server and agent runtimes cannot
-reach it. One-shot Docker sandbox execution remains unimplemented and fail-closed.
+Risk level does not change daemon containment. Git worktrees separate changes, but the
+`worktree` sandbox level provides no additional isolation. The `one_shot_docker` level
+neither starts a per-Run container nor adds isolation.
+
+For a `critical`-risk local CLI Run, the router requires the adapter to declare
+`supports_one_shot_docker`. Some built-in CLI adapters declare support. ACP registry
+adapters do not. When a vendor CLI Run requires this level, preparation fails if
+the adapter lacks that declaration.
+
+The router checks [effective trust](.agent/architecture/ROUTING.md#effective-trust)
+separately. Both `high`- and `critical`-risk Agent Runs require `high` trust.
+Current execution targets reach at most `medium`, so normal routing finds no
+eligible candidate for either risk level.
+
+In Compose, only the privileged **deployer** sidecar mounts `/var/run/docker.sock`. It mounts `ops/`
+read-only. Its [update script](deployer/scripts/update.sh) runs only on production
+instances and can recreate `server`, `frontend` and `sandbox-runner`.
+Neither `server` nor `sandbox-runner` can reach the deployer's private Unix socket or the Docker socket.
 
 See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full threat analysis.
 
 ## Authentication
 
 The server uses email/password and optional Google sign-in through Better Auth.
-The first account must match `INSTANCE_ADMIN_EMAIL`; later accounts require a
-Space invitation. The same invitation lets an existing account join that Space
-when signed in; a signed-out account must sign in and reopen the original link.
-There is no open signup. Set `BETTER_AUTH_SECRET` (generated
-by the ops scripts) and optionally `GOOGLE_CLIENT_ID` /
-`GOOGLE_CLIENT_SECRET`. Password recovery is currently an instance-admin
-manual-copy link flow; `pnpm --dir server auth:recovery` is the local sole-admin
+The first account's email must match `INSTANCE_ADMIN_EMAIL` after trimming whitespace
+and lowercasing. There is no open signup. Later registrations require a valid,
+unexpired invitation for the registering email address.
+
+- An **instance invitation** creates an account and its Personal Space without
+  granting instance administrator rights or membership in any shared Space.
+- A **Space invitation** also adds the new account to the inviting Space.
+  Existing users must sign in with the account whose email matches the invitation.
+  If signed out, sign in and reopen the original link.
+
+The ops scripts generate `BETTER_AUTH_SECRET`. For optional Google sign-in,
+set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Password recovery is currently
+an instance-admin manual-copy link flow; `pnpm --dir server auth:recovery` is the local sole-admin
 recovery command. Do not add a second token issuer or change registration or recovery semantics.
 Persisted API keys are feature-gated and not enabled in the current build.
 
@@ -216,25 +291,23 @@ Persisted API keys are feature-gated and not enabled in the current build.
 
 | Term | Meaning |
 |------|---------|
-| Space | Personal / family / team container; every record is scoped by `space_id` |
-| User | A person, may belong to multiple spaces |
-| Workspace | A project, repo, or knowledge area within a space |
-| Memory | Scoped long-term information; written only via proposal → approval workflow |
-| Capability | Code-defined skill registered via `capability.yaml` manifest |
-| Sandbox | Per-run isolation by the host daemon (strict-host namespace; trusted hosts run natively); `worktree` is not honoured for daemon Runs; one-shot Docker-required runs are refused |
-| Agent runtime | Agent Runtime Profile selects an implemented ACP runtime: OpenCode, Claude Code, or Codex CLI. Bounded server-side model calls use the ProviderTask path, not an Agent runtime. |
+| Space | An isolation boundary for personal, family, or team data. Core entities carry a `space_id`. |
+| User | An instance account with a role in each Space it belongs to |
+| Workspace | The working directory a Run uses on a Host, such as a registered Project Folder location, an isolated Git worktree, or a daemon-managed directory |
+| Memory | Scoped long-term knowledge. Only the Memory applier writes entries. [ADR 0003](.agent/decisions/0003-memory-proposal-flow.md#decision) defines when Agent writes need approval and when they can be applied directly. |
+| Skill | Procedural instructions an Agent can follow. Rainver reads `capability.yaml` only for diagnostics and never executes it or registers it as a Skill. |
+| Sandbox | The long-lived `sandbox-runner` isolates each Run with bubblewrap. Trusted paired Hosts normally run natively. The [`one_shot_docker`](#sandbox-architecture) level starts no container and adds no isolation. |
+| Agent runtime | An Agent Runtime Profile selects a built-in ACP runtime (OpenCode, Claude Code or Codex CLI) or a supported ACP registry adapter enabled by an instance admin. Dispatch requires a Host installation and support for isolating each Agent's runtime state. Bounded server-side model calls use the separate ProviderTask path. |
 
 ## Built-in Templates
 
-No concrete agents are seeded. Built-in behavior comes from system **Agent Roles**
-(reusable factories, seeded once globally); a concrete Agent is created on demand via
-copy-on-create, and runtime always loads config from its `AgentVersion` — never a template.
+Rainver reads **Agent Roles** directly from [`catalog/agent_roles/<key>/role.yaml`](catalog/agent_roles/).
+Creating an Agent from a role copies its behavior and constraints into an immutable
+`AgentVersion`. Later role edits do not change that copy. Agent Runs use the selected
+[`AgentRuntimeProfile`](.agent/architecture/AGENT_RUNTIME_AUTHORITY.md) for deployment
+(runtime, Host, workspace and backend).
 
-There is no `general_chat` template and no DirectChat — chat is the per-space **system-managed
-default Assistant** (`agent_kind=system_assistant`), minted from the internal `personal_assistant`
-seed spec. That seed spec is `visibility=system_internal`: hidden from the public Role Library
-and not user-instantiable (at most one active Assistant per space). The reusable specialized
-templates below are the public library:
+The global Role Library offers five public roles.
 
 | Template | Category | Purpose |
 |----------|----------|---------|
@@ -244,19 +317,34 @@ templates below are the public library:
 | `research_reader` | research | Reads selected sources only (no web search/crawl); summaries, questions, knowledge proposals |
 | `coding_reviewer` | workspace | Read-only review/report outputs; no file write, shell, or patch apply |
 
+`phd_application.assistant` is available only in active Projects you can read where
+the installed plugin is enabled for you and bound to the Project. Project writers
+can set it up in **Applications**. Creating a PhD Application Project provisions it automatically.
+
+Rainver manages system Assistants from the internal `personal_assistant` seed
+(`system_internal`), which users cannot browse or instantiate. A Space can have
+at most one active Space-level `system_assistant` plus one per Project. Opening a
+Room's first Conversation draft creates or reuses the Project's Assistant as Room manager.
+
+Reconciliation creates a new version for a changed seed only when the current
+version has `follows_seed_key = personal_assistant`. It marks an unmarked version
+only on an exact match and leaves divergent versions alone.
+
 Memory reflection of a conversation is also exposed as the `session.reflect`
 operation (`reflectSession`, `POST /api/v1/sessions/:sessionId/reflect`).
 
 ## Official Plugins
 
-Beyond the core product, optional feature packages ship as **official plugins** — installed
-and enabled per space through the `PluginHost` control plane, each bringing its own backend
-module, frontend page, and migrations:
+The instance administrator installs bundled official plugins offline. Space owners and
+admins can open **Space Settings → Optional Modules → Manage Modules** after installation.
 
-| Plugin | Purpose |
-|--------|---------|
-| `diary` | Personal journaling |
-| `finance_ledger` | Personal finance / ledger tracking |
+| Plugin | Enablement scope | Where to open it once enabled |
+|--------|------------------|------------------|
+| `diary` | Your account across Spaces | **Diary** in the desktop rail or mobile **More** menu |
+| `finance_ledger` | Current Space | **Finance** in the desktop rail or mobile **More** menu |
+| `phd_application` | Current Space, with a binding for each Project | **Applications** in the Project navigation once the package is bound in **Project settings** and the viewer can read the Project |
+
+See [Official Optional Modules](.agent/architecture/OFFICIAL_OPTIONAL_MODULES.md) for installation and Project binding details.
 
 ## Documentation
 

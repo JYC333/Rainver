@@ -54,6 +54,10 @@ import { NO_STORE_CACHE_CONTROL } from "../src/gateway/cacheControl.js";
 import { PgRunToolIdentityRepository } from "../src/modules/runs/runToolIdentityRepository.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { runEventToOut } from "../src/modules/runs/runReadModel.js";
+import {
+  UNOBSERVABLE_LEGACY_RUN, UNOBSERVABLE_MODEL_USAGE, UNOBSERVABLE_RESUMED_SESSION, UNOBSERVABLE_SUMMARY_WITHHELD,
+  UNOBSERVABLE_VENDOR_PROMPT,
+} from "../src/modules/runtimeContext/contextTrace.js";
 import { persistRunContextTaint } from "../src/modules/runs/contextTaint.js";
 import { inlineReaderDocument, PgAnnotationRepository, PgCommentRepository, PgReaderRepository, prepareReaderFiles, ReaderFilePreparation } from "../src/modules/reader/repository.js";
 import { archiveDirectSession } from "../src/modules/sessions/deleteSession.js";
@@ -152,6 +156,15 @@ import { processUnclaimedDomainChangeEvents } from "../src/modules/knowledgeProm
 // function. These tests compare them on real PostgreSQL with synthetic data:
 // identity and Space, permission level, revocation, paging and fields, and
 // what the model channel may receive.
+/**
+ * A Run's trace and I/O carry the context trace's fixed disclosures (`{ code, note }`, the same text for every Run).
+ * Remove exactly those before scanning a response for a dropped param, so a `"note"` param still fails the scan.
+ */
+function withoutContextTraceDisclosures(body: string): string {
+  return [UNOBSERVABLE_VENDOR_PROMPT, UNOBSERVABLE_MODEL_USAGE, UNOBSERVABLE_RESUMED_SESSION, UNOBSERVABLE_LEGACY_RUN,
+    UNOBSERVABLE_SUMMARY_WITHHELD].reduce((text, disclosure) => text.replaceAll(JSON.stringify(disclosure), ""), body);
+}
+
 const db = useTestDatabase(import.meta.filename);
 const OWNER = randomUUID(), MEMBER = randomUUID();
 const HOME = randomUUID(), HOUSE = randomUUID();
@@ -17930,11 +17943,11 @@ describe("person reads shared by the browser and the personal Assistant (real Po
       for (const path of ["trace", "io"]) {
         const response = await app.inject({ url: `/api/v1/runs/${run.id}/${path}` });
         expect(response.statusCode, response.body).toBe(200);
-        expect(response.body).not.toMatch(/account_read_key|"view"|"note"|token=Synthetic/);
+        expect(withoutContextTraceDisclosures(response.body)).not.toMatch(/account_read_key|"view"|"note"|token=Synthetic/);
         for (const key of keys) expect(response.body).not.toContain(key);
       }
       const response = await app.inject({ url: "/api/v1/me/assistant" });
-      expect(response.body).not.toMatch(/account_read_key|"view"|"note"|token=Synthetic/);
+      expect(withoutContextTraceDisclosures(response.body)).not.toMatch(/account_read_key|"view"|"note"|token=Synthetic/);
       for (const key of keys) expect(response.body).not.toContain(key);
     } finally {
       __setAuthIdentityForTests(null);
@@ -18019,12 +18032,12 @@ describe("person reads shared by the browser and the personal Assistant (real Po
       for (const path of ["trace", "io"]) {
         const response = await app.inject({ url: `/api/v1/runs/${run.id}/${path}` });
         expect(response.statusCode, response.body).toBe(200);
-        expect(response.body).not.toMatch(leaks);
+        expect(withoutContextTraceDisclosures(response.body)).not.toMatch(leaks);
         for (const key of keys) expect(response.body).not.toContain(key);
       }
       const response = await app.inject({ url: "/api/v1/me/assistant" });
       expect(response.statusCode, response.body).toBe(200);
-      expect(response.body).not.toMatch(leaks);
+      expect(withoutContextTraceDisclosures(response.body)).not.toMatch(leaks);
       for (const key of keys) expect(response.body).not.toContain(key);
     } finally {
       __setAuthIdentityForTests(null);

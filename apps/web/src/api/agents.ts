@@ -1,3 +1,4 @@
+import type { RuntimeTrial, RuntimeTrialCheck, RuntimeTrialLeft, RuntimeTrialTarget, SpaceAgentRuntimeDefaultTarget } from '@rainver/protocol'
 import { sessionEpoch } from '../lib/sessionResidue'
 import type {
   AgentConfigUpdateBody,
@@ -23,6 +24,7 @@ import type {
   ContextReviewCycleResponse,
   ConversationBackendBinding,
   ConversationBackendCatalog,
+  ConversationBackendIdentity,
   ConversationRetryResponse,
   CreateAgentFromRoleBody,
   Page,
@@ -43,7 +45,7 @@ import { pollRead, READ_PENDING } from './pollRead'
 import { contentRequest } from './jobReads'
 import { commandReceipt, operationAt } from './operations'
 import type { RequestOptions } from './transport'
-import { ApiRequestError, get } from './transport'
+import { ApiRequestError, del, get, post } from './transport'
 import type {
   ConversationInputPart,
   MyAgentsPage,
@@ -100,6 +102,13 @@ export function writeBasisChanged(error:unknown):boolean{
   return metadata?.code===AGENT_WRITE_BASIS_CHANGED
 }
 
+/** The Agent a committed creation named, when only its read back failed. */
+export function createdAgentReceipt(error:unknown):{id:string;space_id:string}|null{
+  if(!commandSavedReadFailed(error))return null
+  const receipt=(error as {receipt?:{agent_id?:unknown;space_id?:unknown}}).receipt
+  return typeof receipt?.agent_id==='string'&&typeof receipt.space_id==='string'?{id:receipt.agent_id,space_id:receipt.space_id}:null
+}
+
 /** The Profile a committed Profile command named, when only its read back failed. */
 export function committedProfileId(error:unknown):string|null{
   if(!commandSavedReadFailed(error))return null
@@ -137,6 +146,18 @@ async function runtimeProfile(receipt:{agent_id:string;profile_id:string;space_i
   },{profile_id:receipt.profile_id},beforeRead)
 }
 
+/**
+ * What a trial is of: an Agent's source, or the source of an Agent being created in this Project (null: for the
+ * person). It names its Space, because a trial is read and stopped where it was started, not where the person is now.
+ */
+export type RuntimeTrialSubject = { spaceId: string | null } & ({ agentId: string; projectId?: undefined } | { agentId?: undefined; projectId: string | null })
+
+function runtimeTrialPath(subject: RuntimeTrialSubject, rest = '', params: Record<string, string> = {}): string {
+  const query = new URLSearchParams({ ...params, ...(subject.projectId && { project_id: subject.projectId }) }).toString()
+  return `/agents/${subject.agentId === undefined ? 'new' : encodeURIComponent(subject.agentId)}/runtime-trials${rest}${query && `?${query}`}`
+}
+const inTrialSpace = (subject: RuntimeTrialSubject, options: RequestOptions = {}): RequestOptions => ({ ...options, spaceId: subject.spaceId ?? undefined })
+
 export const agentsApi = {
   list: (params: Record<string, string> = {}, options: { spaceId?: string } = {}) =>
     get<AgentOut[]>('/agents?' + new URLSearchParams(params), { spaceId: options.spaceId }),
@@ -152,9 +173,10 @@ export const agentsApi = {
   getSystemAssistant: (projectId?: string | null) =>
     get<{ assistant: AgentOut | null }>(`/agents/system-assistant${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''}`),
   // One keyed command per call (no retries); the receipt names the Agent, then the current view is read.
-  create: async (data: AgentCreateBody, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('agent.create', data, key)
-    return get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id })
+  // `spaceId`: the Space it was first sent from. A key belongs to one Space, so asking again from another would not find it.
+  create: async (data: AgentCreateBody, key: string = crypto.randomUUID(), options: { spaceId?: string } = {}) => {
+    const receipt = await commandReceipt('agent.create', data, key, options)
+    return readAfterCommand(() => get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id }), receipt)
   },
   update: async (agentId: string, data: AgentUpdateBody, key: string = crypto.randomUUID(), beforeRead?: BeforeReadBack) => {
     const receipt = await commandReceipt('agent.update', { ...data, agent_id: agentId }, key)
@@ -165,7 +187,24 @@ export const agentsApi = {
     definitionWrite(await commandReceipt('agent.config.update', { ...data, agent_id: agentId }, key), beforeRead),
   listRuntimeProfiles: (agentId: string, options: RequestOptions = {}) =>
     get<AgentRuntimeProfileOut[]>(`/agents/${agentId}/runtime-profiles`, options),
-  getSpaceRuntimeDefault: () => get<SpaceAgentRuntimeDefaultOut | null>('/agents/runtime-default'),
+  /** Free: reads what is already known about a model source. */
+  checkRuntimeTrial: (subject: RuntimeTrialSubject, target: RuntimeTrialTarget, options: RequestOptions = {}) => {
+    const { model, model_provider_id, ...rest } = target
+    return get<RuntimeTrialCheck>(runtimeTrialPath(subject, '/check', {
+      ...rest, ...(model_provider_id && { model_provider_id }), ...(model && { model }),
+    }), inTrialSpace(subject, options))
+  },
+  /** Sends a real message that may be charged; only ever on a person's press. */
+  startRuntimeTrial: (subject: RuntimeTrialSubject, target: RuntimeTrialTarget, fingerprint: string, holder: string) =>
+    post<RuntimeTrial>(runtimeTrialPath(subject), { target, fingerprint, holder }, inTrialSpace(subject)),
+  getRuntimeTrial: (subject: RuntimeTrialSubject, trialId: string, options: RequestOptions = {}) =>
+    get<RuntimeTrial>(runtimeTrialPath(subject, `/${encodeURIComponent(trialId)}`), inTrialSpace(subject, options)),
+  /** Stops it for good; with `holder`, only gives up that form's part, and it goes on while another form waits for it. */
+  stopRuntimeTrial: (subject: RuntimeTrialSubject, trialId: string, { holder, ...options }: { holder?: string; keepalive?: boolean } = {}) =>
+    del<RuntimeTrialLeft | null>(runtimeTrialPath(subject, `/${encodeURIComponent(trialId)}`, holder ? { holder } : {}), inTrialSpace(subject, options)),
+  /** What an Agent created now without its own source would run on, in that Space. */
+  getSpaceRuntimeDefaultTarget: (options: RequestOptions = {}) => get<SpaceAgentRuntimeDefaultTarget>('/agents/runtime-default/target', options),
+  getSpaceRuntimeDefault: (options: RequestOptions = {}) => get<SpaceAgentRuntimeDefaultOut | null>('/agents/runtime-default', options),
   setSpaceRuntimeDefault: async (data: SpaceAgentRuntimeDefaultWrite, key: string = crypto.randomUUID()) => {
     const receipt = await commandReceipt('agent.runtime_default.set', data, key)
     const value = await get<SpaceAgentRuntimeDefaultOut | null>('/agents/runtime-default', { spaceId: receipt.space_id })
@@ -186,11 +225,11 @@ export const agentsApi = {
   currentVersion: (agentId: string) => get<AgentVersionOut>(`/agents/${agentId}/current-version`),
   conversationBackends: (
     agentId: string,
-    options: RequestOptions & { sessionId?: string; projectId?: string } = {},
+    options: RequestOptions & { sessionId?: string; projectId?: string; catalog?: 'local' } = {},
   ) =>
     get<ConversationBackendCatalog>(
       `/agents/${agentId}/conversation-backends${options.sessionId
-        ? `?session_id=${encodeURIComponent(options.sessionId)}`
+        ? `?session_id=${encodeURIComponent(options.sessionId)}${options.catalog === 'local' ? '&catalog=local' : ''}`
         : options.projectId ? `?project_id=${encodeURIComponent(options.projectId)}` : ''}`,
       { spaceId: options.spaceId, signal: options.signal },
     ),
@@ -207,6 +246,22 @@ export const agentsApi = {
       // The command is already committed. Consumers must retry only readback.
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { settingsSaved: true })
     }
+  },
+  /** Moves a started conversation to the backend the person was shown; the caller reads the catalog back. */
+  adoptConversationBackend: async (
+    agentId: string,
+    data: { session_id: string; runtime_profile_id: string; adopt_backend: ConversationBackendIdentity },
+    options: RequestOptions = {},
+  ) => {
+    await commandReceipt('conversation.session_config.save', { ...data, agent_id: agentId }, options.idempotencyKey ?? crypto.randomUUID(), options)
+  },
+  /** Moves this conversation between its model service and OpenCode's free models. The caller reads the catalog back. */
+  switchConversationModelSource: async (
+    agentId: string,
+    data: { session_id: string; runtime_profile_id: string; model_source: { source: 'native_free' | 'service'; model: string; provider_id?: string } },
+    options: RequestOptions = {},
+  ) => {
+    await commandReceipt('conversation.session_config.save', { ...data, agent_id: agentId }, options.idempotencyKey ?? crypto.randomUUID(), options)
   },
   saveConversationQuotaAutoContinue: async (agentId: string, sessionId: string, enabled: boolean, options: RequestOptions = {}) => {
     await commandReceipt('conversation.session_config.save', {
@@ -276,9 +331,9 @@ export const agentRolesApi = {
     get<AgentRoleVersionOut[]>(`/agent-roles/${roleId}/versions`),
   getVersion: (roleId: string, versionId: string) =>
     get<AgentRoleVersionOut>(`/agent-roles/${roleId}/versions/${versionId}`),
-  createAgent: async (roleId: string, body: CreateAgentFromRoleBody = {}, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('agent.role.instantiate', { ...body, role_id: roleId }, key)
-    return get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id })
+  createAgent: async (roleId: string, body: CreateAgentFromRoleBody = {}, key: string = crypto.randomUUID(), options: { spaceId?: string } = {}) => {
+    const receipt = await commandReceipt('agent.role.instantiate', { ...body, role_id: roleId }, key, options)
+    return readAfterCommand(() => get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id }), receipt)
   },
 }
 

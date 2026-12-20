@@ -3,7 +3,9 @@
 ## Current fact
 - Schema: `cards`, `card_review_states`, `card_reviews` in
   `server/src/db/schema/cards.ts`. No server module and no runtime SQL.
-- Knowledge › Cards does not schedule reviews (`KnowledgeCardsPanel`).
+- Open **Cards** from the Knowledge header's section switcher (`/knowledge/cards`).
+  `KnowledgeCardsPanel` shows “Cards are coming soon” with no card list or review
+  controls.
   Standalone `/cards` is registered `enabled: false`, `visible: false`.
 - A separate `learning` HTTP module exists; the web client does not call
   `learningApi`. Project `/learning` redirects to Pulse.
@@ -37,7 +39,12 @@ share the item list, including the optional objective filter. A model row
 carries the item, its Project and objective where present, and the Knowledge
 anchor from the version stored on the item. The anchor must still match that
 version, be fully readable by the person, and pass Source read and destination
-consent. The browser still shows the person's authorized Learning items.
+consent. The HTTP routes return Learning items under the person's current read
+access. The Web personal Assistant can call these catalog entries through
+`personal.account.read`. When the conversation loads, the browser read card
+re-runs the read as the conversation owner only for reads with a retained
+selector that did not continue a model page. The generic renderer omits
+Learning item prompts and answers.
 
 Reuse / Dependency Check. The catalog entries reuse `LearningService` list
 methods, the Project ACL, shared Source lineage release, and the person-read

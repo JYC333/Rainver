@@ -10,7 +10,7 @@
  */
 export const INTERNAL_RUN_EVENT_METADATA = [
   "read_recorded_rows", "display_read_recorded_rows", "account_read_key", "notes_search_spaces", "model_spaces",
-  "delivered_task_events", "row_hint_projection",
+  "delivered_task_events", "row_hint_projection", "note_read_version", "note_inputs", "scoped_note_proof",
 ] as const;
 
 /** A Task history receipt's key for the work events its model page gave, by id (`INTERNAL_RUN_EVENT_METADATA`). */

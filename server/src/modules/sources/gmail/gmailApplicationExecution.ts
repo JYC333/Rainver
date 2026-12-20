@@ -405,8 +405,11 @@ export async function defaultApplicationExecution(db: Queryable, input: Applicat
 // ---------------------------------------------------------------------------
 
 interface CardRow { id: string; proposal_type: string; status: string; expired: boolean; owner_user_id: string | null; visibility: string; payload_json: unknown; revision: string }
-type Card = { row: CardRow; kind: "digest"; payload: GmailDigestProposalPayload; part: GmailDigestProposalPayload }
+type Card = { row: CardRow; kind: "digest"; payload: GmailDigestProposalPayload; part: GmailDigestProposalPayload | null }
   | { row: CardRow; kind: "setup"; payload: ReturnType<typeof GmailSetupProposalPayloadSchema.parse>; part: GmailDigestProposalPayload | null };
+
+/** The part whose Agent and model are chosen on the card: none on a card that changes only the schedule (ADR 0034 §1a). */
+const executionPart = (part: GmailDigestProposalPayload | null) => part && !part.schedule_only ? part : null;
 
 /** The owner's own application-update card (or combined card), or the hidden 404. */
 async function ownerCard(db: Queryable, actor: OperationActor, proposalId: string): Promise<Card> {
@@ -419,11 +422,11 @@ async function ownerCard(db: Queryable, actor: OperationActor, proposalId: strin
   if (row.proposal_type === "gmail_setup") {
     const payload = GmailSetupProposalPayloadSchema.safeParse(row.payload_json);
     if (!payload.success) throw hidden();
-    return { row, kind: "setup", payload: payload.data, part: payload.data.parts.find((part) => part.kind === "application") ?? null };
+    return { row, kind: "setup", payload: payload.data, part: executionPart(payload.data.parts.find((part) => part.kind === "application") ?? null) };
   }
   const payload = GmailDigestProposalPayloadSchema.safeParse(row.payload_json);
   if (!payload.success || payload.data.kind !== "application") throw hidden();
-  return { row, kind: "digest", payload: payload.data, part: payload.data };
+  return { row, kind: "digest", payload: payload.data, part: executionPart(payload.data) };
 }
 
 const pendingConflict = () => new OperationRefusal(409, "gmail", "This card was already decided or has expired. Ask for a new one in conversation.", { code: "gmail_card_not_pending" });
@@ -477,21 +480,21 @@ async function savedChoice(db: Queryable, scope: ApplicationExecutionScope, part
 }
 
 /**
- * Whether the card changes an existing automation: the one it was drafted against (`replaces_digest_id`, frozen with its
- * version); a card drafted before cards froze it says so while one is live for this mailbox and Project.
+ * Whether the card changes an existing automation: exactly the one it names (`replaces_digest_id`, frozen with its
+ * version). A card naming none is a new automation (ADR 0039 §3), also beside others of this mailbox and Project.
  */
-async function changesExisting(db: Queryable, part: GmailDigestProposalPayload): Promise<boolean> {
-  if (part.replaces_digest_id !== undefined) return part.replaces_digest_id !== null;
-  return (await db.query(`SELECT 1 FROM gmail_digests WHERE gmail_connection_id=$1 AND project_id=$2 AND kind='application' AND status<>'ended'`,
-    [part.connection_id, part.project_id])).rows.length > 0;
+async function changesExisting(_db: Queryable, part: GmailDigestProposalPayload): Promise<boolean> {
+  return part.replaces_digest_id != null;
 }
 
 /** The card's text for an application part as it stands, and for a combined card the whole card with that part. */
 async function cardSummaries(db: Queryable, card: Card, part: GmailDigestProposalPayload): Promise<{ part: string; card: string }> {
   const { applicationUpdatesCardSummary } = await import("./gmailApplicationUpdates.js");
+  const { applicationDailyCheck, sameDailyCheck } = await import("./gmailApplicationCatchUp.js");
   const partText = applicationUpdatesCardSummary({
-    mailbox_email: part.mailbox_email, effects: part.effects ?? [], include_sent: part.include_sent, project_contacts: part.project_contacts, binding: part.runtime_binding ?? null, change: await changesExisting(db, part), audience: part.audience ?? null,
-    recover_failed_delivery: part.recover_failed_delivery, backfill_count: part.backfill?.message_count,
+    mailbox_email: part.mailbox_email, effects: part.effects ?? [], include_sent: part.include_sent, project_contacts: part.project_contacts, correspondence_progress: part.correspondence_progress, binding: part.runtime_binding ?? null, change: await changesExisting(db, part), audience: part.audience ?? null,
+    recover_failed_delivery: part.recover_failed_delivery, backfill_count: part.backfill?.message_count, recheck: part.backfill?.recheck,
+    schedule: { check: applicationDailyCheck(part), changed: part.replaces_fallback_check !== undefined ? !sameDailyCheck(part.replaces_fallback_check, applicationDailyCheck(part)) : !part.replaces_digest_id && !!part.local_time },
   });
   if (card.kind === "digest") return { part: partText, card: partText };
   const { gmailSetupSummary } = await import("./gmailSetupProposal.js");

@@ -4,7 +4,7 @@ import { formatDate, formatDateTime } from '../../i18n/format'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams } from 'react-router-dom'
 import { useSpaceNavigate, SpaceLink as Link } from '../../core/spaceNav'
-import { ArrowLeft, ExternalLink, Pencil } from 'lucide-react'
+import { ArrowLeft, Pencil } from 'lucide-react'
 import { toast } from 'sonner'
 import { completedCommandData } from '../../api/operations'
 import { agentsApi, artifactsApi, boardsApi, tasksApi } from '../../api/client'
@@ -12,7 +12,7 @@ import { useSpace } from '../../contexts/SpaceContext'
 import { useMountedSession } from '../../hooks/useMountedSession'
 import { isAccountSwitch } from '../../api/transport'
 import { errMsg, isNotFoundError } from '../../lib/utils'
-import type { AgentOut, AgentRuntimeProfileOut, Board, PlanDetail, Task, TaskArtifact, TaskProposal, TaskRunCreateBody, TaskRunListItem } from '../../types/api'
+import type { AgentOut, AgentRuntimeProfileOut, Board, PlanDetail, Task, TaskArtifact, TaskProposal, TaskRunCreateBody } from '../../types/api'
 import { Card } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
 import { Badge, StatusBadge } from '../../components/ui/badge'
@@ -29,7 +29,7 @@ import SavedRefreshError from './SavedRefreshError'
 import TaskContractEditor from './TaskContractEditor'
 import TaskWorkTab from './TaskWorkTab'
 
-type TaskDetailTab = 'work' | 'overview' | 'runs' | 'artifacts' | 'proposals'
+type TaskDetailTab = 'work' | 'overview' | 'artifacts' | 'proposals'
 
 function JsonBlock({ value }: { value: unknown }) {
   if (value === undefined || value === null) return <span className="text-muted-foreground text-sm">—</span>
@@ -53,15 +53,13 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
   activeSpaceId: string | null
   activeSpaceName: string | null
 }) {
-  // Refresh formatted timestamps when the app language changes.
-  useAppTranslation()
+  const { t } = useAppTranslation()
   // Opened from a Project's Board, Back belongs to that Board: sending the
   // person to the cross-Project list would unmount the Project shell, which is
   // the thing opening the Task inside it was meant to preserve.
   const backTo = projectId ? `/projects/${projectId}/board` : '/tasks'
   const [savedReadFailed, setSavedReadFailed] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
-  const [runs, setRuns] = useState<TaskRunListItem[]>([])
   const [arts, setArts] = useState<TaskArtifact[]>([])
   const [props, setProps] = useState<TaskProposal[]>([])
   const [plan, setPlan] = useState<PlanDetail | null>(null)
@@ -116,7 +114,6 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
     }
     if (!activeSpaceId) {
       setTask(null)
-      setRuns([])
       setArts([])
       setProps([])
       setPlan(null)
@@ -127,12 +124,11 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
     }
     setLoading(true)
     try {
-      const [t, r, a, p, ag, boardPage, nextPlan] = await Promise.all([
+      const [nextTask, a, p, ag, boardPage, nextPlan] = await Promise.all([
         tasksApi.get(taskId),
         // The Task is the page; its side lists are not. One of them failing
         // is reported and leaves what was loaded, instead of replacing the
         // Task with "not found".
-        tasksApi.runs(taskId, { limit: '50' }).catch(reportSideLoad),
         tasksApi.artifacts(taskId, { limit: '50' }).catch(reportSideLoad),
         tasksApi.proposals(taskId, { limit: '50' }).catch(reportSideLoad),
         agentsApi.list({ limit: '50' }).catch(() => []),
@@ -141,8 +137,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
       ])
       if (!isCurrent()) return
       setSavedReadFailed(false)
-      setTask(t)
-      if (r) setRuns(r.items)
+      setTask(nextTask)
       if (a && artifactSnapshot === appliedArtifactRefresh.current) setArts(a.items)
       if (p) setProps(p.items)
       setAgents(ag)
@@ -186,9 +181,9 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
       setRuntimeProfiles(enabled)
       setDefaultRuntimeProfileId(fallback)
       setRuntimeProfilePick(fallback)
-      if (enabled.length === 0) setRuntimeProfileError('This Agent has no enabled Runtime Profile.')
+      if (enabled.length === 0) setRuntimeProfileError('profile_none')
     }).catch(() => {
-      if (current) setRuntimeProfileError('Runtime Profiles could not be loaded.')
+      if (current) setRuntimeProfileError('profile_failed')
     })
     return () => { current = false }
   }, [profileAgentId])
@@ -208,7 +203,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
       const aid = task.assigned_agent_id || agentPick || undefined
       if (aid) body.agent_id = aid
       await tasksApi.createRun(task.id, body)
-      toast.success('Queued run created')
+      toast.success(t('work_ui.task.started'))
       await reloadAfterWrite()
     } catch (e) {
       toast.error(errMsg(e))
@@ -220,16 +215,16 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
   async function askAgentToPlan() {
     if (!task || task.task_role !== 'source') return
     const agentId = task.assigned_agent_id || agentPick
-    if (!agentId) { toast.error('Select an agent for the planning Run'); return }
+    if (!agentId) { toast.error(t('work_ui.task.plan_select_agent')); return }
     setRequestingPlan(true)
     try {
-      const run = await tasksApi.requestPlan(task.id, {
+      await tasksApi.requestPlan(task.id, {
         agent_id: agentId,
         ...(runtimeProfilePick && runtimeProfilePick !== defaultRuntimeProfileId
           ? { runtime_profile_id: runtimeProfilePick }
           : {}),
       })
-      toast.success(`Planning Run queued: ${run.run_id.slice(0, 8)}…`)
+      toast.success(t('work_ui.task.plan_requested'))
       await reloadAfterWrite()
     } catch (error) {
       toast.error(errMsg(error))
@@ -344,10 +339,10 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
         <div className="flex flex-wrap gap-3 items-end pt-2">
           {needsAgentPick && (
             <div className="min-w-[200px]">
-              <Label className="text-xs">Agent for this run</Label>
+              <Label className="text-xs">{t('work_ui.task.agent')}</Label>
               <Select
                 value={agentPick}
-                options={[{ value: '', label: 'Select agent…' }, ...agentOptions]}
+                options={[{ value: '', label: t('work_ui.task.select_agent') }, ...agentOptions]}
                 onChange={setAgentPick}
               />
             </div>
@@ -357,25 +352,25 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
               Profile to choose between. */}
           {runtimeProfiles.length > 1 && (
             <div className="min-w-[240px]">
-              <Label className="text-xs">Runtime Profile</Label>
+              <Label className="text-xs">{t('work_ui.task.profile')}</Label>
               <Select
-                ariaLabel="Runtime Profile"
+                ariaLabel={t('work_ui.task.profile')}
                 value={runtimeProfilePick}
                 options={runtimeProfiles.map(profile => ({
                   value: profile.id,
-                  label: `${profile.name}${profile.is_default ? ' · default' : ''} · ${profile.runtime_key} · ${profile.backend_mode}`,
+                  label: `${profile.name}${profile.is_default ? ` · ${t('work_ui.task.profile_default')}` : ''} · ${profile.runtime_key} · ${profile.backend_mode}`,
                 }))}
                 onChange={setRuntimeProfilePick}
               />
             </div>
           )}
           <div className="min-w-[140px]">
-            <Label className="text-xs">Mode</Label>
+            <Label className="text-xs">{t('work_ui.task.mode')}</Label>
             <Select
               value={mode}
               options={[
-                { value: 'live', label: 'live' },
-                { value: 'dry_run', label: 'dry_run' },
+                { value: 'live', label: t('work_ui.task.mode_live') },
+                { value: 'dry_run', label: t('work_ui.task.mode_preview') },
               ]}
               onChange={value => setMode(value === 'dry_run' ? 'dry_run' : 'live')}
             />
@@ -384,23 +379,23 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
             onClick={createRun}
             disabled={creatingRun || (needsAgentPick && !agentPick)}
           >
-            {creatingRun ? 'Creating…' : 'Create queued run'}
+            {t(creatingRun ? 'work_ui.task.starting' : 'work_ui.task.start')}
           </Button>
         </div>
         {runtimeProfileError && (
-          <p role="alert" className="text-xs text-destructive">{runtimeProfileError}</p>
+          <p role="alert" className="text-xs text-destructive">{t(`work_ui.task.${runtimeProfileError}`)}</p>
         )}
         {task.task_role === 'source' && (
           <Card className="mt-3 border-primary/30 bg-primary/5 p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <p className="font-medium">Agent planning</p>
-                <p className="mt-1 text-sm text-muted-foreground">Ask the assigned Agent to create or revise the dynamic execution Plan for this Task. The request only queues a planning Run.</p>
+                <p className="mt-1 text-sm text-muted-foreground">{t('work_ui.task.plan_hint')}</p>
                 {plan ? <p className="mt-2 text-xs text-muted-foreground">Current Plan: <Link to={`/plans/${plan.id}`} className="text-accent-foreground hover:underline">{plan.name}</Link> · {plan.status} · version {plan.current_version?.version ?? '—'}</p> : <p className="mt-2 text-xs text-muted-foreground">No Plan has been proposed yet.</p>}
               </div>
               <div className="flex flex-wrap gap-2">
                 {plan?.current_version?.approval_proposal_id && <Button size="sm" variant="outline" asChild><Link to={`/proposals/${plan.current_version.approval_proposal_id}`}>Review proposal</Link></Button>}
-                <Button size="sm" variant="outline" onClick={() => void askAgentToPlan()} disabled={requestingPlan || (!task.assigned_agent_id && !agentPick)}>{requestingPlan ? 'Queueing…' : plan ? 'Ask Agent to revise' : 'Ask Agent to plan'}</Button>
+                <Button size="sm" variant="outline" onClick={() => void askAgentToPlan()} disabled={requestingPlan || (!task.assigned_agent_id && !agentPick)}>{requestingPlan ? t('work_ui.task.starting') : plan ? 'Ask Agent to revise' : 'Ask Agent to plan'}</Button>
               </div>
             </div>
           </Card>
@@ -409,7 +404,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
 
       <Dialog open={deleteOpen} onOpenChange={value => { if (!deleting) setDeleteOpen(value) }}>
         <DialogContent>
-          <DialogHeader><DialogTitle>Delete task?</DialogTitle><DialogDescription>This removes “{task.title}” from the Board and task lists. Run and audit records are retained. Stop unfinished Runs or an active Plan first.</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>Delete task?</DialogTitle><DialogDescription>{t('work_ui.task.delete_hint', { title: task.title })}</DialogDescription></DialogHeader>
           <div className="flex justify-end gap-2"><Button variant="outline" disabled={deleting} onClick={() => setDeleteOpen(false)}>Cancel</Button><Button variant="destructive" disabled={deleting} onClick={() => void removeTask()}>{deleting ? 'Deleting…' : 'Delete task'}</Button></div>
         </DialogContent>
       </Dialog>
@@ -417,7 +412,6 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
         <TabsList>
           <TabsTrigger value="work">Work</TabsTrigger>
           <TabsTrigger value="overview">Overview</TabsTrigger>
-          <TabsTrigger value="runs">Runs</TabsTrigger>
           <TabsTrigger value="artifacts">Artifacts</TabsTrigger>
           <TabsTrigger value="proposals">Proposals</TabsTrigger>
         </TabsList>
@@ -457,30 +451,6 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
           </Card>
         </TabsContent>
 
-        <TabsContent value="runs" className="space-y-3 mt-4">
-          {runs.length === 0 ? (
-            <Card className="p-8 text-center text-sm text-muted-foreground">No runs yet.</Card>
-          ) : runs.map(({ link, run }) => (
-            <Card key={link.id} className="p-4 flex flex-wrap items-center justify-between gap-2">
-              <div className="space-y-1">
-                <div className="flex flex-wrap gap-1.5 items-center">
-                  <StatusBadge status={run.status} />
-                  <Badge variant="secondary">{run.mode}</Badge>
-                  <ScopeBadge visibility={run.visibility} omitShared />
-                  <span className="font-mono text-xs text-muted-foreground">{run.id}</span>
-                  {run.mode === 'dry_run' && <PreviewBadge />}
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  created {formatDateTime(run.created_at)} · started {formatDateTime(run.started_at)} · ended {formatDateTime(run.ended_at)}
-                </p>
-              </div>
-              <Button size="sm" variant="outline" asChild>
-                <Link to={`/runs/${run.id}`}>Open run <ExternalLink className="size-3 ml-1" /></Link>
-              </Button>
-            </Card>
-          ))}
-        </TabsContent>
-
         <TabsContent value="artifacts" className="space-y-3 mt-4">
           {arts.length === 0 ? (
             <Card className="p-8 text-center text-sm text-muted-foreground">No artifacts linked.</Card>
@@ -495,10 +465,6 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
                 </Link>
                 <div className="flex gap-1.5 mt-1 flex-wrap">
                   <Badge variant="secondary">{row.artifact.artifact_type}</Badge>
-                  {row.run_id && <Badge variant="outline">run: {row.run_id.slice(0, 8)}…</Badge>}
-                  {row.artifact.run_id && row.artifact.run_id !== row.run_id && (
-                    <Badge variant="muted">produced: {row.artifact.run_id.slice(0, 8)}…</Badge>
-                  )}
                   <ScopeBadge visibility={row.artifact.visibility} omitShared />
                   {row.artifact.preview && <PreviewBadge />}
                   <span className="text-xs text-muted-foreground">{formatDateTime(row.created_at)}</span>
@@ -533,7 +499,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
       </Tabs>
       <Dialog open={editOpen} onOpenChange={setEditOpen}>
         <DialogContent className="max-w-4xl">
-          <DialogHeader><DialogTitle>Edit task contract</DialogTitle><DialogDescription>Changes are saved through the canonical Task API and will apply to future queued runs.</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>Edit task contract</DialogTitle><DialogDescription>{t('work_ui.task.contract_hint')}</DialogDescription></DialogHeader>
           <TaskContractEditor task={task} boards={boards} agents={agents} submitLabel="Save contract" onSubmit={saveContract} onCancel={() => setEditOpen(false)} />
         </DialogContent>
       </Dialog>

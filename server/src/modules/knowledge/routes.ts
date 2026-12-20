@@ -1,3 +1,6 @@
+import { syncNotes } from "./offlineNotes.js";
+import { checkPayload } from "./offlineBody.js";
+import { suggestOfflineMerge } from "./offlineMergeSuggestion.js";
 import { knowledgePersonReads, readNoteBlock, validationMessage } from "./personReads.js";
 import { registerPersonReadRoute, type PersonReadEntry } from "../systemActions/personReadEntry.js";
 import {registerContentRetrievalRoutes} from '../retrieval/contentRequests.js';
@@ -11,7 +14,7 @@ import * as protocol from "@rainver/protocol";
 import type {ClaimTrajectoryRequest} from "@rainver/protocol";
 import type {ServerConfig} from "../../config.js";
 import type {ModuleContext} from "../../gateway/routeRegistry.js";
-import {dbPool,HttpError,jsonBody,optionalString,params,query,resolveIdentity,sendRouteError} from "../routeUtils/common.js";
+import {dbPool,HttpError,jsonBody,optionalString,params,query,resolveIdentity,resolvePerson,sendRouteError} from "../routeUtils/common.js";
 import {requireSpaceOwnerOrAdmin} from "../routeUtils/access.js";
 
 import {PgKnowledgeRepository} from "./repository.js";
@@ -19,6 +22,38 @@ import {PgKnowledgeRepository} from "./repository.js";
 import {buildClaimTrajectory} from "./claimReviewLoop.js";
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
+  app.post("/api/v1/knowledge/notes/offline/merge-suggestion", { bodyLimit: 16 * 1024 }, async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const person = await resolveIdentity(context.config, request, reply);
+    if (!person) return reply;
+    try {
+      const input = protocol.OfflineMergeSuggestion.safeParse(jsonBody(request));
+      if (!input.success) throw new HttpError(422, "Invalid merge suggestion request");
+      return reply.send(await suggestOfflineMerge(dbPool(context.config), context.config, person, input.data));
+    } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
+  app.post("/api/v1/knowledge/notes/offline", { bodyLimit: 10 * 1024 * 1024 }, async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const person = await resolveIdentity(context.config, request, reply);
+    if (!person) return reply;
+    try {
+      const body = jsonBody(request);
+      checkPayload(body);
+      const input = protocol.OfflineNoteRequest.safeParse(body);
+      if (!input.success) throw new HttpError(422, "Invalid sync request");
+      return reply.send(await syncNotes(dbPool(context.config), person, input.data));
+    } catch (error) {
+      // Only a refusal after identity and scope admission is a Note refusal.
+      if (error instanceof HttpError && error.responseBody === undefined &&
+          (error.statusCode === 403 || error.statusCode === 404)) {
+        const refusal = { code: protocol.OFFLINE_NOTE_DENIED, detail: error.message } satisfies protocol.OfflineAccessRefusal;
+        return reply.code(error.statusCode).send(refusal);
+      }
+      return sendRouteError(reply, error);
+    }
+  });
   registerContentRetrievalRoutes(app,context,'knowledge');
   registerNoteControlOperationRoutes(app,context);
   registerOperationAdapters(app,context.config,[{"method": "POST", "url": "/api/v1/knowledge/items/proposals", "operation": "knowledge.item.propose_create"}, {"method": "PATCH", "url": "/api/v1/knowledge/items/:itemId/proposals", "operation": "knowledge.item.propose_update", "params": {"itemId": "item_id"}}, {"method": "DELETE", "url": "/api/v1/knowledge/items/:itemId", "operation": "knowledge.item.propose_archive", "params": {"itemId": "item_id"}}, {"method": "POST", "url": "/api/v1/knowledge/claims/proposals", "operation": "knowledge.claim.propose_create"}, {"method": "PATCH", "url": "/api/v1/knowledge/claims/:claimId/proposals", "operation": "knowledge.claim.propose_update", "params": {"claimId": "claim_id"}}, {"method": "DELETE", "url": "/api/v1/knowledge/claims/:claimId", "operation": "knowledge.claim.propose_archive", "params": {"claimId": "claim_id"}}, {"method": "POST", "url": "/api/v1/knowledge/object-relations/proposals", "operation": "knowledge.relation.propose_create"}, {"method": "DELETE", "url": "/api/v1/knowledge/object-relations/:relationId", "operation": "knowledge.relation.propose_archive", "params": {"relationId": "relation_id"}}]);
@@ -35,6 +70,56 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   for (const entry of Object.values(jsonReads) as PersonReadEntry<unknown>[]) {
     registerPersonReadRoute(app, entry, resolve, () => entry.deps(dbPool(context.config), context.config));
   }
+
+  registerOperationAdapters(app, context.config, [{
+    method: "PATCH", url: "/api/v1/me/notes/organizer", operation: "notes.organizer.change", admission: "person",
+  }]);
+  app.get("/api/v1/me/notes/organizer", async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const person = await resolvePerson(context.config, request, reply);
+    if (!person) return reply;
+    try {
+      return reply.send(await repository().myNotesOrganizer(person.userId));
+    } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
+
+  app.get("/api/v1/me/notes/graph", async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const person = await resolvePerson(context.config, request, reply);
+    if (!person) return reply;
+    try {
+      const input = protocol.MyNoteGraphQuery.safeParse(query(request));
+      if (!input.success) throw new HttpError(422, "Invalid graph filter");
+      return reply.send(await repository().personalGraph(person.userId, input.data, context.config.frontendUrl));
+    } catch (error) { return sendRouteError(reply, error); }
+  });
+  app.get("/api/v1/me/notes/preview", async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const person = await resolvePerson(context.config, request, reply);
+    if (!person) return reply;
+    try {
+      const input = protocol.MyNotePreviewQuery.safeParse(query(request));
+      if (!input.success) throw new HttpError(422, "Invalid reference");
+      const preview = await repository().personalPreview(person.userId, input.data, request.headers["if-none-match"]);
+      reply.header("ETag", preview.etag);
+      return preview.body ? reply.send(preview.body) : reply.code(304).send();
+    } catch (error) { return sendRouteError(reply, error); }
+  });
+
+  app.get("/api/v1/me/notes", async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const person = await resolvePerson(context.config, request, reply);
+    if (!person) return reply;
+    try {
+      const filter = protocol.MyNotesQuerySchema.safeParse(query(request));
+      if (!filter.success) throw new HttpError(422, "Invalid My Notes filter");
+      return reply.send(await repository().myNotes(person.userId, filter.data));
+    } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
 
   app.get("/api/v1/knowledge", knowledgeHealth(context));
   app.get("/api/v1/knowledge/", knowledgeHealth(context));

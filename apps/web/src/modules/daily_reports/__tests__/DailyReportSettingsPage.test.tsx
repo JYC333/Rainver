@@ -14,7 +14,7 @@ vi.mock('../../../api/client', () => ({
 afterEach(() => vi.useRealTimers())
 
 const setting = {
-  id: 'setting-1', space_id: 'space-1', user_id: 'user-1', enabled: false, local_time: '09:00', timezone: 'UTC',
+  id: 'setting-1', space_id: 'space-1', user_id: 'user-1', enabled: false, local_time: '09:00', timezone: 'UTC', schedule: null,
   include_source_types: [], create_experience_proposals: false, create_memory_proposals: false,
   experience_confidence_threshold: 0.8, memory_confidence_threshold: 0.8,
   max_experience_proposals_per_day: 3, max_memory_proposals_per_day: 3, last_report_date: null,
@@ -25,6 +25,15 @@ describe('DailyReportSettingsPage schedule', () => {
     vi.clearAllMocks()
     vi.mocked(dailyReportApi.getSettings).mockResolvedValue(setting)
     vi.mocked(dailyReportApi.listReports).mockResolvedValue([])
+  })
+
+  it('shows a trigger rule set in conversation and what each trigger reports', async () => {
+    vi.mocked(dailyReportApi.getSettings).mockResolvedValue({ ...setting, enabled: true, timezone: 'Europe/Berlin',
+      schedule: { kind: 'calendar', times: ['09:00'], weekdays: [1], timezone: 'Europe/Berlin' } })
+    render(<DailyReportSettingsPage />)
+    const rule = await screen.findByTestId('daily-report-rule')
+    expect(rule.textContent).toContain('Mon at 09:00 (Europe/Berlin)')
+    expect(rule.textContent).toContain('every complete local day not yet reported')
   })
 
   it('disables both schedule inputs until the save settles', async () => {
@@ -74,26 +83,26 @@ describe('DailyReportSettingsPage schedule', () => {
   })
 })
 
-it('shows the accepted report intent with its Run link while the provider works asynchronously',async()=>{
+it('shows the accepted report intent while the provider works asynchronously',async()=>{
  vi.mocked(dailyReportApi.getSettings).mockResolvedValue(setting);
  vi.mocked(dailyReportApi.listReports).mockResolvedValue([]);
  vi.mocked(dailyReportApi.run).mockResolvedValue({job_id:'job',run_id:'run',user_id:'person',status:'queued'});
  await act(async()=>{render(<MemoryRouter><DailyReportSettingsPage /></MemoryRouter>)});
  fireEvent.click(await screen.findByRole('button',{name:'Generate now'}));
- expect(await screen.findByText('Report queued. View the run for its result.')).toBeInTheDocument();
- expect(screen.getByRole('link',{name:'View run'})).toHaveAttribute('href','/spaces/space-1/runs/run');
+ expect(await screen.findByText('The report is being prepared and will appear below.')).toBeInTheDocument();
+ expect(document.querySelector('a[href*="/runs"]')).toBeNull();
  expect(screen.queryByText('View artifact')).not.toBeInTheDocument();
 });
 
-it.each(['running','completed'] as const)('shows an existing %s report truthfully and keeps the Run link',async status=>{
+it.each(['running','completed'] as const)('shows an existing %s report truthfully',async status=>{
  vi.mocked(dailyReportApi.run).mockResolvedValue({job_id:'job',run_id:'run',user_id:'person',status});
  await act(async()=>{render(<MemoryRouter><DailyReportSettingsPage /></MemoryRouter>)});
  fireEvent.click(await screen.findByRole('button',{name:'Generate now'}));
- expect(await screen.findByText(status==='completed'?'Report already completed. View the run for its result.':'Report running. View the run for its result.')).toBeInTheDocument();
- expect(screen.getByRole('link',{name:'View run'})).toHaveAttribute('href','/spaces/space-1/runs/run');
+ expect(await screen.findByText(status==='completed'?'The report is ready below.':'The report is being prepared and will appear below.')).toBeInTheDocument();
+ expect(document.querySelector('a[href*="/runs"]')).toBeNull();
 });
 
-it('gives a new report notice its own dismissal interval', async () => {
+it('keeps the report status after the schedule notice clears', async () => {
   vi.useFakeTimers()
   vi.mocked(dailyReportApi.getSettings).mockResolvedValue(setting)
   vi.mocked(dailyReportApi.listReports).mockResolvedValue([])
@@ -106,11 +115,11 @@ it('gives a new report notice its own dismissal interval', async () => {
   act(() => { vi.advanceTimersByTime(2000) })
 
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Generate now' })) })
-  const notice = 'Report queued. View the run for its result.'
+  const notice = 'The report is being prepared and will appear below.'
   act(() => { vi.advanceTimersByTime(1000) })
-  expect(screen.getByText(notice)).toBeVisible()
+  expect(screen.queryByText('Schedule saved.')).not.toBeInTheDocument()
   act(() => { vi.advanceTimersByTime(2000) })
-  expect(screen.queryByText(notice)).not.toBeInTheDocument()
+  expect(screen.getByRole('status')).toHaveTextContent(notice)
 })
 
 it('keeps settings usable and retries only the list when recent reports fail to load', async () => {
@@ -130,7 +139,7 @@ it('keeps settings usable and retries only the list when recent reports fail to 
   expect(dailyReportApi.listReports).toHaveBeenCalledTimes(2)
 })
 
-it('keeps the accepted run visible if refreshing recent reports fails', async () => {
+it('keeps the accepted request visible if refreshing recent reports fails', async () => {
   vi.mocked(dailyReportApi.getSettings).mockResolvedValue(setting)
   vi.mocked(dailyReportApi.listReports)
     .mockResolvedValueOnce([])
@@ -140,7 +149,6 @@ it('keeps the accepted run visible if refreshing recent reports fails', async ()
 
   fireEvent.click(await screen.findByRole('button', { name: 'Generate now' }))
   expect(await screen.findByRole('alert')).toHaveTextContent('Could not load recent reports.')
-  expect(screen.getByText('Report queued. View the run for its result.')).toBeVisible()
-  expect(screen.getByRole('link', { name: 'View run' })).toHaveAttribute('href', '/spaces/space-1/runs/run')
+  expect(screen.getByText('The report is being prepared and will appear below.')).toBeVisible()
   expect(screen.queryByText('network error')).not.toBeInTheDocument()
 })

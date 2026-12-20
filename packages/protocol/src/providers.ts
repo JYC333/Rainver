@@ -286,7 +286,36 @@ export const ApiPlanUsageProviderSchema = z.object({
   provider_id: IdSchema, name: z.string(), vendor: z.enum(["minimax", "kimi", "zai"]),
 }).strict();
 export type ApiPlanUsageProvider = z.infer<typeof ApiPlanUsageProviderSchema>;
+/**
+ * `source_revision`: the opaque revision of the connection the reading was
+ * taken with (`ConversationPlanSource.revision`); derived from row revisions,
+ * never from a key. Absent from older servers.
+ */
 export const ApiPlanUsageSnapshotSchema = z.object({
   provider_id: IdSchema, checked_at: ISODateTimeSchema, windows: z.array(ApiPlanUsageWindowSchema),
+  source_revision: z.string().min(1).max(80).optional(),
 }).strict();
 export type ApiPlanUsageSnapshot = z.infer<typeof ApiPlanUsageSnapshotSchema>;
+/** Plan vendors a CLI copy can be linked to as its billing source. */
+export const API_PLAN_USAGE_LINK_VENDORS = ["minimax"] as const;
+/**
+ * One CLI copy (Host + runtime + installation) the viewer manages, with the API
+ * plan connection they chose as its billing source in this Space. `linked`
+ * names a connection listed in `items`; `unavailable` means the chosen
+ * connection is no longer the viewer's usable plan connection here (its id is
+ * withheld); `unlinked` means no source was chosen. A link only records the
+ * person's choice; it never identifies the CLI's own login.
+ */
+export const ApiPlanUsageCliCopySchema = z.object({
+  host_id: IdSchema, host_name: z.string(), runtime_key: z.string(), runtime_name: z.string(), installation: z.string(),
+  state: z.enum(["linked", "unlinked", "unavailable"]),
+  provider_id: IdSchema.nullable(),
+}).strict();
+export type ApiPlanUsageCliCopy = z.infer<typeof ApiPlanUsageCliCopySchema>;
+/** `GET /api/v1/providers/plan-usage`. */
+export const ApiPlanUsageListSchema = z.object({
+  items: z.array(ApiPlanUsageProviderSchema),
+  /** Absent from older control planes. */
+  cli_copies: z.array(ApiPlanUsageCliCopySchema).optional(),
+}).strict();
+export type ApiPlanUsageList = z.infer<typeof ApiPlanUsageListSchema>;

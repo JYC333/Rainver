@@ -1,8 +1,10 @@
+import { createPortal } from 'react-dom'
 import { fitDirectChatViewport } from '../conversation/mobile/useMobileConversation'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { ArrowLeft, Minus } from 'lucide-react'
-import { ROOM_CONVERSATION_PROJECTION, ROOM_MESSAGE_PROJECTION } from '@rainver/protocol'
+import { personalAddresses, participantInstruction, ROOM_CONVERSATION_PROJECTION, ROOM_MESSAGE_PROJECTION } from '@rainver/protocol'
 import type { ConversationInputPart, PersonalAccountContinuedModelPage, PersonalAccountModelDelivery, PersonalAccountReadDisplay, PersonalAccountReadResult, PersonalAssistantConversation, PersonalAssistantModelSource, PersonalAssistantRead, PersonalAssistantReadResult } from '@rainver/protocol'
+import { isConversationAccessRefusal } from '../../lib/conversationPageCache'
 import { runsApi } from '../../api/runs'
 import { SpaceLink } from '../../core/spaceNav'
 import { personalAssistantApi } from '../../api/personalAssistant'
@@ -17,19 +19,32 @@ import { ConversationComposer } from '../conversation/ConversationComposer'
 import { ConversationScope } from '../conversation/ConversationScope'
 import { ConversationTextEditor } from '../conversation/ConversationTextEditor'
 import { AwaitingAnswerMarker } from '../conversation/AwaitingAnswerMarker'
+import { ActionPreviewCards } from '../conversation/ActionPreviewCard'
 import { useAppTranslation } from '../../i18n'
 import { shortcutLabel } from '../../lib/keyboardShortcuts'
+import { readConversationDraft, writeConversationDraft } from '../conversation/conversationDraft'
+import { editedPrefix, trimmedPrefix } from './personalDraft'
 import { RoomHandoff } from './RoomHandoff'
 
-export function PersonalAssistant({ open, desktop, launcher, close, markSeen }: { open: boolean; close: () => void; desktop: boolean; launcher: RefObject<HTMLButtonElement | null>; markSeen: (id: string | null) => void }) {
+export function PersonalAssistant({ host, open, desktop, launcher, close, markSeen, sessionId, inactive }: { sessionId?: string; inactive?: boolean; host?: HTMLDivElement | null; open: boolean; close: () => void; desktop: boolean; launcher: RefObject<HTMLButtonElement | null>; markSeen: (id: string | null) => void }) {
   const { t } = useAppTranslation()
-  const { personalSpaceId } = useSpace()
+  const { personalSpaceId, userId } = useSpace()
+  const destination = `personal:${userId}:${sessionId ?? 'main'}`
+  const [saved] = useState(() => readConversationDraft(destination))
   const [conversation, setConversation] = useState<PersonalAssistantConversation>()
   const [older, setOlder] = useState<PersonalAssistantConversation['messages']>([])
   const [hasOlder, setHasOlder] = useState(false)
-  const [draft, setDraft] = useState('')
-  const [pastedText, setPastedText] = useState('')
-  const [inputParts, setInputParts] = useState<ConversationInputPart[]>([])
+  const [draft, setDraft] = useState(saved?.text ?? '')
+  // A legacy literal draft gives no evidence that any name was typed.
+  const [typedEnd, setTypedEnd] = useState(saved?.typed_end ?? (saved?.literal === false ? saved.text.length : 0))
+  const pasteStart = useRef<number | undefined>(undefined)
+  const literal = typedEnd < draft.length
+  const prefix = trimmedPrefix(draft, typedEnd)
+  const [pastedText, setPastedText] = useState(saved?.pasted_text ?? '')
+  const [inputParts, setInputParts] = useState<ConversationInputPart[]>(saved?.input_parts ?? [])
+  useEffect(() => {
+    writeConversationDraft({ destination, text: draft, literal, typed_end: prefix, pasted_text: pastedText, input_parts: inputParts })
+  }, [destination, draft, literal, prefix, pastedText, inputParts])
   const [sending, setSending] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [error, setError] = useState('')
@@ -45,13 +60,14 @@ export function PersonalAssistant({ open, desktop, launcher, close, markSeen }: 
   const pending = useRef<{ key: string; id: string } | null>(null)
   const transcriptViewport = useRef<HTMLDivElement>(null)
   const followLatest = useRef(true)
+  const polling = open
   const lastMessage = conversation?.messages.at(-1)?.id
   // A concurrent WeChat reply can move the latest window while paging history.
   const seen = new Set(conversation?.messages.map(message => message.id))
   const messages = [...older.filter(message => !seen.has(message.id)), ...conversation?.messages ?? []]
 
   useEffect(() => {
-    if (!open) { setReading(false); return }
+    if (!polling) { setReading(false); return }
     const controller = new AbortController()
     scope.current = controller
     let timer: ReturnType<typeof setTimeout>
@@ -60,15 +76,21 @@ export function PersonalAssistant({ open, desktop, launcher, close, markSeen }: 
       // A send whose receipt was lost: the read says whether the turn it queued failed.
       const unconfirmed = pending.current?.id
       try {
-        const state = await personalAssistantApi.conversation(controller.signal, 0, unconfirmed)
+        const state = await personalAssistantApi.conversation(controller.signal, 0, unconfirmed, sessionId)
         if (controller.signal.aborted || revision !== conversationRevision.current) return
         // That turn failed: resending the same message is a new turn, not a replay of the failed one. A receipt still
         // unknown, or another turn's failure, keeps the request id so a retry stays idempotent.
         if (state.request?.failed && state.request.request_id === pending.current?.id) pending.current = null
         setConversation(state)
         setLoadError(false)
-      } catch {
-        if (!controller.signal.aborted && revision === conversationRevision.current) setLoadError(true)
+      } catch (cause) {
+        if (controller.signal.aborted || revision !== conversationRevision.current) return
+        if (isConversationAccessRefusal(cause)) {
+          setConversation(undefined)
+          setOlder([])
+          setResults(undefined)
+        }
+        setLoadError(true)
       } finally {
         if (!controller.signal.aborted && revision === conversationRevision.current) timer = setTimeout(poll, 1800)
       }
@@ -84,11 +106,11 @@ export function PersonalAssistant({ open, desktop, launcher, close, markSeen }: 
       search.current?.abort()
       clearTimeout(timer)
     }
-  }, [open])
+  }, [polling, sessionId])
 
-  const latestReplyId = conversation && (conversation.messages.slice().reverse().find(message => message.role === 'assistant' && message.content.trim())?.id ?? null)
+  const latestReplyId = conversation && (conversation.messages.slice().reverse().find(message => !message.participant && message.role === 'assistant' && message.content.trim())?.id ?? null)
   useEffect(() => {
-    if (open && mode === 'chat' && latestReplyId !== undefined) markSeen(latestReplyId)
+    if (!sessionId && open && mode === 'chat' && latestReplyId !== undefined) markSeen(latestReplyId)
   }, [open, mode, latestReplyId, markSeen])
 
   const observeTranscript = useCallback((content: HTMLDivElement | null) => {
@@ -126,39 +148,67 @@ export function PersonalAssistant({ open, desktop, launcher, close, markSeen }: 
     // Nothing was sent and the session is kept: resending continues it.
     : conversation?.failed && conversation.latest_run?.failure_code === 'model_route_unsettled' ? 'route_unsettled'
     : conversation?.failed ? 'turn_failed' : null
-  const sendBlocked = !conversation || sending || stopping || conversation.busy
+  const sendBlocked = !conversation || sending || stopping || conversation.busy || conversation.queue?.some(item => item.status === 'queued')
   const messageText = withPastedText(draft, pastedText)
-  const appendTranscript = (text: string) => [draft, text].filter(value => value.trim()).join("\n\n")
+  const appendTranscript = (text: string) => draft && text ? draft + "\n\n" + text : draft || text
 
-  async function send(transcript = '') {
+  const participants = conversation?.participants
+  const command = participants && !literal && !pastedText && !inputParts.length ? participantInstruction(draft) : null
+  const instruction = command && participants && (command.action === 'join'
+    ? participants.invitation_names?.includes(command.name) ?? true
+    : participants.members.slice(command.action === 'remove' ? 1 : 0).includes(command.name))
+  const addresses = personalAddresses(messageText, participants?.members ?? [], prefix).names
+  const last = messages.at(-1)
+  const submit = () => void send('', instruction ? 'edit' : undefined)
+  async function send(transcript = '', action?: 'queue' | 'edit') {
     const text = withPastedText(appendTranscript(transcript), pastedText)
-    if ((!text && !inputParts.length) || sendBlocked) return
+    if ((!text && !inputParts.length) || (action === 'queue' ? sending || stopping || loadError : sendBlocked)) return
+    if (action === 'edit' && loadError) return
     if (text.length > 16000) {
       if (transcript) setDraft(appendTranscript(transcript))
       return
     }
-    const key = JSON.stringify([text, inputParts])
+    const asText = !!(literal || transcript || pastedText)
+    const typed_end = asText && addresses.length ? prefix : undefined
+    const key = JSON.stringify([text, inputParts, action, asText, typed_end])
     const attempt = pending.current?.key === key ? pending.current : { key, id: crypto.randomUUID() }
     pending.current = attempt
     setSending(true)
     setError('')
     try {
-      await personalAssistantApi.send(text, attempt.id, inputParts)
+      const options = action === 'edit' ? { participant_revision: participants!.revision }
+        : participants || action === 'queue' ? { ...(asText && { literal: true as const, typed_end }), routing_revision: participants?.revision,
+          ...(action === 'queue' && { queue: true, after_run_id: conversation?.latest_run?.id }) } : undefined
+      if (options) await personalAssistantApi.send(text, attempt.id, inputParts, sessionId, options)
+      else await personalAssistantApi.send(text, attempt.id, inputParts, sessionId)
       followLatest.current = true
       if (transcriptViewport.current) transcriptViewport.current.scrollTop = transcriptViewport.current.scrollHeight
       conversationRevision.current += 1
       refreshConversation.current?.()
       setDraft('')
+      setTypedEnd(0)
       setPastedText('')
       setInputParts([])
       pending.current = null
-      setConversation(current => current && { ...current, busy: true, failed: false, latest_run: undefined })
+      if (!action) setConversation(current => current && { ...current, busy: true, failed: false, latest_run: undefined })
     } catch (err) {
-      if (transcript) setDraft(current => [current, transcript].filter(value => value.trim()).join('\n\n'))
+      if (transcript) setDraft(appendTranscript(transcript))
       setError(err instanceof Error ? err.message : String(err))
       // A refusal may mean the disclosed model sources changed: show the current ones.
       refreshConversation.current?.()
     } finally {
+      setSending(false)
+    }
+  }
+
+  async function withdraw(request: string) {
+    setSending(true)
+    try {
+      await personalAssistantApi.send('', crypto.randomUUID(), [], sessionId, { withdraw: request })
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      refreshConversation.current?.()
       setSending(false)
     }
   }
@@ -199,7 +249,7 @@ export function PersonalAssistant({ open, desktop, launcher, close, markSeen }: 
     if (!signal) return
     setError('')
     try {
-      const state = await personalAssistantApi.conversation(signal, messages.length)
+      const state = await personalAssistantApi.conversation(signal, messages.length, undefined, sessionId)
       if (signal.aborted) return
       setOlder(current => [...new Map([...state.messages, ...current].map(message => [message.id, message])).values()])
       setHasOlder(state.has_older)
@@ -220,6 +270,156 @@ export function PersonalAssistant({ open, desktop, launcher, close, markSeen }: 
     panel.style.setProperty('--assistant-close-scale-x', String(Math.min(1, to.width / from.width)))
     panel.style.setProperty('--assistant-close-scale-y', String(Math.min(1, to.height / from.height)))
   }
+
+  useLayoutEffect(() => {
+    if (host) setMode('chat')
+  }, [host])
+
+  const body = <>
+        <div className="flex flex-wrap gap-1">
+          {(['chat', 'tasks', 'materials', 'notifications', 'rooms'] as const).map(tab => (
+            <Button type="button" size="sm" key={tab} variant={mode === tab ? 'secondary' : 'ghost'} aria-pressed={mode === tab}
+              onClick={() => {
+                search.current?.abort()
+                setMode(tab)
+                setQuery('')
+                setResults(undefined)
+                setReading(false)
+                setError('')
+                if (tab === 'notifications') void read({ kind: tab })
+              }}>
+              {t(`personal_assistant.${tab}`)}
+            </Button>
+          ))}
+        </div>
+
+        {mode === 'chat' ? <>
+          <div ref={transcriptViewport} data-personal-assistant-transcript data-conversation-transcript className="min-h-0 flex-1 overflow-y-auto"
+            onScroll={event => {
+              const viewport = event.currentTarget
+              followLatest.current = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 24
+            }}>
+            <div ref={observeTranscript} data-conversation-content className="space-y-3 py-2">
+              {(older.length ? hasOlder : conversation?.has_older) && <Button variant="ghost" size="sm" onClick={() => void loadOlder()}>
+                {t('personal_assistant.older')}
+              </Button>}
+              {messages.map(message => (
+                <div key={message.id}>
+                  <div className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-lg bg-muted px-3 py-2' : 'px-1 py-2'}>
+                    <span className="sr-only">{t(`personal_assistant.${message.role}`)}</span>
+                    {message.participant && <p className="text-xs text-muted-foreground">{message.participant}</p>}
+                    {message.role === 'user' ? <ConversationUserText text={message.content} />
+                      : <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>}
+                    {personalSpaceId && <ConversationScope spaceId={personalSpaceId}>
+                      <ConversationInputPartsView parts={message.input_parts} text={message.content} />
+                    </ConversationScope>}
+                    {message.awaiting_answer && message.id === lastMessage && !conversation?.busy && <AwaitingAnswerMarker />}
+                  </div>
+                  {/* Each card by the server's display identity: two selectors stored alike (redacted) stay two cards. */}
+                  {message.account_reads?.map(result => result.kind === 'catalog' ? null : result.kind === 'entry'
+                    ? <EntryReadCard key={result.card_id} result={result} />
+                    : result.kind === 'notes_search' ? <NotesSearchCard key={result.card_id} result={result} />
+                    : <AccountReadCard key={result.card_id} result={result} onNavigate={() => { if (!desktop) close() }} />)}
+                  {/* A card only this person decides (an Information follow card): deciding it refreshes the conversation; the Assistant reports the outcome when asked. */}
+                  {personalSpaceId && message.action_previews?.length ? <ConversationScope spaceId={personalSpaceId}>
+                    <ActionPreviewCards previews={message.action_previews} viewerUserId={userId} continueAfterDecision={false}
+                      onDecision={async () => { refreshConversation.current?.() }} testId={`personal-previews-${message.id}`} />
+                  </ConversationScope> : null}
+                </div>
+              ))}
+            </div>
+          </div>
+          {turnStatus && <p role="status" className={conversation?.failed ? 'text-sm text-destructive' : 'text-sm text-muted-foreground'}>
+            {t(`personal_assistant.${turnStatus}`)}
+          </p>}
+          {conversation?.latest_run && <div className="flex flex-wrap items-center gap-2">
+            {conversation.busy && conversation.latest_run.stoppable && <Button variant="outline" size="sm"
+              disabled={stopping} onClick={() => void stop()}>
+              {t(stopping ? 'conversation_ui.run.stopping' : 'conversation_ui.run.stop')}
+            </Button>}
+            {(conversation.busy || conversation.queue?.some(item => item.status === 'queued')) &&
+              !instruction && !!messageText && messageText.length <= 16000 && !inputParts.length &&
+              <Button variant="outline" size="sm" disabled={sending || stopping || loadError}
+                onClick={() => void send('', 'queue')}>{t('personal_assistant.enqueue')}</Button>}
+            {!conversation.busy && (conversation.failed || runStatus === 'cancelled') && !messageText && !inputParts.length &&
+              last?.role === 'user' && !last.input_parts?.length &&
+              (!participants || participants.chair === (last.participant ?? 'Assistant')) &&
+              <Button variant="outline" size="sm" onClick={() => { setTypedEnd(0); setDraft(last.content) }}>
+                {t('personal_assistant.retry_draft')}
+              </Button>}
+          </div>}
+          {!!conversation?.queue?.length && <div className="max-h-24 overflow-y-auto">
+            {conversation.queue.map((item,index) => <div className="flex items-center gap-2 text-xs" key={item.request_id+index}>
+              <details className="min-w-0 flex-1">
+                <summary className="cursor-pointer truncate">{t(item.status === 'failed' ? 'personal_assistant.unsent' : 'personal_assistant.queued')}{item.recipient && ` · ${item.recipient}`} · {item.text}</summary>
+                <p className="whitespace-pre-wrap break-words">{item.text}</p>
+              </details>
+              <Button size="sm" variant="ghost" disabled={sending} onClick={() => void withdraw(item.request_id)}>{t('personal_assistant.unqueue')}</Button>
+            </div>)}
+          </div>}
+          {participants && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <details className="min-w-0 flex-1">
+              <summary className="cursor-pointer truncate">{[t('conversation_ui.participants.chair', { name: participants.chair }), ...participants.members.filter(name => name !== participants.chair)].join(' · ')}</summary>
+              <p className="max-h-20 overflow-auto break-words">{t('personal_assistant.participant_help')}</p>
+            </details>
+            <span role="status" className="max-w-full break-words font-medium text-foreground">
+              {instruction ? t('personal_assistant.participant_on_send')
+                : t('personal_assistant.recipient', { name: addresses.join(' → ') || participants.chair })}
+            </span>
+          </div>}
+          {loadError && <p role="status" className="text-sm text-destructive">{t('personal_assistant.load_failed')}</p>}
+          {conversation && <ModelSourcesNotice sources={conversation.model_sources ?? []} />}
+          <ConversationScope spaceId={personalSpaceId ?? undefined}>
+            <ConversationComposer accountNotes sending={sending} inputDisabled={sending || !personalSpaceId}
+              inputParts={inputParts} onInputPartsChange={setInputParts}
+              pastedText={pastedText} onPastedTextChange={setPastedText} textAttachmentLimit={16000}
+              sendDisabled={sendBlocked || (!!instruction && loadError) || (!messageText && !inputParts.length) || messageText.length > 16000} voiceSendDisabled={sendBlocked}
+              onSend={submit}
+              onPaste={event => {
+                // React also bubbles pastes from the attachment dialog's portal.
+                if (event.defaultPrevented || !(event.target instanceof HTMLTextAreaElement)
+                  || !event.currentTarget.contains(event.target) || !event.clipboardData.getData('text/plain')) return
+                pasteStart.current = event.target.selectionStart
+                // Replacing a selection with identical text can skip onChange.
+                setTypedEnd(Math.min(typedEnd, pasteStart.current))
+              }}
+              onTranscript={personalSpaceId ? text => setDraft(appendTranscript(text)) : undefined}
+              onVoiceSend={text => void send(text)}
+              editor={<ConversationTextEditor input={draft} inputParts={inputParts} onInputPartsChange={personalSpaceId ? setInputParts : undefined}
+                sessionId={conversation?.session_id} onInputChange={(text, caret, event) => {
+                  setTypedEnd(editedPrefix(draft, typedEnd, text, caret, event, pasteStart.current))
+                  pasteStart.current = undefined
+                  setDraft(text)
+                }}
+                ariaLabel={t('personal_assistant.message')} placeholder={t('personal_assistant.message')}
+                maxLength={16000} disabled={sending} onSend={submit} />}
+            />
+          </ConversationScope>
+        </> : mode === 'rooms'
+          // The Room's composer is where the person writes next, so the panel
+          // steps aside at every width rather than covering it.
+          ? <RoomHandoff source={conversation && { ...conversation, messages }} onNavigate={close} /> : <>
+          {mode !== 'notifications' && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); void read({ kind: mode, query }) }}>
+            <Input aria-label={t(`personal_assistant.${mode}_query`)} placeholder={t(`personal_assistant.${mode}_query`)}
+              value={query} maxLength={256} onChange={event => setQuery(event.target.value)} />
+            <Button type="submit" disabled={reading || (mode === 'materials' && !query.trim())}>{t('personal_assistant.search')}</Button>
+          </form>}
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+            {reading && <p role="status" className="text-sm text-muted-foreground">{t('personal_assistant.loading')}</p>}
+            {results?.items.length === 0 && <p className="text-sm text-muted-foreground">{t('personal_assistant.no_results')}</p>}
+            {results?.items.map((item, index) => (
+              <article className="rounded-md border border-border p-3" key={index}>
+                {item.title && <h3 className="text-sm font-medium">{item.title}</h3>}
+                {item.space && <p className="text-xs text-muted-foreground">{item.space}</p>}
+                <p className="whitespace-pre-wrap break-words text-sm">{item.text}</p>
+              </article>
+            ))}
+          </div>
+        </>}
+        {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
+  </>
+  if (inactive) return null
+  if (host) return createPortal(<div data-conversation-shortcut-scope className="flex min-h-0 flex-1 flex-col gap-2 p-3">{body}</div>, host)
 
   return (
       <DialogContent ref={desktop ? undefined : fitDirectChatViewport} data-conversation-shortcut-scope data-assistant-panel aria-modal={!desktop}
@@ -246,104 +446,7 @@ export function PersonalAssistant({ open, desktop, launcher, close, markSeen }: 
           </DialogClose>}
         </header>
         <DialogDescription className="sr-only">{t('personal_assistant.description')}</DialogDescription>
-        <div className="flex flex-wrap gap-1">
-          {(['chat', 'tasks', 'materials', 'notifications', 'rooms'] as const).map(tab => (
-            <Button type="button" size="sm" key={tab} variant={mode === tab ? 'secondary' : 'ghost'} aria-pressed={mode === tab}
-              onClick={() => {
-                search.current?.abort()
-                setMode(tab)
-                setQuery('')
-                setResults(undefined)
-                setReading(false)
-                setError('')
-                if (tab === 'notifications') void read({ kind: tab })
-              }}>
-              {t(`personal_assistant.${tab}`)}
-            </Button>
-          ))}
-        </div>
-
-        {mode === 'chat' ? <>
-          <div ref={transcriptViewport} data-personal-assistant-transcript className="min-h-0 flex-1 overflow-y-auto"
-            onScroll={event => {
-              const viewport = event.currentTarget
-              followLatest.current = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 24
-            }}>
-            <div ref={observeTranscript} className="space-y-3 py-2">
-              {(older.length ? hasOlder : conversation?.has_older) && <Button variant="ghost" size="sm" onClick={() => void loadOlder()}>
-                {t('personal_assistant.older')}
-              </Button>}
-              {messages.map(message => (
-                <div key={message.id}>
-                  <div className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-lg bg-muted px-3 py-2' : 'px-1 py-2'}>
-                    <span className="sr-only">{t(`personal_assistant.${message.role}`)}</span>
-                    {message.role === 'user' ? <ConversationUserText text={message.content} />
-                      : <p className="whitespace-pre-wrap break-words text-sm">{message.content}</p>}
-                    {personalSpaceId && <ConversationScope spaceId={personalSpaceId}>
-                      <ConversationInputPartsView parts={message.input_parts} text={message.content} />
-                    </ConversationScope>}
-                    {message.awaiting_answer && message.id === lastMessage && !conversation?.busy && <AwaitingAnswerMarker />}
-                  </div>
-                  {/* Each card by the server's display identity: two selectors stored alike (redacted) stay two cards. */}
-                  {message.account_reads?.map(result => result.kind === 'catalog' ? null : result.kind === 'entry'
-                    ? <EntryReadCard key={result.card_id} result={result} />
-                    : result.kind === 'notes_search' ? <NotesSearchCard key={result.card_id} result={result} />
-                    : <AccountReadCard key={result.card_id} result={result} onNavigate={() => { if (!desktop) close() }} />)}
-                </div>
-              ))}
-            </div>
-          </div>
-          {turnStatus && <p role="status" className={conversation?.failed ? 'text-sm text-destructive' : 'text-sm text-muted-foreground'}>
-            {t(`personal_assistant.${turnStatus}`)}
-          </p>}
-          {conversation?.latest_run && <div className="flex flex-wrap items-center gap-2">
-            {conversation.busy && conversation.latest_run.stoppable && <Button variant="outline" size="sm"
-              disabled={stopping} onClick={() => void stop()}>
-              {t(stopping ? 'conversation_ui.run.stopping' : 'conversation_ui.run.stop')}
-            </Button>}
-            <Button variant="ghost" size="sm" asChild>
-              <SpaceLink to={`/spaces/${encodeURIComponent(conversation.latest_run.space_id)}/runs/${encodeURIComponent(conversation.latest_run.id)}`}
-                onClick={() => { if (!desktop) close() }}>{t('personal_assistant.run_details')}</SpaceLink>
-            </Button>
-          </div>}
-          {loadError && <p role="status" className="text-sm text-destructive">{t('personal_assistant.load_failed')}</p>}
-          {conversation && <ModelSourcesNotice sources={conversation.model_sources ?? []} />}
-          <ConversationScope spaceId={personalSpaceId ?? undefined}>
-            <ConversationComposer sending={sending} inputDisabled={sending || !personalSpaceId}
-              inputParts={inputParts} onInputPartsChange={setInputParts}
-              pastedText={pastedText} onPastedTextChange={setPastedText} textAttachmentLimit={16000}
-              sendDisabled={sendBlocked || (!messageText && !inputParts.length) || messageText.length > 16000} voiceSendDisabled={sendBlocked}
-              onSend={() => void send()}
-              onTranscript={personalSpaceId ? text => setDraft(appendTranscript(text)) : undefined}
-              onVoiceSend={text => void send(text)}
-              editor={<ConversationTextEditor input={draft} inputParts={inputParts} onInputPartsChange={personalSpaceId ? setInputParts : undefined}
-                sessionId={conversation?.session_id} onInputChange={setDraft}
-                ariaLabel={t('personal_assistant.message')} placeholder={t('personal_assistant.message')}
-                maxLength={16000} disabled={sending} onSend={() => void send()} />}
-            />
-          </ConversationScope>
-        </> : mode === 'rooms'
-          // The Room's composer is where the person writes next, so the panel
-          // steps aside at every width rather than covering it.
-          ? <RoomHandoff onNavigate={close} /> : <>
-          {mode !== 'notifications' && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); void read({ kind: mode, query }) }}>
-            <Input aria-label={t(`personal_assistant.${mode}_query`)} placeholder={t(`personal_assistant.${mode}_query`)}
-              value={query} maxLength={256} onChange={event => setQuery(event.target.value)} />
-            <Button type="submit" disabled={reading || (mode === 'materials' && !query.trim())}>{t('personal_assistant.search')}</Button>
-          </form>}
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
-            {reading && <p role="status" className="text-sm text-muted-foreground">{t('personal_assistant.loading')}</p>}
-            {results?.items.length === 0 && <p className="text-sm text-muted-foreground">{t('personal_assistant.no_results')}</p>}
-            {results?.items.map((item, index) => (
-              <article className="rounded-md border border-border p-3" key={index}>
-                {item.title && <h3 className="text-sm font-medium">{item.title}</h3>}
-                {item.space && <p className="text-xs text-muted-foreground">{item.space}</p>}
-                <p className="whitespace-pre-wrap break-words text-sm">{item.text}</p>
-              </article>
-            ))}
-          </div>
-        </>}
-        {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
+        {body}
       </DialogContent>
   )
 }

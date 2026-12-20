@@ -4,38 +4,70 @@ import type { JobStatus } from '../../jobs/repository.js';
 import { tryWithDedicatedSessionAdvisoryLock } from '../../../db/advisoryLock.js';
 import { recoverInterruptedMonitoringWork } from '../../sources/monitoring/recovery.js';
 import type { Queryable } from '../../routeUtils/common.js';
-import { MONITORING_TASK } from '../../sources/monitoring/schedule.js';
+import { MONITORING_TASK, monitoringDispatchUntil, nextMonitoringSlot } from '../../sources/monitoring/schedule.js';
 import { MonitoringControlError } from './operationErrors.js';
 import { getVersion, versionOut } from './repository.js';
+import { assertMonitoringOwnsSource } from './sourceOwnership.js';
 
-/** Both callers hold the Project row lock before touching the schedule. */
+/**
+ * Pauses or resumes one monitoring (`monitoringId`, its active version `expectedVersionId`), or pauses every monitoring
+ * of an archived Project. Callers hold the Project row lock before touching the schedule.
+ */
 export async function setMonitoringPausedLocked(
   db: Queryable, spaceId: string, projectId: string,
-  change: { paused: boolean; expectedVersionId: string } | { paused: true; archivedAt: string },
+  change: { monitoringId: string; paused: boolean; expectedVersionId: string; resumedBy?: string } | { paused: true; archivedAt: string },
 ): Promise<void> {
-  const expected = 'expectedVersionId' in change ? change.expectedVersionId : null;
-  const archivedAt = 'archivedAt' in change ? change.archivedAt : null;
+  if ('archivedAt' in change) {
+    await db.query(`UPDATE project_information_monitorings SET paused=1,updated_at=$3::timestamptz WHERE project_id=$1 AND space_id=$2`, [projectId, spaceId, change.archivedAt]);
+    await db.query(`UPDATE scheduler_tasks t SET status='paused',metadata_json=(t.metadata_json-'retry_after')||'{"blocked_reason":null}'::jsonb,updated_at=$3::timestamptz
+       FROM project_information_monitorings m WHERE t.task_type=$4 AND t.task_key=m.id AND t.space_id=m.space_id AND m.project_id=$1 AND m.space_id=$2`,
+      [projectId, spaceId, change.archivedAt, MONITORING_TASK]);
+    return;
+  }
   const result = await db.query(`
-    UPDATE projects SET information_monitoring_paused=$4,updated_at=COALESCE($5::timestamptz,now())
-     WHERE id=$1 AND space_id=$2 AND ($3::varchar IS NULL OR active_information_monitoring_version_id=$3)
-     RETURNING id`, [projectId, spaceId, expected, change.paused ? 1 : 0, archivedAt]);
+    UPDATE project_information_monitorings SET paused=$5,updated_at=now()
+     WHERE id=$1 AND space_id=$2 AND project_id=$3 AND active_version_id=$4
+     RETURNING id`, [change.monitoringId, spaceId, projectId, change.expectedVersionId, change.paused ? 1 : 0]);
   if (!result.rows.length) throw new MonitoringControlError(409, 'Monitoring version changed');
 
-  const schedule = expected === null ? null : versionOut(await getVersion(db, spaceId, projectId, expected)).config.schedule;
+  const config = versionOut(await getVersion(db, spaceId, projectId, change.expectedVersionId)).config;
+  const schedule = config.schedule ?? null;
+  // Resuming installs the schedule again: refused (and the update above rolled back) while a topic owns the Source.
+  if (!change.paused) await assertMonitoringOwnsSource(db, spaceId, config.source_channel_id);
+  // A resume keeps a slot that is still collecting time (before its dispatch window closes). A slot whose window
+  // closed while paused, or a rule that ended meanwhile, is not collected late: the rule's next slot from now, or
+  // nothing due once it has ended.
+  let next: { replace: boolean; at: string | null } = { replace: false, at: null };
+  if (!change.paused && schedule) {
+    const stored = (await db.query<{ next_run_at: Date | string | null }>(
+      `SELECT next_run_at FROM scheduler_tasks WHERE task_type=$1 AND task_key=$2 AND space_id=$3`, [MONITORING_TASK, change.monitoringId, spaceId])).rows[0]?.next_run_at;
+    const now = new Date();
+    const slot = stored ? new Date(stored) : null;
+    const closes = slot ? monitoringDispatchUntil(config, slot) : null;
+    if (!slot || (slot <= now && (!closes || closes <= now))) next = { replace: true, at: nextMonitoringSlot(config, now)?.toISOString() ?? null };
+  }
   await db.query(`
     UPDATE scheduler_tasks
-       SET status=$4,metadata_json=(metadata_json-'retry_after')||'{"blocked_reason":null}'::jsonb,updated_at=COALESCE($5::timestamptz,now())
+       SET status=$4,metadata_json=(metadata_json-'retry_after')||'{"blocked_reason":null}'::jsonb,updated_at=now(),
+           next_run_at=CASE WHEN $5::boolean THEN $6::timestamptz ELSE next_run_at END,
+           user_id=COALESCE($7::varchar,user_id)
      WHERE task_type=$1 AND task_key=$2 AND space_id=$3`,
-    [MONITORING_TASK, projectId, spaceId, change.paused || !schedule ? 'paused' : 'active', archivedAt]);
+    [MONITORING_TASK, change.monitoringId, spaceId, change.paused || !schedule ? 'paused' : 'active', next.replace, next.at,
+      !change.paused ? change.resumedBy ?? null : null]);
 }
 
 const terminalJobs: ReadonlySet<JobStatus> = new Set<JobStatus>(['completed', 'failed', 'cancelled']);
-/** Project lock is held by the caller. Never wait for or retire a live coordinator. */
-export async function reconcileStoppedMonitoring(db: Queryable, spaceId: string, projectId: string): Promise<void> {
-  await tryWithDedicatedSessionAdvisoryLock(db, `monitoring-run:${spaceId}:${projectId}`, async tx => {
+/**
+ * Closes the stopped collections of one monitoring (or of every monitoring of the Project when `monitoringId` is
+ * null). Project lock is held by the caller. Never wait for or retire a live coordinator: each monitoring's
+ * coordinator holds its own session lock, so one monitoring's live run never blocks another's repair.
+ */
+export async function reconcileStoppedMonitoring(db: Queryable, spaceId: string, projectId: string, monitoringId: string | null = null): Promise<void> {
+  const ids = monitoringId ? [monitoringId] : (await db.query<{ id: string }>(`SELECT id FROM project_information_monitorings WHERE space_id=$1 AND project_id=$2 ORDER BY id`, [spaceId, projectId])).rows.map(row => row.id);
+  for (const id of ids) await tryWithDedicatedSessionAdvisoryLock(db, monitoringRunLock(spaceId, id), async tx => {
     const operations = await tx.query<{
       id: string;
-    }>(`SELECT id FROM project_operations WHERE space_id=$1 AND project_id=$2 AND status='active' AND progress_json->>'purpose'='information_monitoring' FOR UPDATE`, [spaceId, projectId]);
+    }>(`SELECT id FROM project_operations WHERE space_id=$1 AND project_id=$2 AND status='active' AND progress_json->>'purpose'='information_monitoring' AND progress_json->>'monitoring_id'=$3 FOR UPDATE`, [spaceId, projectId, id]);
     for (const op of operations.rows) {
       const jobs = await tx.query<{
         status: JobStatus;
@@ -48,6 +80,8 @@ export async function reconcileStoppedMonitoring(db: Queryable, spaceId: string,
     }
   });
 }
+/** The session lock one monitoring's coordinator holds while it collects (one collection at a time per monitoring). */
+export const monitoringRunLock = (spaceId: string, monitoringId: string) => `monitoring-run:${spaceId}:${monitoringId}`;
 export async function stoppedMonitoringJob(db: Queryable, spaceId: string, operationId: string): Promise<boolean> {
   const jobs = await db.query<{
     status: JobStatus;
@@ -56,9 +90,9 @@ export async function stoppedMonitoringJob(db: Queryable, spaceId: string, opera
 }
 
 /** Internal Sources recovery port: close dead work even when its former owner lost dispatch authority. */
-export async function reconcileMonitoringCoordinator(db: Queryable, spaceId: string, projectId: string) {
+export async function reconcileMonitoringCoordinator(db: Queryable, spaceId: string, projectId: string, monitoringId: string) {
   await withQueryableTransaction(db, async tx => {
     await lockActiveProjectForMutation(tx, spaceId, projectId);
-    await reconcileStoppedMonitoring(tx, spaceId, projectId);
+    await reconcileStoppedMonitoring(tx, spaceId, projectId, monitoringId);
   });
 }

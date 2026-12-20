@@ -17,6 +17,12 @@ import { registerConversationHistoryExecutors } from "../sessions/conversationHi
 import { registerAgentSubscriptionQuotaExecutor } from "../hosts/agentSubscriptionQuota.js";
 import { registerPersonalAccountReadExecutor } from "../agents/personalAccountRead.js";
 import { registerAgentHandoffExecutors } from "../agentGroups/sessionHandoff.js";
+import { registerMonitoringStatusExecutors } from "../monitoringStatus/monitoringStatusTool.js";
+import { registerLibraryLinkExecutors } from "../sources/libraryLinks/statusTool.js";
+import { registerInformationCenterReadExecutor } from "../informationCenter/assistantRead.js";
+import { registerInformationRelationExecutor } from "../informationCenter/assistantRelations.js";
+import { registerInformationAlertExecutor } from "../informationCenter/alerts/assistant.js";
+import { registerInformationFollowTool } from "../informationCenter/followProposal.js";
 
 /**
  * Central import of per-module `registerXxxSystemActionExecutors` functions,
@@ -45,6 +51,12 @@ export function registerModuleSystemActionExecutors(
     registerProjectWorkSystemActionExecutors(executors, config, run);
     registerPolicySystemActionExecutors(executors, config, run);
     registerProposalDecisionExecutor(executors, config, run);
+    registerMonitoringStatusExecutors(executors, config, run);
+    registerLibraryLinkExecutors(executors, config, run);
+    registerInformationCenterReadExecutor(executors, config, run);
+    registerInformationFollowTool(executors, config, run);
+    registerInformationRelationExecutor(executors, config, run);
+    registerInformationAlertExecutor(executors, config, run);
   }
   // Memory alone does not require an instructing person. An Agent's persona
   // write is the one memory write an unattended Run may make

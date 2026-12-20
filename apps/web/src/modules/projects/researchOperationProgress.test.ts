@@ -266,7 +266,7 @@ describe('completion wording when a source never contributed', () => {
     expect(next).toContain('arXiv did not finish importing')
     expect(next).toContain('incomplete corpus')
     // Broadening the query is the wrong first move when a source is missing.
-    expect(next).not.toBe('Next: review the collected materials and adjust the research scope or search settings. This is a completed research outcome, not an execution failure.')
+    expect(next).not.toBe('Next: review the collected materials and adjust the research scope or search settings. This is a completed research outcome, not a failure.')
   })
 
   it('keeps the plain wording when every source did report', () => {
@@ -279,6 +279,6 @@ describe('completion wording when a source never contributed', () => {
       },
     } as Partial<ProjectOperation['progress_json']>)
     expect(researchOperationDetail(op)).toBe('Screening complete · no relevant evidence for synthesis')
-    expect(researchOperationNextStep(op)).toContain('not an execution failure')
+    expect(researchOperationNextStep(op)).toContain('not a failure')
   })
 })

@@ -89,7 +89,7 @@ export const ambientSessionsApi = {
 // ADR 0016: multi-host control center — pairing, dispatch, and the
 // work-stream read side (task threads). See .agent/modules/hosts.md.
 export const hostsApi = {
-  subscriptionUsage: () => get<{ items: import('@rainver/protocol').SubscriptionQuotaPool[] }>('/hosts/subscription-usage'),
+  subscriptionUsage: () => get<import('@rainver/protocol').SubscriptionUsageList>('/hosts/subscription-usage'),
   toolOperations: (hostId: string) =>
     get<{ items: Array<{ runtime_key: string; action: string }> }>(`/hosts/${encodeURIComponent(hostId)}/tool-operations`),
   list: (options: RequestOptions = {}) => get<{ items: Host[] }>('/hosts', options),
@@ -151,6 +151,7 @@ export const hostsApi = {
     const query = target?.kind === 'acp'
       ? `?auth_method_id=${encodeURIComponent(target.methodId)}`
       : target?.kind === 'cli' ? '?login_action=cli'
+      : target?.kind === 'guided' ? `?login_action=guided&guided_flow=${target.flow}`
       : target?.kind === 'logout' ? '?login_action=logout' : ''
     const url = `${BASE}/hosts/${encodeURIComponent(hostId)}/installations/${encodeURIComponent(runtimeKey)}/${encodeURIComponent(installation)}/login/stream${query}`
     const headers: Record<string, string> = { ...accountHeaders() }
@@ -271,12 +272,15 @@ export type RuntimeLoginEvent =
   | { type: 'hint'; text: string }
   /** The login waits for an OAuth redirect to a loopback port of the host; a browser elsewhere cannot reach it. */
   | { type: 'callback_wanted'; port: number; authorize_url: string }
-  | { type: 'exit'; exit_code: number; logged_in: boolean | null }
+  /** Guided logins only: the official page and code to show. */
+  | { type: 'prompt'; prompt: import('@rainver/protocol').GuidedLoginPrompt }
+  | { type: 'exit'; exit_code: number; logged_in: boolean | null; outcome?: import('@rainver/protocol').GuidedLoginOutcome; detail?: string | null }
   | { type: 'error'; message: string }
 
 export type HostLoginTarget =
   | { kind: 'acp'; methodId: string }
   | { kind: 'cli' }
+  | { kind: 'guided'; flow: import('@rainver/protocol').GuidedLoginFlow }
   | { kind: 'logout' }
 
 /** The daemon's report for one install/uninstall of a managed runtime copy. */
@@ -291,7 +295,7 @@ interface RuntimeInstallResult {
 }
 
 export const networkProfilesApi = {
-  list: () => get<NetworkProfileOut[]>('/network-profiles'),
+  list: (options: RequestOptions = {}) => get<NetworkProfileOut[]>('/network-profiles', options),
   get: (id: string) => get<NetworkProfileOut>(`/network-profiles/${encodeURIComponent(id)}`),
   create: (body: NetworkProfileCreateBody, key: string = crypto.randomUUID()) => operationAt<NetworkProfileOut>('POST', '/network-profiles', body, key),
   patch: (id: string, body: NetworkProfileUpdateBody, key: string = crypto.randomUUID()) =>

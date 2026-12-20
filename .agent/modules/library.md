@@ -63,7 +63,10 @@ source pipeline, subscription model, data model, and API.
   Both a live subscription and a closed period hold only while the
   connection still admits the reader: archiving or deleting the connection,
   archiving its channel, or narrowing its visibility/grants past them ends
-  both. Already-downloaded offline copies are outside this. A single
+  both. Already-downloaded offline copies are outside this. A person's own
+  retained copy of a public original in the Information Library is a separate,
+  owner-only record that survives these losses (see
+  [Information Library](information-center.md#information-library)). A single
   document (the Reader, a Source-derived artifact and its export) follows the
   connection's consent (`sourceItemDocumentReadableClause`): besides the
   subscriber rules above, the connection owner, a named reader, and a Space
@@ -83,7 +86,7 @@ source pipeline, subscription model, data model, and API.
   (`sourceItemProfileEvidenceClause`). Leaving a source rebuilds the profile's
   automatic facts (observations and candidate counts) on the next pass;
   topics the owner accepted or created, and dismissed candidates, stay.
-- Item type views under All Items:
+- Item type views under **By type** in the Reading sidebar:
   - `/library/items/articles`
   - `/library/items/emails`
   - `/library/items/videos`
@@ -148,16 +151,26 @@ source pipeline, subscription model, data model, and API.
 - The personal digest page shows the stored day as that calendar date beside its
   timezone (`Intl`, the reader's UI language only formats it), step to the
   previous or next day up to the latest complete one, and say whether the
-  snapshot was scheduled or a backfill. A missing day shows the server's
+  snapshot was scheduled or a backfill. An existing snapshot with no items
+  still shows its generation provenance and indicates there are no new items
+  for the displayed edition. A day with no snapshot shows the server's
   explanation and, for a complete day the reader may write, a "Backfill this
   day" action; viewing never generates. Stepping to another day keeps the page
   frame: the navigation moves to the day asked for at once, the earlier day
   stays dimmed and inert under a status line naming both days (backfill not
-  offered), and it is replaced when the day lands. A day that cannot be read is
-  named in an alert and no earlier content stays under it. On the personal page
-  the daily edition lands, fails and retries on its own, without waiting for
-  Source briefings, the profile or the Project list. Kept content is dropped on
-  a scope change or logout. `/library/digests` also shows the
+  offered), and it is replaced when the day lands. A read failure clears the
+  edition body and shows an alert with the error and a Retry action. The alert
+  names the date when known, and the day selector can appear once the page has
+  a date and timezone from an earlier read or the parallel latest-day lookup.
+  A successful read supplies either the existing edition (which can have no
+  items) or the missing-day state.
+  Retry uses the page's Refresh action. It reads the selected day again (or
+  the latest complete day when no date is selected), checks the latest complete
+  day for forward navigation when a date is selected, and also reloads the
+  current Source briefings page, interest profile and active Project list.
+  The edition can show its result or error while those other reads are still
+  pending. Kept content is dropped on a scope change or logout.
+  `/library/digests` also shows the
   reader's own Source annotation failure episodes (`AnnotationRecoveryNotice`):
   a relative and absolute next-retry time only while an automatic retry is
   scheduled, the waiting condition otherwise, and "Retry now".
@@ -389,6 +402,10 @@ Home retains its user-level cross-Space work aggregate and adds only a three-ite
 preview of the preferred Space's same pending API. The preview names its scope,
 links into Reading and performs no generation, ranking, aggregation or acquisition.
 Summary-only preview entries are plain text rather than inaccessible Reader links.
+Without a preferred Space, Home renders no Reading preview and makes no preview
+request. If the initial request fails, the preview shows an alert with Retry.
+Retry repeats only the preview's three-item pending request for the preferred
+Space. A successful response with zero pending items shows the empty state.
 Project candidate/source-management Reader links use the lightweight shared
 readingLinks helper with project origin and bounded candidates/settings returns.
 
@@ -477,8 +494,12 @@ Research reports follow the same contract (see the Reader guide). Reading list l
 
 ### First reading material
 
-An empty unfiltered To read or All material view offers “What would you like to
-keep following?” in EN/ZH. “Follow a topic” opens the shared topic creation page
+In personal Reading, an empty To read or All material list with no submitted
+search or topic filter shows a guidance card once reading counts load. It offers
+“What would you like to keep following?” in EN/ZH, with “You’re caught up” or
+“There is material ready to explore” as the main heading when the counts warrant
+it. A submitted search with no results shows “No matching material” and a search
+hint. The card’s “Follow a topic” link opens the shared topic creation page
 with optional Project context; it creates nothing until the topic, frequency and
 effort are confirmed once, after which preparation and the first collection run
 in the background (see [Topic reading journey](../architecture/SOURCE_GOALS.md#topic-reading-journey-ui)).
@@ -578,6 +599,119 @@ refusal is shown; nothing is queued. Real-backend acceptance
 execution configuration, consent decline and acceptance through the real
 proposal, the separate egress refusal, a queued Run with its execution link,
 cancellation, and a fixture Agent submission that becomes the Reader body.
+
+### Saving links from a conversation
+
+A person can say "save this link" (optionally "for Project X") to their own
+Web personal Assistant. The Agent calls `library.link.save`, an Operation Core
+command in `server/src/modules/sources/libraryLinks/saveOperation.ts`; the
+human-only `source.item.save_url` stays outside the Agent catalogue.
+
+- **Who may use it.** Only the signed-in person's Web personal Assistant
+  (`isPersonalAssistantWebRun`: private, Project-less Assistant session in
+  their personal Assistant Space) in their own `manual` turn with no
+  delegated, scheduled or Agent-instructed ancestor (`libraryLinkReader` in
+  `turn.ts`). The tools are granted only to that entry
+  (`conversationToolGrantInput`, personal Assistant without Room, Project or
+  delegation) and both executors recheck it: Rooms, Project and direct Agent
+  conversations, WeChat replies and delegated or scheduled Runs are refused.
+  The save also needs a direct instruction whose current message is the
+  person's own `user` message (`assertLibraryLinkWriter`), and the `url` (and
+  any `title`) must appear in that message (`library_link_not_in_message`,
+  `library_title_not_in_message`, 422), so the model cannot fetch a link of
+  its own choosing. A written link ends at whitespace, quotes and full-width
+  or CJK punctuation (`帮我保存https://example.org/a，跟项目有关` yields
+  `https://example.org/a`); trailing sentence punctuation and unbalanced
+  closing brackets are dropped. The given link must be that written link or
+  the same `URL.href` (query and fragment kept), so a shortened link or another
+  target is refused. A Run whose context holds a sensitive plugin read or
+  another owner's restricted material is refused with
+  `library_link_restricted_context` (409).
+- **Where it lands.** The person's own hand-saved personal original in the
+  Assistant's Space (`manualLinkClause`: `project_id` and `connection_id`
+  NULL, owned and created by them, `created_by: manual_url`), deduplicated per
+  owner (`outcome: created | existing`). A new item is `private`; `access:
+  space_members` reports only that the person had already shared their own
+  item in the app. Other members' items with the same address, and Project
+  items, are never claimed, returned or blocked. If the person's personal slot
+  for the address is an item of a Source subscription the save is refused
+  (`library_link_other_source`, 409); if it is their hand-saved item but no
+  longer readable, `library_link_unavailable` (409). Both are final: the
+  guidance says not to retry. With the Space's model egress off
+  (`sourceVerdict`) the save and any receipt replay are refused
+  (`library_link_withheld`, 409).
+- **Private Project link.** `project_id` adds a row to
+  `source_item_private_project_links` (space, Project, item, user; unique per
+  user). It is consulted only with its own `user_id` as the reader
+  (`projectMaterialRowsSql(..., privateReader)`): the person's HTTP Reading
+  list, Reading state changes and Project favorites show the item under that
+  Project as `material_links.kind = private_link`; Agent reads
+  (`project.reading.list`), syntheses, audiences and other members never see
+  it. A Project the person cannot read in this Space is 404; one they read in
+  another Space is refused with `library_project_other_space` (409) and
+  nothing is saved or copied. When the person loses the Project, the link is
+  no longer named and the personal item stays readable. The tool has no share
+  or visibility parameter (strict input, 422); sharing with a Project goes
+  only through the app's existing sharing flow. The receipt's `access`
+  reports `space_members` only if the person had already shared their own
+  item in the app.
+- **Locks and receipts.** `lockBeforeActor` locks the named Project's read
+  authority before the person and Run. Authorization, execution, receipt
+  release and replay read the person's own access without Space-admin
+  oversight; a replay is released only to the same person's personal
+  Assistant while the item is still theirs and any linked Project is still
+  readable.
+- **Body.** Unless `fetch_content: false`, a link without a retained body
+  (metadata-only or a failed fetch) queues the existing `extract_text` job
+  through `itemAction("queue_content")` with its retention/outbound-guard
+  rules; a retention refusal is reported as `retention_policy`. The page's
+  own title and text are never written back as the title.
+- **Status and re-read.** `library.link.status` (legacy read executor,
+  `statusTool.ts`) looks up at most five links the person saved by hand
+  (`manualLinkClause`, no oversight) by id or URL. Any other item with that
+  address or id (a Source subscription's, a Project's, another person's) is
+  answered as no match, an empty list, so it neither shows that it exists nor
+  hides the person's own link with the same address. It runs only while the
+  launch may read (`launchReads`) and releases through the personal model
+  channel in one snapshot: the Space's model egress (`sourceVerdict`), then
+  each item through its own read as the person alone at summary level with
+  its Source lineage, Agent allowance and destination
+  (`personalSourceRelease`, gate `own`); any withheld row refuses the whole
+  answer (`library_link_withheld`). Delivered items are recorded as the
+  Session's model context (`recordModelContextSources`, so a revoked item or
+  Space makes a resume stale) and in the Agent read log. It reports the
+  conversation's `space_id` (whose Projects alone can be linked),
+  `content.status` (`fetching`, `saved`, `failed` with a code such as
+  `http_502`, `link_only`) from the item's own fetch jobs only
+  (`ITEM_FETCH_JOB_SQL`, which `itemAction` also uses before queueing: a deep
+  read, recipe or handler job never shows as fetching, blocks a retry or
+  lends its error code), the personal
+  `reader_path`, and the readable Projects it is privately linked to with
+  their Reader paths (returning to `/projects/:id/sources?tab=materials`). The body is re-read in a later
+  conversation through `personal.account.read` entries `sources.items.list`
+  and `reader.documents.get`. Projects are found by name with
+  `personal.account.read` kind `projects`; the guidance passes one only when
+  exactly one match has the `space_id` that `library.link.status` returned,
+  asks when several do, and otherwise saves without it or asks — never a copy
+  in another Space.
+
+Guidance for Agents lives in `LIBRARY_LINK_POLICY`
+(`server/src/modules/systemActions/conversationPolicy.ts`), included only in
+the personal work Skill. Tests: `server/test/libraryLinksDb.test.ts` (real
+PostgreSQL: Agent path, personal and Project Reading read model, two people
+with the same address, link-after-save, lost Project, replay, refused entries
+and contexts, failed fetch and re-read, Source-subscription save refusal and status indistinguishable from no match, Space
+egress withholding with recorded context and revocation, deep-read job
+isolation, and Chinese-text and shortened-link admission).
+
+Reuse / Dependency Check: reuses Operation Core receipts/idempotency/audit,
+`createManualUrl`, the extraction job and outbound guard, the Reading
+material projection, the Reader path, Project read checks, Run taint gates,
+the personal model release (`personalSourceRelease`, `recordModelContextSources`,
+`recordAgentDataRead`) and `ORDINARY_EXTRACTION_JOB_SQL` (as `ITEM_FETCH_JOB_SQL`).
+The private link needs one new table (migration `0041`), because no existing
+association is private to one reader; no new dependency, Job type or approval
+mapping.
 
 ## Topic change deliveries
 
@@ -754,9 +888,23 @@ The existing Project `/projects/:projectId/sources` parent now defaults to the
 persistent **Overview** from R3. The local tabs are Overview, Original materials,
 Following and Deep readings; global navigation and personal Reading are unchanged.
 `apps/web/src/modules/projects/reading/` owns these purpose-specific consumers.
-Old `sources`/`settings`, `raw`/`candidates`, `updates`, `materials`, and daily
-`digest` destinations remain reachable. Settings/candidates keep their old Reader
-processing entry; the new Project reading surface uses explicit private deep reading.
+Legacy `sources`/`settings`, `raw`/`candidates`, and `materials` links remain
+reachable. Legacy `tab=updates` links open Overview. Settings/candidates keep
+their old Reader processing entry; the new Project reading surface uses explicit
+private deep reading.
+
+Overview and Original materials share one Project topic-list read for topic
+sections and filter choices. An HTTP 401, 403 or 404 from the topic-list read
+replaces the Project Reading page with an error alert and **Try again**. Other
+topic-list failures show the alert alongside the tabs and keep the active view
+mounted. **Try again** reloads only the topic list. The active view's own refresh
+handles its data read separately.
+Following loads its own list through `SourceGoalsList`, scoped to the current
+Space and Project. It shows a local loading indicator while the list is pending
+and an empty message when a successful read leaves no topics in scope after
+filtering out deleted entries. A failed list read shows an inline alert with
+**Retry**, which rereads only the Following list in the same scope.
+Deep readings does not load the Project topic list.
 
 Overview is a daily edition in the Project's configured digest timezone, with a
 visible date navigator, day-local revision selector and permanent **History & archive**
@@ -765,8 +913,28 @@ records supply progress while the body is pending; only successful new analysis
 publishes a content version. Empty, no-new and failed checks retain progress without
 a version, and yesterday’s body remains in yesterday’s edition. Date views follow
 that day’s unfinished work; exact published versions retain their saved check state.
-The archive is paged beyond20 entries, listing dated editions and unattached topic
-analyses. Each opens its exact read-only body; reading never triggers generation.
+
+An ordinary Overview date read loads the selected day's composition (Project today
+when the URL has no date), including the latest published body if present, the day's
+version list, round progress and date-navigation metadata. Project details and the
+Project topic list are read separately. Changing dates clears the previous day's
+body while the new date loads. A failed edition read shows an inline alert with the
+error and **Try again**. A temporary failure on a reread keeps any already loaded
+result for the same URL date selection (an explicit date or the default `today`).
+The empty-edition message requires a successful read.
+**Try again** uses the Overview's **Refresh** handler to reread the same date
+selection and Project details. The topic list and **History & archive** have their
+own reads.
+
+The day-local version selector lists revisions for the selected date. The
+**History & archive** dialog loads a separate Project-wide list on open, paging
+through dated edition revisions and published topic analyses that no edition
+includes, with up to 20 entries per page.
+Each entry opens its exact read-only body without triggering generation.
+A list read failure, including on first open, shows an inline error in the
+dialog with **Try again** for the same archive page. **No saved history yet**
+requires a successful empty page. Opening an archived topic analysis reads its
+body separately, with its own inline error and **Try again** for that analysis.
 The `tab=digest` route redirects to the normal Overview while retaining its date.
 There is no old-data adapter, undated-version mode or automatic date backfill.
 There is one date/history surface, not a second daily page.
@@ -824,7 +992,29 @@ the shared protocol and projected by the briefing reader under its existing gate
 
 Original materials reuse `useReading` and `ReadingItemCard`. Topic/read/favorite
 filters are server-paged; favorites are private, require full access, and never
-start collection or analysis. Pending writes revalidate the active materials
+start collection or analysis. The Project feed requests 30 items on the first
+page, newest first, and defaults to all read states. The first read and filter
+changes start without a cursor. The feed shows **Loading versions…** during a
+read and shows **No authorized materials match these filters.** when the
+completed page is empty. A failed first read shows the error with **Try again**,
+which requests the first page again.
+
+**Load more** appears when the server returns a next cursor and is disabled
+while loading. It uses that cursor to append a page. A transient next-page
+failure (network `TypeError` or HTTP 5xx) shows an error and keeps the loaded
+rows and cursor. **Try again** and **Load more** can retry that cursor. A
+non-transient paging failure, such as a stale cursor, clears the page and
+cursor. **Try again** then starts at the first page.
+
+Manual **Refresh** starts without a cursor and re-reads the active filter's
+window, targeting at least 30 rows and covering any larger loaded, in-flight,
+or retryable failed window. It follows fresh server cursors as needed and
+replaces the window when the read succeeds. In ordinary feed use, the existing
+rows remain visible during the refresh and are cleared if it fails.
+**Try again** after a transient refresh failure rebuilds the same-sized window
+from the start.
+
+Pending writes revalidate the active materials
 filter after they succeed. Favorite controls wait for that refresh. A rejected
 favorite write hides the affected material while the list is checked again.
 Other readable rows stay available during the check and a transient read
@@ -838,9 +1028,20 @@ original. When that artifact is still current, the normal item document identity
 preserves its annotations/progress; otherwise Reader uses the exact original snapshot.
 Unknown/legacy saved documents retain their real identity and provenance warning.
 
-Deep readings are the requester's R4 operations, 25 per page with bounded offsets,
-independent of favorites. Active statuses refresh with pure GETs; leaving does not
-cancel. Start, bounded retry/rerun and cancel are explicit. A failed submission
+Deep readings lists the requester's R4 operations independently of favorites,
+up to 25 per page. The URL's `ops_offset` accepts offsets from 0 through 10000
+and defaults to 0 when absent or invalid. Next uses the response's `next_offset`
+when present. Previous subtracts 25 down to 0. The pagination controls omit
+`ops_offset` when going to offset 0. Opening or returning to the tab and changing
+pages issue a list GET. Each list read shows **Loading versions…** while
+pending. A successful empty response shows **No private deep readings yet** on
+the first page, or **No deep readings on this page** with **Back to first page**
+at a nonzero offset. Any failed list read shows an error with **Try again**.
+**Try again** and **Refresh** repeat the list GET at the current offset without
+changing the URL. While the tab is active and the loaded page contains an active
+operation, polling refreshes that page with a GET after a five-second wait once
+the current read has settled. Leaving does not cancel.
+Start, bounded retry/rerun and cancel are explicit. A failed submission
 can be retried with the current dialog choices. A Following conflict reloads
 the available purposes and requires a new selection after they load. Other
 conflicts preserve the current purpose selection. If a historical operation

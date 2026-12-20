@@ -48,6 +48,38 @@ is recorded in [ADR 0021](../decisions/0021-files-code-codemirror-drafts-and-inp
 - Business logic behind any endpoint (owning feature module)
 - Transport security (deployment / infra layer)
 
+## Conversation Note contracts
+
+- Session list and detail may return `notebook_chat: true`. Use the scoped
+  Project Notes route with `notebookSession` set to that Session.
+- `notebook_review: true` on a notebook reply or its message metadata
+  indicates that a requested edit was withheld. Show review guidance
+  without an Undo button.
+- The owner can send `agent.update` with only `agent_id` and `note_grant`.
+  The latter contains `mode` (off, read or write), nullable `folder_id` and
+  the last observed integer `revision`. Refresh on conflict.
+- The model's `conversation.notes.read` takes a Note selector, never an
+  account selector. Use `notes.list` with `q` for up to four matches.
+  Use `notes.get` with `note_id` and optionally `text_offset` and
+  `text_version` for a passage. Use `notes.block_reference` with
+  `block_id` and optional `text_version` for a pinned paragraph.
+  Passage results include `blocks` with `block_id`, `text_offset` and
+  `text_end` for up to 64 intersecting blocks located in stored text.
+  When the block count or serialized location budget fills, the next
+  passage starts at the first omitted block. Follow `next_text_offset`.
+  Other reads include revisions, links, backlinks and block backlinks.
+- For `knowledge.note.update`, an Agent sends `note_id` and `changes`
+  containing `expect_version` and `paragraph`. The paragraph includes
+  the exact `before` text without trailing citation arrows, `block_id`
+  and replacement `after`. Use an empty `before` for a blank paragraph.
+  Omit `block_id` only when initializing a document with no blocks.
+  Each supplied `before` and `after` is capped at 1,200 characters.
+  To insert, send `block_id`, `expect_version`, `position` and `after`.
+  `before` is optional for insertion, including beside longer paragraphs.
+  Add `cite_note_id` to link another Note or omit `after` for
+  a link alone. Explicit current-turn reads must establish the target
+  version and cited Note. Automatic references confer no edit authority.
+
 ## REST Conventions (Current)
 
 **Base URL:** `GET /api/v1/...`
@@ -143,6 +175,7 @@ the nested Operation error ID, then the top-level ID, then the response header.
 - 404 Not Found — resource not found
 - 422 Unprocessable Entity — body parse or semantic validation error
 - 500 Internal Server Error — unexpected error
+- 503 Service Unavailable — includes transient session lookup failures.
 
 **Pagination:** current DB-backed list routes generally use `?limit=50&offset=0`
 with a route-specific maximum.
@@ -206,11 +239,9 @@ Server-side model call has no Agent, AgentVersion or runtime snapshot, and the
 database CHECK on `runs` forbids them. `capability_id` is on the same DTO and
 names the bounded operation (for example `research.adhoc_analyze`).
 
-The web types say the same (`apps/web/src/types/api.ts`, `Run`), and the Runs
-page uses the pair: `runActorLabel` renders a `provider_task` Run as
-"Bounded provider task · <capability_id>" with a `provider task` badge, instead
-of the "Agent unavailable" it shows for an `agent` Run whose Agent name did not
-resolve. A null Agent on a `provider_task` Run is not a missing name.
+The web types say the same (`apps/web/src/types/api.ts`, `Run`). A null Agent on
+a `provider_task` Run is not a missing name: where a link reaches one, the web
+app presents it as background processing with its status and outputs.
 
 `GET /api/v1/runs/{runId}` (detail only, behind the same Run read gate) also
 returns `work_skill`: `{ content_hash }` naming the Rainver Work Skill text the
@@ -265,16 +296,14 @@ including text already buffered. The stream then ends with a typed `server.error
 revocation, disabled account, a different person behind the request) and
 `status: 404` when the Run is no longer readable in full (Space or Project
 removal, private, summary-only); a blocked turn's stream ends the same way.
-The web turn readers raise `auth:required` only for the 401. Every authenticated
-web SSE client (`turn`, Agent Attention, Project updates, Host/ordinary-tool and
-subscription login streams) cancels an unopened response's body and, for an HTTP
-401, raises the one `auth:required`, deduplicated by session epoch and skipped
-for an aborted request; in-stream business errors (a vendor login failing) never
-sign the browser out. The non-JSON control-plane reads — the image upload XHR,
-the image blob read and the Artifact export download — use the same
-`signalAuthRequired`: the epoch is captured when the request is sent, so a 401
-for a request sent before a sign-out (including another tab's) never signs out
-the next login, and an aborted request's 401 is ignored.
+The web turn readers request a session check on a typed 401. HTTP 401
+responses from JSON requests, authenticated streams, uploads, image reads
+and artifact downloads follow the same `requestSessionCheck` path. Refused
+streams release their body. Aborts, earlier session epochs, business errors,
+refused passwords and failed reauthentication do not trigger a check.
+The identity read itself never requests another check. Only its structured
+401 `authentication_required` triggers `auth:required`. See [session
+verification and recovery](auth.md#session-verification-and-recovery).
 
 `GET /api/v1/runs/{runId}/turn` is the same projection as a plain read, always
 whole: part indices restart at 0 and the reply and Proposals are appended
@@ -422,6 +451,44 @@ without requiring AbortSignal.any or throwIfAborted at runtime.
 Room streams and Run commands release merged-signal listeners on normal completion
 by aborting their own request controller; they leave the source panel signal live.
 
+### Notes workbench
+
+The browser requests `GET /api/v1/me/notes` and `GET /api/v1/me/notes/organizer`
+without a Space header. [MyNotesQuerySchema](../../packages/protocol/src/myNotes.ts)
+defines source, Project, source folder, personal folder, hashtag, status, view
+and text filters. The account's favorites are filtered on the server. The page
+holds up to 30 authorized summaries. For the next page send the exact UTC
+microsecond timestamp and Note ID in `before` and `after_id`. An ordered
+personal folder also sends the last row's position in `after_rank`. The
+organizer returns the personal `inbox` and ordinary team `source_folders`
+separately from personal and Project folders. Restored labels use batches of
+up to 30 IDs in `starred` and match both source and Note ID. Background tabs use the list
+with one ID in `starred`, the original source and `lookup=all_states` to check
+`can_read_content` and `can_edit` without fetching the body. The workbench uses
+`GET /knowledge/notes/:noteId?editor=true` for ordinary full reads. Project
+Notes uses `editor=project` for the same authorized detail as the Space
+reader, including oversight and summary levels. Both request
+`current_user_can_edit` from the write gate. A summary returns false for
+both flags and null for `content_json`, `plain_text` and `content_hash`.
+A missing personal row still allows a Project detail check. An HTTP refusal alone
+cannot authorize local draft deletion.
+
+`GET /api/v1/me/notes/graph?root=…&citations=only` returns just `incoming`
+and `outgoing` for a readable active or archived Note. This mode accepts no
+folder, Space or Project filter. Omit `citations` to request the diagram.
+`GET /api/v1/me/notes/preview` accepts the previous ETag in `If-None-Match`.
+Keep the displayed preview only on 304, clearing the validator with the
+preview on failure. See [personal references](knowledge-base.md#personal-references-and-graph).
+
+`PATCH /api/v1/me/notes/organizer` uses the standard keyed operation receipt.
+Its typed mutations manage the current account's reference index. For
+`reorder`, send the target Note, personal folder and `up` or `down`. Under
+the account lock the server swaps the adjacent readable entries, breaking
+rank ties by descending update time and ID, then assigns consecutive ranks. The read and
+write surfaces carry `Cache-Control: private, no-store`. Note content and
+lifecycle actions use the original explicitly scoped endpoints.
+See [personal reads](../architecture/SECURITY_AND_ACCESS_BOUNDARIES.md#8b-personalview-me-cross-space-aggregation).
+
 ### Web Agent Attention consumer
 
 `agentAttentionApi` in `apps/web/src/api/client.ts` uses the shared protocol query,
@@ -512,333 +579,160 @@ The web client's `fire` method waits through that reader; `requestFire` and
 
 ## Browser connector
 
-The [locally installed browser extension](../../apps/browser-extension/README.md)
-connects a browser profile to a Rainver account. The Connectors page reads
-`GET /api/v1/me/connectors/browser` and issues a two-minute, single-use
-invitation via `POST /api/v1/me/connectors/browser/binding`. Using Chromium's
-isolated extension world, the extension sends a same-origin
-`POST /api/v1/browser-page/exchange` from a signed-in Rainver tab or installed
-Rainver PWA in the same browser profile. This uses the page's normal proxy
-and account sessions. The exchange requires the authenticated person and
-a pairing invitation or saved browser credential that belongs to that person.
-The extension stores the credential locally, and Rainver stores its digest.
-`DELETE /api/v1/me/connectors/browser` revokes the binding and pending
-invitation. A new successful pairing replaces the previous credential.
+`GET /api/v1/me/connectors/browser` returns personal Hosts, owned Agents,
+running turns, owned Tasks, schedules and grants. POST accepts exactly the `BrowserManagementSchema`
+variants in `packages/protocol/src/browserPage.ts`. Detect has only a Host ID.
+Connect, monitor and disconnect take a personal Host and exact channel.
+Grant selects an Agent, optional Run or Task, default browser and HTTPS
+origin, optional site pairs, schedule and permissions. Commands select an
+approved pair by one-based site number. Run overrides precede Task grants
+and then standing defaults. Only a server Task source with a matching
+task_runs link selects its Task. Pause, takeover, resume and revoke take
+an owned grant ID. Pause, takeover and revoke close the server gate before
+contacting the Host. Resume confirms the Host state outside the transaction
+and reopens the gate only at the current grant revision. An authorization-only
+resume allows a fresh inspection. It provides no page result.
+A revoked Run or Task override leaves a denied marker so a default cannot take over.
+The maintenance migration invalidates previous credentials. No credential,
+page data or arbitrary MCP call is accepted by these endpoints.
 
-The toolbar action supplies the selected tab through the browser's `activeTab`
-permission. The extension polls through the signed-in Rainver page while
-both windows are open. Closing the share or Rainver page, leaving the target
-tab's origin, losing the account session, or missing a heartbeat ends the
-attachment. After re-opening Rainver and signing in as the paired account,
-select the tab again with the existing pairing. The connector holds one
-attachment per person. The relay reuses the existing exchange, account
-session, and CSRF gate and requires no additional dependency.
+Run tools remain `browser.page.use` and `browser.page.interact`. The server
+checks the verified launch, instructor, Agent owner, membership, destination,
+tool grant and both Host identities. It dispatches a typed `browser_request`
+over the selected personal Host's authenticated socket. Only that Host's
+matching `browser_reply` can finish it. Transport loss gives no automatic
+retry. Recheck the live authority and grant at sensitive result release,
+write Run taint and `agent_data_read_logs` and keep images private through
+the existing Run file transport. Control matches are launch and grant scoped.
+The normal operation policy and audit still apply. Generic action grants
+cannot authorize a browser, a site or an operation on their own.
 
-The state response includes an opaque `share_id` for the current attachment.
-The Connectors page passes it as a query parameter on page commands and clears
-old results when the attachment changes, including replacements at the same
-origin. Requests naming a superseded share return a disconnect status.
-
-The account can inspect and navigate at
-`POST /api/v1/me/connectors/browser/page`. The `browser.page.use` operation
-uses the message sender's connector in an active, manually started Agent chat
-or Room turn. It checks the current Run launch and conversation access before
-delivery and again before releasing page content through the controlled read
-audit. Ordinary page inspection does not by itself block authorized workspace
-integration or public source collection. Room replies use the conversation's
-existing audience. Inspection reads visible text. Outside forms, this includes
-ordinary rich-text editors and explicitly note-labelled read-only and
-plaintext-only editor bodies. Only eligible same-origin links outside field
-containers are numbered. Form values, masked and recognized sensitive fields
-stay excluded. The navigation state
-belongs to the calling Run launch or the Connectors page. The bridge retains
-its command and result in process memory for the exchange only.
-On selection the server advertises `supports_continuation`. Extension 0.4.0
-can then return a `page.next_cursor` for the next 12,000-character part;
-pass it as `cursor` on `inspect`. Parts use one bounded snapshot held in the
-extension. Document navigation, caller changes and fresh inspections invalidate
-its cursors. The final part sets `truncated: true` if the capture hit its
-60,000 UTF-16 code unit or 5,000 text-node limit. Older pairings with a client
-or server lacking pagination retain the single-part response.
-
-Extension 0.5.0 and later recognize `supports_interaction` in the selection response.
-The extension panel creates a fresh authenticated attachment when its owner
-enables or revokes interaction. The default and older clients remain read-only.
-The separate `browser.page.interact` Run command uses the normal command
-receipt, fail-closed policy audit, live launch grant and sensitive-read outward
-write gate. Its arguments cannot change the attachment grant. Extension 0.6.0
-adds `list_controls`: it returns up to 60 visible eligible controls as kind and
-label, with an `occurrence` number for repeated labels, and never field values
-or page text. `prepare` selects one visible control of the requested kind and
-exact label (plus `occurrence` when the label repeats, otherwise `ambiguous`),
-returning only a random handle. An `occurrence` is bound to the document,
-address and candidate set of the same caller's latest `list_controls`, and only
-numbers that list actually returned are usable (a later repeat beyond the
-60-item cut, or any number for a label the list returned without one, is
-`no_match`); if that list is missing or the candidates for the
-label changed, prepare returns `controls_changed` and the Agent lists again. Click and plain text insertion
-consume that handle in the original document, attachment and caller context.
-The extension reports `prepared` only when its panel actually holds the handle
-for the current document. Eligible click targets are buttons, ARIA
-button/option/link/menuitem/tab/treeitem items, same-origin links that stay in
-the tab, and submit buttons whose form submits to the same origin in the same
-tab. Such a form submits by GET or POST only and has no password, file,
-payment-card or one-time-code field. The effective target counts the page's
-`<base target>` when a link, button or form sets none. Every click is
-dispatched as a plain cancelable `click` event rather than a mouse event: page
-listeners run, but no native link, form, summary or popover default can run,
-whatever the listeners change during dispatch (for example turning a plain
-button into a submit button). A listener that cancels the click, changes the
-address or removes the control has handled it, so a page that holds a link or
-form for confirmation keeps it in place. Otherwise the extension checks the
-control's own default from its state after dispatch and, only if it stays on
-this site in this tab, follows the link or submits the form's entries (with the
-clicked button) through a form it built; a cancelled submit event also counts
-as handled. A submit button submits only the form that owned it before the
-click was dispatched. A destination moved to another site, tab or form
-(including another same-site form, or a form given to a button that had none),
-or a button changed to reset, is reported as `target_expired` without
-submitting. Because only those defaults
-are reproduced, controls inside a link, button, summary or label and buttons
-with `popovertarget` or `commandfor` are not offered, and listeners that
-require mouse-event fields such as `button` see none (a router link that then
-ignores the click is followed as an ordinary same-site navigation). Link `ping`
-and per-link referrer attributes are not reproduced, and forms with file
-entries are refused. Control names use rendered text outside form fields and outside any
-field ancestor; hidden, missing or field `aria-labelledby` references are not
-used as names, though any label source still marks a control sensitive, as
-do `placeholder`, `aria-placeholder` and `data-placeholder` each, whichever
-source supplies the name. Text targets are text and search inputs, textareas and
-editable regions (editing hosts of `div`, `span`, `p`, `article` or
-`section`). Sensitive, masked, password, file, autofill-coded,
-cross-site, download and new-window controls are skipped. Extension 0.6.1 with
-a server advertising `supports_interaction_feedback` reports `no_match`
-(no eligible control of that kind and label), `too_many_controls` (over the
-1,000-node scan limit), `controls_changed`, and `target_expired` (the handle is
-missing, expired, replaced or no longer eligible) instead of `page_changed`;
-with older servers it keeps `page_changed`.
-Extension 0.7.0 lists editable fields before clickable controls, so the
-60-item cut cannot drop a field behind a long toolbar or menu, and with a
-server advertising `supports_focused_field` marks the page's focused entry
-`focused: true` (older servers receive the list without the mark).
-The focused control is listed first, ahead of other fields and the cut;
-an occurrence stays its document-order position among that label's
-candidates (1 to 1,000, the scan limit), so the focused entry can carry an
-occurrence above 60 although the list still holds at most 60 entries; only
-occurrences the list returned can be prepared. Servers advertise
-`supports_wide_occurrence` for such numbers; with an earlier server the
-extension leaves entries numbered above 60 out of the list and marks it
-`truncated`.
-`prepare_focused` binds the page's focused element when it passes the same
-text-target checks (visible, hit-tested, outside guarded forms, not
-sensitive, masked or autofill-coded) except that it may have no label or
-placeholder; its id, name and other attributes still go through the
-sensitivity check. Otherwise `no_match`. A nameless input or textarea is never
-listed; a nameless editable region is (extension 0.9.1, below).
-Extension 0.9.1 supports common rich text editor bodies without a protocol
-or server change. An editable region with no name source is named with the
-fixed label `(unnamed editor)`, which carries no page text, and is listed,
-prepared and bound through focus under it (repeats get occurrences; the
-focused one is marked). A field is hit-tested at the centre of its part inside
-the viewport, so a body taller than the viewport qualifies, and anything there
-inside it (a paragraph, link or widget) counts as the field; click targets keep
-the centre-and-nearest-control rule. An editable region may hold nested text
-structure and protected non-editable widgets (`contenteditable="false"`
-subtrees) but no `input`, `textarea` or `select`; one nested in another editor,
-including in a widget of one (such as an editable caption in a protected
-figure), is not offered. Text goes in at the caret through `insertText` only
-where the editor itself is editable: a caret inside one of its widgets, or
-inside an element between the caret and the editor marked read-only
-(`aria-readonly`), disabled (`aria-disabled`), hidden (`hidden`, `inert`,
-`aria-hidden`), masked (`-webkit-text-security`), autofill-coded or sensitive
-by its name sources (labelling and describing references, `aria-label`,
-`title`, `id`, `name` and placeholders), is refused as `target_expired`
-before focus could move it, with the editor unchanged. Because Chrome writes
-at the earliest equivalent position, a caret at the start of a text node or
-between nodes is also checked against the element of the preceding rendered
-text in the same block (text typed just after an inline element joins it), so
-a caret right after a restricted part is refused while one right before it
-writes beside it. A selection is collapsed to its end so nothing in the editor
-is replaced, and that final caret, with the element the text would land in,
-is checked again after focus (a page focus handler may have moved it). Guarded forms, sensitive name sources, masking,
-autofill purposes and the same-document, same-address and single-use handle
-rules are unchanged; links and buttons inside an editor are not clickable.
-Editors that act only on trusted keys, or show a read-only body that becomes
-editable on a click, remain unsupported.
-`insert_text_and_enter` consumes a text target, inserts the text, rechecks that
-the same field is still focused and eligible on the same address, then
-dispatches one Enter as untrusted `keydown`, `keypress` and `keyup` with
-`key`/`code` `Enter` and legacy `keyCode`/`which` 13. Page key handlers run;
-the browser performs no native default, so there is no line break and no
-implicit form submission (a form needs its submit button clicked), and
-handlers that check `isTrusted` ignore it. Before `keypress` and `keyup` the
-same field must still be connected, focused, eligible and on the same address;
-a cancelled key or a handler that navigates, removes the field, moves focus or
-leaves the field ineligible ends the sequence (still `acted`). Clicks first
-dispatch an untrusted primary-button `pointerdown`/`mousedown`/`pointerup`/
-`mouseup` at the control's centre (mouse events only when `pointerdown` is not
-cancelled, as in browsers), for menus that open on `pointerdown` and options
-that select on `pointerup`; these have no native default. Each later pointer,
-mouse or click event goes only to a control that is still connected,
-eligible (visible, hit-tested, enabled, same label) and on the same address;
-otherwise the press counts as handled (`acted`), as for an option that closed
-its menu on `pointerup`, and no further event is sent.
-Extension 0.6.1 answers both new actions with `page_changed`, which an Agent
-would read as a page change. Extension 0.7.0 therefore adds
-`focused_field: true` to each plain poll once a server advertised
-`supports_focused_field_poll` (never on select, disconnect or result exchanges,
-which reject it with 422). This is negotiated apart from
-`supports_focused_field`: an intermediate server (741a96907) advertised only the
-latter and rejects the poll field, so with it the extension keeps plain polls
-and sharing continues, and the server delivers `prepare_focused` and
-`insert_text_and_enter` only to such a poll; otherwise the command finishes
-`unavailable` without reaching the extension, which keeps any prepared target.
-The release gate also audits `prepare_focused` outcomes as match observations.
-
-Extension 0.8.0 adds `capture` to `browser.page.use` (not to the Connectors
-page route, which answers 422). On selection the server advertises
-`supports_capture` and `supports_masked_capture`. Extensions 0.8.0/0.8.1 add
-`capture: true` to plain polls after the former; the server still accepts
-those polls (sharing and reads continue) but never delivers a capture to them,
-because their masks are not verified against the captured frame. Extension
-0.8.2 adds `masked_capture: true` to plain polls only after
-`supports_masked_capture` (both fields are rejected with 422 on select,
-disconnect and result), and the bridge delivers a capture only to such a poll,
-otherwise answering `capture_refused`/`extension_update_required` without
-reaching the extension.
-Extension 0.9.0 captures the shared tab itself, in front or in the background,
-with `activeTab` plus `tabCapture` (no `offscreen`, host or `tabs` permission).
-The tab-capture grant comes only from the person's invocation of the extension
-on that tab (toolbar button or its shortcut) and ends when the tab leaves the
-site, like the share. For each capture the panel reads the viewport size from
-the top-level document, calls `tabCapture.getMediaStreamId({targetTabId})` for
-the shared tab only and opens it in the panel itself with video only (no
-audio track), bounded to the viewport's device pixels (larger bounds letterbox
-the frame). It never activates, focuses or switches a tab or window. While
-the stream is open the browser renders a background tab as visible (its
-`visibilityState` turns `visible` and frames run), and hidden again once the
-stream closes. The panel waits up to 3 s for a first frame (none:
-`tab_not_visible`), then scans that same `documentId` (waiting up to 1 s for
-the tab to turn visible), takes up to three frames until one shows this
-capture's masks, rescans, checks the tab's address, and closes the stream in
-every outcome before replying. Ending the share (Stop sharing, the tab
-leaving the site or closing, the panel closing) ends a capture in progress at
-once: its tracks stop synchronously, a stream that opens afterwards is stopped
-as it opens, and no later step requests a stream or frame or injects a scan,
-except removing the masks of a scan already started (once that scan returns,
-in the same `documentId` and only for the capture's token, without rescanning
-the page; the final rescan belongs to a completed capture); the result is
-`unavailable` and is not delivered. There is no continuous recording. Extensions
-0.8.x used only `activeTab` and `captureVisibleTab` and required the shared
-tab to be the active tab of a non-minimized window. A minimized window was
-exercised only under Xvfb without a window manager, where Chromium still
-rendered the tab; on a real desktop, a tab the browser does not render
-produces no frame with the masks and is refused.
-Because the browser does not say which frame it captured, extension 0.8.1
-binds the masks to that frame: after the first scan it paints the regions
-black, plus a random black-and-white marker of eight 8 px blocks in the
-top-left corner, in a closed shadow tree of a top-layer manual popover the
-page's styles cannot reach; it rescans before every frame while they are shown
-and removes them after the final scan (or after 5 s if the capture never
-ends). A later scan in the same document takes over its capture: after every
-wait, before it scans, paints or watches, the earlier scan checks that it still
-owns the capture and otherwise refuses with `page_unstable`, removing only its
-own overlay and listeners. The image is released only if every marker block and every region is
-black or white as painted in the captured frame (the marker is painted above
-the regions, so a region's part under the marker corner is checked through
-the marker blocks), so the frame was painted while
-this capture's masks were shown, each such frame preceded by an identical
-scan. The person briefly sees the black regions and marker during a capture.
-A navigation, an address, scroll, resize,
-visibility or masked-region change in between (including one in a single
-frame, or the overlay being closed), or a frame without the marker and black
-regions, refuses with `tab_not_visible` or `page_unstable`; nothing is
-returned. Not covered: a page script that deliberately moves its own field
-after the frame callback and restores it before the next one (a page can show
-such values in ordinary text anyway). Before the image leaves the
-extension it blacks out, with a 2 px margin (regions end at the root scroll
-bars), password and file inputs, fields
-whose name sources (labels, `aria-label`, `aria-labelledby`,
-`aria-describedby`, placeholders, `id`, `name`, `title`, `type`) match the
-sensitive pattern, fields with an autofill purpose other than `on`/`off`,
-masked fields, every field of a form holding password, file, masked,
-payment-card, one-time-code or password-autofill controls (judged by the
-form's associated controls, `form.elements` including controls outside it that
-name it with `form`, plus the controls inside it, and by the autofill field
-name after section, billing/shipping and contact tokens), and every iframe,
-frame, embed and object. Open and
-closed shadow trees are scanned (`chrome.dom.openOrClosedShadowRoot`); only
-that lookup is limited to HTML elements, because the API throws for SVG and
-MathML elements, which cannot host a shadow tree. Those elements are otherwise
-checked like any other: one that is itself a field (a textbox, searchbox,
-combobox or spinbutton role, or `contenteditable`) and explicitly sensitive by
-its name sources, autofill purpose or masking is blacked out, and the walk
-enters their children, so HTML fields inside an SVG `foreignObject` or MathML
-`mtext` are masked as anywhere else
-(extension 0.9.0 and earlier aborted the scan on any SVG or MathML element
-and reported every such capture as `page_changed`). More
-than 50,000 elements, a pinch-zoomed visual viewport or an image that does not
-match the viewport refuses with `cannot_mask` or `capture_failed`. A scan that
-throws, whether before the masks are painted, in a per-frame rescan or in the
-final rescan, refuses with `cannot_mask` (the masks are removed), never with
-`page_changed` or `page_unstable`, which stay for real document, address,
-scroll, layout or masked-region changes. The panel logs only the failed stage
-and the error name to its own console; the result carries just the reason, so
-no protocol or permission change is involved. The image is
-at most 2,000 px on its long edge and 4 MiB of base64 (PNG, else JPEG), so the
-exchange body limit is 4 MiB plus 128 KiB. A returned `image` is released and
-audited exactly like an inspected page (sensitive read of this share, launch
-and Run), and does not block interaction.
-
-The Run tool server returns an image only to a Host whose hello declared
-`run_tool_image_files: 1` (Linux and macOS daemons with the file tool bridge);
-otherwise it answers `capture_refused`/`host_update_required` before sending
-the command. That Host's bridge writes the bytes as a 0600 file
-`browser-page-use-capture-<uuid>.png|jpg` in the Run's tool bridge directory,
-keeps at most eight, deletes them with the bridge when the Run ends and
-replaces `image` with `image_file` (`path`, `mime_type`, `width`, `height`), so
-the bytes never reach command output; an image it cannot verify becomes
-`capture_refused`/`capture_failed`. The file is outside `RAINVER_OUTPUT_DIR`
-and is not collected as a Run output. The Agent opens it with its own
-image-viewing tool; because the file name carries the action id, that call
-and its image output are reduced like `browser.page.use` before any event log
-persists them, whether the runtime names the file in the call's title, input,
-`locations`, content, raw output or error; image output is withheld even
-before the file is named (see [CONVERSATION](../architecture/CONVERSATION.md)).
-The release gate audits control lists and prepare outcomes (prepared,
-ambiguous, no match, too many controls, changed controls or page changed) as
-direct sensitive browser match observations of this Run, launch and attachment;
-they remain subject to the outward-write gate.
-
-Interaction is available to the instructing person's own Run while the share is
-interactive. That person's ordinary inspections of the shared tab, in this Run
-or inherited from earlier turns of the conversation, never block it, so the Agent
-may inspect, list controls, act, save and inspect again to verify. The command
-refuses with a 409 `operation_conflict` whose message explains the reason and
-whose `metadata.code` is `browser_interaction_other_source` when the Run holds
-a sensitive read of another source (for example Gmail), another person's browser
-read or, alongside a match, personal memory or another person's content; or
-`browser_interaction_other_share` when this Run's matches belong to an earlier
-attachment. A later message in the same conversation inherits only ordinary
-reads and continues on the current share. Launch, Run origin, grant or access
-failures stay `operation_not_found`.
-Same-origin navigation, including SPA route changes and reloads, keeps the
-attachment and its interaction setting; earlier targets and inspection cursors
-expire. Leaving the origin, closing the tab or panel, stopping the share or
-turning off interaction ends it as before. From extension 0.9.0, switching
-to another tab of the same window does not: list, prepare and act are injected
-only into the shared tab (acting only into the prepared `documentId`), which
-may stay in the background; the page is not activated or focused (its own
-focused element can change for text insertion). Navigation stays limited to
-the same-origin links and back steps above. Other outward actions keep the normal
-sensitive-read policy. An action acknowledgement confirms dispatch. Persistence
-and backlinks need separate evidence from the site. Browser dispatch can precede
-a timeout or failed receipt commit. Inspect the site before repeating an
-uncertain action. See the extension guide for editor restrictions and
-reauthorization.
+A private manual direct turn or an owned, standalone private Task Run with a
+locally selected tab grant can receive original content. Dispatch takes the
+private Task's visibility for this grant with either Server or remote Runtime
+Profiles. A shared inspection requires opt-in and returns a bounded character count reconstructed
+by the server. Additional summary consent permits bounded link counts
+and fixed keyword flags. Shared control discovery returns only allowlisted
+labels. Captures, point clicks and focused targeting remain private.
+Delegated operations intersect matching parent and child grants
+and explicit permission at both ends. See [Host constraints](hosts.md#browser-connector)
+and [usage](notifications.md#browser).
 
 ## Calendar API usage
 
 The [Calendar module](calendar.md) reads the visible date range with explicit
 Space and time-zone context. Its editor sends keyed HTTP writes through the
 shared operation transport and rereads the range on success.
+
+## Personal Notes sync
+
+`POST /api/v1/knowledge/notes/offline` uses `OfflineNoteRequest` and
+`OfflineResponse` in `packages/protocol/src/offlineNotes.ts`. Use the normal
+account transport and explicit personal Space header. Send the matching
+`account` and `space` in every request. Responses are private and uncached.
+`list` returns the complete authorized inventory, including trashed Notes,
+and visible collections. A null base requires a detail read. Remove absent
+clean copies only after receiving a complete list. `read` returns one Note
+and its server-issued Yjs state. `push` carries a stable operation UUID
+and one change. Keep the exact request across uncertain responses. A conflict
+includes the authorized current version. Send `resolve: true` for reviewed
+changes. A status restore can name a `folder` in the owning Project. The
+optional base field `bodyScope` separates body admission from unrelated
+metadata changes. Only `replayAtHead: true` proves a replay still represents
+the post-write head. Treat `offline_scope_changed` and `account_switched` as
+session failures even when their HTTP status resembles a Note refusal.
+Only 403 and 404 responses carrying `offline_note_denied` identify a
+Note-scoped denial. The identity check can return an unmarked 403 and a
+client must preserve its drafts on that response.
+`download` requires the source
+Note and the upload operation UUID. See [Sync and conflicts](sync-and-conflicts.md).
+
+Note detail includes `restore_status` from the server's pre-trash status.
+Collection update and delete accept an optional `expect_updated_at` for an
+exact folder write. Create and update receipts carry `updated_at` for a
+dependent offline operation to use as its baseline. New delete receipts
+include `reparented`, with each moved ordinary child's ID and exact `before` and
+`after` timestamps. The client may advance an unattempted child operation
+only when its expected timestamp equals `before`. Old receipts may omit the
+field and cannot advance a child's baseline.
+
+The offline reader projects legacy blank and plain-text Notes into a document
+with paragraph content. Its binary blocks correspond to that document. If a
+legacy read had previously stored empty binary state, the corrected generation
+fences requests using that state. An unavailable body returns 422 and cannot
+complete device readiness. `POST /api/v1/knowledge/notes/offline/merge-suggestion`
+takes `OfflineMergeSuggestion` and returns one suggested paragraph. The manual
+review and its checked write remain separate. Personal folder edits replay the
+existing collection actions with durable operation keys and client-generated
+collection IDs.
+
+## Personal conversation and Room routing
+
+The [owner-only Web assistant API](agents.md#additional-web-assistant-conversations)
+keeps omitted session targets on the primary conversation. POST
+`/api/v1/me/assistant/threads` accepts an empty object and an Idempotency-Key.
+The successful command's data and each GET directory item have the
+`PersonalAssistantThread` shape. Neither endpoint takes a client-selected Space.
+The [Room chair](rooms.md#conversation-chair-and-explicit-instructions)
+is a per-conversation execution choice, separate from Host and placement.
+
+The personal conversation read includes `queue` with a `recipient` name per
+pending delivery for existing Sessions and `participants` on both the main and
+additional Web threads. Alongside revision, chair and member names,
+`invitation_names` lists readable, active standard Agents owned by the caller
+in the Personal Space outside Projects. The server checks uniqueness,
+eligibility and runtime again on invitation. The existing turns POST
+accepts `queue: true` and the displayed `after_run_id` to wait for a reply, `withdraw` with the pending request
+id and empty text, or `participant_revision` with one exact instruction to
+apply a roster edit. A private send carries the displayed `routing_revision`
+so that an intervening chair change cannot redirect the draft. The initial
+roster exists before the first main conversation send. Missing routing versions
+are accepted only for this unchanged initial roster. Pasted or dictated messages
+use `literal: true` and cannot carry a roster edit. By default these messages
+go to the chair. For mixed input, a literal message with `routing_revision`
+may supply `typed_end`, the length in UTF-16 units of the hand-typed prefix
+of the trimmed text. Only complete leading member names within that prefix
+can change delivery. The server resolves names against the current roster
+and includes the boundary in the request digest. Each action has its own
+request id. Replay with that
+same id after a lost receipt. An accepted send returns a Run id or queued
+status. A roster edit or withdrawal returns changed status. Each queued
+recipient has its own release receipt. A retry cannot append another copy.
+
+### Private placement and reviewed Room messages
+
+All paths below are under `/api/v1/me/assistant`. Use the signed-in person
+without a selected Space header. Each POST takes an idempotency key. Retry
+an uncertain outcome with the **same** key and input. A receipt confirms
+the operation at that time. Read the directory for current placement.
+
+* GET `/threads` returns `items` (additional Web chats) and an optional
+  `primary`. Each has `session_id`, `created_at`, `primary`, `busy`,
+  nullable `source_id` and nullable `project` (id, space_id, name). A missing
+  or inaccessible Project yields no Project metadata. A failed directory
+  read means placement is unavailable. Hide stale entries, offer Retry and
+  keep polling. Clear the private view on access refusal.
+* POST `/threads` accepts an optional `source_id` for an explicitly separate
+  chat. It returns the new Session id and creation time. POST `/threads/link`
+  takes `session_id` and a readable active `project_id` or null to unlink.
+* POST `/transfer/preview` takes the private `session_id`, a `target` with
+  `space_id`, `project_id`, `room_id`, `conversation_id` and `agent_id`,
+  a required `summary` (8,000 characters maximum), and `history` (0–20
+  selected text rows in transcript order with id, role and exact content).
+  Render the 16,000-character maximum message with protocol `transferText`.
+  The rendered JSON separates the trimmed current request from quoted
+  history (role and exact text only). Review the returned Project, Room, conversation, recipient, chair, Host,
+  audience names and restriction before sending. The latest preview for a
+  source expires after five minutes. Treat revision fields as opaque.
+* POST `/transfer/send` takes exactly that input plus `preview_id`. The
+  browser uses the preview id as the send key. Only one use can dispatch.
+  On a changed audience, changed text, superseded or expired preview, review
+  again. A 409 with metadata code `conversation_turn_in_progress` means
+  active or queued work prevented preview or send. For this and other
+  definitive Room refusals (409/422/429), keep the draft and obtain a new
+  preview after recovery. A refused key may replay that refusal.
+  After a lost reply retry only the identical request and key. A hidden
+  or unavailable receipt does not prove non-delivery. Hide preview details
+  and check the Room before considering any new send.
+  Continue at the target Room's conversation URL. No history subscription
+  or target-side read of the private Session is created.

@@ -88,6 +88,7 @@ export default function HostDetail({
             // are its row below.
             <ServerRuntimeProvisioningPanel
               hostId={host.id}
+              hostName={host.name}
               canRetry={isInstanceAdmin}
               status={provisioning?.status ?? null}
               error={provisioning?.error ?? null}
@@ -122,9 +123,9 @@ export default function HostDetail({
           // The built-in host is not anyone's machine: it serves every Space
           // of the instance, one isolated namespace per Run.
           <p className="text-xs text-muted-foreground">
-            The instance's own execution host: every Run is isolated in its own namespace, and
+            The instance's own execution host: every piece of Agent work is isolated in its own namespace, and
             {host.max_concurrent_runs !== null && host.max_concurrent_runs !== undefined
-              ? ` up to ${host.max_concurrent_runs} run${host.max_concurrent_runs === 1 ? '' : 's'} execute at once.`
+              ? ` up to ${host.max_concurrent_runs} Agent${host.max_concurrent_runs === 1 ? ' works' : 's work'} at once.`
               : ' its capacity is set per machine.'}
             {isInstanceAdmin ? '' : ' Installing and logging in its agents is instance-admin work.'}
           </p>

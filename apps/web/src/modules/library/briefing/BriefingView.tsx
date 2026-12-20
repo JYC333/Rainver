@@ -60,7 +60,7 @@ export function BriefingView({ briefing, evidenceHref, highlightActions, evidenc
                 <span className="text-xs text-muted-foreground">
                   {[entry.source_domain, t(`briefing.delta.${entry.delta_class}`), ...(evidenceScopeTitle ? [evidenceScopeTitle] : entry.lenses.map(lens => lens.label))].filter(Boolean).join(' · ')}
                 </span>
-                {entry.unverified ? <span className="rounded border border-amber-500/50 px-1 text-xs text-amber-700 dark:text-amber-400">{t('briefing.unverified_short')}</span> : null}
+                {entry.unverified ? <span className="rounded border border-warning/50 px-1 text-xs text-warning">{t('briefing.unverified_short')}</span> : null}
               </li>
             ))}
           </ol>
@@ -140,5 +140,5 @@ function Tag({ children }: { children: React.ReactNode }) {
 }
 
 function Notice({ children }: { children: React.ReactNode }) {
-  return <p className="flex items-start gap-1.5 text-xs text-amber-700 dark:text-amber-400"><AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />{children}</p>
+  return <p className="flex items-start gap-1.5 text-xs text-warning"><AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />{children}</p>
 }

@@ -1,27 +1,36 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION, BROWSER_PAGE_EXCHANGE, BROWSER_PAGE_READ } from '@rainver/protocol';
+import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION } from '@rainver/protocol';
+import { PgHostRepository } from '../src/modules/hosts/repository.js';
+import {
+  sharedHostConnectionRegistry as hosts,
+  type HostFrameSink,
+} from '../src/modules/hosts/connectionRegistry.js';
 import { loadConfig } from '../src/config.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { contentDecisionFromDb } from '../src/modules/access/contentAccessQuery.js';
 import { notificationsModule } from '../src/modules/notifications/index.js';
+import { PgRunRepository } from '../src/modules/runs/repository.js';
+import { PgRouteDecisionRepository } from '../src/modules/routing/repository.js';
+import { PgTaskRepository } from '../src/modules/tasks/repository.js';
 import { PgRunToolIdentityRepository } from '../src/modules/runs/runToolIdentityRepository.js';
-import { browserPageBridge } from '../src/modules/runs/browserPageBridge.js';
-import { inheritedReads, persistRunContextTaint, sensitiveConversationReads } from '../src/modules/runs/contextTaint.js';
 import { buildRunToolGrants } from '../src/modules/systemActions/runToolGrants.js';
 import { conversationToolGrantInput } from '../src/modules/systemActions/scenarioToolAllowance.js';
-import { seedRun, seedSpaceMember, seedSpaceOwnerProject } from './support/domainSeeds.js';
+import { ensureDefaultRuntimeProfile, seedAgentWithVersion, seedRun, seedServerRuntimeProfile, seedSpaceMember, seedSpaceOwnerProject } from './support/domainSeeds.js';
 import { buildModuleServer } from './support/moduleServer.js';
 import { resetTables } from './support/resetTables.js';
 import { runTool } from './support/runTool.js';
+import { conversationInheritance, hasSensitivePluginRead, persistConversationInheritance, readRunContextTaint } from '../src/modules/runs/contextTaint.js';
 import { useTestDatabase } from './support/testDatabase.js';
 
 const db = useTestDatabase(import.meta.filename);
 const origin = 'https://page.example';
 const rainver = 'https://rainver.example';
 const connector = '/api/v1/me/connectors/browser';
-const outcome = { status: 'page', page: { title: 'Fixture', text: 'Tab content', links: [{ number: 1, label: 'Next' }] } };
-let ids: { space: string; admin: string; owner: string; project: string; tab: string };
+const outcome = {
+  status: 'page',
+  page: { title: 'Fixture', text: 'Tab content', links: [{ number: 1, label: 'Next' }] },
+};
+let ids: { space: string; admin: string; owner: string; project: string };
 let config: ReturnType<typeof loadConfig>;
 let app: ReturnType<typeof buildModuleServer>;
 
@@ -31,8 +40,13 @@ function actor(user: string) {
 
 beforeEach(async () => {
   await resetTables(db.pool, ['spaces', 'users'], { cascade: true });
-  ids = { space: randomUUID(), admin: randomUUID(), owner: randomUUID(), project: randomUUID(), tab: randomUUID() };
-  await seedSpaceOwnerProject(db.pool, { space: ids.space, owner: ids.admin, project: ids.project, spaceType: 'team' });
+  ids = { space: randomUUID(), admin: randomUUID(), owner: randomUUID(), project: randomUUID() };
+  await seedSpaceOwnerProject(db.pool, {
+    space: ids.space,
+    owner: ids.admin,
+    project: ids.project,
+    spaceType: 'team',
+  });
   await seedSpaceMember(db.pool, { space: ids.space, user: ids.owner });
   config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, PUBLIC_BASE_URL: rainver });
   app = buildModuleServer(config, [notificationsModule]);
@@ -40,344 +54,468 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  if (app) {
-    actor(ids.owner);
-    await app.inject({ method: 'DELETE', url: connector });
-    await app.close();
-  }
+  if (app) await app.close();
   __setAuthIdentityForTests(null);
 });
 
-const state = async () => (await app.inject(connector)).json();
-const issue = () => app.inject({ method: 'POST', url: connector + '/binding' });
-const readConnector = () => app.inject({ method: 'POST', url: connector + '/page', payload: { action: 'inspect' } });
-const poll = (token: string, data: object = {}, headers: Record<string, string> = {}, wait = false) =>
-  app.inject({
-    method: 'POST', url: BROWSER_PAGE_EXCHANGE + (wait ? '?wait=1' : ''),
-    headers: { origin: rainver, 'sec-fetch-site': 'same-origin', ...headers },
-    payload: { token, origin, tab_id: ids.tab, ...data },
-  });
-
-async function commandFrom(token: string, contextId: string, cursor?: string) {
-  let command: { id: string } | undefined;
-  await expect.poll(async () => {
-    command = (await poll(token)).json().command;
-    return command;
-  }, { timeout: 5_000 }).toMatchObject({ id: expect.any(String), context_id: contextId, input: { action: 'inspect', ...(cursor ? { cursor } : {}) } });
-  return command!.id;
-}
-
-it('pairs through the signed-in Rainver account and reuses the binding until revoked', async () => {
-  const invite = await issue();
-  expect(invite.statusCode).toBe(200);
-  expect(invite.headers['cache-control']).toContain('no-store');
-  expect(await state()).toEqual({ paired: false, pairing: true, tab_origin: null, share_id: null });
-  const { token } = invite.json();
-  expect((await poll(token, { select: true }, {
-    origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop', 'sec-fetch-site': 'cross-site',
-    authorization: `Bearer ${token}`,
-  })).statusCode).toBe(403);
-  __setAuthIdentityForTests(null);
-  expect((await poll(token, { select: true })).statusCode).toBe(401);
-  actor(ids.admin);
-  expect((await poll(token, { select: true })).statusCode).toBe(403);
-  actor(ids.owner);
-  const firstSelection = (await poll(token, { select: true })).json();
-  expect(firstSelection.supports_continuation).toBe(true);
-  expect(firstSelection.supports_wait).toBe(true);
-  expect(firstSelection.supports_interaction_feedback).toBe(true);
-  expect(firstSelection.supports_focused_field).toBe(true);
-  // Advertised separately: a server with only supports_focused_field (741a96907) rejects the poll field and
-  // occurrences beyond 60, so extension 0.7.0 sends or returns them only after these.
-  expect(firstSelection.supports_focused_field_poll).toBe(true);
-  expect(firstSelection.supports_wide_occurrence).toBe(true);
-  expect(firstSelection.supports_capture).toBe(true);
-  // Captures go only to extension 0.8.2, which verifies its masks against the captured frame.
-  expect(firstSelection.supports_masked_capture).toBe(true);
-  const connected = firstSelection.session_token;
-  expect(connected).toMatch(/^[a-f0-9]{64}$/);
-  expect((await poll(token, { select: true })).statusCode).toBe(403);
-  expect((await poll(connected, { origin: 'https://other.example' })).statusCode).toBe(410);
-  const active = await state();
-  expect(active).toEqual({ paired: true, pairing: false, tab_origin: origin, share_id: expect.any(String) });
-
-  actor(ids.admin);
-  expect((await poll(connected, { select: true })).statusCode).toBe(403);
-  expect((await readConnector()).json()).toEqual({ status: 'waiting_for_browser' });
-  actor(ids.owner);
-  const read = readConnector();
-  const command = await commandFrom(connected, 'connector');
-  expect((await poll(connected)).json()).toEqual({ command: null });
-  await poll(connected, { result: { id: command, outcome } });
-  expect((await read).json()).toEqual(outcome);
-
-  const cursor = randomUUID();
-  const next = app.inject({ method: 'POST', url: connector + '/page?share_id=' + active.share_id, payload: { action: 'inspect', cursor } });
-  const nextCommand = await commandFrom(connected, 'connector', cursor);
-  const lastPage = { status: 'page', page: { title: 'Fixture', text: 'Section two', links: [], truncated: true } };
-  await poll(connected, { result: { id: nextCommand, outcome: lastPage } });
-  expect((await next).json()).toEqual(lastPage);
-
-  expect((await poll(connected, { disconnect: true })).statusCode).toBe(200);
-  expect(await state()).toEqual({ paired: true, pairing: false, tab_origin: null, share_id: null });
-  const oldTab = ids.tab;
-  ids.tab = randomUUID();
-  expect((await poll(connected, { select: true })).statusCode).toBe(200);
-  expect((await state()).share_id).not.toBe(active.share_id);
-  const stale = await app.inject({ method: 'POST', url: connector + '/page?share_id=' + active.share_id,
-    payload: { action: 'follow_link', link: 1 } });
-  expect(stale.json()).toEqual({ status: 'disconnected' });
-  expect((await poll(connected)).json()).toEqual({ command: null });
-  expect((await poll(connected, { tab_id: oldTab })).statusCode).toBe(410);
-  expect((await app.inject({ method: 'DELETE', url: connector })).statusCode).toBe(204);
-  expect((await poll(connected, { select: true })).statusCode).toBe(403);
-});
-
-it('wakes an idle exchange for a command and rechecks the binding when it is revoked', async () => {
-  const { token } = (await issue()).json();
-  const connected = (await poll(token, { select: true })).json().session_token;
-  const wait = () => poll(connected, {}, {}, true).then(response => response);
-  const waiting = () => expect.poll(() => !!browserPageBridge.lookup(ids.owner)?.wakePoll).toBe(true);
-  const first = wait();
-  await waiting();
-  const read = readConnector();
-  const { command } = (await first).json();
-  expect(command.input).toEqual({ action: 'inspect' });
-  await poll(connected, { result: { id: command.id, outcome } });
-  expect((await read).json()).toEqual(outcome);
-  const second = wait();
-  await waiting();
-  await app.inject({ method: 'DELETE', url: connector });
-  expect((await second).statusCode).toBe(403);
-});
-
-it.each(['inspection and read-back', 'replacement share', 'other source'])('lets the instructing person interact in a shared Room across %s', async boundary => {
-  const session = randomUUID(), agent = randomUUID(), version = randomUUID(), outsider = randomUUID();
-  const room = (await db.pool.query<{ id: string }>('SELECT id FROM rooms WHERE project_id=$1 AND is_mainline', [ids.project])).rows[0]!.id;
-  await seedSpaceMember(db.pool, { space: ids.space, user: outsider });
-  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at)
-    VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), ids.space, ids.project, ids.owner]);
-  await db.pool.query(`INSERT INTO room_user_members (id,space_id,room_id,user_id,role,status,created_at,updated_at)
-    VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), ids.space, room, ids.owner]);
-  await db.pool.query(`INSERT INTO sessions (id,space_id,project_id,room_id,status,created_at,updated_at)
-    VALUES ($1,$2,$3,$4,'active',now(),now())`, [session, ids.space, ids.project, room]);
-  const scenario = conversationToolGrantInput({ room_id: room, project_id: ids.project });
-  const grants = await buildRunToolGrants(scenario.capabilities_json, { allowed_tools: [...scenario.scenario_tool_allowance] });
-  async function manualRun(existingAgent = false) {
-    const run = randomUUID(), launch = randomUUID();
-    // A later message of the same conversation inherits its earlier reads, as the Run repository does.
-    const inherited = inheritedReads(await sensitiveConversationReads(db.pool, ids.space, session));
-    await seedRun(db.pool, { id: run, space: ids.space, owner: ids.owner, agent, version, existingAgent });
-    await db.pool.query(`UPDATE runs SET session_id=$2,instructed_by_user_id=$3,project_id=$4,status='running',visibility='selected_users',
-      capabilities_json=$5,permission_snapshot_json=$6 WHERE id=$1`,
-    [run, session, ids.owner, ids.project, JSON.stringify(scenario.capabilities_json), JSON.stringify({ tool_grants: grants })]);
-    if (inherited.length) {
-      await persistRunContextTaint(db.pool, {
-        runId: run, spaceId: ids.space, instructingUserId: ids.owner, runVisibility: 'selected_users',
-        items: [{ ownerUserId: ids.owner, visibility: 'private' }],
-        pluginReads: inherited.map(read => ({ plugin_id: read.pluginId, data_class: 'sensitive', owner_user_id: read.ownerUserId })),
-      });
+it.each(['manual', 'automation'])(
+  'binds a live %s Run to its owner, audience and Host and rechecks revocation before release',
+  async (trigger) => {
+    const scheduled = trigger === 'automation';
+    const session = randomUUID(),
+      version = randomUUID(),
+      agent = randomUUID(),
+      run = randomUUID(),
+      launch = randomUUID();
+    const repo = new PgHostRepository(db.pool);
+    const remote = await repo.issuePairingCode(ids.owner, 'Browser');
+    if (!('host_id' in remote)) throw Error(remote.detail);
+    const host = remote.host_id;
+    await db.pool.query("UPDATE hosts SET status='online' WHERE id=$1", [host]);
+    await seedRun(db.pool, { id: run, space: ids.space, owner: ids.owner, agent, version });
+    await db.pool.query(
+      `INSERT INTO sessions(id,space_id,user_id,agent_id,status,created_at,updated_at)
+    VALUES($1,$2,$3,$4,'active',now(),now())`,
+      [session, ids.space, ids.owner, agent],
+    );
+    const scenario = conversationToolGrantInput({ direct_chat: true });
+    const grants = await buildRunToolGrants(scenario.capabilities_json, {
+      allowed_tools: [...scenario.scenario_tool_allowance],
+    });
+    await db.pool.query(
+      `UPDATE runs SET session_id=$2,instructed_by_user_id=$3,status='running',visibility='private',
+    capabilities_json=$4,permission_snapshot_json=$5 WHERE id=$1`,
+      [
+        run,
+        session,
+        ids.owner,
+        JSON.stringify(scenario.capabilities_json),
+        JSON.stringify({ tool_grants: grants }),
+      ],
+    );
+    await db.pool.query(
+      `INSERT INTO run_attempts(id,space_id,run_id,launch_id,attempt_number,status,created_at,updated_at,launch_isolation_json)
+    VALUES($1,$2,$3,$4,1,'running',now(),now(),$5)`,
+      [randomUUID(), ids.space, run, launch, JSON.stringify({ launch_id: launch, host_id: host })],
+    );
+    const automation = randomUUID();
+    if (scheduled) {
+      await db.pool.query("UPDATE runs SET session_id=NULL,trigger_origin='automation' WHERE id=$1", [run]);
+      await db.pool.query(
+        `INSERT INTO automations(id,space_id,owner_user_id,agent_id,name,trigger_type,created_at,updated_at)
+      VALUES($1,$2,$3,$4,'test','schedule',now(),now())`,
+        [automation, ids.space, ids.owner, agent],
+      );
+      await db.pool.query(
+        `INSERT INTO automation_runs(id,automation_id,target_type,run_id,trigger_type,created_at)
+      VALUES($1,$2,'agent_run',$3,'schedule',now())`,
+        [randomUUID(), automation, run],
+      );
     }
-    await db.pool.query(`INSERT INTO content_access_grants (id,space_id,resource_type,resource_id,grantee_user_id,granted_by_user_id,access_level,created_at,updated_at)
-      VALUES ($1,$2,'run',$3,$4,$5,'full',now(),now())`, [randomUUID(), ids.space, run, ids.admin, ids.owner]);
-    await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,launch_id,attempt_number,status,created_at,updated_at)
-      VALUES ($1,$2,$3,$4,1,'running',now(),now())`, [randomUUID(), ids.space, run, launch]);
-    const toolToken = await new PgRunToolIdentityRepository(db.pool).issue({ id: run, space_id: ids.space }, 60_000, null, launch);
-    return { run, launch, toolToken };
-  }
-  const original = await manualRun();
-  const { run, launch, toolToken } = original;
-  const connected = (await poll((await issue()).json().token, { select: true })).json().session_token;
-  const inspect = (cursor?: string, caller = original) =>
-    runTool(config, caller.run, caller.toolToken, BROWSER_PAGE_ACTION, { action: 'inspect', ...(cursor ? { cursor } : {}) });
-  const prepare = {action: 'prepare', kind: 'click', label: 'New note'};
-  const interact = (input: object, caller = original) => runTool(config, caller.run, caller.toolToken, BROWSER_INTERACTION_ACTION, input);
-  const undelivered = async () => expect((await poll(connected)).json().command).toBeNull();
-  const refused = async (input: object, code: string, caller = original) => {
-    const response = await interact(input, caller);
-    expect(response.statusCode).toBe(409);
-    expect(response.body).toContain(code);
-    await undelivered();
+    const token = await new PgRunToolIdentityRepository(db.pool).issue(
+      { id: run, space_id: ids.space },
+      60000,
+      null,
+      launch,
+    );
+    const inspect = () => runTool(config, run, token, BROWSER_PAGE_ACTION, { action: 'inspect' });
+    const post = (payload: object) => app.inject({ method: 'POST', url: connector, payload });
+    const input = {
+      action: 'grant',
+      agent_id: agent,
+      host_id: host,
+      run_id: run,
+      settings: {
+        browser: 'chrome',
+        origin,
+        edit: !scheduled,
+        unknown_effects: false,
+        sites: [{ browser: 'msedge', origin: 'https://other.example' }],
+        share_counts: scheduled,
+        scheduled,
+        capture: !scheduled,
+        navigate: false,
+      },
+    };
+    actor(ids.admin);
+    const denied = await post(input);
+    expect(denied.statusCode, denied.body).toBe(409);
+    actor(ids.owner);
+    expect((await post({ ...input, token: 'forbidden' })).statusCode).toBe(422);
+    expect((await post(input)).statusCode).toBe(200);
+    const id = (await app.inject(connector)).json().grants[0].id;
+    expect((await inspect()).body).toContain('waiting_for_browser');
+    let allowCount = false;
+    let hold = false,
+      pending = '';
+    let heldResume: string | undefined;
+    const sink: HostFrameSink = {
+      close() {},
+      send(frame) {
+        if (frame.type !== 'browser_request') return;
+        if (frame.request.kind === 'stop' || frame.request.kind === 'pause')
+          return hosts.browserReply(host, frame.request_id, { status: 'released' });
+        if (frame.request.kind === 'resume') {
+          if (heldResume !== undefined) { heldResume = frame.request_id; return; }
+          return hosts.browserReply(host, frame.request_id, { status: allowCount ? 'resumed' : 'resume_refused' });
+        }
+        if (frame.request.kind === 'execute' && frame.request.command.action === 'list_controls')
+          return hosts.browserReply(host, frame.request_id, {
+            status: 'controls', controls: [{ kind: 'insert_text', label: 'Draft' }],
+          });
+        if (frame.request.kind === 'execute' && frame.request.command.action === 'capture')
+          return hosts.browserReply(host, frame.request_id, {
+            status: 'image', image: { mime_type: 'image/png', data: 'YQ==', width: 1, height: 1 },
+            masked: 1, capture_id: randomUUID(),
+          });
+        hosts.browserReply(ids.admin, frame.request_id, { status: 'unavailable' });
+        if (hold) pending = frame.request_id;
+        else
+          hosts.browserReply(host, frame.request_id, {
+            status: 'page',
+            page: { ...outcome.page, text: allowCount ? '125' : outcome.page.text },
+          });
+      },
+    };
+    hosts.registerConnection(host, sink);
+    try {
+      if (scheduled) {
+        expect((await inspect()).body).not.toContain('Tab content');
+        allowCount = true;
+        const summary = await inspect();
+        expect(summary.body).toContain('Visible characters (bounded): 125');
+        expect(summary.body).not.toContain('Fixture');
+        await db.pool.query("UPDATE automations SET status='paused' WHERE id=$1", [automation]);
+        expect((await inspect()).body).not.toContain('Visible characters');
+        return;
+      }
+      expect((await inspect()).body).toContain('Tab content');
+      expect(
+        (await db.pool.query('SELECT grant_id FROM agent_data_read_logs WHERE run_id=$1', [run])).rows,
+      ).toEqual([{ grant_id: id }]);
+      const controls = (site: number) => runTool(config, run, token, BROWSER_INTERACTION_ACTION, {
+        action: 'list_controls', site,
+      });
+      expect((await controls(1)).body).toContain('Draft');
+      // Each site answers to its own current grant; having read one page never closes another.
+      const cross = await controls(2);
+      expect(cross.statusCode, cross.body).toBe(200);
+      expect(cross.body).toContain('Draft');
+      expect(hasSensitivePluginRead(await readRunContextTaint(db.pool, ids.space, run))).toBe(true);
+      const inherited = await conversationInheritance(db.pool, ids.space, session);
+      expect(inherited.reads).toMatchObject([{ pluginId: 'core:browser_page', ownerUserId: ids.owner }]);
+      const later = randomUUID();
+      await seedRun(db.pool, { id: later, space: ids.space, owner: ids.owner, agent, version, existingAgent: true });
+      await persistConversationInheritance(db.pool, {
+        runId: later, spaceId: ids.space, instructingUserId: ids.owner, runVisibility: 'private', inherited,
+      });
+      const laterTaint = await readRunContextTaint(db.pool, ids.space, later);
+      expect(laterTaint?.plugin_reads).toEqual([{ plugin_id: 'core:browser_page', data_class: 'sensitive', owner_user_id: ids.owner }]);
+      const image = await runTool(config, run, token, BROWSER_PAGE_ACTION, { action: 'capture', site: 2 },
+        randomUUID(), { imageFiles: true });
+      expect(image.body).toContain('"status":"image"');
+      expect(image.body).not.toContain('capture_id');
+      expect((await controls(1)).body).toContain('Draft');
+      expect((await post({ action: 'pause', id })).statusCode).toBe(200);
+      expect((await inspect()).body).toContain('waiting_for_browser');
+      expect((await post({ action: 'resume', id })).json()).toEqual({ status: 'resume_refused' });
+      expect((await app.inject(connector)).json().grants[0].paused).toBe(true);
+      allowCount = true;
+      expect((await post({ action: 'resume', id })).json()).toEqual({ status: 'ok' });
+      // A delayed resume must not hold the grant lock or reopen a newer pause.
+      heldResume = '';
+      const resume = post({ action: 'resume', id });
+      await expect.poll(() => heldResume).not.toBe('');
+      expect((await inspect()).body).toContain('waiting_for_browser');
+      expect((await post({ action: 'pause', id })).json()).toEqual({ status: 'ok' });
+      hosts.browserReply(host, heldResume!, { status: 'resumed' });
+      heldResume = undefined;
+      expect((await resume).json()).toEqual({ status: 'resume_refused' });
+      expect((await app.inject(connector)).json().grants[0].paused).toBe(true);
+      expect((await post({ action: 'resume', id })).json()).toEqual({ status: 'ok' });
+      hold = true;
+      const response = inspect();
+      await expect.poll(() => pending).not.toBe('');
+      heldResume = '';
+      const revokedResume = post({ action: 'resume', id });
+      await expect.poll(() => heldResume).not.toBe('');
+      expect((await post({ action: 'revoke', id })).statusCode).toBe(200);
+      hosts.browserReply(host, heldResume!, { status: 'authorization_resumed' });
+      heldResume = undefined;
+      expect((await revokedResume).json()).toEqual({ status: 'resume_refused' });
+      hosts.browserReply(host, pending, { ...outcome, status: 'page' });
+      expect((await response).body).not.toContain('Tab content');
+      expect((await app.inject(connector)).json().grants).toEqual([]);
+      expect((await post({ action: 'resume', id })).statusCode).toBe(404);
+      expect((await post(input)).statusCode).toBe(200);
+      expect((await app.inject(connector)).json().grants[0].id).not.toBe(id);
+    } finally {
+      hosts.unregisterConnection(host, sink);
+    }
+  },
+);
+
+it.each(['summary', 'existing'])('resolves two launches of the same Task with %s browser authority', async (mode) => {
+  const existing = mode === 'existing';
+  const site = existing ? 1 : 2;
+  const agent = randomUUID(),
+    version = randomUUID();
+  const remote = await new PgHostRepository(db.pool).issuePairingCode(ids.owner, 'Browser');
+  if (!('host_id' in remote)) throw Error(remote.detail);
+  const host = remote.host_id;
+  await db.pool.query("UPDATE hosts SET status='online' WHERE id=$1", [host]);
+  const identity = { spaceId: ids.space, userId: ids.owner };
+  const tasks = new PgTaskRepository(db.pool, config);
+  const task = (await tasks.createTask(identity, {
+    title: 'Browser task', visibility: existing ? 'private' : 'space_shared',
+  })).id;
+  await seedAgentWithVersion(db.pool, { agent, version, space: ids.space, owner: ids.owner, seedDefaultRuntimeProfile: false });
+  const server = randomUUID();
+  const serverProfile = await seedServerRuntimeProfile(db.pool, { space: ids.space, agent, hostId: server });
+  await db.pool.query(`UPDATE agent_runtime_profiles SET is_default=false,name='Server fixture' WHERE id=$1`, [serverProfile]);
+  await ensureDefaultRuntimeProfile(db.pool, {
+    agent, space: ids.space, executionHostId: host, workspaceMode: 'managed', runtimeInstallation: 'own',
+  });
+  const launches: string[] = [];
+  const target = randomUUID();
+  const edits: string[] = [];
+  const sink: HostFrameSink = {
+    close() {},
+    send(frame) {
+      if (frame.type !== 'browser_request') return;
+      const r = frame.request;
+      if (
+        r.kind === 'execute' &&
+        r.task === task &&
+        r.settings.browser === (existing ? 'chrome' : 'msedge') &&
+        r.settings.origin === (existing ? origin : 'https://second.example') &&
+        r.summary === !existing
+      ) {
+        if (r.command.action === 'list_controls')
+          return hosts.browserReply(host, frame.request_id, {
+            status: 'controls',
+            controls: [
+              { kind: 'insert_text', label: 'Draft' },
+              { kind: 'insert_text', label: 'Secret' },
+            ],
+          });
+        if (r.command.action === 'prepare' && r.command.label === 'Draft')
+          return hosts.browserReply(host, frame.request_id, { status: 'prepared', target });
+        if (r.command.action === 'insert_text' && r.command.target === target) {
+          edits.push(r.command.text);
+          return hosts.browserReply(host, frame.request_id, { status: 'acted', receipt: 'text_verified' });
+        }
+        launches.push(r.launch);
+        hosts.browserReply(host, frame.request_id, {
+          status: 'page',
+          page: { ...outcome.page, text: existing ? outcome.page.text : '250,2,0,1,0,0' },
+        });
+      } else hosts.browserReply(host, frame.request_id, { status: 'unavailable' });
+    },
   };
-  async function exchange(response: ReturnType<typeof runTool>, input: object, result: object, caller = original) {
-    let commandId: string | undefined;
-    await expect.poll(async () => {
-      // Like extension 0.7.0 after the server advertised focused fields.
-      const next = (await poll(connected, { focused_field: true })).json().command;
-      commandId = next?.id;
-      return next;
-    }).toMatchObject({ input, context_id: caller.launch });
-    await poll(connected, { result: { id: commandId, outcome: result } });
-    expect((await response).json().data).toEqual(result);
+  hosts.registerConnection(host, sink);
+  actor(ids.owner);
+  try {
+    const result = await app.inject({
+      method: 'POST', url: connector,
+      payload: {
+        action: 'grant', host_id: host, agent_id: agent, task_id: task, run_id: null,
+        settings: {
+          origin, browser: 'chrome', edit: true, capture: false, unknown_effects: false, navigate: false,
+          existing_tab: existing, share_counts: !existing, summary: !existing,
+          shared_controls: existing ? undefined : ['Draft'],
+          sites: existing ? undefined : [{ origin: 'https://second.example', browser: 'msedge' }],
+        },
+      },
+    });
+    expect(result.statusCode, result.body).toBe(200);
+    expect((await app.inject(connector)).json().grants[0].settings.share_counts).toBe(!existing);
+    for (const executionHost of [server, host]) {
+      const local = executionHost === server;
+      const dispatched = await tasks.createTaskRun(identity, task, {
+        agent_id: agent, ...(local ? { runtime_profile_id: serverProfile } : {}),
+      });
+      const run = String(dispatched.id), launch = randomUUID();
+      const record = (await db.pool.query(
+        `SELECT r.visibility,r.permission_snapshot_json,p.execution_host_id
+         FROM runs r JOIN agent_runtime_profiles p ON p.id=r.requested_runtime_profile_id WHERE r.id=$1`, [run],
+      )).rows[0];
+      expect(record.visibility).toBe(existing ? 'private' : 'space_shared');
+      expect(record.execution_host_id).toBe(executionHost);
+      expect(record.permission_snapshot_json.tool_grants.map((g: { action_id: string }) => g.action_id).sort())
+        .toEqual(["authorization.request", BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION].sort());
+      const runs = new PgRunRepository(db.pool, config);
+      const queued = (await runs.getAgentRun(ids.space, run))!;
+      const routed = await new PgRouteDecisionRepository(db.pool).routeRun(queued);
+      expect(routed.runtime_profile_snapshot_json).toMatchObject({ execution_host_id: executionHost });
+      expect(await runs.markRunRunning({ run_id: run, space_id: ids.space, started_at: new Date().toISOString() })).toBeTruthy();
+      expect(await runs.bindAttemptLaunch({
+        space_id: ids.space, run_id: run, launch_id: launch,
+        isolation: { host_id: executionHost, host_kind: local ? 'server' : 'remote',
+          egress_profile: 'none', sandbox_mode: 'read_write' },
+      })).toBe(true);
+      const token = await new PgRunToolIdentityRepository(db.pool).issue(
+        { id: run, space_id: ids.space },
+        60000,
+        null,
+        launch,
+      );
+      const result = await runTool(config, run, token, BROWSER_PAGE_ACTION, { action: 'inspect', site });
+      expect(result.body).toContain(existing ? outcome.page.text : 'Keyword signals: completion');
+      if (!existing) {
+        expect(result.body).not.toContain('Fixture');
+        expect(result.body).not.toContain('Next');
+      }
+      const controls = await runTool(config, run, token, 'browser.page.interact', {
+        action: 'list_controls',
+        site,
+      });
+      expect(controls.body).toContain('Draft');
+      if (existing) {
+        expect(controls.body).toContain('Secret');
+        const prepared = await runTool(config, run, token, BROWSER_INTERACTION_ACTION, {
+          action: 'prepare', kind: 'insert_text', label: 'Draft',
+        });
+        expect(prepared.body).toContain(target);
+        const edited = await runTool(config, run, token, BROWSER_INTERACTION_ACTION, {
+          action: 'insert_text', target, text: local ? 'Server draft' : 'Remote draft',
+        });
+        expect(edited.body).toContain('text_verified');
+      } else expect(controls.body).not.toContain('Secret');
+    }
+    expect(new Set(launches).size).toBe(2);
+    expect(edits).toEqual(existing ? ["Server draft", "Remote draft"] : []);
+    await db.pool.query("UPDATE tasks SET status='done' WHERE id=$1", [task]);
+    const finished: string[] = [];
+    await hosts.browserPages.reconcile(db.pool, host, async (b, success) => {
+      if (success) finished.push(b.task);
+      return true;
+    });
+    expect(finished).toEqual([task]);
+  } finally {
+    hosts.unregisterConnection(host, sink);
   }
-  const exchangeInteraction = (input: object, result: object, caller = original) =>
-    exchange(interact(input, caller), input, result, caller);
-  const exchangeRead = (caller = original) => exchange(inspect(undefined, caller), { action: 'inspect' }, outcome, caller);
-  expect((await interact(prepare)).json().data).toEqual({status: 'interaction_disabled'});
-  expect((await interact({...prepare, interactive: true})).statusCode).toBeGreaterThanOrEqual(400);
-  expect((await poll(connected, {interactive: true})).statusCode).toBe(422);
+});
 
-  if (boundary === 'other source') {
-    // Interaction never carries another source's or another person's data into the page.
-    ids.tab = randomUUID();
-    expect((await poll(connected, {select: true, interactive: true})).statusCode).toBe(200);
-    await exchangeRead();
-    const mail = await manualRun(true);
-    await persistRunContextTaint(db.pool, { runId: mail.run, spaceId: ids.space, instructingUserId: ids.owner, runVisibility: 'selected_users',
-      items: [{ ownerUserId: ids.owner, visibility: 'private' }],
-      pluginReads: [{ plugin_id: 'core:gmail', data_class: 'sensitive', owner_user_id: ids.owner }] });
-    await refused(prepare, 'browser_interaction_other_source', mail);
-    await persistRunContextTaint(db.pool, { runId: run, spaceId: ids.space, instructingUserId: ids.owner, runVisibility: 'selected_users',
-      items: [{ ownerUserId: outsider, visibility: 'private' }],
-      pluginReads: [{ plugin_id: BROWSER_PAGE_READ, data_class: 'sensitive', owner_user_id: outsider }] });
-    await refused({action: 'list_controls'}, 'browser_interaction_other_source');
-    return;
+it('delegates only the intersection and stops when the live delegation is cancelled', async () => {
+  const parent = randomUUID(),
+    child = randomUUID(),
+    sender = randomUUID(),
+    agent = randomUUID(),
+    group = randomUUID();
+  const delegation = randomUUID(),
+    session = randomUUID(),
+    launch = randomUUID();
+  const remote = await new PgHostRepository(db.pool).issuePairingCode(ids.owner, 'Delegate');
+  if (!('host_id' in remote)) throw Error(remote.detail);
+  const host = remote.host_id;
+  const q = db.pool.query.bind(db.pool);
+  await q("UPDATE hosts SET status='online' WHERE id=$1", [host]);
+  actor(ids.owner);
+  for (const [run, a] of [
+    [parent, sender],
+    [child, agent],
+  ]) {
+    await seedRun(db.pool, { id: run, space: ids.space, owner: ids.owner, agent: a, version: randomUUID() });
+    const scenario = conversationToolGrantInput({ direct_chat: run === parent, delegated: run === child });
+    const grants = await buildRunToolGrants(scenario.capabilities_json, {
+      allowed_tools: [...scenario.scenario_tool_allowance],
+    });
+    await q(
+      `UPDATE runs SET instructed_by_user_id=$2,status='running',visibility='private',
+      capabilities_json=$3,permission_snapshot_json=$4 WHERE id=$1`,
+      [run, ids.owner, JSON.stringify(scenario.capabilities_json), JSON.stringify({ tool_grants: grants })],
+    );
+    const grant = await app.inject({
+      method: 'POST',
+      url: connector,
+      payload: {
+        action: 'grant',
+        host_id: host,
+        agent_id: a,
+        run_id: run,
+        settings: {
+          browser: 'chrome',
+          origin,
+          edit: true,
+          unknown_effects: run === child,
+          share_counts: true,
+          capture: true,
+          navigate: false,
+          summary: true,
+          delegated: true,
+          shared_controls: run === child ? ['Draft', 'Other'] : ['Draft'],
+        },
+      },
+    });
+    expect(grant.statusCode, grant.body).toBe(200);
   }
-
-  // The person's own earlier ordinary browsing in this conversation stays usable after enabling interaction.
-  await exchangeRead();
-  ids.tab = randomUUID();
-  expect((await poll(connected, {select: true, interactive: true})).statusCode).toBe(200);
-  const logs = async () => Object.fromEntries((await db.pool.query<{ action_id: string; count: number }>(
-    `SELECT action_id,count(*)::int AS count FROM agent_data_read_logs WHERE run_id=$1 AND launch_id=$2 AND resource_ids_json='[]'::jsonb
-     GROUP BY action_id`, [run, launch])).rows.map(row => [row.action_id, row.count]));
-  // The focused field is listed first with its document-order occurrence, which can exceed the 60-item list.
-  const controls = { status: 'controls', controls: [{ kind: 'insert_text', label: 'Field', occurrence: 62, focused: true },
-    { kind: 'click', label: 'New note' }, { kind: 'click', label: 'Search', occurrence: 1 },
-    { kind: 'click', label: 'Search', occurrence: 2 }] };
-  await exchangeInteraction({action: 'list_controls'}, controls);
-  expect(await logs()).toEqual({ [BROWSER_PAGE_ACTION]: 1, [BROWSER_INTERACTION_ACTION]: 1 });
-  const write = await runTool(config, run, toolToken, 'task.create', {title: 'Match result'});
-  expect(write.statusCode).toBe(404);
-  expect((await db.pool.query('SELECT policy_rule_id FROM policy_decision_records WHERE id=$1',
-    [write.json().policy_decision_record_id])).rows).toEqual([{policy_rule_id: 'hard_invariant_sensitive_plugin_read_egress'}]);
-  await exchangeInteraction({...prepare, label: 'Search'}, {status: 'ambiguous'});
-  // Clear misses are still direct observations of this share and are audited like hits.
-  await exchangeInteraction({...prepare, label: 'Missing'}, {status: 'no_match'});
-  await exchangeInteraction({...prepare, label: 'Search', occurrence: 2}, {status: 'controls_changed'});
-  const wide = {status: 'prepared', target: randomUUID()};
-  await exchangeInteraction({action: 'prepare', kind: 'insert_text', label: 'Field', occurrence: 62}, wide);
-  // Beyond the extension's 1,000-node scan limit no occurrence exists.
-  expect((await interact({action: 'prepare', kind: 'insert_text', label: 'Field', occurrence: 1001})).statusCode).toBeGreaterThanOrEqual(400);
-  await exchangeInteraction({action: 'click', target: randomUUID()}, {status: 'target_expired'});
-  // An outcome that does not belong to the command is not relayed.
-  const mismatched = interact({action: 'list_controls'});
-  let mismatchedId: string | undefined;
-  await expect.poll(async () => (mismatchedId = (await poll(connected)).json().command?.id)).toBeTruthy();
-  await poll(connected, { result: { id: mismatchedId, outcome: {status: 'target_expired'} } });
-  expect((await mismatched).json().data).toEqual({status: 'unavailable'});
-  const prepared = {status: 'prepared', target: randomUUID()};
-  await exchangeInteraction(prepare, prepared);
-  await exchangeInteraction({action: 'click', target: prepared.target}, {status: 'acted'});
-  const field = {status: 'prepared', target: randomUUID()};
-  await exchangeInteraction({action: 'prepare', kind: 'insert_text', label: 'Title'}, field);
-  await exchangeInteraction({action: 'insert_text', target: field.target, text: 'Draft'}, {status: 'acted'});
-  // The focused field is bound without a name, audited like other prepare outcomes, and can take text with one Enter.
-  const focused = {status: 'prepared', target: randomUUID()};
-  await exchangeInteraction({action: 'prepare_focused'}, focused);
-  await exchangeInteraction({action: 'insert_text_and_enter', target: focused.target, text: 'Entropy'}, {status: 'acted'});
-  // Extension 0.6.1 never declares focused fields and would answer page_changed, so neither action reaches it.
-  for (const input of [{action: 'prepare_focused'}, {action: 'insert_text_and_enter', target: focused.target, text: 'Again'}]) {
-    let settled = false;
-    const older = interact(input).finally(() => { settled = true; });
-    await expect.poll(async () => {
-      expect((await poll(connected)).json().command).toBeNull();
-      return settled;
-    }).toBe(true);
-    expect((await older).json().data).toEqual({status: 'unavailable'});
+  await q(
+    `INSERT INTO sessions(id,space_id,user_id,agent_id,status,created_at,updated_at)
+    VALUES($1,$2,$3,$4,'active',now(),now())`,
+    [session, ids.space, ids.owner, sender],
+  );
+  await q(
+    `INSERT INTO agent_run_groups(id,space_id,manager_user_id,title,goal,status,created_at,updated_at)
+    VALUES($1,$2,$3,'group','test','active',now(),now())`,
+    [group, ids.space, ids.owner],
+  );
+  await q(
+    `INSERT INTO run_delegations(id,space_id,group_id,parent_run_id,child_run_id,requesting_agent_id,target_agent_id,
+    status,instruction,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,'running','test',now(),now())`,
+    [delegation, ids.space, group, parent, child, sender, agent],
+  );
+  await q('UPDATE runs SET session_id=$2,run_group_id=$3 WHERE id IN ($1,$4)', [
+    parent,
+    session,
+    group,
+    child,
+  ]);
+  await q(
+    `UPDATE runs SET parent_run_id=$2,trigger_origin='delegation',delegation_id=$3,instructed_by_agent_id=$4
+    WHERE id=$1`,
+    [child, parent, delegation, sender],
+  );
+  await q(
+    `INSERT INTO run_attempts(id,space_id,run_id,launch_id,attempt_number,status,created_at,updated_at,launch_isolation_json)
+    VALUES($1,$2,$3,$4,1,'running',now(),now(),$5)`,
+    [randomUUID(), ids.space, child, launch, JSON.stringify({ launch_id: launch, host_id: host })],
+  );
+  const token = await new PgRunToolIdentityRepository(db.pool).issue(
+    { id: child, space_id: ids.space },
+    60000,
+    null,
+    launch,
+  );
+  let calls = 0;
+  const sink: HostFrameSink = {
+    close() {},
+    send(frame) {
+      if (frame.type !== 'browser_request' || frame.request.kind !== 'execute') return;
+      calls++;
+      const { settings, summary, task } = frame.request;
+      if (
+        summary &&
+        task === parent &&
+        !settings.capture &&
+        !settings.unknown_effects &&
+        settings.shared_controls?.join() === 'Draft'
+      )
+        hosts.browserReply(host, frame.request_id, {
+          status: 'page',
+          page: { ...outcome.page, text: '100,0,1,0,0,0' },
+        });
+      else hosts.browserReply(host, frame.request_id, { status: 'unavailable' });
+    },
+  };
+  hosts.registerConnection(host, sink);
+  try {
+    const inspect = () => runTool(config, child, token, BROWSER_PAGE_ACTION, { action: 'inspect' });
+    expect((await inspect()).body).toContain('Keyword signals: error');
+    await q("UPDATE run_delegations SET status='cancelled' WHERE id=$1", [delegation]);
+    expect((await inspect()).body).not.toContain('Keyword signals');
+    expect(calls).toBe(1);
+  } finally {
+    hosts.unregisterConnection(host, sink);
   }
-  // A mismatched reply to a delivered focused-field action is not relayed as a prepare outcome.
-  const focusMismatch = interact({action: 'prepare_focused'});
-  let focusMismatchId: string | undefined;
-  await expect.poll(async () => (focusMismatchId = (await poll(connected, { focused_field: true })).json().command?.id)).toBeTruthy();
-  await poll(connected, { result: { id: focusMismatchId, outcome: {status: 'target_expired'} } });
-  expect((await focusMismatch).json().data).toEqual({status: 'unavailable'});
-  expect((await poll(connected, {select: true, focused_field: true})).statusCode).toBe(422);
-  const save = {status: 'prepared', target: randomUUID()};
-  await exchangeInteraction({...prepare, label: 'Save'}, save);
-  await exchangeInteraction({action: 'click', target: save.target}, {status: 'acted'});
-  // Reading the saved page back is an ordinary read and leaves interaction available.
-  await exchangeRead();
-  expect(await logs()).toEqual({ [BROWSER_PAGE_ACTION]: 2, [BROWSER_INTERACTION_ACTION]: 9 });
-  await exchangeInteraction(prepare, {status: 'prepared', target: randomUUID()});
-
-  // A capture is released only through a Host that keeps the image as a private file.
-  const capture = (imageFiles = true) =>
-    runTool(config, run, toolToken, BROWSER_PAGE_ACTION, {action: 'capture'}, randomUUID(), {imageFiles});
-  expect((await capture(false)).json().data).toEqual({status: 'capture_refused', reason: 'host_update_required'});
-  await undelivered();
-  // Extension 0.7.0 never declares capture and would answer it as a failed navigation, so it never receives one.
-  let olderSettled = false;
-  const older = capture().finally(() => { olderSettled = true; });
-  await expect.poll(async () => {
-    expect((await poll(connected, {focused_field: true})).json().command).toBeNull();
-    return olderSettled;
-  }).toBe(true);
-  expect((await older).json().data).toEqual({status: 'capture_refused', reason: 'extension_update_required'});
-  // Extensions 0.8.0/0.8.1 declare only `capture`: their polls are still accepted, but no capture reaches them.
-  let unverifiedSettled = false;
-  const unverified = capture().finally(() => { unverifiedSettled = true; });
-  await expect.poll(async () => {
-    const response = await poll(connected, {focused_field: true, capture: true});
-    expect(response.statusCode).toBe(200);
-    expect(response.json().command).toBeNull();
-    return unverifiedSettled;
-  }).toBe(true);
-  expect((await unverified).json().data).toEqual({status: 'capture_refused', reason: 'extension_update_required'});
-  async function captureExchange(result: object) {
-    const response = capture();
-    let commandId: string | undefined;
-    await expect.poll(async () => {
-      const next = (await poll(connected, {focused_field: true, masked_capture: true})).json().command;
-      commandId = next?.id;
-      return next;
-    }).toMatchObject({input: {action: 'capture'}, context_id: launch});
-    await poll(connected, {result: {id: commandId, outcome: result}});
-    return (await response).json().data;
-  }
-  const image = {status: 'image', masked: 1,
-    image: {mime_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ', width: 1, height: 1}};
-  expect(await captureExchange(image)).toEqual(image);
-  // The image is a sensitive read of this share, like a text inspection; refusals and mismatches release nothing.
-  expect(await logs()).toEqual({ [BROWSER_PAGE_ACTION]: 3, [BROWSER_INTERACTION_ACTION]: 10 });
-  expect(await captureExchange({status: 'capture_refused', reason: 'tab_not_visible'}))
-    .toEqual({status: 'capture_refused', reason: 'tab_not_visible'});
-  expect(await captureExchange(outcome)).toEqual({status: 'unavailable'});
-  expect(await logs()).toEqual({ [BROWSER_PAGE_ACTION]: 3, [BROWSER_INTERACTION_ACTION]: 10 });
-  expect((await poll(connected, {select: true, capture: true})).statusCode).toBe(422);
-  expect((await poll(connected, {select: true, masked_capture: true})).statusCode).toBe(422);
-  // The Connectors page cannot request images.
-  expect((await app.inject({ method: 'POST', url: connector + '/page', payload: { action: 'capture' } })).statusCode).toBe(422);
-
-  if (boundary === 'replacement share') {
-    ids.tab = randomUUID();
-    expect((await poll(connected, {select: true, interactive: true})).statusCode).toBe(200);
-    // This Run's matches belong to the earlier share; a later message continues on the new one.
-    await refused(prepare, 'browser_interaction_other_share');
-    const next = await manualRun(true);
-    await exchangeRead(next);
-    await exchangeInteraction({action: 'list_controls'}, controls, next);
-    const title = {status: 'prepared', target: randomUUID()};
-    await exchangeInteraction({action: 'prepare', kind: 'insert_text', label: 'Title'}, title, next);
-    await exchangeInteraction({action: 'insert_text', target: title.target, text: 'SPA draft'}, {status: 'acted'}, next);
-    await refused(prepare, 'browser_interaction_other_share');
-    expect(await contentDecisionFromDb(db.pool, { userId: outsider, spaceId: ids.space }, 'run', next.run)).toBe('deny');
-    return;
-  }
-  const read = inspect();
-  const command = await commandFrom(connected, launch);
-  const cursor = randomUUID();
-  const firstPart = { ...outcome, page: { ...outcome.page, next_cursor: cursor } };
-  await poll(connected, { result: { id: command, outcome: firstPart } });
-  expect((await read).json().data).toEqual(firstPart);
-  expect(await contentDecisionFromDb(db.pool, { userId: ids.admin, spaceId: ids.space }, 'run', run)).toBe('full');
-  expect(await contentDecisionFromDb(db.pool, { userId: outsider, spaceId: ids.space }, 'run', run)).toBe('deny');
-  const lateRead = inspect(cursor);
-  const lateCommand = await commandFrom(connected, launch, cursor);
-  await db.pool.query('UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1', [run, randomUUID()]);
-  await poll(connected, { result: { id: lateCommand, outcome } });
-  expect((await lateRead).json().data).toEqual({ status: 'disconnected' });
-  expect((await inspect()).statusCode).toBe(404);
-  expect((await interact(prepare)).statusCode).toBe(404);
-  expect(await state()).toEqual({ paired: true, pairing: false, tab_origin: origin, share_id: expect.any(String) });
 });

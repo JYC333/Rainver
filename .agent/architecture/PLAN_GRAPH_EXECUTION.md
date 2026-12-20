@@ -82,15 +82,25 @@ not a direct `POST /plans/:id/revise` operation.
 
 ## Plan execution
 
-The retained Plan API is read/operate only:
+The Plan read endpoints are:
 
-- `GET /api/v1/plans`
-- `GET /api/v1/plans/:planId`
+- `GET /api/v1/plans` returns an array of visible Plans with current version
+  counts, paged by `limit` and `offset`.
+- `GET /api/v1/plans/:planId` returns Plan detail with the current version's
+  nodes, or 404 when the Plan is missing or hidden.
+- `GET /api/v1/tasks/:taskId/plan` is the Task Detail entry for the same Plan
+  detail, looked up by its source Task. If the request reaches the read handler,
+  the session and Space identity are resolved successfully, and the lookup finds
+  no visible Plan, the response is HTTP 200 with a JSON `null` body. For example,
+  this is the response for a readable Task with no associated Plan.
+
+The Plan commands are:
+
 - `POST /api/v1/plans/:planId/execute` for an approved Version
 - `POST /api/v1/plans/:planId/reconcile` for owner/admin recovery
 
-A Plan is read through its source Task: listing, reading and executing a Plan
-require that the caller can read that Task, and execution of a Project Plan also
+A Plan is read through its source Task. All three reads and Plan execution
+require that the caller can read that Task. Execution of a Project Plan also
 requires Project write access, the same gate as a Task-owned Run and an Agent
 planning request.
 

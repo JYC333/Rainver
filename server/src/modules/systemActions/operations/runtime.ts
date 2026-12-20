@@ -1,3 +1,4 @@
+import { noteOrganizerRegistration } from "../../knowledge/noteOrganizerOperation.js";
 import { browserInteractionRegistration, browserPageRegistration } from "../../runs/browserPageOperation.js";
 import {accountOperationRegistrations} from '../../auth/accountOperations.js';
 import {daemonWorkspaceRegistrations} from '../../hosts/workspaceOperations.js';
@@ -5,6 +6,10 @@ import {contextOpsRegistrations} from '../../contextOps/operations.js';
 import {researchEvaluationRegistrations} from '../../research/evaluationOperations.js';
 import {researchStrategyRegistrations} from '../../research/strategyOperations.js';
 import {attentionRegistrations} from '../../agentAttention/operations.js';
+import {informationCenterRegistrations} from '../../informationCenter/operations.js';
+import {informationLibraryRegistrations} from '../../informationCenter/library/operations.js';
+import {informationRecommendationRegistrations} from '../../informationCenter/recommendation/operations.js';
+import {informationAlertRegistrations} from '../../informationCenter/alerts/operations.js';
 import {personalMemoryGrantRegistrations} from '../../personalMemoryGrants/operations.js';
 import {pluginDataAccessRegistrations} from '../../plugins/dataGrantOperations.js';
 import {pluginProjectBindingRegistrations} from '../../plugins/projectBindingOperations.js';
@@ -106,6 +111,7 @@ import {sourceChannelCreateRegistration} from '../../sources/sourceChannelCreate
 import {noteControlRegistrations} from '../../knowledge/noteControlOperations.js';
 import {noteLinkRegistrations} from '../../knowledge/noteLinkOperations.js';
 import {sourceObjectRegistrations} from '../../sources/sourceObjectOperations.js';
+import {libraryLinkRegistrations} from '../../sources/libraryLinks/saveOperation.js';
 import {materialProcessingRegistrations} from '../../sources/materialProcessing/operations.js';
 import {sourcePostProcessingRegistrations} from '../../sources/postProcessing/operations.js';
 import {sourceRetrievalRegistrations} from '../../sources/retrievalOperations.js';
@@ -121,7 +127,12 @@ import {gmailDigestReadRegistration} from '../../sources/gmail/gmailDigestReadOp
 import {gmailDelegatedReadRegistration} from '../../sources/gmail/gmailDelegatedReadOperation.js';
 import {gmailDelegationRevokeRegistration} from '../../sources/gmail/gmailOperations.js';
 import {gmailApplicationExecutionRegistrations} from '../../sources/gmail/gmailApplicationExecution.js';
+import {gmailMonitorCardChoiceRegistrations} from '../../sources/gmail/gmailMonitorCardChoice.js';
+import {monitoringStatusMineRegistration} from '../../monitoringStatus/monitoringStatusTool.js';
+import {scheduleControlRegistrations} from '../../monitoringStatus/scheduleControl.js';
+import {scheduleRequestRegistrations} from '../../monitoringStatus/scheduleRequests.js';
 import {gmailProjectApplicationUpdateRegistrations} from '../../sources/gmail/gmailProjectApplicationUpdates.js';
+import {projectResourceRegistrations} from '../../projectResources/operations.js';
 import {sourceRecipeCreateRegistration} from '../../sources/sourceRecipeCreateOperation.js';
 import {sourceSubscriptionRegistrations} from '../../sources/sourceSubscriptionOperations.js';
 import {projectSourceRegistrations} from '../../projects/projectSourceOperations.js';
@@ -157,6 +168,11 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       ...researchStrategyRegistrations(config,definitions),
       ...personalRetrievalRegistrations(definitions),
       ...attentionRegistrations(definitions),
+      ...informationCenterRegistrations(definitions),
+      ...informationLibraryRegistrations(definitions),
+      ...informationRecommendationRegistrations(definitions),
+      ...informationAlertRegistrations(definitions),
+      noteOrganizerRegistration(definitions),
       ...personalMemoryGrantRegistrations(definitions),
       ...pluginDataAccessRegistrations(definitions,config),
       ...pluginProjectBindingRegistrations(definitions,config),
@@ -202,6 +218,7 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       ...noteControlRegistrations(definitions),
       ...noteLinkRegistrations(definitions),
       ...sourceObjectRegistrations(config,definitions),
+      ...libraryLinkRegistrations(config,definitions),
       ...materialProcessingRegistrations(config,definitions),
       ...sourcePostProcessingRegistrations(config,definitions),
       ...sourceRetrievalRegistrations(config,definitions),
@@ -209,7 +226,7 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       ...customSourceRegistrations(config,definitions),
       ...sourceGoalRegistrations(config,definitions),
       noteTrashPurgeRegistration(definitions),
-      ...noteObjectRegistrations(definitions),
+      ...noteObjectRegistrations(definitions, config),
       ...knowledgeObjectRegistrations(definitions),
       ...knowledgeProposalRegistrations(definitions),
       ...objectSchemaRegistrations(definitions),
@@ -298,7 +315,12 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       gmailDelegatedReadRegistration(definitions,config),
       gmailDelegationRevokeRegistration(definitions),
       ...gmailApplicationExecutionRegistrations(definitions),
+      ...gmailMonitorCardChoiceRegistrations(definitions),
+      monitoringStatusMineRegistration(config,definitions),
+      ...scheduleControlRegistrations(config,definitions),
+      ...scheduleRequestRegistrations(config,definitions),
       ...gmailProjectApplicationUpdateRegistrations(definitions,config),
+      ...projectResourceRegistrations(definitions,config),
       gmailSummaryShareRegistration(definitions),
       gmailSummaryPreviewRegistration(definitions),
       sourceRecipeCreateRegistration(config,definitions),

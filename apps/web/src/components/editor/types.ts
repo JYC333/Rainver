@@ -14,17 +14,18 @@ export interface RichTextSnapshot {
 export interface RichTextEditorHandle {
   getSnapshot: () => RichTextSnapshot
   getPlainText: () => string
-  focus: () => void
+  focus: (options?: { scrollIntoView?: boolean }) => void
 }
 
-export interface InlineNoteLink { id: string; label: string; href: string }
+export interface InlineNoteLink { spaceId?: string; version?: number; pinned?: boolean; id: string; label: string; href: string }
 export type InlineNoteLinkSearch = (query: string, blocksOnly: boolean, signal: AbortSignal) => Promise<InlineNoteLink[]>
-export interface InlineNoteBlock { label: string; sourceBlockId: string }
+export interface InlineNoteBlock { version?: number; label: string; sourceBlockId: string }
 export interface ManuscriptNote { id: string; title: string }
-export type InlineBlockLoad = (noteId: string, signal: AbortSignal) => Promise<InlineNoteBlock[]>
+export type InlineBlockLoad = (noteId: string, signal: AbortSignal, spaceId?: string) => Promise<InlineNoteBlock[]>
 
 export interface RichTextEditorProps {
   initialContent: RichTextDocument
+  active?: boolean
   /**
    * `default`/`notes` render the editor as a bordered field. `page` renders it
    * borderless and full-bleed for a document-style surface (no card box), with a
@@ -32,7 +33,7 @@ export interface RichTextEditorProps {
    */
   variant?: 'default' | 'notes' | 'page'
   className?: string
-  noteTools?: { scope: string; reading: boolean; onReadingChange: (reading: boolean) => void; openNotes?: ManuscriptNote[] }
+  noteTools?: { scope: string; reading: boolean; onReadingChange?: (reading: boolean) => void; openNotes?: ManuscriptNote[] }
   targetBlockId?: string
   inlineNoteLinks?: { scope: string; search: InlineNoteLinkSearch; loadBlocks: InlineBlockLoad }
   onNoteLinkGesture?: (event: MouseEvent) => boolean

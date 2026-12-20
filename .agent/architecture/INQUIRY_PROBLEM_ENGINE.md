@@ -55,10 +55,33 @@ Under `/api/v1/projects/:projectId/inquiry/threads/:threadId`:
 
 | Entry | Contract |
 | --- | --- |
-| GET `/problem` | Coherent repeatable-read version/current-round snapshot plus bounded history: default 50, maximum 100 rows per collection, independent Step/close-out cursors; stage aggregates cover the actual current round |
+| GET `/problem` | Coherent repeatable-read version/current-round snapshot plus bounded history: default 50, maximum 100 rows per collection, independent Step/close-out cursors |
 | POST `/problem/work` | `ProblemWorkRequestSchema`: expected versions, key, stage/work, reason; optional explicit skip/return and separate input/output references |
 | POST `/problem/close-round` | `ProblemCloseRoundRequestSchema`: unchanged judgment, summary/inputs, optional historical next intent and explicit next primary |
 | POST `/iterations` | Cognitive change with `round_intent`; all requests require versions/key and explicit round intent |
+
+The HTTP problem read and `inquiry.read_problem` share the same stage
+projection. Step history and all three stage indicators use
+`contextReadableSql`. An empty `context_refs` array passes. For a nonempty
+array, each entry's nested `ref` must resolve to a target within the allowed
+Space and Project scope that the viewer can read in full. A missing nested
+`ref` fails the check via `COALESCE`. `closeRoundFact` in `problemFacts.ts`
+writes bare input references into the `close_round` Step's `context_refs`, so
+a Step with any such inputs is excluded from Step history and the indicators
+even if the viewer can read every input target.
+
+Among the Steps that pass this filter, `worked` requires a current-round
+Step with work kind `record_work`, `assess_result`, `reference_result`,
+`link_task`, or `close_round`. `has_outputs` checks for a current-round Step
+with a `context_refs` entry whose role is `output`. `running` reflects
+in-progress background Steps from any round, including work that remains
+active after a close-out. Step and close-out history are paged independently,
+and the history limits and cursors do not narrow these indicators.
+
+Close-out history reads the separate `inquiry_round_closeouts` records and
+checks each bare reference directly in `input_refs`. If any input fails the
+read check, the close-out row remains in history with `content_withheld`
+set, null `summary` and `next_focus`, and an empty `input_refs` array.
 
 `inquiry.list_threads` uses a compact SQL page (default 25, max 100), ordered by
 Thread ID with explicit next_cursor; it returns no Step/close-out bodies and

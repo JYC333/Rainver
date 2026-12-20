@@ -74,6 +74,19 @@ describe("Host runtime probe identity", () => {
     }).login_link?.shared_credential_env).toBe("CLAUDE_SECURESTORAGE_CONFIG_DIR");
     expect(RuntimeProbeSchema.safeParse({ ...probe, login: { ...login, verification_command: [] } }).success).toBe(false);
   });
+  it("keeps path-bound logins distinct from file links and rejects unknown layouts", () => {
+    const binding = {
+      profile_key: "agents/a/conversation/c/acp_minimax_code/ambient", env: {}, files: [],
+      profile_env: { MINIMAX_DATA_DIR: ".minimax", MAVIS_DATA_DIR: ".minimax" },
+      credential_source: "host_login", login_link: { path_bound_login: "minimax-code-v1" },
+    };
+    expect(HostLaunchProviderBindingSchema.parse(binding)).toEqual(binding);
+    for (const login_link of [{ path_bound_login: "../other" },
+      { ...binding.login_link, home_subdir: ".", credential_file: "other" }]) {
+      expect(HostLaunchProviderBindingSchema.safeParse({ ...binding, login_link }).success).toBe(false);
+    }
+  });
+
   it("names a runtime only by runtime_key", () => {
     expect(RuntimeProbeSchema.parse(probe)).toMatchObject({ runtime_key: "opencode" });
     expect(RuntimeProbeSchema.safeParse({ ...probe, runtime_key: "" }).success).toBe(false);

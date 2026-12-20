@@ -1,3 +1,6 @@
+import { ApiRequestError } from '../../api/transport'
+import { TransferReview } from './TransferReview'
+import { personalAssistantApi } from '../../api/personalAssistant'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -55,6 +58,40 @@ describe('the personal Assistant’s Room handoff', () => {
     fireEvent.click(await screen.findByRole('button', { name: label }))
     fireEvent.click(screen.getByRole('option', { name }))
   }
+
+  it('reviews only chosen text and sends once to the reviewed conversation', async () => {
+    const preview = vi.spyOn(personalAssistantApi, 'preview').mockResolvedValue({
+      preview_id: 'once', project: 'Thesis', room: 'Lab', conversation: 'Chapter 2',
+      recipient: 'Reviewer', chair: 'Manager', host: 'Lab desktop', audience: ['Ana', 'Me'], restricted: false,
+    } as never)
+    const transfer = vi.spyOn(personalAssistantApi, 'transfer').mockResolvedValue({})
+    render(<MemoryRouter><RoomHandoff onNavigate={vi.fn()} source={{
+      session_id: 'private', busy: false, failed: false, has_older: false, messages: [
+        { id: 'mine', role: 'user', content: 'Chosen', input_parts: [] },
+        { id: 'other', role: 'assistant', content: 'Leave here' },
+      ],
+    }} /></MemoryRouter>)
+    await choose('Room', 'Thesis Room · Lab')
+    await choose('Agent', 'Reviewer')
+    await choose('Conversation', 'Chapter 2')
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Check this' } })
+    fireEvent.click(screen.getByText(/Include recent/))
+    fireEvent.click(screen.getByText(/Chosen/))
+    fireEvent.click(screen.getByText('Review before sending'))
+    expect(await screen.findByText(/Visible to Ana, Me/)).toBeVisible()
+    expect(screen.getByText(/Lab desktop/)).toBeVisible()
+    expect(screen.queryByText(/Leave here/)).toBeNull()
+    expect(transfer).not.toHaveBeenCalled()
+    expect(preview).toHaveBeenCalledWith({
+      session_id: 'private', summary: 'Check this', history: [{ id: 'mine', role: 'user', content: 'Chosen' }],
+      target: { space_id: 'team', project_id: 'project-team', room_id: 'room-team', conversation_id: 'session-1', agent_id: 'agent-r' },
+    })
+    fireEvent.click(screen.getByText('Authorize and send once'))
+    expect(await screen.findByText(/Sent\. Open/)).toBeVisible()
+    expect(transfer).toHaveBeenCalledWith(preview.mock.calls[0]![0], 'once')
+    preview.mockRestore()
+    transfer.mockRestore()
+  })
 
   it('lists the person’s active Rooms in every Space, reads the chosen one in its own Space, and only links to the conversation chosen', async () => {
     const onNavigate = vi.fn()
@@ -172,4 +209,34 @@ describe('the personal Assistant’s Room handoff', () => {
       .toEqual(['Rooms in Me could not be loaded.', 'Rooms in Lab could not be loaded.']))
     expect(screen.getAllByRole('button', { name: 'Try again' })).toHaveLength(2)
   })
+})
+
+it('reviews again after a busy refusal but only retries the original request after a lost receipt', async () => {
+  const busy = new ApiRequestError('busy', 409, 'operation_conflict', { error: { metadata: { code: 'conversation_turn_in_progress' } } })
+  const preview = vi.spyOn(personalAssistantApi, 'preview').mockRejectedValueOnce(busy)
+    .mockResolvedValueOnce({ preview_id: 'first', audience: ['Ana'] } as never)
+    .mockResolvedValueOnce({ preview_id: 'second', audience: ['Ana'] } as never)
+  const transfer = vi.spyOn(personalAssistantApi, 'transfer').mockRejectedValueOnce(busy)
+    .mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new ApiRequestError('hidden', 404, 'operation_not_found'))
+  render(<TransferReview source={{ session_id: 'private', busy: false, failed: false, has_older: false, messages: [] }}
+    target={{ space_id: 's', project_id: 'p', room_id: 'r', conversation_id: 'c', agent_id: 'a' }} />)
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Keep this' } })
+  const review = () => fireEvent.click(screen.getByText('Review before sending'))
+  review()
+  expect(await screen.findByText(/active or queued/)).toBeVisible()
+  for (const key of ['first', 'second']) {
+    review()
+    fireEvent.click(await screen.findByText('Authorize and send once'))
+    if (key === 'first') {
+      expect(await screen.findByText(/active or queued/)).toBeVisible()
+      expect(screen.getByRole('textbox')).toHaveValue('Keep this')
+    }
+  }
+  fireEvent.click(await screen.findByText('Retry the same request'))
+  expect(await screen.findByText(/No receipt is available/)).toBeVisible()
+  expect(screen.queryByText(/Ana|Authorize|Review before|Retry/)).toBeNull()
+  expect(transfer.mock.calls.map(call => call[1])).toEqual(['first', 'second', 'second'])
+  expect(transfer.mock.calls[2]).toEqual(transfer.mock.calls[1])
+  preview.mockRestore()
+  transfer.mockRestore()
 })

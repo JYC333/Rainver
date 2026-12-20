@@ -13,6 +13,7 @@ import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
 import type { ProjectBoard, ProjectWorkUpdate } from '../../types/api'
 import type { NoteQueryResult } from '@rainver/protocol'
 import { ObjectNoteReferences } from '../knowledge/ObjectNoteReferences'
+import { rowTouch } from './overview/WorkList'
 import { projectTaskHref } from './taskHref'
 import { WeeklyReviewCaptures } from './WeeklyReviewCaptures'
 
@@ -38,7 +39,7 @@ function ReviewDialog({ projectId, spaceId, week }: {
   const dates = new Intl.DateTimeFormat(t('workspace_ui.weekly_review.locale'), { dateStyle: 'medium' })
   useEffect(() => registerInMemoryResidue(() => setOpen(false)), [])
   return <Dialog open={open} onOpenChange={setOpen}>
-    <DialogTrigger asChild><Button size="sm" variant="outline">{t('workspace_ui.weekly_review.open')}</Button></DialogTrigger>
+    <DialogTrigger asChild><Button size="sm" variant="outline" className={rowTouch}>{t('workspace_ui.weekly_review.open')}</Button></DialogTrigger>
     <DialogContent className="max-h-[calc(100dvh-2rem)] !w-[calc(100%_-_2rem)] max-w-2xl overflow-y-auto p-4 sm:p-6">
       <DialogTitle className="pr-8">{t('workspace_ui.weekly_review.open')}</DialogTitle>
       <DialogDescription>{dates.format(week.start)} – {dates.format(new Date(week.end.getTime() - 1))}</DialogDescription>

@@ -1,5 +1,5 @@
 /** Complete source absence, rather than a missing branch alone. */
-function sourceAbsentSql(observation:string){
+export function sourceAbsentSql(observation:string){
  return `(${observation}->>'branch'='false' AND ${observation}->>'worktree'='false'
   AND ${observation}->>'registration'='false' AND ${observation}->>'run_record'='false'
   AND ${observation}->>'merge_record'='false' AND ${observation}->>'active'='false'

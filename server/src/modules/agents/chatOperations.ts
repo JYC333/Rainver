@@ -7,7 +7,8 @@ import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForM
 import {PgSessionRepository} from '../sessions/repository.js';
 import {ConversationBackendError,PgConversationBackendRepository,type ResolvedConversationBackend} from '../sessions/conversationBackendRepository.js';
 import {ConversationTurnInProgressError,PgConversationRuntimeSessionRepository} from '../sessions/conversationRuntimeSessionRepository.js';
-import {ConversationSessionConfigError,pinnedSessionConfig,reconcileSavedSessionConfig,resolveSessionConfig,retryConversationSessionConfig,sessionConfigRunOverride,type ResolvedSessionConfig} from '../sessions/sessionConfig.js';
+import {assertExplicitFreeSelection} from '../sessions/conversationModelSource.js';
+import {ConversationSessionConfigError,pinnedSessionConfig,reconcileSavedSessionConfig,resolveSessionConfig,retainsBoundServiceModel,retryConversationSessionConfig,savedModelRuntime,sessionConfigRunOverride,type ResolvedSessionConfig} from '../sessions/sessionConfig.js';
 import {ConversationInputCapabilityError,assertConversationInputCapabilities,assertConversationInputResourceTools} from '../sessions/conversationInputCapabilities.js';
 import {ConversationInputError,ConversationInputService} from '../sessions/conversationInputService.js';
 import {PgConversationExecutionContextRepository} from '../sessions/executionContextRepository.js';
@@ -22,6 +23,7 @@ import {PgJobQueueRepository} from '../jobs/repository.js';
 import {isLocalCliRuntimeAdapter} from '../runtimeAdapters/index.js';
 import {prepareHostConversationDispatch,recordHostDispatch} from '../agentGroups/service.js';
 import {AgentGroupRefusal,HostDispatchRefusal} from '../agentGroups/hostDispatchErrors.js';
+import {noteGrantForTurn} from './noteGrant.js';
 import {conversationToolGrantInput} from '../systemActions/scenarioToolAllowance.js';
 import {PgAgentChatRepository} from './repository.js';
 import {PgProjectAgentRepository} from '../projects/projectAgents.js';
@@ -57,13 +59,15 @@ async function prepareChatRun(db:Queryable,config:ServerConfig,input:{
  unattended?:UnattendedTurn|null;
  /** The Project's own Assistant on an unattended turn (`queuePrivateProjectTurn` admitted it); never a person's own turn. */
  projectAssistant?:boolean;
- personalAlternatives?:string[];wechatReply?:boolean;
+ personalAlternatives?:string[];wechatReply?:boolean;privateParticipant?:boolean;
 }):Promise<string>{
  if(input.projectAssistant&&!input.unattended)throw new ChatTurnError(409,'The Project\'s Assistant runs here only on a standing setup');
  // The restore is one Host operation from this turn on, ordered after every archive intent already committed.
  const restore=input.restoreManagedWorkspace?{...input.restoreManagedWorkspace,...(input.restoreIdentity??await newDirectRestoreIdentity(db))}:null;
  const lightweight=isLocalCliRuntimeAdapter(input.backend.runtime_key)&&!input.projectId;
  const unattended=input.unattended??null;
+ const noteGrant=!unattended&&!input.projectId&&!input.personalAlternatives&&input.visibility==='private'
+   ?await noteGrantForTurn(db,input.spaceId,input.userId,input.agentId):undefined;
  const created=await new PgRunRepository(db,config).createQueuedRun({
   execution_kind:'agent',agent_id:input.agentId,space_id:input.spaceId,user_id:input.userId,mode:'live',run_type:'agent',trigger_origin:unattended?'automation':'manual',
   runtime_profile_id:input.backend.runtime_profile_id,runtime_profile_selection_source:'explicit',session_id:input.sessionId,
@@ -77,10 +81,11 @@ async function prepareChatRun(db:Queryable,config:ServerConfig,input:{
   },
   // The same allowance a Room message or a delegation gets in this Project; an unattended turn gets only its own tools.
   ...(unattended?{capabilities_json:[...unattended.tools],scenario_tool_allowance:[...unattended.tools]}
-   :conversationToolGrantInput({project_id:input.projectId??null,has_input_resources:input.hasInputResources,personalAssistant:!!input.personalAlternatives&&!input.wechatReply,direct_chat:!input.wechatReply})),
+   :conversationToolGrantInput({noteAccess:noteGrant?.mode,privateParticipant:input.privateParticipant,project_id:input.projectId??null,has_input_resources:input.hasInputResources,personalAssistant:!!input.personalAlternatives&&!input.wechatReply,direct_chat:!input.wechatReply})),
   prompt:input.message,
   ...(unattended?{instruction:unattended.instruction}:{}),
   model_override_json:{
+   ...(noteGrant && {note_grant_revision:noteGrant.revision}),
    conversation_backend:{schema_version:'conversation_backend.v1',...publicConversationBackend(input.backend)},
    ...(lightweight?{execution_mode:'conversation_lightweight.v1'}:{}),
    ...sessionConfigRunOverride(input.sessionConfig),
@@ -149,10 +154,10 @@ async function queuePrivateProjectTurn(db:Queryable,config:ServerConfig,input:{
  spaceId:string;userId:string;sessionId:string;agentId:string;message:string;messageMetadata:Record<string,unknown>;turn:UnattendedTurn;
  projectAdmission:'conversation'|'project_now';
 }):Promise<{run_id:string;user_message_id:string;session_id:string}>{
- const sessions=new PgSessionRepository(db as never),backends=new PgConversationBackendRepository(db as never);
+ const sessions=new PgSessionRepository(db as never),backends=new PgConversationBackendRepository(db as never, config);
  await new PgConversationRuntimeSessionRepository(db as never).lockConversation(input.spaceId,input.sessionId);
  const session=await sessions.getSession(input.spaceId,input.userId,input.sessionId);
- if(!session||!session.project_id||session.room_id)throw new ChatTurnError(409,'This is no longer your private conversation of a Project');
+ if(!session||session.notebook_chat||!session.project_id||session.room_id)throw new ChatTurnError(409,'This is no longer your private conversation of a Project');
  // The person's own Agents as in their chat, or — for an Agent chosen among the Project's — this Project's own
  // Assistant (ADR 0036), which only this server-started turn admits: the person's direct chat stays closed to it.
  const chats=new PgAgentChatRepository(db);
@@ -168,8 +173,9 @@ async function queuePrivateProjectTurn(db:Queryable,config:ServerConfig,input:{
  }else await assertProjectAdmission(db,{spaceId:input.spaceId,projectId:session.project_id,agentId:agent.id,sessionId:session.id});
  const backend=await backends.resolveBinding({space_id:input.spaceId,user_id:input.userId,session_id:session.id,agent_id:agent.id,requested:null});
  const container=await directContainer(db,session,input.userId);
- const saved=await resolveSessionConfig(undefined,async()=>backends.sessionConfig(input.spaceId,session.id,agent.id),backend.session_config_options??[],backend.runtime_key);
+ const saved=await resolveSessionConfig(undefined,async()=>backends.sessionConfig(input.spaceId,session.id,agent.id),backend.session_config_options??[],savedModelRuntime(backend),retainsBoundServiceModel(backend));
  const sessionConfig=input.turn.pinnedSessionConfig?pinnedSessionConfig(saved,input.turn.pinnedSessionConfig):saved;
+ await assertExplicitFreeSelection(db,{spaceId:input.spaceId,sessionId:session.id,agentId:agent.id},sessionConfig.selections);
  const hostDispatch=backend.execution_host_id?await prepareHostConversationDispatch({db,backend,container,sessionId:session.id,spaceId:input.spaceId,projectId:session.project_id,agentId:agent.id,userId:input.userId}):null;
  if(hostDispatch)await ensureDirectHostGitContext(db,{spaceId:input.spaceId,userId:input.userId,session:{id:session.id,space_id:session.space_id,project_id:session.project_id??null,room_id:session.room_id??null,project_folder_id:session.project_folder_id??null},backend,hostDispatch});
  await new PgConversationRuntimeSessionRepository(db as never).claimTurn({space_id:input.spaceId,session_id:session.id,user_id:input.userId});
@@ -246,10 +252,11 @@ async function directTurnVisibility(db:Queryable,input:{spaceId:string;userId:st
     AND model_override_json->>'owner_only_conversation'='true' LIMIT 1`,[input.sessionId,input.spaceId,input.userId])).rows.length)return 'private';
  return await directChatMayReadSensitive(db,{spaceId:input.spaceId,userId:input.userId,sessionId:input.sessionId})?'private':'space_shared';
 }
-async function directContainer(db:Queryable,session:{id:string;space_id:string;project_id?:string|null},userId:string){
+async function directContainer(db:Queryable,session:{id:string;space_id:string;project_id?:string|null},userId:string,privateChat=false){
  if(session.project_id)return {kind:'conversation' as const,conversation_id:session.id,direct:true as const};
  if(await directChatMayReadSensitive(db,{spaceId:session.space_id,userId,sessionId:session.id}))
   return {kind:'conversation' as const,conversation_id:session.id,direct:true as const,sensitive:true as const};
+ if(privateChat)return {kind:'conversation' as const,conversation_id:session.id,direct:true as const,privateChat:true as const};
  return {kind:'direct' as const,user_id:userId};
 }
 /**
@@ -283,16 +290,26 @@ export async function queuePersonalAssistantTurn(db:Queryable,config:ServerConfi
  },{agent,alternatives:input.alternatives,providerId:input.providerId,model:input.model,requestId:input.requestId,inputFingerprint:input.inputFingerprint,wechat:input.wechat});
 }
 
+export async function queuePrivateParticipant(db:Queryable,config:ServerConfig,input:{
+ spaceId:string;userId:string;agentId:string;sessionId:string;profileId:string;hostId:string;text:string;
+}){
+ return sendTurn(db,config,{space_id:input.spaceId,on_behalf_of_user_id:input.userId},{
+  agent_id:input.agentId,session_id:input.sessionId,message:input.text,input_parts:[],restore_workspace:false,
+  backend:{runtime_profile_id:input.profileId},
+ },undefined,input.hostId);
+}
+
 async function sendTurn(db:Queryable,config:ServerConfig,a:Pick<OperationActor,'space_id'|'on_behalf_of_user_id'>,req:SendInput,
- personal?:{agent:NonNullable<Awaited<ReturnType<PgAgentChatRepository['getAgentForChat']>>>;alternatives:string[];providerId:string|null;model:string;requestId?:string;inputFingerprint?:string;wechat?:boolean}){
+ personal?:{agent:NonNullable<Awaited<ReturnType<PgAgentChatRepository['getAgentForChat']>>>;alternatives:string[];providerId:string|null;model:string;requestId?:string;inputFingerprint?:string;wechat?:boolean},participantHost?:string){
  const p=person(a),agent=personal?.agent??await chatAgent(db,a,req.agent_id);
  if(!agent.current_version_id)throw new ChatTurnError(400,`Agent '${req.agent_id}' has no current version`);
- const sessions=new PgSessionRepository(db as never),backends=new PgConversationBackendRepository(db as never);
+ const sessions=new PgSessionRepository(db as never),backends=new PgConversationBackendRepository(db as never, config);
  // Independent use in Project context starts only with an Agent on that Project's list. The link
  // carries no Room membership, so this conversation sees Project state, never a Room's history.
  if(!req.session_id)await assertProjectAdmission(db,{spaceId:a.space_id,projectId:req.project_id,agentId:agent.id,sessionId:null});
  const session=personal
   ?await sessions.getWechatPersonalSession(a.space_id,p.userId,req.session_id??undefined)
+  :participantHost && req.session_id ? await sessions.privateParticipantSession(a.space_id,p.userId,req.session_id)
   :req.session_id
    ?await sessions.getSession(a.space_id,p.userId,req.session_id)
    :await sessions.createSession(a.space_id,p.userId,{title:`${agent.name||'Assistant'} chat`,projectId:req.project_id});
@@ -302,15 +319,18 @@ async function sendTurn(db:Queryable,config:ServerConfig,a:Pick<OperationActor,'
  }
  if((session.project_id??null)!==(req.project_id??null))throw new ChatTurnError(409,'session belongs to a different Project context');
  // An existing Session, possibly created empty: its first turn with this Agent is admitted here.
+ if(session.notebook_chat)throw new ChatTurnError(409,'Open this conversation in Project Notes');
  if(req.session_id)await assertProjectAdmission(db,{spaceId:a.space_id,projectId:session.project_id,agentId:agent.id,sessionId:session.id});
  // A Project conversation's container is its own Session, so there is no earlier one to bring back.
  if(req.restore_workspace&&session.project_id)throw new ChatTurnError(422,'A Project conversation has its own workspace; there is no earlier managed workspace to restore');
- const container=personal?{kind:'conversation' as const,conversation_id:session.id,direct:true as const,wechatPersonal:true as const}:await directContainer(db,session,p.userId);
+ const privateNotes=!personal&&!session.project_id&&await noteGrantForTurn(db,a.space_id,p.userId,agent.id);
+ const container=personal?{kind:'conversation' as const,conversation_id:session.id,direct:true as const,wechatPersonal:true as const}
+  :await directContainer(db,session,p.userId,!!participantHost||!!privateNotes&&privateNotes.mode!=='off');
  // Neither is there for a conversation that may read private data: the shared one is never brought into it.
  if(req.restore_workspace&&container.kind==='conversation')throw new ChatTurnError(422,'This conversation has its own workspace; there is no earlier managed workspace to restore');
  const bindingInput={space_id:a.space_id,user_id:p.userId,session_id:session.id,agent_id:agent.id};
  const turnClaims=new PgConversationRuntimeSessionRepository(db);
- if(!personal&&session.project_id&&req.session_id&&!session.room_id)await turnClaims.lockConversation(a.space_id,session.id);
+ if(!personal&&req.session_id&&!session.room_id)await turnClaims.lockConversation(a.space_id,session.id);
  const projectDraft=!personal&&!!session.project_id&&(!req.session_id||await isDraftDirectConversation(db,session));
  const projectId=session.project_id;
  const defaults=projectDraft&&projectId
@@ -334,10 +354,13 @@ async function sendTurn(db:Queryable,config:ServerConfig,a:Pick<OperationActor,'
   });
   return backend;
  })();
+ if(participantHost&&(backend.execution_host_id!==participantHost||backend.workspace_mode!=='managed'))
+  throw new ChatTurnError(409,'Participant runtime no longer matches this conversation');
  // Explicit requests validate against the picker; saved Claude models are checked against the live session.
  const sessionConfig=await resolveSessionConfig(req.session_config,
   async()=>defaults?.session_config??backends.sessionConfig(a.space_id,session.id,agent.id),
-  backend.session_config_options??[],backend.runtime_key);
+  backend.session_config_options??[],savedModelRuntime(backend),retainsBoundServiceModel(backend));
+ await assertExplicitFreeSelection(db,{spaceId:a.space_id,sessionId:session.id,agentId:agent.id},sessionConfig.selections);
  if(((!req.session_id||projectDraft)&&req.session_config)||defaults)await backends.saveSessionConfig(a.space_id,session.id,agent.id,sessionConfig.selections);
  try{assertConversationInputCapabilities(req.input_parts,backend.prompt_capabilities);assertConversationInputResourceTools(req.input_parts,backend.runtime_key);}
  catch(error){capabilityRefusal(error,`Agent '${agent.name}' cannot accept this conversation input: `);}
@@ -353,6 +376,7 @@ async function sendTurn(db:Queryable,config:ServerConfig,a:Pick<OperationActor,'
  }
  const userMessage=personal
   ?await sessions.addWechatPersonalMessage(a.space_id,p.userId,session.id,req.message,personal.requestId,personal.inputFingerprint)
+  :participantHost ? await sessions.addPrivateParticipantInput(a.space_id,p.userId,session.id,req.message)
   :await sessions.addMessage(a.space_id,p.userId,session.id,{role:'user',content:req.message});
  if(!userMessage){
   if(personal)throw new ChatTurnError(409,'The personal assistant conversation is unavailable');
@@ -362,7 +386,7 @@ async function sendTurn(db:Queryable,config:ServerConfig,a:Pick<OperationActor,'
  const runId=await prepareChatRun(db,config,{agentId:agent.id,agentVersionId:agent.current_version_id,spaceId:a.space_id,userId:p.userId,sessionId:session.id,message:req.message,currentMessage:userMessage,
   hasInputResources:prepared?.some(part=>part.kind==='input_resource')===true,projectId:req.project_id,visibility:await directTurnVisibility(db,{spaceId:a.space_id,userId:p.userId,sessionId:session.id,projectId:req.project_id??null}),backend,sessionConfig,hostDispatch,
   // Only a managed container had a cwd to archive, which is the same condition its archive used.
-  personalAlternatives:personal?.alternatives,wechatReply:personal?.wechat,restoreManagedWorkspace:req.restore_workspace&&hostDispatch?{include_workspace:hostDispatch.workspace.kind==='managed'}:null});
+  privateParticipant:!!participantHost,personalAlternatives:personal?.alternatives,wechatReply:personal?.wechat,restoreManagedWorkspace:req.restore_workspace&&hostDispatch?{include_workspace:hostDispatch.workspace.kind==='managed'}:null});
  if(!await sessions.attachRunToUserMessage({space_id:a.space_id,user_id:p.userId,session_id:session.id,message_id:userMessage.id,run_id:runId}))throw new ChatTurnError(500,'The chat turn could not retain its Run recovery reference');
  if(hostDispatch)await recordHostDispatch(new PgHostThreadRepository(db),hostDispatch.host_thread,{lastRunId:runId,sessionId:session.id,dispatchLockId:hostDispatch.dispatch_lock_id});
  await enqueueTurn(db,{run_id:runId,space_id:a.space_id,user_id:p.userId,agent_id:agent.id});
@@ -390,23 +414,32 @@ async function retryTurn(db:Queryable,config:ServerConfig,a:OperationActor,req:R
  const message=await sessions.messageById(a.space_id,p.userId,original.session_id,messageId);
  if(!message||message.role!=='user')throw new ChatTurnError(409,'The persisted input for this Run is no longer available');
  const session=await sessions.getSession(a.space_id,p.userId,original.session_id);
- if(!session||(session.project_id??null)!==(original.project_id??null))throw new ChatTurnError(409,'Retry context needs review before this turn can run again');
+ if(!session||session.notebook_chat||(session.project_id??null)!==(original.project_id??null))throw new ChatTurnError(409,'Retry context needs review before this turn can run again');
  const runtimeProfileId=typeof record(originalModel?.conversation_backend)?.runtime_profile_id==='string'?String(record(originalModel?.conversation_backend)!.runtime_profile_id):null;
  if(!runtimeProfileId)throw new ChatTurnError(409,'Retry context needs review: the original backend is missing');
  let backend:ResolvedConversationBackend;
- const backends=new PgConversationBackendRepository(db);
+ const backends=new PgConversationBackendRepository(db, config);
  try{backend=await backends.resolveBinding({space_id:a.space_id,user_id:p.userId,session_id:session.id,agent_id:agent.id,requested:{runtime_profile_id:runtimeProfileId}});}
  catch(error){if(error instanceof ConversationBackendError)throw new ChatTurnError(409,`Retry context needs review: ${error.message}`);throw error;}
  const originalSelections=Array.isArray(originalModel?.acp_session_config)
   ? originalModel.acp_session_config.filter((option):option is RuntimeSessionConfigSelection=>Boolean(option&&typeof option==='object')):[];
- const selections=await retryConversationSessionConfig(original,originalSelections,()=>backends.sessionConfig(a.space_id,session.id,agent.id));
- const sessionConfig:ResolvedSessionConfig={...reconcileSavedSessionConfig(selections,backend.session_config_options??[],backend.runtime_key),source:'saved'};
+  const selections=await retryConversationSessionConfig(original,originalSelections,()=>backends.sessionConfig(a.space_id,session.id,agent.id));
+ const stored=await backends.sessionConfig(a.space_id,session.id,agent.id);
+ const storedModel=stored.find(item=>item.category==='model')?.value;
+ const retryModel=selections.find(item=>item.category==='model')?.value;
+ // Keep the model this conversation still has. A leftover from the previous backend is not that choice.
+ const retainBoundModel=retainsBoundServiceModel(backend)&&storedModel!==undefined&&storedModel===retryModel;
+ const sessionConfig:ResolvedSessionConfig={...reconcileSavedSessionConfig(selections,backend.session_config_options??[],savedModelRuntime(backend),retainBoundModel),source:'saved'};
+ await assertExplicitFreeSelection(db,{spaceId:a.space_id,sessionId:session.id,agentId:agent.id},sessionConfig.selections);
  try{
   assertConversationInputCapabilities(message.input_parts??[],backend.prompt_capabilities);
   assertConversationInputResourceTools(message.input_parts??[],backend.runtime_key);
   await assertSelectedSkillBindings(db as never,{space_id:a.space_id,project_id:session.project_id??null,agent_id:agent.id,user_id:p.userId,session_id:session.id},message.input_parts??[]);
  }catch(error){capabilityRefusal(error,'Retry context needs review: ');}
- const container=await directContainer(db,session,p.userId);
+ const retryGrant=!session.project_id && await noteGrantForTurn(db,a.space_id,p.userId,agent.id);
+ if((retryGrant ? retryGrant.revision : undefined)!==originalModel?.note_grant_revision)
+   throw new ChatTurnError(409,'Note access changed. Start a new turn.');
+ const container=await directContainer(db,session,p.userId,!!retryGrant&&retryGrant.mode!=='off');
  const hostDispatch=backend.execution_host_id?await prepareHostConversationDispatch({db,backend,container,sessionId:session.id,spaceId:a.space_id,projectId:session.project_id??null,agentId:agent.id,userId:p.userId}):null;
  if((original.workspace_location_id??null)!==(hostDispatch?.host_thread.workspace_location_id??null)
   ||(original.host_task_thread_id??null)!==(hostDispatch?.host_thread.id??null)

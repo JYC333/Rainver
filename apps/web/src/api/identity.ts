@@ -61,7 +61,7 @@ function leavingToSignIn(url: string): void {
 }
 
 export const authApi = {
-  me:          ()                  => get<CurrentUser>('/me'),
+  me:          (signal?: AbortSignal) => get<CurrentUser>('/me', { signal, includeSpaceContext: false }),
   mySpaces:    (options?: RequestOptions) => get<SpaceWithMembership[]>('/me/spaces', options),
   configuration: ()                 => get<AuthConfiguration>('/auth/config'),
   passwordLogin: async (body: { email: string; password: string; rememberMe: boolean }) => {

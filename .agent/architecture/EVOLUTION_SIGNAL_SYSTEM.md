@@ -111,9 +111,17 @@ The evolution module exposes `/api/v1/evolution/bundles` for grouping visible,
 pending ordinary proposals into one review context; the Inbox uses the same
 visible-pending read model, so memory, code-patch, workflow-save, and other
 reviewable proposal types are not hidden behind an evolution-specific prefix.
-The Inbox loads within the current Space and account and offers a retry if its lists cannot be read.
-The main Evolution page uses the same scope and retry behavior. The Inbox
-keeps recorded decisions visible if a subsequent refresh fails temporarily.
+The Inbox loads within the current Space and account. A list read failure shows an
+inline error with a retry button. The list tabs and their empty states stay hidden
+until a load succeeds. After a successful load, the lists stay visible while
+**Refresh** is running and alongside the error if the refresh fails temporarily.
+If an individual asset's evaluation history fails to load, its row is omitted from
+Evaluation evidence and the main lists still load. The evidence panel can show
+“No evaluation runs.” when none of the histories return runs.
+The Inbox keeps recorded decisions visible if a subsequent refresh fails temporarily.
+The main Evolution page uses the same current Space and account scope. It shows
+loading skeletons during refresh and, if the current main read fails, clears the
+previous results and selections and shows an inline error with a retry button.
 Evaluation-case reads have a separate retry within the selected asset.
 Incomplete `code_patch` proposals and granting-user `egress_review` proposals
 are intentionally not bundleable: their confirmation/approval flows must stay

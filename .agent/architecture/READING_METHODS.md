@@ -21,8 +21,9 @@ and Space/Project write scope, not an invented Source item. An explicit server-o
 missing legacy material references are refused. Existing result-linked generations
 retain all original Source authorization and withdrawal dependencies.
 
-`/prompts?reading_method=1&item_id=…&project_id=…`
-is the simple method workspace. `/prompts?advanced=1`, existing asset/tab deep links,
+The Space-relative `/prompts` route opens the simple method workspace by default.
+Contextual links add `reading_method=1` and include `item_id` and `project_id` as applicable.
+`/prompts?advanced=1`, existing asset/tab deep links,
 and the advanced disclosure preserve the original prompt/evolution capabilities.
 Reader/list return links preserve the exact safe date, list and reader-origin context; they are navigation, not authority. The workspace shows the actual production resolution, not the latest draft. A
 Reader-origin artifact id is checked against the Reader's canonical shown version

@@ -185,7 +185,7 @@ export default function KnowledgeCreateProposalForm({ hasOperationalSpace }: Kno
 
       <div className="mt-5 border-t border-border pt-4">
         <CardTitle>Advanced fields</CardTitle>
-        <p className="mt-1 text-xs text-muted-foreground">Run and source provenance is attached by the owning extraction/review flow, not entered manually.</p>
+        <p className="mt-1 text-xs text-muted-foreground">Source provenance is attached by the owning extraction/review flow, not entered manually.</p>
         <div className="grid gap-3 md:grid-cols-2 mt-3">
           <div className="md:col-span-2">
             <Label>object_profile_fields JSON</Label>

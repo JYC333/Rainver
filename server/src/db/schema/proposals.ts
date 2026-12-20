@@ -1,4 +1,4 @@
-import { pgTable, index, unique, uniqueIndex, check, foreignKey, varchar, text, boolean, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
+import { pgTable, index, unique, uniqueIndex, check, foreignKey, primaryKey, varchar, text, boolean, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { agents } from "./agents.js";
 import { users } from "./auth.js";
@@ -160,4 +160,32 @@ export const proposalApprovals = pgTable("proposal_approvals", {
 		}),
 	check("ck_proposal_approvals_approval_type", sql`(approval_type)::text = ANY (ARRAY['egress_granting_user'::text, 'action_grant'::text])`),
 	check("ck_proposal_approvals_status", sql`(status)::text = ANY (ARRAY[('approved'::character varying)::text, ('revoked'::character varying)::text])`),
+]);
+
+/**
+ * A later reply in which an owner-only proposal card is shown again instead of a second card being drafted (the same
+ * request asked again in the same conversation while its card is pending). The card stays one Proposal, decided once;
+ * this row only lets the later Run's message show it to its owner too. Private: read only by the card projection, which
+ * gives it to the card's owner alone (`loadChatActionPreviewsByRunIds`), and never written into Run events or messages.
+ */
+export const proposalCardPlacements = pgTable("proposal_card_placements", {
+	proposalId: varchar("proposal_id", { length: 36 }).notNull(),
+	spaceId: varchar("space_id", { length: 36 }).notNull(),
+	runId: varchar("run_id", { length: 36 }).notNull(),
+	/** The tool call of the later Run that found the card (its Run evidence then needs no separate entry). */
+	toolCallId: varchar("tool_call_id", { length: 256 }),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).defaultNow().notNull(),
+}, (table): PgTableExtraConfigValue[] => [
+	primaryKey({ columns: [table.proposalId, table.runId], name: "proposal_card_placements_pkey" }),
+	index("ix_proposal_card_placements_run").on(table.runId),
+	foreignKey({
+			columns: [table.proposalId, table.spaceId],
+			foreignColumns: [proposals.id, proposals.spaceId],
+			name: "proposal_card_placements_proposal_fkey"
+		}).onDelete("cascade"),
+	foreignKey({
+			columns: [table.runId, table.spaceId],
+			foreignColumns: [runs.id, runs.spaceId],
+			name: "proposal_card_placements_run_fkey"
+		}).onDelete("cascade"),
 ]);

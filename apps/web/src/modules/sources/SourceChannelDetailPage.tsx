@@ -181,7 +181,7 @@ function ScopedSourceChannelDetail() {
                     <div className="flex items-center gap-2 flex-wrap"><h3 className="font-medium">{monitor.name}</h3><Badge variant="muted">{sourceStatusLabel(monitor.status)}</Badge></div>
                     <p className="text-sm text-muted-foreground">{sourceQueryText(monitor)}</p>
                     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                      <span>{monitorFrequencyLabel(monitor.fetch_frequency)}</span>
+                      <span>{monitorFrequencyLabel(monitor.fetch_frequency, monitor.schedule_rule)}</span>
                       <span>Last scan: {monitorLastScanLabel(monitor.scan_state.last_run_at)}</span>
                     </div>
                   </div>

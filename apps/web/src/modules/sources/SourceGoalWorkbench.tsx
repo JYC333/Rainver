@@ -14,6 +14,7 @@ import {ConversationView} from '../conversation/ConversationView'
 import {useConversationDraft} from '../conversation/useConversationDraft'
 import {SourceGoalPreviewResult} from './SourceGoalPreviewResult'
 import {pendingDispatchState,sourceGoalErrorKind} from './sourceGoalErrors'
+import {isChannelTopic} from './topics/topicTitle'
 
 const ACTIVE_RUN=['queued','running','waiting_for_review','waiting_for_dependency','cancelling']
 /** The topic's plan with its Agent: adjustment conversation, plan details, an
@@ -122,7 +123,6 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
   },
   send: submitMessage,
  } : undefined
- const nativeRun=detail.native_runs?.[0]
  return <div className="flex min-h-0 flex-1 flex-col gap-3">
   <details className="max-h-[45%] shrink-0 overflow-y-auto rounded-md border border-border p-3"><summary className="cursor-pointer text-sm font-medium">{t('topics.planningTools')}</summary><div className="mt-3 space-y-4">
   {canManage&&<div className="space-y-2" role="group" aria-label={text('searchPath')}><p className="text-sm font-medium">{text('searchPath')}</p><div className="flex flex-wrap gap-2">{(['agent','api'] as const).map(p=><Button key={p} size="sm" aria-pressed={searchPath===p} variant={searchPath===p?'default':'outline'} onClick={()=>{setSearchPath(p);requestKey.current=crypto.randomUUID()}}>{text(p==='agent'?'agentPath':'apiPath')}</Button>)}</div><p className="max-w-3xl text-xs leading-relaxed text-muted-foreground">{text(searchPath==='agent'?(nativeAvailable?'nativeSupported':'nativeSearchUsage'):'apiSearchUsage')}</p></div>}
@@ -134,7 +134,7 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
      <details className="text-sm text-muted-foreground"><summary className="cursor-pointer">{text('collectionLimits')}</summary><p className="mt-2 leading-relaxed">{version?.plan_json.sources.some(s=>s.implementation.kind==='agent_search')?t('sourceGoals.nativeAgreement',{hours:Math.round((version.plan_json.interval_seconds??goal.budget_json.interval_seconds)/3600)}):<>{text('agreement')} {Math.round((version?.plan_json.interval_seconds??goal.budget_json.interval_seconds)/3600)} {text('hours')}; {goal.budget_json.requests_per_run} {text('requests')}</>}</p></details>
      {goal.compatibility_json?.scheduler_owner==='legacy'&&<p role="status" className="text-sm">{text('legacy')}</p>}
      <p className="whitespace-pre-wrap text-sm">{version?.plan_json.summary??text(active?'exploring':'noPlan')}</p>
-     <details><summary className="cursor-pointer text-sm">{text('originalRequest')}</summary><p className="whitespace-pre-wrap text-sm text-muted-foreground">{String(goal.compatibility_json?.conversation_base_intent??goal.intent_json.intent)}</p></details>
+     {!isChannelTopic(goal)&&<details><summary className="cursor-pointer text-sm">{text('originalRequest')}</summary><p className="whitespace-pre-wrap text-sm text-muted-foreground">{String(goal.compatibility_json?.conversation_base_intent??goal.intent_json.intent)}</p></details>}
      {detail.legacy&&<details><summary className="cursor-pointer text-sm">{detail.legacy.name} · {detail.legacy.channel_name}</summary><SpaceLink className="text-sm underline" to={`/sources/${detail.legacy.source_connection_id}`}>{text('sourceSettings')}</SpaceLink></details>}
      {version?.plan_json.sources.map(s=><details key={s.source_channel_id}><summary className="cursor-pointer text-sm">{s.reason}</summary><SpaceLink className="text-sm underline" to={`/sources/${s.source_connection_id}`}>{text('sourceSettings')}</SpaceLink></details>)}
      {version?.plan_json.filters&&<p className="text-sm">{text('includes')}: {version.plan_json.filters.includes.join(', ')||'—'}; {text('excludes')}: {[...version.plan_json.filters.excludes,...version.plan_json.filters.excluded_origins].join(', ')||'—'}</p>}
@@ -150,13 +150,12 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
      {previewExhausted&&<><p role="status" className="text-sm">{text('previewExhausted')}</p><Button variant="outline" disabled={!canManage||busy||!!active} onClick={()=>{requestKey.current=crypto.randomUUID();draft.setValue(text('previewAdjustPrompt'))}}>{text('previewAdjust')}</Button></>}
      <div className="flex flex-wrap gap-2">{['tooBroad','excludeSite','moreFocus'].map(k=><Button key={k} size="sm" variant="ghost" disabled={!canManage||busy||!!active} onClick={()=>{requestKey.current=crypto.randomUUID();draft.setValue(text(k+'Prompt'))}}>{text(k)}</Button>)}</div>
     </section>}
-    {canManage&&nativeRun&&<SpaceLink className="text-sm underline" to={'/runs/'+nativeRun.id}>{t('topics.runDetails')}</SpaceLink>}
    </div>
   </div></details>
    <section aria-label={text('conversation')} className="flex min-h-0 flex-1 flex-col"><ConversationView inputAttachmentsEnabled={false} entries={entries} pendingControls={pendingDispatch && canManage && (dispatchBlocked
        // Inside the adjustment dialog the page's alert sits behind the modal: the recovery is stated here too.
        ? <p role="alert" className="text-sm text-muted-foreground">{text('errorIsolatedConversation')}</p>
        : !active && <Button variant="outline" size="sm" disabled={busy} onClick={() => void resumeDispatch()}>{text('resumeDispatch')}</Button>)}
-       sending={busy||!!active} loadingHistory={false} input={draft.value} onInputChange={value=>{if(value!==draft.value)requestKey.current=crypto.randomUUID();draft.setValue(value)}} onSend={()=>void send()} voiceDestination={voiceDestination} onVoiceSend={text=>void send(text)} placeholder={text('placeholder')} emptyTitle={text('adjust')} emptyDescription={String(detail.versions.find(v=>v.id===goal.active_version_id)?.plan_json.summary??goal.intent_json.intent??'').slice(0,240)} composerDisabled={composerBlocked} composerNote={text('noSecrets')+' '+t('sourceGoals.cycleAgreement',{count:goal.budget_json.agent_attempts??2})} projectId={goal.project_id}/></section>
+       sending={busy||!!active} loadingHistory={false} input={draft.value} onInputChange={value=>{if(value!==draft.value)requestKey.current=crypto.randomUUID();draft.setValue(value)}} onSend={()=>void send()} voiceDestination={voiceDestination} onVoiceSend={text=>void send(text)} placeholder={text('placeholder')} emptyTitle={text('adjust')} emptyDescription={String(detail.versions.find(v=>v.id===goal.active_version_id)?.plan_json.summary??(isChannelTopic(goal)?'':goal.intent_json.intent)??'').slice(0,240)} composerDisabled={composerBlocked} composerNote={text('noSecrets')+' '+t('sourceGoals.cycleAgreement',{count:goal.budget_json.agent_attempts??2})} projectId={goal.project_id}/></section>
  </div>
 }

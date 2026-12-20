@@ -131,10 +131,10 @@ describe("research screening criteria (real Postgres)", () => {
       `INSERT INTO source_post_processing_rules (
          id, space_id, source_channel_id, agent_id, project_id, name, status,
          trigger_type, trigger_config_json, input_config_json, actions_json,
-         created_by_user_id, created_at, updated_at
+         created_by_user_id, responsible_user_id, created_at, updated_at
        ) VALUES (
          $1,$2,$3,$4,$5,'Automated screening','active','items_materialized',
-         '{}'::jsonb,$6::jsonb,$7::jsonb,$8,now(),now()
+         '{}'::jsonb,$6::jsonb,$7::jsonb,$8,$8,now(),now()
        )`,
       [
         ruleId,
@@ -181,8 +181,8 @@ describe("research screening criteria (real Postgres)", () => {
     await db.pool.query(
       `INSERT INTO source_post_processing_rules (
          id, space_id, source_channel_id, agent_id, project_id, name, status, trigger_type, trigger_config_json,
-         input_config_json, actions_json, created_by_user_id, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,'Automated screening','active','items_materialized','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,$6,now(),now())`,
+         input_config_json, actions_json, created_by_user_id, responsible_user_id, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,'Automated screening','active','items_materialized','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,$6,$6,now(),now())`,
       [randomUUID(), SPACE, channelId, agentId, projectId, USER],
     );
     const repository = new ProjectResearchRepository(db.pool);

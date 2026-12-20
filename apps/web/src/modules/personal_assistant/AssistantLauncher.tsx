@@ -5,7 +5,9 @@ import { Button } from '../../components/ui/button'
 import { Dialog, DialogTrigger } from '../../components/ui/dialog'
 import { useAppTranslation } from '../../i18n'
 
-const Panel = lazy(() => import('./PersonalAssistant').then(module => ({ default: module.PersonalAssistant })))
+import { useAssistantDock } from './AssistantDock'
+
+const Panel = lazy(() => import('./AssistantThreads'))
 
 // Keep the modal behavior aligned with the panel's md layout breakpoint.
 const desktopQuery = '(min-width: 48rem)'
@@ -27,14 +29,17 @@ export function AssistantLauncher() {
   const [visited, setVisited] = useState(false)
   const launcher = useRef<HTMLButtonElement>(null)
   const seenReply = useRef<string | null | undefined>(undefined)
-  const [unread, setUnread] = useState(false)
+  const { host, unread, setUnread } = useAssistantDock()
+  useEffect(() => {
+    if (host) { setVisited(true); setOpen(false) }
+  }, [host])
   const markSeen = useCallback((id: string | null) => {
     if (id !== null || seenReply.current === undefined) seenReply.current = id
     setUnread(false)
   }, [])
 
   useEffect(() => {
-    if (open) return
+    if (open || host) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     async function poll() {
@@ -54,25 +59,25 @@ export function AssistantLauncher() {
       controller.abort()
       clearTimeout(timer)
     }
-  }, [open])
+  }, [open, host, setUnread])
 
   return (
-    <Dialog open={open} modal={!desktop} onOpenChange={next => {
+    <Dialog open={open && !host} modal={!desktop} onOpenChange={next => {
       if (next) setVisited(true)
       setOpen(next)
     }}>
-      <DialogTrigger asChild>
+      {!host && <DialogTrigger asChild>
         <Button ref={launcher} variant="secondary" size="icon" aria-label={t('personal_assistant.title')}
           aria-describedby={!open && unread ? 'personal-assistant-unread' : undefined}
-          className="fixed bottom-[calc(8.5rem+var(--app-safe-bottom))] right-5 z-40 size-12 rounded-full border shadow-lg md:bottom-5 md:right-[calc(4.75rem+var(--project-content-right-inset,0px))]">
+          data-floating-launcher="personal" className="fixed bottom-[calc(8.5rem+var(--app-safe-bottom))] right-5 z-40 size-12 max-md:size-[44px] rounded-full border shadow-lg md:bottom-5 md:right-[calc(4.75rem+var(--project-content-right-inset,0px))]">
           <MessageCircle className="size-5" />
           {!open && unread && <>
             <span aria-hidden="true" className="absolute right-0.5 top-0.5 size-2.5 rounded-full bg-destructive ring-2 ring-background" />
             <span id="personal-assistant-unread" className="sr-only">{t('personal_assistant.unread_reply')}</span>
           </>}
         </Button>
-      </DialogTrigger>
-      {visited && <Suspense fallback={null}><Panel open={open} desktop={desktop} launcher={launcher} markSeen={markSeen} close={() => setOpen(false)} /></Suspense>}
+      </DialogTrigger>}
+      {(visited || host) && <Suspense fallback={null}><Panel host={host} open={open || Boolean(host)} desktop={desktop} launcher={launcher} markSeen={markSeen} close={() => setOpen(false)} /></Suspense>}
     </Dialog>
   )
 }

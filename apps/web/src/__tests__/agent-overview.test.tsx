@@ -35,7 +35,9 @@ vi.mock('../api/systemResources', () => ({ listSystemResources: vi.fn(async () =
 vi.mock('sonner', () => ({ toast: mocks.toast }))
 
 vi.mock('../api/client', () => ({
+  notesCollectionsApi: { list: vi.fn(async () => [{ id:'folder', name:'Papers' }]) },
   agentsApi: {
+    checkRuntimeTrial: () => new Promise(() => {}),
     get: mocks.get,
     update: mocks.update,
     updateConfig: mocks.updateConfig,
@@ -341,9 +343,9 @@ describe('AgentDetailPage — Overview', () => {
     expect(screen.queryByText(/no default runtime profile is set/i)).toBeNull()
   })
 
-  it('opens the old ?tab=runs link as the Agent\'s Space Runs without loading the detail page', async () => {
+  it('opens the old ?tab=runs link as the person\'s work without loading the detail page', async () => {
     render(<MemoryRouter initialEntries={['/agents/a1?tab=runs']}><AgentDetailPage /></MemoryRouter>)
-    await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith('/runs?agent_id=a1', { replace: true }))
+    await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith('/agent-work', { replace: true }))
     expect(mocks.get).not.toHaveBeenCalled()
   })
 
@@ -438,7 +440,7 @@ describe('AgentDetailPage — Overview', () => {
     await waitFor(() => expect(screen.queryByText(/Version history could not be loaded/)).toBeNull())
   })
 
-  it('names a Host the viewer cannot see generically, without a raw id or a guessed offline state, and a Provider by name', async () => {
+  it('names a Host the viewer cannot see generically, without a raw id or a guessed offline state', async () => {
     mocks.listRuntimeProfiles.mockResolvedValue([profile({ execution_host_id: 'c0ffee00-host-guid' })])
     renderPage()
     const heading = await screen.findByRole('heading', { level: 1 })
@@ -446,7 +448,7 @@ describe('AgentDetailPage — Overview', () => {
     expect(heading).not.toHaveTextContent('c0ffee00-host-guid')
     expect(heading).not.toHaveTextContent(/offline/i)
     await userEvent.click(screen.getByRole('tab', { name: 'Advanced settings' }))
-    expect(await screen.findByText('Saved provider binding: Acme · model-a')).toBeInTheDocument()
+    expect(await screen.findByTestId('provider-selector')).toBeInTheDocument()
     expect(screen.queryByText(/prov-1/)).toBeNull()
     // The Runtime environment's Host picker names it generically too, without guessing a state.
     const picker = await screen.findByTestId('host-execution-target-picker')
@@ -625,6 +627,20 @@ describe('AgentDetailPage — Overview', () => {
     expect(document.body).not.toHaveTextContent('Draft.')
     expect(screen.getByText('No work guide is shown to you.')).toBeInTheDocument()
     expect(mocks.updateConfig).toHaveBeenCalledTimes(1)
+  })
+
+  it('saves only the scoped note grant and the revision the owner saw', async () => {
+    mocks.get.mockResolvedValue(agent({note_grant:{mode:'write',folder_id:null,revision:4}}))
+    mocks.update.mockResolvedValue(agent({note_grant:{mode:'read',folder_id:'folder',revision:5}}))
+    renderPage()
+    await userEvent.click(await screen.findByRole('tab', { name: 'Advanced settings' }))
+    await userEvent.click(await screen.findByRole('tab', { name: 'Tools & permissions' }))
+    await userEvent.click(await screen.findByRole('button', {name:'Private notes in direct chats'}))
+    await userEvent.click(await screen.findByRole('option', {name:'Read only'}))
+    await userEvent.click(screen.getByRole('button', {name:'Folder'}))
+    await userEvent.click(await screen.findByRole('option', {name:'Papers'}))
+    await userEvent.click(screen.getByRole('button', {name:'Save access'}))
+    expect(mocks.update).toHaveBeenCalledWith('a1',{note_grant:{mode:'read',folder_id:'folder',revision:4}},undefined,expect.any(Function))
   })
 
   it('edits Tools and Schedule only from the exact current version and sends that version as the basis', async () => {

@@ -304,7 +304,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await summary.locator('summary').first().click()
       const batch = summary.getByTestId('workspace-change-change-parent')
       assert.equal(await batch.locator('time').getAttribute('datetime'), now)
-      await batch.getByRole('link', { name: L(locale, 'Run details', '运行详情'), exact: true }).waitFor()
+      assert.equal(await batch.locator('a[href*="/runs/"]').count(), 0)
       await batch.evaluate(el => el.scrollIntoView({ block: 'center' }))
       await capture(page, `merge-changes-${tag}`, false)
       await page.goBack()
@@ -404,7 +404,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.equal(await summary.getByTestId(/^workspace-change-/).count(), 2)
       await summary.getByText(L(locale,'Published · waiting for workspace users to exit','已合入 · 等待工作区使用者退出'),{exact:true}).waitFor()
       assert.equal(await summary.getByTestId('workspace-change-change-child').getByText(L(locale,'Workspace files reclaimed · saved work retained','工作区文件已回收 · 成果已保留'),{exact:true}).count(),0)
-      assert.equal(await summary.getByRole('link', { name: L(locale, 'Run details', '运行详情'), exact: true }).count(), 2)
+      assert.equal(await summary.locator('a[href*="/runs/"]').count(), 0)
       await summary.evaluate(e => e.scrollIntoView({ block: 'start' }))
       await capture(page, `group-expanded-${tag}`, false)
       await pending.locator('summary').first().click()
@@ -437,16 +437,27 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await page.getByTestId(`agent-workspace-group-${groupKey('conv-refund')}`).waitFor()
       const cookieText = await cookie.innerText()
       assert.match(cookieText, L(locale, /Cookie migration[\s\S]*Needs attention[\s\S]*Latest result:[\s\S]*ddddddd/, /Cookie migration[\s\S]*需要处理[\s\S]*最新成果：[\s\S]*ddddddd/))
-      assert.match(cookieText, L(locale, /Execution history \(2 workspaces · 3 batches\)/, /执行历史（2 个工作区 · 3 个批次）/))
+      assert.match(cookieText, L(locale, /Earlier changes \(2 workspaces · 3 batches\)/, /历史修改（2 个工作区 · 3 个批次）/))
       // Generations, delegations and batches stay folded: nothing read until asked.
       assert.equal(await cookie.getByTestId('agent-workspace-ws-old').count(), 0)
       assert.deepEqual(seen.histories, [])
       await capture(page, `overview-current-${tag}`)
-      await cookie.getByRole('button', { name: L(locale, /Execution history/, /执行历史/) }).click()
+      await cookie.getByRole('button', { name: L(locale, /Earlier changes/, /历史修改/) }).click()
       const row = cookie.getByTestId('agent-workspace-ws-old'); await row.waitFor()
       assert.deepEqual(seen.histories, [groupKey('conv-cookie')])
       assert.match(await cookie.getByTestId('agent-workspace-ws-running').innerText(), L(locale, /Delegated work[\s\S]*Build box offline/, /委派工作[\s\S]*Build box 离线/))
       await capture(page, `overview-group-history-${tag}`)
+      if (width < 768) {
+        // At the end of the page the last control is clear of the chat button and the launchers.
+        const covered = await page.locator('[data-project-area-content]').evaluate(root => {
+          const last = [...root.querySelectorAll('button, a[href]')].filter(node => node.getClientRects().length).at(-1)
+          for (let node = last; node; node = node.parentElement) if (/auto|scroll/.test(getComputedStyle(node).overflowY)) node.scrollTop = node.scrollHeight
+          document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight
+          const box = last.getBoundingClientRect()
+          return [.03, .5, .97].map(x => document.elementFromPoint(box.left + box.width * x, box.top + box.height / 2)).filter(top => !last.contains(top)).map(top => top?.outerHTML.slice(0, 120) ?? 'off screen')
+        })
+        assert.deepEqual(covered, [], 'the last action scrolls clear')
+      }
       await row.getByRole('button', { name: L(locale, 'Details', '详情'), exact: true }).click()
       await row.getByRole('button', { name: L(locale, 'Check whether already integrated', '核对是否已合入'), exact: true }).waitFor()
       assert.equal(await row.getByText('src/session.ts').count(), 1)
@@ -477,7 +488,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.match(await payment.innerText(), L(locale, /1 branch removed[\s\S]*2 saved changes to check[\s\S]*1 saved batch is folded away/, /1 个分支已删除[\s\S]*2 项保存内容待核对[\s\S]*1 个保存批次已折叠/))
       await payment.evaluate(e => e.scrollIntoView({ block: 'start' }))
       await capture(page, `overview-unconfirmed-${tag}`)
-      await payment.getByRole('button', { name: L(locale, /Execution history/, /执行历史/) }).click()
+      await payment.getByRole('button', { name: L(locale, /Earlier changes/, /历史修改/) }).click()
       const row = page.getByTestId('agent-workspace-ws-missing'); await row.waitFor()
       assert.match(await row.innerText(), L(locale, /Payment retry[\s\S]*Branch removed · not merged/, /Payment retry[\s\S]*分支已删除 · 未合入/))
       const group = page.getByTestId('agent-workspace-delegations-ws-missing')
@@ -493,7 +504,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await capture(page, `overview-missing-confirm-${tag}`)
       await row.getByRole('button', { name: L(locale, 'Cancel', '取消'), exact: true }).click()
       // A later Run's saved work after an earlier, closed missing record: unmerged, never "missing" or "closed".
-      await page.getByTestId(`agent-workspace-group-${groupKey('conv-refund')}`).getByRole('button', { name: L(locale, /Execution history/, /执行历史/) }).click()
+      await page.getByTestId(`agent-workspace-group-${groupKey('conv-refund')}`).getByRole('button', { name: L(locale, /Earlier changes/, /历史修改/) }).click()
       const resaved = page.getByTestId('agent-workspace-ws-resaved'); await resaved.waitFor()
       const resavedLine = await resaved.innerText()
       assert.match(resavedLine, L(locale, /Refund follow-up[\s\S]*Saved privately, not merged/, /Refund follow-up[\s\S]*已私下保存，未合入/))
@@ -505,7 +516,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await resaved.evaluate(e => e.scrollIntoView({ block: 'start' }))
       await capture(page, `overview-resaved-${tag}`)
       await page.getByRole('tab', { name: L(locale, 'History', '历史'), exact: true }).click()
-      await page.getByTestId(`agent-workspace-group-${groupKey('conv-settled')}`).getByRole('button', { name: L(locale, /Execution history/, /执行历史/) }).click()
+      await page.getByTestId(`agent-workspace-group-${groupKey('conv-settled')}`).getByRole('button', { name: L(locale, /Earlier changes/, /历史修改/) }).click()
       await page.getByTestId('agent-workspace-ws-adopted').waitFor()
       assert.match(await page.getByTestId('agent-workspace-ws-adopted').innerText(), L(locale, /Already in the target/, /内容已在目标分支中/))
       assert.match(await page.getByTestId('agent-workspace-ws-closed').innerText(), L(locale, /Closed · branch was removed/, /已关闭 · 分支已被删除/))
@@ -520,22 +531,22 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
 }
 
 for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const width of [390,1280]){
- test(`Project events update workspace creation/closure and Pulse badge without navigation: ${locale}-${theme}-${width}`,async()=>{
+ test(`Project events update workspace creation/closure and Overview badge without navigation: ${locale}-${theme}-${width}`,async()=>{
   const {context,page,seen,light}=await open(locale,theme,width)
   seen.liveTest=true;seen.liveStage=0
   try{
    await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/files/workspaces`);await light()
    await page.getByTestId(`agent-workspace-group-${groupKey('conv-cookie')}`).waitFor()
-   const pulse=page.getByRole('link',{name:new RegExp(`^${L(locale,'Pulse','概览')}`),includeHidden:true})
+   const pulse=page.getByRole('link',{name:new RegExp(`^${L(locale,'Overview','项目概览')}`),includeHidden:true})
    await page.waitForFunction(()=>document.querySelector('[data-project-navigation] a')&&window.__projectChanged)
    assert.match(await pulse.innerText(),/1/)
    seen.liveStage=1;await page.evaluate(()=>window.__projectChanged())
    await page.getByTestId(`agent-workspace-group-${groupKey('conv-cookie')}`).waitFor({state:'detached'})
    await page.getByText(L(locale,'Nothing active or pending','没有进行中或待处理的工作'),{exact:true}).waitFor()
-   await page.waitForFunction(label=>[...document.querySelectorAll('[data-project-navigation] a')].find(e=>e.textContent.includes(label))?.textContent.trim()===label,L(locale,'Pulse','概览'))
+   await page.waitForFunction(label=>[...document.querySelectorAll('[data-project-navigation] a')].find(e=>e.textContent.includes(label))?.textContent.trim()===label,L(locale,'Overview','项目概览'))
    seen.liveStage=2;await page.evaluate(()=>window.__projectChanged())
    await page.getByTestId(`agent-workspace-group-${groupKey('conv-new')}`).waitFor()
-   await page.waitForFunction(label=>[...document.querySelectorAll('[data-project-navigation] a')].find(e=>e.textContent.includes(label))?.textContent.includes('1'),L(locale,'Pulse','概览'))
+   await page.waitForFunction(label=>[...document.querySelectorAll('[data-project-navigation] a')].find(e=>e.textContent.includes(label))?.textContent.includes('1'),L(locale,'Overview','项目概览'))
    assert.equal(await page.evaluate(()=>window.__projectStreamConnections),1)
    await capture(page,`live-project-${locale}-${theme}-${width}`)
    assert.deepEqual(seen.errors,[])
@@ -550,9 +561,9 @@ for (const [locale,theme,width] of [['en','dark',1280],['zh-CN','light',390]]) {
   seen.reviewRefusal=refusal
   try {
    await page.goto(`${baseUrl}/spaces/${space}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`);await light()
-   // Failed reviews are already expanded by the conversation surface.
+   // The parent finished successfully, so the delegated refusal is folded until opened.
    const disclosure=page.getByText(L(locale,'Delegated result · expand to read','委派结果 · 点击展开'),{exact:true})
-   if(await disclosure.count())await disclosure.click()
+   await disclosure.click()
    await page.getByText(refusal,{exact:true}).waitFor()
    await settle(page)
    await page.getByText(refusal,{exact:true}).evaluate(e=>e.scrollIntoView({block:'center'}))

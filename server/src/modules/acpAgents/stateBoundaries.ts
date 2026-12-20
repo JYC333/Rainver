@@ -1,4 +1,7 @@
+import { PATH_BOUND_LOGINS } from "@rainver/protocol";
 import type { RuntimeStateBoundary } from "../runtimeAdapters/specs.js";
+
+const miniMax = PATH_BOUND_LOGINS["minimax-code-v1"];
 
 /**
  * State boundaries of registry agents, by registry id.
@@ -14,6 +17,14 @@ import type { RuntimeStateBoundary } from "../runtimeAdapters/specs.js";
  * Retire an entry when the registry starts carrying this itself.
  */
 export const ACP_AGENT_STATE_BOUNDARIES: Readonly<Record<string, RuntimeStateBoundary>> = {
+  // @minimax-ai/code 0.8.8 hashes the absolute auth root into its
+  // account id and refuses symlinks. The Host projects only the file pair.
+  "minimax-code": {
+    env: Object.fromEntries(miniMax.selectors.map(key => [key, miniMax.root])),
+    home_subdir: miniMax.root,
+    credential_file: miniMax.files[0],
+    path_bound_login: "minimax-code-v1",
+  },
   cursor: {
     // On the Linux Host, Cursor's file login is under XDG_CONFIG_HOME;
     // configuration and project/session data have independent selectors.

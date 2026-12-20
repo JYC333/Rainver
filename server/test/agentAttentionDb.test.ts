@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentAttentionQuerySchema, AgentAttentionPageSchema, AgentAttentionViewResultSchema, type WorkspaceIntegrationNotice } from "@rainver/protocol";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { seedAttentionRun } from "./support/agentAttentionSeeds.js";
-import { seedSpaceOwnerProject, seedRun } from "./support/domainSeeds.js";
+import { seedSpaceOwnerProject, seedSpaceMember, seedRun, seedServerHost } from "./support/domainSeeds.js";
+import { conversationIntegrationSummaries, integrationSessionKey } from "../src/modules/projectFolders/workspaceIntegrationSummary.js";
+import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { resetTables } from "./support/resetTables.js";
 import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
 import { loadWorks, changeReadState, recordViews } from "../src/modules/agentAttention/readStateService.js";
@@ -56,6 +58,21 @@ describe('Agent attention durable read model',()=>{
     expect(writes.filter(w=>w.status==='fulfilled')).toHaveLength(1);
     expect((writes.find(w=>w.status==='rejected') as PromiseRejectedResult).reason.statusCode).toBe(409);
     expect((await page({view:'history'})).items[0]!.unread).toBe(false);
+  });
+  it('commits only matching subjects in a mixed batch and preserves a competing manual unread',async()=>{
+    await run(); await run(); await run(); await run();
+    const decisions=(await page()).items.map(item=>({identity:item.identity,space_id:space,
+      subject:item.read_states[0]!.subject,state_version:0,action:'read' as const}));
+    const [first,second,third,fourth]=decisions;
+    const repo=new AgentAttentionRepository(db.pool);
+    await repo.writeReads(user,[first!,second!]);
+    await changeReadState(db.pool,user,{...first!,action:'unread',state_version:1});
+    const changed=await repo.writeReads(user,[{...first!,state_version:1},{...second!,state_version:1},
+      third!,{...fourth!,state_version:1}]);
+    expect(changed.map(row=>row.work_source_id).sort()).toEqual([second!.identity.source_id,third!.identity.source_id].sort());
+    const rows=await repo.readStatesForRuns(user,undefined,[]);
+    expect(rows).toHaveLength(3);
+    expect(rows.find(row=>row.work_source_id===first!.identity.source_id)).toMatchObject({manual_unread:true,state_version:2});
   });
   it('preserves manual unread against an old effect until a new read decision',async()=>{
     const base=await request(); const read=await changeReadState(db.pool,user,base);
@@ -596,6 +613,30 @@ describe('retry reading revision',()=>{
     const item=(await page()).items[0]!;expect(item.read_states).toEqual([]);expect(item.unread).toBe(false);
     expect(item.runs[0]!.retry_superseded).toBe(true);
   });
+  it('keeps retry_superseded when the same Run later writes a visible assistant reply',async()=>{
+    const id=await run(),session=randomUUID(),superseded=randomUUID(),late=randomUUID();
+    await db.pool.query(`INSERT INTO sessions(id,space_id,user_id,status,created_at,updated_at) VALUES($1,$2,$3,'active',now(),now())`,[session,space,user]);
+    await db.pool.query(`UPDATE runs SET session_id=$2 WHERE id=$1`,[id,session]);
+    // Current schema uniquely indexes one assistant row per Run. Drop that index
+    // only for this cloned database so the mixed superseded+visible case is
+    // asserted from the query, not from an assumption that a late reply cannot land.
+    await db.pool.query(`DROP INDEX uq_messages_assistant_run`);
+    try {
+      await db.pool.query(`INSERT INTO messages(id,space_id,session_id,role,content,metadata_json,path_depth,branch_path,run_id,created_at)
+        VALUES($1,$2,$3,'assistant','Replaced','{"retry_superseded":true}',1,'/',$4,now())`,[superseded,space,session,id]);
+      await db.pool.query(`INSERT INTO messages(id,space_id,session_id,role,content,metadata_json,parent_message_id,path_depth,branch_path,run_id,created_at)
+        VALUES($1,$2,$3,'assistant','Late visible','{}'::jsonb,$4,2,'/',$5,now())`,[late,space,session,superseded,id]);
+      await db.pool.query(`UPDATE sessions SET head_message_id=$2 WHERE id=$1`,[session,late]);
+      const facts=await new AgentAttentionRepository(db.pool).facts(user);
+      expect(facts.runs.filter(row=>row.id===id)).toEqual([expect.objectContaining({id,retry_superseded:true,message_id:late})]);
+      const item=(await page()).items[0]!;
+      expect(item.runs.find(row=>row.run_id===id)?.retry_superseded).toBe(true);
+    } finally {
+      await db.pool.query(`UPDATE sessions SET head_message_id=NULL WHERE id=$1`,[session]);
+      await db.pool.query(`DELETE FROM messages WHERE id=ANY($1::varchar[])`,[[superseded,late]]);
+      await db.pool.query(`CREATE UNIQUE INDEX uq_messages_assistant_run ON messages (space_id, run_id) WHERE role = 'assistant' AND run_id IS NOT NULL`);
+    }
+  });
 });
 
 describe('summary blocked retention',()=>{
@@ -638,6 +679,9 @@ it('hides conversation-derived group titles after archival without hiding readab
     expect(before.json().items).toHaveLength(1);
     expect(before.json().items[0]).toMatchObject({ title: marker, identity: { kind: 'session', source_id: session } });
     expect((await detail('session', session)).json().title).toBe(marker);
+    // An address of one execution resolves to the whole work that owns it, with the same content.
+    expect((await detail('run', run)).json()).toEqual((await detail('session', session)).json());
+    expect((await detail('run', randomUUID())).statusCode).toBe(404);
 
     await db.pool.query(`UPDATE sessions SET status='archived' WHERE id=$1`, [session]);
     const facts = await new AgentAttentionRepository(db.pool).facts(user);
@@ -667,4 +711,361 @@ it('hides conversation-derived group titles after archival without hiding readab
     expect((await list()).json().items[0]).toMatchObject({ title: 'Independent group', identity: { kind: 'agent_group', source_id: standaloneGroup } });
     expect((await detail('agent_group', standaloneGroup)).json().title).toBe('Independent group');
   } finally { await app.close(); }
+});
+
+describe('read-receipt lock budget and workspace summary query bounds', () => {
+  it('avoids source reloads under the advisory lock in recordViews while preserving cursor, CAS, replay, and revocation', async () => {
+    const roomId = (await db.pool.query<{ id: string }>(
+      `SELECT id FROM rooms WHERE space_id=$1 AND is_mainline=true LIMIT 1`, [space])).rows[0]!.id;
+    const sessionId = randomUUID();
+    const baseTime = Date.now();
+    await db.pool.query(
+      `INSERT INTO sessions(id,space_id,project_id,room_id,title,status,created_at,updated_at)
+       VALUES($1,$2,$3,$4,'Receipt Perf','active',now(),now())`,
+      [sessionId, space, project, roomId],
+    );
+
+    const baseRun = await run('succeeded');
+    await db.pool.query(`UPDATE runs SET project_id=$2,session_id=$3 WHERE id=$1`, [baseRun, project, sessionId]);
+    const agentId = (await db.pool.query<{ agent_id: string }>(`SELECT agent_id FROM runs WHERE id=$1`, [baseRun])).rows[0]!.agent_id;
+
+    const messageIds: string[] = [];
+    let prevMsgId: string | null = null;
+    for (let i = 0; i < 6; i++) {
+      const runId = i === 0 ? baseRun : randomUUID();
+      const at = new Date(baseTime - (10 - i) * 60_000).toISOString();
+      if (i > 0) {
+        await db.pool.query(
+          `INSERT INTO runs(id,space_id,agent_id,agent_version_id,run_type,trigger_origin,status,mode,
+            runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,instructed_by_user_id,
+            project_id,session_id,visibility,access_level,execution_kind,created_at,updated_at,ended_at)
+           SELECT $1,space_id,agent_id,agent_version_id,run_type,'manual','succeeded',mode,
+            runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,owner_user_id,
+            $2,$3,'space_shared','full','agent',$4,$4,$4 FROM runs WHERE id=$5`,
+          [runId, project, sessionId, at, baseRun],
+        );
+        await db.pool.query(
+          `INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,ended_at,created_at,updated_at)
+           VALUES($1,$2,$3,1,'succeeded',$4,$4,$4)`,
+          [randomUUID(), space, runId, at],
+        );
+      } else {
+        await db.pool.query(`UPDATE runs SET created_at=$2,updated_at=$2,ended_at=$2 WHERE id=$1`, [runId, at]);
+        await db.pool.query(`UPDATE run_attempts SET ended_at=$2,created_at=$2,updated_at=$2 WHERE run_id=$1`, [runId, at]);
+      }
+      const msgId = randomUUID();
+      await db.pool.query(
+        `INSERT INTO messages(id,space_id,session_id,sender_agent_id,role,content,metadata_json,parent_message_id,path_depth,branch_path,run_id,created_at)
+         VALUES($1,$2,$3,$4,'assistant','Reply','{}'::jsonb,$5,$6,'/',$7,$8)`,
+        [msgId, space, sessionId, agentId, prevMsgId, i + 1, runId, at],
+      );
+      prevMsgId = msgId;
+      messageIds.push(msgId);
+    }
+    await db.pool.query(`UPDATE sessions SET head_message_id=$2 WHERE id=$1`, [sessionId, prevMsgId]);
+
+    const grantId = randomUUID();
+    await db.pool.query(`INSERT INTO content_access_grants(id,space_id,resource_type,resource_id,grantee_user_id,
+      access_level,granted_by_user_id,created_at,updated_at) VALUES ($1,$2,'run',$3,$4,'full',$4,now(),now())`,
+      [grantId,space,baseRun,user]);
+    let afterLock = false;
+    const beforeLockTags: string[] = [];
+    const afterLockTags: string[] = [];
+    const conn = await db.pool.connect();
+    try {
+      await conn.query("BEGIN");
+      const observed: Queryable = {
+        async query<Row>(sql: string, params?: readonly unknown[]) {
+          if (sql.includes("pg_advisory_xact_lock")) afterLock = true;
+          const tag = sql.includes("FROM content_access_grants WHERE space_id=$1") && sql.includes("FOR SHARE") ? "lockGrants"
+            : sql.includes("WITH readable") ? "facts.runs"
+            : sql.includes("WITH candidates AS MATERIALIZED") ? "targetRunIds.neighbors"
+            : sql.includes("FROM agent_run_groups g JOIN runs member") ? "targetRunIds.seed"
+            : sql.includes("INSERT INTO agent_attention_read_states") ? "writeRead"
+            : sql.includes("FROM agent_attention_read_states") ? "readStates"
+            : "other";
+          (afterLock ? afterLockTags : beforeLockTags).push(tag);
+          const res = await conn.query(sql, [...(params ?? [])]);
+          return { rows: res.rows as Row[], rowCount: res.rowCount };
+        },
+      };
+      const receipt = await recordViews(observed, user, {
+        space_id: space,
+        session_id: sessionId,
+        message_ids: messageIds.slice(-3),
+      });
+      expect(receipt.read_count).toBe(3);
+      expect(receipt.read_states).toHaveLength(6);
+      expect(receipt.read_states.slice(0,3).every(s => !s.unread && s.state_version === 1)).toBe(true);
+      expect(receipt.read_states.slice(3).every(s => !s.unread && s.state_version === 0)).toBe(true);
+      // A competing revocation or Run edit cannot slip past the batch.
+      await expect(db.pool.query("SELECT id FROM runs WHERE id=$1 FOR UPDATE NOWAIT", [baseRun]))
+        .rejects.toMatchObject({ code: "55P03" });
+      await expect(db.pool.query("SELECT id FROM content_access_grants WHERE id=$1 FOR UPDATE NOWAIT", [grantId]))
+        .rejects.toMatchObject({ code: "55P03" });
+    } finally {
+      await conn.query("ROLLBACK");
+      conn.release();
+    }
+
+    // Zero heavy source/lineage queries run while holding pg_advisory_xact_lock.
+    expect(afterLockTags.filter((t) => t === "facts.runs")).toHaveLength(0);
+    expect(afterLockTags.filter((t) => t.startsWith("targetRunIds."))).toHaveLength(0);
+    expect(afterLockTags.filter((t) => t === "readStates")).toHaveLength(1);
+    expect(afterLockTags.filter((t) => t === "writeRead")).toHaveLength(1);
+    // Discovery runs targetRunIds once before lock and once after lock, without redundant readStates lookups.
+    expect(beforeLockTags.filter((t) => t === "targetRunIds.seed")).toHaveLength(2);
+    expect(beforeLockTags.filter((t) => t === "facts.runs")).toHaveLength(2);
+    expect(beforeLockTags.filter((t) => t === "readStates")).toHaveLength(0);
+
+    expect(beforeLockTags.filter(t => t === "lockGrants")).toHaveLength(1);
+
+    // HTTP POST /views + idempotent replay + manual unread CAS + membership revocation.
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [agentAttentionModule]);
+    __setAuthIdentityForTests({ spaceId: space, userId: user });
+    try {
+      const idemKey = randomUUID();
+      const first = await app.inject({
+        method: "POST",
+        url: "/api/v1/me/agent-attention/views",
+        headers: { "idempotency-key": idemKey },
+        payload: { space_id: space, session_id: sessionId, message_ids: [messageIds[messageIds.length - 1]!] },
+      });
+      expect(first.statusCode, first.body).toBe(200);
+      expect(first.json().data).toMatchObject({ read_count: 1 });
+      expect(first.json().data.read_states).toHaveLength(6);
+
+      const replay = await app.inject({
+        method: "POST",
+        url: "/api/v1/me/agent-attention/views",
+        headers: { "idempotency-key": idemKey },
+        payload: { space_id: space, session_id: sessionId, message_ids: [messageIds[messageIds.length - 1]!] },
+      });
+      expect(replay.statusCode, replay.body).toBe(200);
+      expect(replay.json().data).toEqual(first.json().data);
+
+      const work = (await loadWorks(db.pool, user)).find((w) => w.identity.source_id === sessionId)!;
+      const newestState = work.read_states.find(
+        (s) => s.subject.kind === "message" && s.subject.message_id === messageIds[messageIds.length - 1],
+      )!;
+      const unreadState = await changeReadState(db.pool, user, {
+        space_id: space,
+        identity: work.identity,
+        subject: newestState.subject,
+        state_version: 1,
+        action: "unread",
+      });
+      expect(unreadState).toMatchObject({ unread: true, manual_unread: true, state_version: 2 });
+
+      const reViewed = await app.inject({
+        method: "POST",
+        url: "/api/v1/me/agent-attention/views",
+        headers: { "idempotency-key": randomUUID() },
+        payload: { space_id: space, session_id: sessionId, message_ids: [messageIds[messageIds.length - 1]!] },
+      });
+      expect(reViewed.statusCode, reViewed.body).toBe(200);
+      expect(reViewed.json().data.read_count).toBe(1);
+      expect(reViewed.json().data.read_states[0]).toMatchObject({ unread: false, manual_unread: false, state_version: 3 });
+
+      await db.pool.query(`UPDATE space_memberships SET status='revoked' WHERE space_id=$1 AND user_id=$2`, [space, user]);
+      const revoked = await app.inject({
+        method: "POST",
+        url: "/api/v1/me/agent-attention/views",
+        headers: { "idempotency-key": randomUUID() },
+        payload: { space_id: space, session_id: sessionId, message_ids: [messageIds[messageIds.length - 1]!] },
+      });
+      expect(revoked.statusCode).toBe(404);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('batches workspace contributor checks in conversationIntegrationSummaries and hides unreadable delegated contributors', async () => {
+    const otherUser = randomUUID();
+    await seedSpaceMember(db.pool, { space, user: otherUser, now });
+    const roomId = (await db.pool.query<{ id: string }>(
+      `SELECT id FROM rooms WHERE space_id=$1 AND is_mainline=true LIMIT 1`, [space])).rows[0]!.id;
+    const hostId = randomUUID();
+    const folderId = randomUUID();
+    const locationId = randomUUID();
+    await seedServerHost(db.pool, { id: hostId, now });
+    await db.pool.query(
+      `INSERT INTO project_folders(id,space_id,project_id,name,kind,status,protected,system_managed,created_at,updated_at)
+       VALUES($1,$2,$3,'repo','code','active',false,false,$4,$4)`,
+      [folderId, space, project, now],
+    );
+    await db.pool.query(
+      `INSERT INTO workspace_locations(id,space_id,project_folder_id,execution_host_id,execution_host_kind,display_path,execution_ready,status,created_at,updated_at)
+       VALUES($1,$2,$3,$4,'server','/repo',true,'active',$5,$5)`,
+      [locationId, space, folderId, hostId, now],
+    );
+
+    const baseRun = await run('succeeded');
+    await db.pool.query(`UPDATE runs SET project_id=$2 WHERE id=$1`, [baseRun, project]);
+    const agentId = (await db.pool.query<{ agent_id: string }>(`SELECT agent_id FROM runs WHERE id=$1`, [baseRun])).rows[0]!.agent_id;
+
+    const sessionMergedVisible = randomUUID();
+    const sessionSupersededByUser = randomUUID();
+    const sessionHiddenContributor = randomUUID();
+    const sessionOpenUnchanged = randomUUID();
+    const sessions: Array<[string, string]> = [];
+    for (const [sid, title] of [
+      [sessionMergedVisible, "Visible merged"],
+      [sessionSupersededByUser, "Superseded merged"],
+      [sessionHiddenContributor, "Hidden contributor"],
+      [sessionOpenUnchanged, "Open unchanged"],
+    ] as const) {
+      sessions.push([space, sid]);
+      await db.pool.query(
+        `INSERT INTO sessions(id,space_id,project_id,room_id,title,status,created_at,updated_at)
+         VALUES($1,$2,$3,$4,$5,'active',$6,$6)`,
+        [sid, space, project, roomId, title, now],
+      );
+    }
+
+    const baseTime = Date.now();
+    const seedConversationWorkspace = async (
+      sid: string,
+      opts: { batches: number; openUnchanged?: boolean; newerUserMsg?: boolean; hideDelegatedChild?: boolean },
+    ) => {
+      const wsId = randomUUID();
+      const t0 = new Date(baseTime - 30 * 60_000).toISOString();
+      await db.pool.query(
+        `INSERT INTO execution_workspaces(id,space_id,project_id,workspace_location_id,execution_host_id,owner_kind,session_id,generation,state,target_ref,base_commit,head_commit,created_at,updated_at)
+         VALUES($1,$2,$3,$4,$5,'conversation',$6,1,'ready','refs/heads/main','aaaa','bbbb',$7,$7)`,
+        [wsId, space, project, locationId, hostId, sid, t0],
+      );
+      let lastRunId = baseRun;
+      let prevMsgId: string | null = null;
+      let depth = 0;
+      for (let i = 0; i < opts.batches; i++) {
+        const runId = randomUUID();
+        lastRunId = runId;
+        const at = new Date(baseTime - (20 - i) * 60_000).toISOString();
+        await db.pool.query(
+          `INSERT INTO runs(id,space_id,agent_id,agent_version_id,run_type,trigger_origin,status,mode,
+            runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,instructed_by_user_id,
+            project_id,session_id,visibility,access_level,execution_kind,created_at,updated_at,ended_at)
+           SELECT $1,space_id,agent_id,agent_version_id,run_type,'manual','succeeded',mode,
+            runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,owner_user_id,
+            $2,$3,'space_shared','full','agent',$4,$4,$4 FROM runs WHERE id=$5`,
+          [runId, project, sid, at, baseRun],
+        );
+        const csId = randomUUID();
+        await db.pool.query(
+          `INSERT INTO workspace_change_sets(id,workspace_id,space_id,generation,sequence,originating_run_id,root_run_id,base_commit,source_commit,state,created_at,updated_at)
+           VALUES($1,$2,$3,1,$4,$5,$5,'aaaa','bbbb','integrated',$6,$6)`,
+          [csId, wsId, space, i + 1, runId, at],
+        );
+        await db.pool.query(
+          `INSERT INTO execution_workspace_runs(space_id,workspace_id,run_id,change_set_id,checkpoint_state,created_at) VALUES($1,$2,$3,$4,'saved',$5)`,
+          [space, wsId, runId, csId, at],
+        );
+        await db.pool.query(
+          `INSERT INTO task_merges(id,space_id,workspace_id,change_set_id,workspace_location_id,basis,generation,attempt_id,source_commit,base_commit,target_ref,status,requested_by_user_id,task_commit,merged_commit,onto_commit,detail_json,created_at,updated_at,completed_at)
+           VALUES($1,$2,$3,$4,$5,'fixture',1,$6,'bbbb','aaaa','refs/heads/main','merged',$7,'bbbb','cccc','aaaa','{}'::jsonb,$8,$8,$8)`,
+          [randomUUID(), space, wsId, csId, locationId, randomUUID(), user, at],
+        );
+        const msgId = randomUUID();
+        depth++;
+        await db.pool.query(
+          `INSERT INTO messages(id,space_id,session_id,sender_agent_id,role,content,metadata_json,parent_message_id,path_depth,branch_path,run_id,created_at)
+           VALUES($1,$2,$3,$4,'assistant','Done','{}'::jsonb,$5,$6,'/',$7,$8)`,
+          [msgId, space, sid, agentId, prevMsgId, depth, runId, at],
+        );
+        prevMsgId = msgId;
+      }
+      if (opts.openUnchanged) {
+        await db.pool.query(
+          `INSERT INTO workspace_change_sets(id,workspace_id,space_id,generation,sequence,originating_run_id,root_run_id,base_commit,source_commit,state,created_at,updated_at)
+           VALUES($1,$2,$3,1,99,$4,$4,'aaaa','aaaa','open',$5,$5)`,
+          [randomUUID(), wsId, space, lastRunId, new Date(baseTime).toISOString()],
+        );
+      }
+      if (opts.newerUserMsg) {
+        const msgId = randomUUID();
+        depth++;
+        await db.pool.query(
+          `INSERT INTO messages(id,space_id,session_id,user_id,role,content,metadata_json,parent_message_id,path_depth,branch_path,created_at)
+           VALUES($1,$2,$3,$4,'user','Later prompt','{}'::jsonb,$5,$6,'/',$7)`,
+          [msgId, space, sid, user, prevMsgId, depth, new Date(baseTime).toISOString()],
+        );
+        prevMsgId = msgId;
+      }
+      if (prevMsgId) await db.pool.query(`UPDATE sessions SET head_message_id=$2 WHERE id=$1`, [sid, prevMsgId]);
+
+      if (opts.hideDelegatedChild) {
+        const grpId = randomUUID();
+        await db.pool.query(
+          `INSERT INTO agent_run_groups(id,space_id,project_id,room_id,session_id,trigger_message_id,manager_agent_id,manager_user_id,title,goal,status,created_at,updated_at)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,'G','Goal','succeeded',$9,$9)`,
+          [grpId, space, project, roomId, sid, prevMsgId, agentId, user, new Date(baseTime).toISOString()],
+        );
+        const childRunId = randomUUID();
+        await db.pool.query(
+          `INSERT INTO runs(id,space_id,agent_id,agent_version_id,run_type,trigger_origin,status,mode,
+            runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,owner_user_id,instructed_by_user_id,
+            project_id,session_id,run_group_id,parent_run_id,root_run_id,visibility,access_level,execution_kind,created_at,updated_at,ended_at)
+           SELECT $1,space_id,agent_id,agent_version_id,run_type,'delegation','succeeded',mode,
+            runtime_profile_id,runtime_profile_selection_source,runtime_key,runtime_profile_snapshot_json,$2,$2,
+            $3,$4,$5,$6,$6,'private','full','agent',$7,$7,$7 FROM runs WHERE id=$8`,
+          [childRunId, otherUser, project, sid, grpId, lastRunId, new Date(baseTime).toISOString(), baseRun],
+        );
+        const delId = randomUUID();
+        await db.pool.query(
+          `INSERT INTO run_delegations(id,space_id,group_id,parent_run_id,child_run_id,requesting_agent_id,target_agent_id,requested_by_user_id,status,instruction,created_at,updated_at)
+           VALUES($1,$2,$3,$4,$5,$6,$6,$7,'succeeded','child',$8,$8)`,
+          [delId, space, grpId, lastRunId, childRunId, agentId, otherUser, new Date(baseTime).toISOString()],
+        );
+        const childWsId = randomUUID();
+        await db.pool.query(
+          `INSERT INTO execution_workspaces(id,space_id,project_id,workspace_location_id,execution_host_id,owner_kind,delegation_id,parent_workspace_id,generation,state,target_ref,base_commit,head_commit,created_at,updated_at)
+           VALUES($1,$2,$3,$4,$5,'delegation',$6,$7,1,'ready','refs/heads/main','aaaa','bbbb',$8,$8)`,
+          [childWsId, space, project, locationId, hostId, delId, wsId, new Date(baseTime).toISOString()],
+        );
+        await db.pool.query(
+          `INSERT INTO workspace_change_sets(id,workspace_id,space_id,generation,sequence,originating_run_id,root_run_id,base_commit,source_commit,state,created_at,updated_at)
+           VALUES($1,$2,$3,1,1,$4,$5,'aaaa','bbbb','integrated',$6,$6)`,
+          [randomUUID(), childWsId, space, childRunId, lastRunId, new Date(baseTime).toISOString()],
+        );
+      }
+    };
+
+    await seedConversationWorkspace(sessionMergedVisible, { batches: 4, openUnchanged: true });
+    await seedConversationWorkspace(sessionSupersededByUser, { batches: 4, newerUserMsg: true });
+    await seedConversationWorkspace(sessionHiddenContributor, { batches: 2, hideDelegatedChild: true });
+    await seedConversationWorkspace(sessionOpenUnchanged, { batches: 0, openUnchanged: true });
+    await db.pool.query("ANALYZE");
+
+    let planNode: Record<string, unknown> | null = null;
+    const observer: Queryable = {
+      async query<Row>(sql: string, params?: readonly unknown[]) {
+        const exp = await db.pool.query("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql, [...(params ?? [])]);
+        planNode = exp.rows[0]["QUERY PLAN"][0].Plan as Record<string, unknown>;
+        const res = await db.pool.query(sql, [...(params ?? [])]);
+        return { rows: res.rows as Row[], rowCount: res.rowCount };
+      },
+    };
+    const summaries = await conversationIntegrationSummaries(observer, user, sessions);
+
+    expect(summaries.get(integrationSessionKey(space, sessionMergedVisible))).toMatchObject({
+      status: "merged",
+      active: false,
+    });
+    expect(summaries.has(integrationSessionKey(space, sessionSupersededByUser))).toBe(false);
+    expect(summaries.has(integrationSessionKey(space, sessionHiddenContributor))).toBe(false);
+    expect(summaries.has(integrationSessionKey(space, sessionOpenUnchanged))).toBe(false);
+
+    const workspaceRunLoops: number[] = [];
+    const visit = (node: Record<string, unknown>) => {
+      if (node["Relation Name"] === "execution_workspace_runs") {
+        workspaceRunLoops.push(Number(node["Actual Loops"] ?? 0));
+      }
+      const children = node.Plans as Record<string, unknown>[] | undefined;
+      if (Array.isArray(children)) for (const child of children) visit(child);
+    };
+    visit(planNode!);
+    expect(workspaceRunLoops.length).toBeGreaterThan(0);
+    expect(Math.max(...workspaceRunLoops)).toBeLessThanOrEqual(1);
+  });
 });

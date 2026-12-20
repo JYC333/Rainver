@@ -265,8 +265,10 @@ continuation turns. Host launches materialize verified base64 bytes beneath
 `RAINVER_SKILL_ROOT`; structured ACP resource links identify each `SKILL.md`.
 Claude Code and Codex read the same original bytes. User prompt text is never
 rewritten to substitute paths. Additional Skill directories are admitted only
-in negotiated ACP directory fields. Host daemon **0.4.4+** (`MIN_HOST_DAEMON_VERSION`) is required; older
-Hosts fail the existing compatibility gate before accepting work.
+in negotiated ACP directory fields. Host daemon 0.4.2 introduced exact Skill
+package bytes and resource-link materialization. At `hello`, the control plane
+enforces the current [`MIN_HOST_DAEMON_VERSION`](../../server/src/modules/hosts/daemonCompatibility.ts)
+and refuses older daemons with `daemon_outdated` before they can accept work.
 
 Scripts, hooks, dependency declarations and vendor tool hints are retained as
 content, not installed or automatically executed. Existing execution and tool

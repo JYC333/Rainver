@@ -130,6 +130,9 @@ export const zhCN = {
     creating: '正在创建…', created: '已创建空间“{{name}}”',
   },
   login: {
+    check_unavailable: '暂时无法确认登录状态',
+    check_retrying: '正在自动重试，连接恢复后会回到当前页面。',
+    retry_now: '立即重试',
     continue: '登录以继续', csrf: '登录已取消或等待超时，请重试。',
     google_failed: '无法连接 Google，请重试。',
     incomplete_profile: 'Google 未提供完整的个人资料，请重试。',

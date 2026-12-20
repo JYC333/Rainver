@@ -1,9 +1,10 @@
 import { useMountedSession } from '../../../hooks/useMountedSession'
-import { useState, type FormEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import ProviderDeploymentSelect from './ProviderDeploymentSelect'
 import { Loader2, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { providersApi, type ModelProviderOut, type ProviderDeployment, type ProviderPresetOut, type ProviderType, type ProviderVendorOut } from '../../../api/client'
+import { commandOutcomeUnknown } from '../../../api/operations'
 import { Button } from '../../../components/ui/button'
 import { Input } from '../../../components/ui/input'
 import { useAppTranslation } from '../../../i18n'
@@ -28,6 +29,8 @@ export default function AddProviderForm({
   setMode,
   presets,
   vendors,
+  embedded = false,
+  spaceId,
 }: {
   onAdded: (provider: ModelProviderOut) => void
   canCreate: boolean
@@ -35,6 +38,10 @@ export default function AddProviderForm({
   setMode: (v: AddProviderMode | null) => void
   presets: ProviderPresetOut[]
   vendors: readonly ProviderVendorOut[]
+  /** Inside a dialog that already names it; it adds one service and never changes the Space's default. */
+  embedded?: boolean
+  /** The Space it is added to, when it is not the one on screen. */
+  spaceId?: string
 }) {
   const { t } = useAppTranslation()
   const inScope = useMountedSession()
@@ -50,6 +57,7 @@ export default function AddProviderForm({
   const [embeddingDimensions, setEmbeddingDimensions] = useState('1536')
   const [isDefault, setIsDefault] = useState(false)
   const [saving, setSaving] = useState(false)
+  const unsettled = useRef<{ body: string; key: string } | null>(null)
 
   function resetProviderFields() {
     setPresetId(CUSTOM_PRESET_ID)
@@ -85,14 +93,27 @@ export default function AddProviderForm({
       ?? null
   }
 
+  function selectCustomVendor(value: ProviderType) {
+    setPresetId(CUSTOM_PRESET_ID)
+    setProviderType(value)
+    setBaseUrl(defaultBaseUrl(value, vendors))
+    setClaudeCompatibleBaseUrl('')
+    setOpenAiCompatibleBaseUrl('')
+    setDeployment('cloud')
+    setApiKey('')
+  }
+
   function applyPreset(nextPresetId: string) {
-    setPresetId(nextPresetId)
     if (nextPresetId === CUSTOM_PRESET_ID) {
-      resetProviderFields()
+      selectCustomVendor(providerType)
+      setName('')
       return
     }
     const preset = presetById(nextPresetId)
     if (!preset) return
+    // A different preset can send credentials to a different region.
+    setApiKey('')
+    setPresetId(nextPresetId)
     setName(preset.name)
     setProviderType(preset.provider_type)
     setBaseUrl(preset.base_url)
@@ -111,64 +132,78 @@ export default function AddProviderForm({
     if (preset) applyPreset(preset.id)
   }
 
+  useEffect(() => {
+    if (!embedded || !mode || mode === 'chat') return
+    const preset = firstPresetForMode(mode)
+    if (preset) applyPreset(preset.id)
+    // Once, for the mode the dialog opened with.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const fieldId = useId()
+
   async function handleSubmit(event: FormEvent) {
     event.preventDefault()
     if (!canCreate) {
-      toast.error('Select an operational space before adding a provider')
+      toast.error(t('provider_form.select_space'))
       return
     }
     const selectedPreset = presetId === CUSTOM_PRESET_ID ? null : presetById(presetId)
     const keyRequired = selectedPreset?.api_key_required ?? apiKeyRequiredForVendor(providerType, vendors)
     if (keyRequired && !apiKey.trim()) {
-      toast.error('API key is required for this provider type')
+      toast.error(t('provider_form.key_required'))
       return
     }
     if (!selectedPreset && !baseUrl.trim()) {
-      toast.error('Base URL is required')
+      toast.error(t('provider_form.url_required'))
       return
     }
     if (mode !== 'chat' && !selectedPreset) {
-      toast.error('Select a provider preset')
+      toast.error(t('provider_form.preset_required'))
       return
     }
 
     const parsedDimensions = Number(embeddingDimensions)
     if (mode === 'embedding' && (!Number.isInteger(parsedDimensions) || parsedDimensions < 64 || parsedDimensions > 4096)) {
-      toast.error('Embedding dimensions must be between 64 and 4096')
+      toast.error(t('provider_form.dimensions_range'))
       return
     }
 
     setSaving(true)
     try {
-      let provider: ModelProviderOut
-      if (selectedPreset) {
-        const response = await providersApi.createFromPreset({
-          preset_id: selectedPreset.id,
-          api_key: apiKey.trim() || undefined,
-          name: name.trim() || undefined,
-          embedding_dimensions: mode === 'embedding' ? parsedDimensions : undefined,
-          network_profile_id: networkProfileId,
-          is_default: isDefault,
-        })
-        provider = response.provider
-      } else {
-        provider = await providersApi.create({
-          name: name.trim() || providerType,
-          provider_type: providerType,
-          api_key: apiKey.trim() || undefined,
-          base_url: baseUrl.trim(),
-          deployment,
-          network_profile_id: networkProfileId,
-          claude_compatible_base_url: claudeCompatibleBaseUrl.trim() || undefined,
-          openai_compatible_base_url: openAiCompatibleBaseUrl.trim() || undefined,
-          is_default: isDefault,
-        })
+      const preset = selectedPreset && {
+        preset_id: selectedPreset.id,
+        api_key: apiKey.trim() || undefined,
+        name: name.trim() || undefined,
+        embedding_dimensions: mode === 'embedding' ? parsedDimensions : undefined,
+        network_profile_id: networkProfileId,
+        is_default: isDefault,
       }
+      const custom = {
+        name: name.trim() || providerType,
+        provider_type: providerType,
+        api_key: apiKey.trim() || undefined,
+        base_url: baseUrl.trim(),
+        deployment,
+        network_profile_id: networkProfileId,
+        claude_compatible_base_url: claudeCompatibleBaseUrl.trim() || undefined,
+        openai_compatible_base_url: openAiCompatibleBaseUrl.trim() || undefined,
+        is_default: isDefault,
+      }
+      // Pressed again after a lost answer, the same service is the same request, not a second one.
+      const body = JSON.stringify(preset ?? custom)
+      if (unsettled.current?.body !== body) unsettled.current = { body, key: crypto.randomUUID() }
+      const { key } = unsettled.current
+      const provider = preset
+        ? (await providersApi.createFromPreset(preset, key, { spaceId })).provider
+        : await providersApi.create(custom, key, { spaceId })
+      unsettled.current = null
       if (!inScope()) return
-      toast.success('Provider added')
+      toast.success(t('provider_form.added'))
       reset()
       onAdded(provider)
     } catch (error) {
+      if (!commandOutcomeUnknown(error)) unsettled.current = null
       if (inScope()) toast.error(errMsg(error))
     } finally {
       if (inScope()) setSaving(false)
@@ -183,27 +218,28 @@ export default function AddProviderForm({
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" size="sm" onClick={() => startAdd('chat')} disabled={!canCreate}>
           <Plus className="size-3.5 mr-1.5" />
-          Add chat provider
+          {t('provider_form.add_chat')}
         </Button>
         <Button variant="outline" size="sm" onClick={() => startAdd('embedding')} disabled={!canCreate || !firstPresetForMode('embedding')}>
           <Plus className="size-3.5 mr-1.5" />
-          Add embedding provider
+          {t('provider_form.add_embedding')}
         </Button>
         <Button variant="outline" size="sm" onClick={() => startAdd('rerank')} disabled={!canCreate || !firstPresetForMode('rerank')}>
           <Plus className="size-3.5 mr-1.5" />
-          Add rerank provider
+          {t('provider_form.add_rerank')}
         </Button>
       </div>
     )
   }
 
   const availablePresets = presets.filter(preset => preset.mode === mode)
+  const vendor = vendors.find(candidate => candidate.id === providerType)
   const allowCustomPreset = mode === 'chat'
   const formTitle = mode === 'embedding'
-    ? 'Add embedding provider'
+    ? t('provider_form.add_embedding')
     : mode === 'rerank'
-      ? 'Add rerank provider'
-      : 'Add chat provider'
+      ? t('provider_form.add_rerank')
+      : t('provider_form.add_chat')
   const dimensionOptions = selectedPreset?.embedding_dimension_options?.length
     ? selectedPreset.embedding_dimension_options
     : embeddingDimensionOptions(providerType)
@@ -214,31 +250,31 @@ export default function AddProviderForm({
     // registry's too.
     return (
       <div className="rounded-md border border-border bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
-        Provider vendors could not be loaded, so a new provider cannot be configured right now. Reload to try again.
+        {t('provider_form.vendors_failed')}
       </div>
     )
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-3 p-4 border border-border rounded-lg bg-accent/30">
+    <form onSubmit={handleSubmit} className={embedded ? 'space-y-3' : 'space-y-3 p-4 border border-border rounded-lg bg-accent/30'}>
       <div>
-        <h2 className="text-sm font-medium text-foreground">{formTitle}</h2>
+        {!embedded && <h2 className="text-sm font-medium text-foreground">{formTitle}</h2>}
         <p className="text-xs text-muted-foreground">
           {mode === 'embedding'
-            ? 'Configure an embedding endpoint for vector retrieval and backfill.'
+            ? t('provider_form.hint_embedding')
             : mode === 'rerank'
-              ? 'Configure a native rerank endpoint for hybrid rerank.'
-              : 'Configure a chat-compatible endpoint for agents, synthesis, and model calls.'}
+              ? t('provider_form.hint_rerank')
+              : t('provider_form.hint_chat')}
         </p>
       </div>
       <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Preset</label>
-        <select
+        <label htmlFor={`${fieldId}-preset`} className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('provider_form.preset')}</label>
+        <select id={`${fieldId}-preset`}
           value={presetId}
           onChange={event => applyPreset(event.target.value)}
           className="flex h-9 w-full rounded-md border border-border bg-input px-3 text-sm"
         >
-          {allowCustomPreset && <option value={CUSTOM_PRESET_ID}>Custom</option>}
+          {allowCustomPreset && <option value={CUSTOM_PRESET_ID}>{t('provider_form.custom')}</option>}
           {availablePresets.map(preset => (
             <option key={preset.id} value={preset.id}>{preset.label}</option>
           ))}
@@ -246,25 +282,23 @@ export default function AddProviderForm({
       </div>
       {mode === 'chat' && !selectedPreset && (
         <div className="space-y-1.5">
-          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">API protocol</label>
-          <ProviderTypeSelect value={providerType} mode={mode} vendors={vendors} onChange={value => {
-            setPresetId(CUSTOM_PRESET_ID)
-            setProviderType(value)
-            setBaseUrl(defaultBaseUrl(value, vendors))
-          }} />
+          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('provider_form.protocol')}</label>
+          <ProviderTypeSelect value={providerType} mode={mode} vendors={vendors} onChange={selectCustomVendor} />
         </div>
       )}
       <ProviderCapabilityNotice providerType={providerType} vendors={vendors} mode={mode} />
       <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Display name</label>
-        <Input value={name} onChange={event => setName(event.target.value)} placeholder="My OpenAI" className="text-sm" />
+        <label htmlFor={`${fieldId}-name`} className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('provider_form.name')}</label>
+        <Input id={`${fieldId}-name`} value={name} onChange={event => setName(event.target.value)} placeholder={vendor?.display_name} className="text-sm" />
       </div>
       <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Base URL</label>
-        <Input
+        <label htmlFor={`${fieldId}-base`} className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('provider_form.base_url')}</label>
+        <Input id={`${fieldId}-base`}
           value={baseUrl}
           onChange={event => setBaseUrl(event.target.value)}
-          placeholder={defaultBaseUrl(providerType, vendors) || 'https://gateway.example/v1'}
+          placeholder={vendor?.default_base_url || (vendor?.protocol === 'anthropic_messages'
+            ? 'https://gateway.example/anthropic'
+            : 'https://gateway.example/v1')}
           className="font-mono text-sm"
           required={!selectedPreset}
           disabled={Boolean(selectedPreset)}
@@ -273,12 +307,12 @@ export default function AddProviderForm({
       {mode === 'chat' && (
         <>
           <div className="space-y-1.5">
-            <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Claude-compatible URL (optional)</label>
-            <Input value={claudeCompatibleBaseUrl} onChange={event => setClaudeCompatibleBaseUrl(event.target.value)} placeholder="https://api.example.com/anthropic" className="font-mono text-sm" disabled={Boolean(selectedPreset)} />
+            <label htmlFor={`${fieldId}-claude`} className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('provider_form.claude_url')}</label>
+            <Input id={`${fieldId}-claude`} value={claudeCompatibleBaseUrl} onChange={event => setClaudeCompatibleBaseUrl(event.target.value)} placeholder="https://api.example.com/anthropic" className="font-mono text-sm" disabled={Boolean(selectedPreset)} />
           </div>
           <div className="space-y-1.5">
-            <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">OpenAI-compatible URL (optional)</label>
-            <Input value={openAiCompatibleBaseUrl} onChange={event => setOpenAiCompatibleBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" className="font-mono text-sm" disabled={Boolean(selectedPreset)} />
+            <label htmlFor={`${fieldId}-openai`} className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('provider_form.openai_url')}</label>
+            <Input id={`${fieldId}-openai`} value={openAiCompatibleBaseUrl} onChange={event => setOpenAiCompatibleBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" className="font-mono text-sm" disabled={Boolean(selectedPreset)} />
           </div>
         </>
       )}
@@ -287,19 +321,19 @@ export default function AddProviderForm({
       )}
       <div className="space-y-1.5">
         <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('workspace_ui.providers.card.network_label')}</label>
-        <NetworkProfileSelector ariaLabel={t('workspace_ui.providers.card.network_label')} value={networkProfileId} onChange={setNetworkProfileId} />
+        <NetworkProfileSelector ariaLabel={t('workspace_ui.providers.card.network_label')} spaceId={spaceId} value={networkProfileId} onChange={setNetworkProfileId} />
       </div>
       <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">
-          API Key {keyRequired ? '(required)' : '(optional)'}
+        <label htmlFor={`${fieldId}-key`} className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">
+          {t(keyRequired ? 'provider_form.key_label_required' : 'provider_form.key_label_optional')}
         </label>
-        <Input type="password" value={apiKey} onChange={event => setApiKey(event.target.value)} placeholder="sk-..." className="font-mono text-sm" />
+        <Input id={`${fieldId}-key`} type="password" value={apiKey} onChange={event => setApiKey(event.target.value)} placeholder="sk-..." className="font-mono text-sm" />
       </div>
       <p className="text-xs text-muted-foreground">{t('workspace_ui.providers.card.models_after_add')}</p>
       {mode === 'embedding' && (
         <div className="space-y-1.5">
-          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Embedding dimensions</label>
-          <select
+          <label htmlFor={`${fieldId}-dimensions`} className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('provider_form.dimensions')}</label>
+          <select id={`${fieldId}-dimensions`}
             value={embeddingDimensions}
             onChange={event => setEmbeddingDimensions(event.target.value)}
             className="flex h-9 w-full rounded-md border border-border bg-input px-3 text-sm"
@@ -308,16 +342,16 @@ export default function AddProviderForm({
               <option key={value} value={String(value)}>{value}</option>
             ))}
           </select>
-          <p className="text-xs text-muted-foreground">Saved to this space's Retrieval Settings and used for embedding backfill.</p>
+          <p className="text-xs text-muted-foreground">{t('provider_form.dimensions_hint')}</p>
         </div>
       )}
-      <label className="flex items-center gap-2 text-[13px]">
+      {!embedded && <label className="flex items-center gap-2 text-[13px]">
         <input type="checkbox" checked={isDefault} onChange={event => setIsDefault(event.target.checked)} className="accent-primary" />
-        Set as default provider
-      </label>
+        {t('provider_form.set_default')}
+      </label>}
       <div className="flex gap-2">
-        <Button type="submit" size="sm" disabled={saving}>{saving ? <Loader2 className="size-3.5 animate-spin" /> : 'Add provider'}</Button>
-        <Button type="button" size="sm" variant="outline" onClick={reset}>Cancel</Button>
+        <Button type="submit" size="sm" disabled={saving}>{saving ? <Loader2 className="size-3.5 animate-spin" /> : t('provider_form.submit')}</Button>
+        <Button type="button" size="sm" variant="outline" onClick={reset}>{t('provider_form.cancel')}</Button>
       </div>
     </form>
   )

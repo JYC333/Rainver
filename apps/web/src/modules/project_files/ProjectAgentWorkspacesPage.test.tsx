@@ -32,7 +32,7 @@ function groupsFromRows(rows: AgentWorkspaceItem[]) {
   vi.mocked(agentWorkspacesApi.groups).mockResolvedValue({ items: [group({}, rows[0]!)], next_cursor: null })
   vi.mocked(agentWorkspacesApi.list).mockResolvedValue({ items: rows, next_cursor: null })
 }
-async function openHistory() { fireEvent.click(await screen.findByRole('button', { name: /Execution history/ })) }
+async function openHistory() { fireEvent.click(await screen.findByRole('button', { name: /Earlier changes/ })) }
 const page = (path = '/projects/p/files/workspaces') => render(<MemoryRouter initialEntries={[path]}><Routes><Route path="/projects/:projectId/files/workspaces" element={<ProjectAgentWorkspacesPage />} /></Routes></MemoryRouter>)
 
 beforeEach(() => { vi.clearAllMocks() })
@@ -47,8 +47,9 @@ it('lists current work with its conversation, Agent and state, and opens details
   expect(agentWorkspacesApi.groups).toHaveBeenCalledWith('p', { view: 'current' })
   expect(screen.getByText(/Builder · repo · Updated/)).toBeInTheDocument()
   expect(screen.getByText('Needs attention')).toBeInTheDocument()
-  expect(screen.getByRole('link', { name: 'Conversation' })).toHaveAttribute('href', '/rooms/room?conversation=session')
-  expect(screen.getByRole('link', { name: 'Run' })).toHaveAttribute('href', '/runs/run-1')
+  expect(screen.getByRole('link', { name: 'Conversation' })).toHaveAttribute('href', '/projects/p/rooms?room=room&conversation=session')
+  // The conversation is where the work is followed; no single execution is linked.
+  expect(document.querySelector('a[href*="/runs"]')).toBeNull()
   // Batches and generations stay folded until the history is opened.
   expect(agentWorkspacesApi.list).not.toHaveBeenCalled()
   await openHistory()
@@ -56,7 +57,7 @@ it('lists current work with its conversation, Agent and state, and opens details
   fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
   expect(await screen.findByRole('button', { name: 'Check whether already integrated' })).toBeInTheDocument()
   expect(agentWorkspacesApi.detail).toHaveBeenCalledWith('p', 'ws-1', {})
-  expect(screen.getByText('Technical details')).toBeInTheDocument()
+  expect(screen.queryByText('Technical details')).not.toBeInTheDocument()
 })
 
 it('keeps history separate, pages with the server cursor and distinguishes empty, denied and failed reads', async () => {
@@ -190,7 +191,7 @@ it('updates added and closed workspaces on events, preserving paged rows and ope
  vi.mocked(agentWorkspacesApi.list).mockImplementation(async(_p,args)=>({items:[args.group==='c:s-second:loc'?named('second','Second'):named('first','First')],next_cursor:null}))
  vi.mocked(agentWorkspacesApi.detail).mockImplementation(async(_p,id)=>({workspace_id:id,items:[{change:workspaceChange({change_set_id:'second-change',workspace_id:id,summary:updated?'Changed in another tab':'Old summary'}),run:{id:'run-2',status:'succeeded',agent_id:null}}],next_cursor:null}))
  page();await screen.findByText('First');fireEvent.click(screen.getByRole('button',{name:'Load more'}));await screen.findByText('Second')
- fireEvent.click(screen.getAllByRole('button',{name:/Execution history/})[1]!)
+ fireEvent.click(screen.getAllByRole('button',{name:/Earlier changes/})[1]!)
  fireEvent.click(await screen.findByRole('button',{name:'Details'}));await screen.findByText('Old summary')
  updated=true;changed({type:'changed'})
  await screen.findByText('New work');await screen.findByText('Changed in another tab')
@@ -225,5 +226,5 @@ it('shows the latest result, the open problems and unconfirmed saved work, foldi
   expect(unconfirmed).toHaveTextContent('ccccccc')
   expect(unconfirmed).toHaveTextContent('+1 at the same commit')
   expect(screen.getByText('2 saved batches are folded away: the same commit already landed.')).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Execution history (4 workspaces · 7 batches)' })).toHaveAttribute('aria-expanded', 'false')
+  expect(screen.getByRole('button', { name: 'Earlier changes (4 workspaces · 7 batches)' })).toHaveAttribute('aria-expanded', 'false')
 })

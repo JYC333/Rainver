@@ -934,8 +934,13 @@ describe("Source extraction inside a Project", () => {
         `SELECT status, next_run_at, last_run_at FROM scheduler_tasks WHERE task_type = 'source_channel_scan' AND task_key = $1`,
         [CONNECTION],
       );
-      expect(task.rows[0]).toMatchObject({ status: "paused", next_run_at: null });
+      // The scan records its cursor state only; it never schedules or resumes collection.
+      expect(task.rows[0]).toMatchObject({ status: "archived", next_run_at: null });
       expect(task.rows[0]?.last_run_at).not.toBeNull();
+      expect((await db.pool.query(
+        `SELECT 1 FROM scheduler_tasks t JOIN source_goals g ON g.id::text = t.task_key
+          WHERE t.task_type = 'source_goal_tick' AND g.legacy_channel_id = $1 AND t.status = 'active'`, [CONNECTION],
+      )).rows).toEqual([]);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

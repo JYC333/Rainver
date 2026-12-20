@@ -40,8 +40,8 @@ describe('there is one note editor', () => {
       .toEqual(['modules/knowledge/NoteEditor.tsx'])
   })
 
-  it('mounts that editor from the one notes page, and nowhere else', () => {
+  it('mounts that editor only from the Knowledge and Project Notes surfaces', () => {
     expect(matching(source => /from '\.\/NoteEditor'/.test(source)))
-      .toEqual(['modules/knowledge/NotesPage.tsx'])
+      .toEqual(['modules/knowledge/NotesPage.tsx', 'modules/knowledge/NotesWorkbench.tsx'])
   })
 })

@@ -1,4 +1,4 @@
-import { AgentSystemResourcesSchema, type AgentSystemResources } from "@rainver/protocol";
+import { AgentSystemResourcesSchema, SPACE_RUNTIME_DEFAULT_CHANGED, SPACE_RUNTIME_DEFAULT_NOT_READY, type AgentInitialRuntime, type AgentSystemResources, type SpaceAgentRuntimeDefaultTarget } from "@rainver/protocol";
 import { declaredRoleSystemResources } from "../runtimeContext/roleSystemResources.js";
 import { roleSystemSkillPackage } from "../skills/builtinPackages.js";
 import { systemDataPack } from "../dataPacks/catalog.js";
@@ -14,7 +14,9 @@ import {
   settingsRecord,
   type ScopedSettingsRead,
 } from "../settings/index.js";
+import { personalNoteAgent, type NoteGrant } from "./noteGrant.js";
 import { getAgentRuntimeDefinition } from "../runtimeAdapters/runtimeDefinitions.js";
+import { hostInstallationIds } from "../hosts/capabilities.js";
 import { PgHostRepository } from "../hosts/repository.js";
 import { PgRuntimeProvisioningRepository } from "../hosts/runtimeProvisioningRepository.js";
 import type { PromptProvenance } from "../prompts/provenance.js";
@@ -84,6 +86,7 @@ interface Queryable {
 }
 
 export interface AgentRecord {
+  note_grant?: NoteGrant;
   id: string;
   space_id: string;
   project_id: string | null;
@@ -137,6 +140,7 @@ interface AgentVersionRecord {
 }
 
 export interface AgentOut {
+  note_grant?: NoteGrant;
   id: string;
   space_id: string;
   project_id: string | null;
@@ -222,6 +226,33 @@ export interface AgentCreateInput {
   ownerUserId?: string | null;
   /** The catalog role this Agent is created from; absent for a direct create. */
   sourceRole?: { roleId: string; versionId: string } | null;
+  /** The person's own choice for the default Profile; absent, the Space's default for new Agents decides. */
+  runtime?: AgentInitialRuntime | null;
+  /**
+   * The default the person was shown and may have tried. The creation is
+   * refused when the default is another one by now or has no installed copy.
+   * Absent (provisioning, older clients), a Server copy still being installed
+   * is bound as `managed:pending` and filled in when it is ready.
+   */
+  expectedDefaultRuntime?: AgentInitialRuntime | null;
+}
+
+/** A Server copy that is still being installed; `PgRuntimeProvisioningRepository.complete` fills the real one in. */
+const PENDING_INSTALLATION = "managed:pending";
+
+/** What the Space's default for new Agents resolves to at this moment. */
+interface DefaultRuntimeTarget {
+  runtimeKey: string;
+  backendMode: "runtime_native" | "model_provider";
+  providerId: string | null;
+  modelName: string | null;
+  runtimeConfigJson: Record<string, unknown> | null;
+  /** Whether the Space has set a default at all, rather than relying on the product's. */
+  set: boolean;
+  executionHostId: string;
+  /** The installed copy, or null with the reason there is none. */
+  runtimeInstallation: string | null;
+  installation: "ready" | "preparing" | "failed" | "not_installed";
 }
 
 const AGENT_COLUMNS = `
@@ -280,6 +311,8 @@ function versionColumns(alias: string): string {
 
 function agentSelectColumns(userExpr: string): string {
   return `${AGENT_COLUMNS},
+    CASE WHEN a.owner_user_id=${userExpr} AND a.note_access IS NOT NULL AND ${personalNoteAgent}
+      THEN json_build_object('mode',a.note_access,'folder_id',a.note_folder_id,'revision',a.note_grant_revision) END AS note_grant,
     ${contentAccessLevelSql({ definition: AGENT_ACCESS, alias: "a", userExpr })} AS effective_access_level`;
 }
 
@@ -1093,37 +1126,24 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
     if (Object.hasOwn(contextPolicy, "system_resources")) {
       contextPolicy.system_resources = this.validateSystemResources(contextPolicy.system_resources, input.sourceRole?.roleId);
     }
-    const template = await client.query<{
-      runtime_key: string;
-      backend_mode: "runtime_native" | "model_provider";
-      model_provider_id: string | null;
-      model_name: string | null;
-      runtime_config_json: unknown;
-    }>(
-      `SELECT runtime_key, backend_mode, model_provider_id, model_name, runtime_config_json
-         FROM space_agent_runtime_defaults
-        WHERE space_id = $1
-        LIMIT 1`,
-      [input.spaceId],
-    );
-    const templateRow = template.rows[0] ?? null;
-    const runtimeKey = templateRow?.runtime_key ?? "opencode";
+    // A named source replaces the Space's default rather than amending it, so a
+    // default that needs repair does not stop someone who chose their own.
+    const chosen = input.runtime ?? null;
+    const expected = input.expectedDefaultRuntime ?? null;
+    if (chosen && expected) throw new AgentMutationError(422, "Name a runtime or the expected default, not both");
+    const preset = chosen ? null : await this.resolveDefaultRuntime(client, input.spaceId);
+    const runtimeKey = chosen?.runtime_key ?? preset!.runtimeKey;
     const runtimeDefinition = getAgentRuntimeDefinition(runtimeKey);
     if (!runtimeDefinition) {
       throw new AgentMutationError(422, `Runtime '${runtimeKey}' is not a registered ACP runtime`);
     }
-    const providerId = templateRow?.model_provider_id ?? null;
-    const modelName = templateRow?.model_name ?? null;
-    const backendMode = templateRow?.backend_mode
-      ?? (providerId || modelName ? "model_provider" : "runtime_native");
-    const executionHostId = await new PgHostRepository(client).ensureServerHostId();
+    const providerId = chosen ? chosen.model_provider_id : preset!.providerId;
+    const modelName = chosen ? chosen.model_name : preset!.modelName;
+    const backendMode = preset?.backendMode ?? (providerId ? "model_provider" : "runtime_native");
+    const executionHostId = chosen?.execution_host_id ?? preset!.executionHostId;
     const workspaceMode = "managed" as const;
-    const readyProvisioning = await new PgRuntimeProvisioningRepository(client).get(executionHostId, runtimeKey);
-    const runtimeInstallation = readyProvisioning?.state === "ready" && readyProvisioning.installed_version === readyProvisioning.desired_version
-        ? `managed:${readyProvisioning.installed_version}`
-        : "managed:pending";
-    const runtimeConfigJson = recordValue(templateRow?.runtime_config_json)
-      ?? DEFAULT_RUNTIME_CONFIG;
+    const runtimeInstallation = chosen?.runtime_installation ?? preset!.runtimeInstallation ?? PENDING_INSTALLATION;
+    const runtimeConfigJson = preset?.runtimeConfigJson ?? DEFAULT_RUNTIME_CONFIG;
     const riskLevel = input.riskLevel ?? DEFAULT_AGENT_RISK_LEVEL;
     const maxRunTimeSeconds = input.maxRunTimeSeconds ?? DEFAULT_AGENT_MAX_RUN_TIME_SECONDS;
     if (!Number.isInteger(maxRunTimeSeconds) || maxRunTimeSeconds < 1 || maxRunTimeSeconds > 3600) {
@@ -1132,7 +1152,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
     // Provisioning admission runs on the template *before* an Agent row
     // exists, so that an unusable template fails as itself rather than as an
     // opaque Profile error the person cannot act on.
-    if (templateRow) {
+    if (preset?.set) {
       await this.assertSpaceRuntimeTemplateUsable(client, input.spaceId, {
         runtimeKey,
         backendMode,
@@ -1140,6 +1160,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
         modelName,
       });
     }
+    if (preset && expected) assertExpectedDefault(preset, expected);
     return this.createAgentWithVersion(client, {
       spaceId: input.spaceId,
       projectId: input.projectId ?? null,
@@ -1172,8 +1193,72 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       workspaceLocationId: null,
       workspaceMode,
       runtimeInstallation,
+      // Only the server's own choice may wait for an installation. A copy a
+      // person named is admitted like any Profile's: the Host has it or not.
+      allowPendingServerInstallation: !chosen && !expected,
       sourceRole: input.sourceRole ?? null,
     });
+  }
+
+  /**
+   * The one answer to what the Space's default is right now: creation binds to
+   * it and `GET /agents/runtime-default/target` shows it. The Server runtime
+   * counts as installed only when the desired version is, not an older copy
+   * the Host still reports during an upgrade.
+   */
+  private async resolveDefaultRuntime(db: Queryable, spaceId: string): Promise<DefaultRuntimeTarget> {
+    const row = (await db.query<{
+      runtime_key: string;
+      backend_mode: "runtime_native" | "model_provider";
+      model_provider_id: string | null;
+      model_name: string | null;
+      runtime_config_json: unknown;
+    }>(
+      `SELECT runtime_key, backend_mode, model_provider_id, model_name, runtime_config_json
+         FROM space_agent_runtime_defaults
+        WHERE space_id = $1
+        LIMIT 1`,
+      [spaceId],
+    )).rows[0] ?? null;
+    const runtimeKey = row?.runtime_key ?? "opencode";
+    const executionHostId = await new PgHostRepository(db).ensureServerHostId();
+    const provisioning = await new PgRuntimeProvisioningRepository(db).get(executionHostId, runtimeKey);
+    const reported = hostInstallationIds((await db.query<{ capabilities_json: unknown }>(
+      `SELECT capabilities_json FROM hosts WHERE id = $1`, [executionHostId],
+    )).rows[0]?.capabilities_json, runtimeKey);
+    const base = {
+      runtimeKey,
+      backendMode: row?.backend_mode ?? "runtime_native" as const,
+      providerId: row?.model_provider_id ?? null,
+      modelName: row?.model_name ?? null,
+      runtimeConfigJson: recordValue(row?.runtime_config_json),
+      set: row !== null,
+      executionHostId,
+    };
+    if (!provisioning) {
+      // Rainver installs only its own default runtime; another one is whichever managed copy an administrator put there.
+      const managed = reported.filter((id) => id.startsWith("managed:") && id !== PENDING_INSTALLATION);
+      return managed.length === 1 ? { ...base, runtimeInstallation: managed[0]!, installation: "ready" }
+        : { ...base, runtimeInstallation: null, installation: runtimeKey === "opencode" ? "preparing" : "not_installed" };
+    }
+    const desired = `managed:${provisioning.desired_version}`;
+    return provisioning.state === "ready" && provisioning.installed_version === provisioning.desired_version && reported.includes(desired)
+      ? { ...base, runtimeInstallation: desired, installation: "ready" }
+      : { ...base, runtimeInstallation: null, installation: provisioning.state === "failed" ? "failed" : "preparing" };
+  }
+
+  /** What an Agent created in this Space now, with no source of its own, would run on (`SpaceAgentRuntimeDefaultTargetSchema`). */
+  async getSpaceAgentRuntimeDefaultTarget(spaceId: string): Promise<SpaceAgentRuntimeDefaultTarget> {
+    const target = await this.resolveDefaultRuntime(this.pool, spaceId);
+    const broken = target.set && (await this.getSpaceAgentRuntimeDefault(spaceId))?.state === "needs_repair";
+    return {
+      state: broken ? "needs_repair" : target.installation,
+      runtime_key: target.runtimeKey,
+      execution_host_id: target.executionHostId,
+      runtime_installation: target.runtimeInstallation,
+      model_provider_id: target.providerId,
+      model_name: target.modelName,
+    };
   }
 
   async ensureRuntimeProfileInTransaction(
@@ -2002,6 +2087,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       workspaceLocationId: string | null;
       workspaceMode: "location" | "managed" | null;
       runtimeInstallation: string | null;
+      allowPendingServerInstallation: boolean;
       /** Who is provisioning; a system Agent has no owner to fall back on. */
       actorUserId: string;
       sourceRole?: { roleId: string; versionId: string } | null;
@@ -2031,6 +2117,9 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
         input.sourceRole?.versionId ?? null,
       ],
     );
+    if (input.actorUserId === input.ownerUserId && input.agentKind === 'standard' && !input.projectId) {
+      await client.query(`UPDATE agents a SET note_access='write' WHERE id=$1 AND note_access IS NULL AND ${personalNoteAgent}`, [agentId]);
+    }
     if (input.agentKind === "standard" && input.projectId) {
       await new PgProjectAgentRepository(client).upsertActive({
         spaceId: input.spaceId, projectId: input.projectId, agentId, userId: input.actorUserId,
@@ -2073,7 +2162,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       workspaceLocationId: input.workspaceLocationId,
       workspaceMode: input.workspaceMode,
       runtimeInstallation: input.runtimeInstallation,
-      allowPendingServerInstallation: true,
+      allowPendingServerInstallation: input.allowPendingServerInstallation,
       actorUserId: input.actorUserId,
       agentContext: { projectId: input.projectId, actorUserId: input.actorUserId },
       enabled: true,
@@ -2191,6 +2280,19 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       [spaceId, agentId, viewerUserId],
     );
     return result.rows[0] ? agentOut(result.rows[0]) : null;
+  }
+}
+
+/** The default the person saw must be the one this Agent gets, and it must be able to run. */
+function assertExpectedDefault(actual: DefaultRuntimeTarget, expected: AgentInitialRuntime): void {
+  const refuse = (code: string, detail: string) => new HttpError(409, detail, { code, detail });
+  if (!actual.runtimeInstallation) {
+    throw refuse(SPACE_RUNTIME_DEFAULT_NOT_READY, "The runtime of this Space's default for new Agents is not installed on the Server Host yet. Nothing was created.");
+  }
+  if (actual.runtimeKey !== expected.runtime_key || actual.executionHostId !== expected.execution_host_id
+    || actual.runtimeInstallation !== expected.runtime_installation
+    || actual.providerId !== expected.model_provider_id || actual.modelName !== expected.model_name) {
+    throw refuse(SPACE_RUNTIME_DEFAULT_CHANGED, "This Space's default for new Agents changed since it was shown. Nothing was created.");
   }
 }
 

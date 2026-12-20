@@ -49,6 +49,28 @@ interface JobEventOut {
   created_at: string;
 }
 
+const JOB_TYPES_WITH_PRIVATE_RESULTS_AND_DIAGNOSTICS: ReadonlySet<string> = new Set([
+  DEVELOPMENT_VERIFICATION_JOB,
+  AUTOMATION_FIRE_JOB,
+  SKILL_IO_JOB,
+  "activity_upload",
+  "activity_summary",
+  "daily_capture_report",
+  "research_query_evaluation",
+]);
+
+function hasPrivateJobDiagnostics(jobType: string): boolean {
+  // Digest backfill exposes its result summary to the requesting person.
+  return JOB_TYPES_WITH_PRIVATE_RESULTS_AND_DIAGNOSTICS.has(jobType) || jobType === "information_digest_backfill";
+}
+
+const JOB_TYPES_WITH_DOMAIN_RESULT_READS: ReadonlySet<string> = new Set([
+  SOURCE_RETRIEVAL_JOB,
+  CONTENT_RETRIEVAL_JOB,
+  PROJECT_SUMMARY_BRIEF_JOB,
+  READER_WRITE_JOB,
+]);
+
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   const queue = () => PgJobQueueRepository.fromConfig(context.config);
 
@@ -114,10 +136,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         return reply.code(404).send({ detail: "Job not found" });
       }
       const events = await queue().getEvents(job.id);
-      return reply.send(events.map(event=>{
-        const out=jobEventToOut(event);
-        return [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?{...out,message:out.event_type,data:null}:out;
-      }));
+      const hideDiagnostics = hasPrivateJobDiagnostics(job.job_type);
+      return reply.send(events.map(event => jobEventToOut(event, hideDiagnostics)));
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -138,6 +158,9 @@ export function jobNotFoundForSpace(
 }
 
 export function jobToOut(job: JobRecord): JobOut {
+  const hideDiagnostics = hasPrivateJobDiagnostics(job.job_type);
+  const hideResult = JOB_TYPES_WITH_PRIVATE_RESULTS_AND_DIAGNOSTICS.has(job.job_type)
+    || JOB_TYPES_WITH_DOMAIN_RESULT_READS.has(job.job_type);
   return {
     id: job.id,
     space_id: job.space_id,
@@ -147,10 +170,9 @@ export function jobToOut(job: JobRecord): JobOut {
     job_type: job.job_type,
     status: job.status,
     priority: job.priority,
-    payload: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?null:job.payload_json ?? null,
-    // Retrieval results need a current access check at their reader.
-    result: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,SOURCE_RETRIEVAL_JOB,CONTENT_RETRIEVAL_JOB,PROJECT_SUMMARY_BRIEF_JOB,READER_WRITE_JOB,'activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type) ? null : job.result_json ?? null,
-    error: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?null:job.error,
+    payload: hideDiagnostics ? null : job.payload_json ?? null,
+    result: hideResult ? null : job.result_json ?? null,
+    error: hideDiagnostics ? null : job.error,
     attempts: job.attempts,
     max_attempts: job.max_attempts,
     scheduled_at: job.scheduled_at,
@@ -164,13 +186,13 @@ export function jobToOut(job: JobRecord): JobOut {
   };
 }
 
-export function jobEventToOut(event: JobEventRecord): JobEventOut {
+export function jobEventToOut(event: JobEventRecord, hideDiagnostics = false): JobEventOut {
   return {
     id: event.id,
     job_id: event.job_id,
     event_type: event.event_type,
-    message: event.message,
-    data: event.data ?? null,
+    message: hideDiagnostics ? event.event_type : event.message,
+    data: hideDiagnostics ? null : event.data ?? null,
     created_at: event.created_at,
   };
 }

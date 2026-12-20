@@ -142,10 +142,12 @@ export function taskOperationRegistrations(config:ServerConfig,definitions:Reado
       async authorize(db,raw,a,scope){
         const {task_id,...changes}=raw as Input<'task.update'>;
         if(a.principal.kind==='agent'){
-          if(Object.keys(changes).some(f=>!(TASK_UPDATE_AGENT_FIELDS as readonly string[]).includes(f)))throw invalid();
+          // Host-only scope fact, set after matching a locked mail-projected Task and explicit item consent.
+          const dateOnly = scope.policyFacts?.confirmed_application_date===true
+            && Object.keys(changes).length===1 && Object.hasOwn(changes,'due_at');
+          if(!dateOnly && Object.keys(changes).some(f=>!(TASK_UPDATE_AGENT_FIELDS as readonly string[]).includes(f)))throw invalid();
           const project = await runProject(db,a);
           if((await lockTask(db,a,task_id)).project_id!==project)throw hidden();
-          scope.policyFacts = {...scope.policyFacts, gmail_write_project_id: project};
         }
         // The canonical writer's closure (it runs again, re-entrantly, in execute); PATCH never places.
         await authorizeTaskClosure(()=>lockTaskWriteClosure(db,person(a),{taskId:task_id,body:{...changes,board_id:undefined,column_id:undefined},writerAuthority:true}));

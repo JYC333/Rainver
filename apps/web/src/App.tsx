@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useLayoutEffect, useRef } from 'react'
 import { createBrowserRouter, createRoutesFromElements, RouterProvider, Outlet, Route, Navigate, useLocation } from 'react-router-dom'
 import { SpaceProvider } from './contexts/SpaceContext'
 import { AuthProvider } from './contexts/AuthContext'
@@ -13,24 +13,68 @@ import RegistrationPage from './pages/RegistrationPage'
 import ResetPasswordPage from './pages/ResetPasswordPage'
 import { useAuth } from './contexts/AuthContext'
 import { loadAuthenticatedApp } from './core/loadAuthenticatedApp'
-import './i18n'
+import { NotesDeviceProvider, useNotesDevice } from './modules/knowledge/offline/NotesDeviceProvider'
+import { matchesOfflineNotesPath } from './modules/knowledge/offline/device'
+import { useAppTranslation } from './i18n'
+import { Button } from './components/ui/button'
 
 // The Shell and every signed-in route. Kept out of the boot chunk so the
 // sign-in screen, its offline copy and the worker's precache stay small.
 const AuthenticatedApp = lazy(loadAuthenticatedApp)
+const OfflineNotesWorkbench = lazy(() => import('./modules/knowledge/NotesWorkbench').then(module => ({ default: module.OfflineNotesWorkbench })))
+
+function SessionRecovery() {
+  const { t } = useAppTranslation()
+  const { reloadUser } = useAuth()
+  // The browser's modal layer also blocks menus and dialogs portalled
+  // outside the workspace, without tearing down mounted editors.
+  const dialog = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
+  return (
+    <dialog ref={dialog} onCancel={event => event.preventDefault()} aria-labelledby="session-recovery-title"
+      className="m-auto bg-canvas p-6 text-center text-foreground backdrop:bg-canvas" data-session-recovery="">
+      <div className="max-w-sm space-y-4">
+        <h1 id="session-recovery-title" className="text-lg font-semibold">{t('login.check_unavailable')}</h1>
+        <p role="status" className="text-sm text-muted-foreground">{t('login.check_retrying')}</p>
+        <Button variant="outline" onClick={() => void reloadUser()}>{t('login.retry_now')}</Button>
+      </div>
+    </dialog>
+  )
+}
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
-  const { currentUser, isLoading } = useAuth()
+  const { currentUser, isLoading, sessionUnavailable } = useAuth()
   const location = useLocation()
+  const offline = useNotesDevice()
 
   if (isLoading) return <PageLoader />
 
-  // Always redirect to login if user is not authenticated
-  if (!currentUser) {
-    return <Navigate to="/login" state={{ from: location }} replace />
-  }
+  // Keep mounted editors intact during an inconclusive check. Their
+  // local edits belong to this account only. A confirmed logout discards it.
+  if (currentUser) return <>
+    <div key={currentUser.id} className={sessionUnavailable ? 'hidden' : 'contents'} inert={sessionUnavailable}>{children}</div>
+    {sessionUnavailable && <SessionRecovery />}
+  </>
+  const fallback = sessionUnavailable ? <SessionRecovery /> : <Navigate to="/login" state={{ from: location }} replace />
 
-  return <>{children}</>
+  const device = offline?.device
+  if (device?.ready && !device.revoking) {
+    if (matchesOfflineNotesPath(location.pathname, device.space) || location.pathname === '/') {
+      if (offline?.assetsReady === undefined) return <PageLoader />
+      if (!offline.assetsReady) return fallback
+    }
+    if (!offline?.online && location.pathname === '/') {
+      return <Navigate to={'/spaces/' + device.space + '/knowledge/notes'} replace />
+    }
+    if (matchesOfflineNotesPath(location.pathname, device.space)) {
+      return <ErrorBoundary><Suspense fallback={<PageLoader />}><OfflineNotesWorkbench key={device.instance} /></Suspense></ErrorBoundary>
+    }
+  }
+  return fallback
 }
 
 // One boundary that is already on screen: signing in navigates in a
@@ -73,10 +117,12 @@ export default function App() {
   return (
     <ThemeProvider>
       <AuthProvider>
-        <ReleaseProvider>
-          <RouterProvider router={router} future={{ v7_startTransition: true }} />
-          <UpdateNotAppliedNotice />
-        </ReleaseProvider>
+        <NotesDeviceProvider>
+          <ReleaseProvider>
+            <RouterProvider router={router} future={{ v7_startTransition: true }} />
+            <UpdateNotAppliedNotice />
+          </ReleaseProvider>
+        </NotesDeviceProvider>
       </AuthProvider>
     </ThemeProvider>
   )

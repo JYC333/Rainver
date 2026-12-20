@@ -32,9 +32,10 @@ export async function directProjectConversationDefault(
   const option = (await listOptions(saved.runtime_profile_id)).find(candidate =>
     candidate.runtime_profile_id === saved.runtime_profile_id && candidate.usable !== false);
   if (!option) return null;
+  const advertised = option.session_config_options ?? [];
   return {
     option,
-    session_config: reconcileSavedSessionConfig(saved.session_config, option.session_config_options ?? []).selections,
+    session_config: reconcileSavedSessionConfig(saved.session_config, advertised).selections,
   };
 }
 

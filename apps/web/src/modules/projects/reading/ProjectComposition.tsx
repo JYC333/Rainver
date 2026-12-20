@@ -11,7 +11,7 @@ import {SpaceLink} from '../../../core/spaceNav'
 import {spacePath} from '../../../core/navigation'
 import {useReadingAction,useReadingResource} from './useReadingResource'
 import {ReadingFeedback} from './ReadingFeedback'
-import {topicTitle} from '../../sources/topics/topicTitle'
+import {isChannelTopic,topicTitle} from '../../sources/topics/topicTitle'
 import {TopicAnalysisPreview} from './TopicAnalysisPreview'
 import {TopicReadingStatus} from './TopicReadingStatus'
 import {TopicAnalysisReader} from './TopicAnalysisReader'
@@ -20,6 +20,11 @@ import {EditionDateNav} from './EditionDateNav'
 import {ReadingHistory} from './ReadingHistory'
 import {TopicAnalysisArchive} from './TopicAnalysisArchive'
 import {projectReaderHref} from '../../library/readingLinks'
+/** The calendar day (YYYY-MM-DD) of an instant in the reading's time zone. */
+function dayIn(iso:string,timeZone?:string|null){
+ try{return new Intl.DateTimeFormat('en-CA',{timeZone:timeZone||undefined,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(iso))}
+ catch{return iso.slice(0,10)}
+}
 export function ProjectComposition({space,project,goals}:{space:string;project:string;goals:SourceGoalDetail['goal'][]}){
  const {t}=useAppTranslation(),[params,setParams]=useSearchParams()
  const date=params.get('date')??undefined,archive=params.get('archive'),archivedBriefing=params.get('briefing')??undefined
@@ -46,6 +51,10 @@ export function ProjectComposition({space,project,goals}:{space:string;project:s
  const historical=!!version||!!archiveMode||!!date&&date!==data?.today
  const changeDate=(day:string)=>{const next=new URLSearchParams({tab:'overview',date:day});setParams(next)}
  const sections=composition?.sections??[]
+ // Channel topics are checked by their Source monitor, not by Reading rounds: their own last check decides whether
+ // "no check for this day" is true. A last check on or after the day means it may have been checked then.
+ const channelChecks=goals.filter(isChannelTopic).flatMap(g=>{const at=g.follow_state?.results.last_checked_at;return at?[{goal:g,at}]:[]})
+ const channelCheckedSince=data?channelChecks.filter(c=>dayIn(c.at,data.timezone)>=data.date):[]
  // Historical content never borrows today's rounds or today's unanalysed topics.
  const ids=!data||archiveMode?[]:historical?[...new Set([...sections.map(s=>s.goal_id),...data.rounds.map(r=>r.goal_id)])]:[...new Set([...sections.map(s=>s.goal_id),...(data?.rounds.filter(r=>goals.some(g=>g.id===r.goal_id)).map(r=>r.goal_id)??[]),...goals.filter(g=>g.status==='running').map(g=>g.id)])]
  return <section ref={focus.root} className="min-w-0" aria-label={t('projectReading.overview')}>
@@ -69,13 +78,14 @@ export function ProjectComposition({space,project,goals}:{space:string;project:s
    </div>}
    {!archiveMode&&!read.loading&&!read.error&&!composition&&!ids.length&&<Card className="space-y-3 p-5"><h2 className="font-semibold">{t(historical?'projectReading.missingEdition':goals.length?'projectReading.noComposition':'projectReading.noFollowing')}</h2><p className="text-sm text-muted-foreground">{t('projectReading.noCompositionHint')}</p><Button variant="outline" asChild><SpaceLink to={`/projects/${project}/sources?tab=following`}>{t('projectReading.following')}</SpaceLink></Button></Card>}
    {archiveMode&&archivedBriefing&&<TopicAnalysisArchive space={space} project={project} id={archivedBriefing}/>}
-   {!archiveMode&&!read.loading&&!read.error&&composition&&data?.rounds.length===0&&<p className="text-xs text-muted-foreground">{t('projectReading.noChecksToday')}</p>}
+   {!archiveMode&&!read.loading&&!read.error&&composition&&data?.rounds.length===0&&(channelCheckedSince.length===0?<p className="text-xs text-muted-foreground">{t('projectReading.noChecksToday')}</p>
+    :<div className="space-y-1 text-xs text-muted-foreground" data-channel-checks><p>{t('projectReading.channelChecks')}</p><ul className="list-disc pl-5">{channelCheckedSince.map(c=><li key={c.goal.id} className="break-words">{topicTitle(c.goal,t('topics.untitled'))} · {t('topics.lastChecked')}: {formatDateTime(c.at)}</li>)}</ul></div>)}
    {ids.length>3&&<nav aria-label={t('projectReading.topicNavigation')} className="flex flex-wrap gap-x-4 gap-y-2 border-b border-border pb-3 text-xs">{ids.map(id=>{const s=sections.find(s=>s.goal_id===id);return <a key={id} href={`#theme-${id}`} className="max-w-full break-words underline underline-offset-2">{s?.visibility==='withheld'?t('projectReading.withheld'):label(id)}</a>})}</nav>}
    <div className="divide-y divide-border">{ids.map(id=>{
     const s=sections.find(s=>s.goal_id===id),briefing=s?.visibility==='visible'&&s.briefing?.visibility!=='withheld'?s.briefing:null
     const round=data?.rounds.find(r=>r.goal_id===id)
     return <article key={id} id={`theme-${id}`} data-topic-overview tabIndex={-1} className="min-w-0 space-y-4 py-6 first:pt-0">
-     <header className="space-y-1"><h2 className="break-words text-base font-semibold">{s?.visibility==='withheld'?t('projectReading.withheld'):label(id)}</h2>{s&&<time dateTime={s.published_at} className="block text-xs text-muted-foreground">{t('projectReading.analysisPublished',{date:formatDateTime(s.published_at)})}</time>}</header>
+     <header className="space-y-1"><h2 className="break-words text-base font-semibold">{s?.visibility==='withheld'?t('projectReading.withheld'):label(id)}</h2>{s&&<time dateTime={s.published_at} className="block text-xs text-muted-foreground">{t('projectReading.analysisPublished',{date:formatDateTime(s.published_at)})}</time>}{(()=>{const g=goals.find(g=>g.id===id);if(!g||!isChannelTopic(g))return null;const at=g.follow_state?.results.last_checked_at;return <p className="text-xs text-muted-foreground" data-channel-last-check>{at?`${t('topics.lastChecked')}: ${formatDateTime(at)}`:t('topics.lastOutcome.never')}</p>})()}</header>
      {s?.visibility==='withheld'?<p className="text-sm text-muted-foreground">{t('projectReading.withheld')}</p>:<>
       {briefing&&<TopicAnalysisPreview briefing={briefing} reportHref={spacePath(space,reportHref(id))} evidenceHref={e=>spacePath(space,projectReaderHref(project,e.source_item_id,overviewHref,e.original_snapshot_id))}/>}
       <TopicReadingStatus reportPartial={briefing?!briefing.coverage.complete:false} round={round} hasReport={!!briefing} project={project} goal={id}/>

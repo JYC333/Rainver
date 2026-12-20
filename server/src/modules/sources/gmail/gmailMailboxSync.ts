@@ -5,7 +5,7 @@
  *
  * 1. **Claim** (short transaction; lock order person → owner mutex →
  *    connection `FOR SHARE` → sync row `FOR UPDATE`): only an active owner's
- *    active connection with at least one active monitor gets a lease
+ *    active connection that needs new mail (`gmailSyncWantedSql`) gets a lease
  *    (`lease_id`, 3 min). A live lease means another sync runs: this one ends
  *    (`busy`), and the pending request stays for the next. The claim consumes
  *    `sync_requested_at`; a push arriving later sets it again.
@@ -29,6 +29,12 @@
  * Google answering 404 for the cursor moves to `recovering`: the position is
  * read again first, then a bounded `after:` scan from the last success (≤ 7
  * days, ≤ one page); what does not fit is reported as `recovery_partial`.
+ * A scan the quota, the message bound or the time budget stops part-way is not
+ * finished: the position and the ids of its page still to read are persisted
+ * (`scan_history_id`, `scan_message_ids`), the cursor stays, and follow-ups
+ * read exactly the rest — nothing is listed twice, skipped or added to the
+ * bound. An application rule's own recovery scan keeps its rest the same way on
+ * the rule, and then takes turns with the mailbox's ordinary checks.
  * A sync that hits its message bound stops at the last fully processed
  * history record and asks for a follow-up sync instead of skipping mail; a
  * bound inside one record persists that record's progress (sorted ids) beside
@@ -37,13 +43,21 @@
  * `active_since` with the claim, so a pause and resume during the sync neither
  * reminds from the old batch nor skips what the new version has not checked.
  *
+ * Too little quota for any progress, or a wait Google asked for (by whichever
+ * request of the account), puts the sync off before its first send: the floor
+ * below holds until then, the request mark stays, and no failure is counted.
+ * The same goes for a quota another reader used up meanwhile; whatever was read
+ * before that is settled.
+ *
  * A failure keeps the cursor and sets the durable retry floor
  * (`retry_not_before`: backoff, or the quota / Google retry time) that every
  * wake-up honours (`gmailSyncRequests.ts`); a failure of a sync a reconnect
  * superseded (new generation) only drops its lease. The `users.watch` renewal
  * runs after the increment is committed, with its own deadline, and records
  * its own outcome and retry time (Google's Retry-After kept, its timeout
- * `gmail_watch_timeout`); only lost authority in it fails the sync.
+ * `gmail_watch_timeout`); only lost authority in it fails the sync, and only a
+ * wait Google asked for, which its answer put on the whole account, also holds
+ * the next increment.
  * Reauth / disconnect / lost membership pause the connection's sync with the
  * cursor kept; a reconnect of the same account resumes from it (or recovers).
  */
@@ -55,7 +69,7 @@ import { lockActivePerson } from "../../access/activePerson.js";
 import { OperationalAlertService } from "../../notifications/operationalAlerts.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { createSourceRequestBroker, SourceRequestError, type SourceRequestBroker } from "../sourceRequestBroker.js";
-import { admitSourceRequestGroups, coolDownSourceRequests, sourceQuotaGroup } from "../sourceRequestQuota.js";
+import { admitSourceRequestGroups, coolDownSourceRequests } from "../sourceRequestQuota.js";
 import type { OutboundGuard } from "../outboundUrlSafety.js";
 import { GMAIL_AGENT_EXCLUDED_LABELS } from "./gmailAgentReadContract.js";
 import { lockGmailOwner, type GmailConnectionRow } from "./gmailConnections.js";
@@ -63,21 +77,20 @@ import { GMAIL_ACCOUNT_QUOTA, GMAIL_OWNER_QUOTA, gmailQuotaGroups } from "./gmai
 import { gmailPageRunner, gmailPageScope, withGmailReadTransaction, type GmailPageScope } from "./gmailReadDeadline.js";
 import { GmailReadError } from "./gmailReadErrors.js";
 import { GmailTokenError, resolveGmailAccessToken } from "./gmailTokenRefresh.js";
+import { recordGmailConnectionFault, resolveSelfHealedGmailFaults } from "./gmailConnectionFaults.js";
 import { gmailId, headerValue } from "./gmailMessageText.js";
 import { gmailMonitorMatches, parseGmailMonitorCriteria } from "./gmailMonitorCriteria.js";
 import {
-  createGmailSyncBudget, GMAIL_SYNC_LIMITS, gmailHistoryUrl, gmailMessageMetadataUrl, gmailProfileUrl, gmailRecoveryListUrl,
+  createGmailSyncBudget, GMAIL_SYNC_LIMITS, gmailCatchUpListUrl, gmailHistoryUrl, gmailMessageMetadataUrl, gmailProfileUrl, gmailRecoveryListUrl,
   gmailSyncRequestPolicy, historyIdGreater, isHistoryId,
 } from "./gmailSyncContract.js";
+import {
+  GMAIL_SYNC_QUOTA, gmailCheckIntervalMs, gmailIdleIntervalMs, gmailMessageAllowance, gmailNextCheck, gmailPushState, gmailSyncAllowance, gmailSyncPeersSql,
+  gmailSyncBackoffMs, gmailSyncDeferral, gmailSyncQuotaKey, gmailWatchDue, type GmailPushEvidence, type GmailQuotaHold,
+} from "./gmailSyncPace.js";
+import { gmailSyncPollWantedSql } from "./gmailSyncRequests.js";
 import { startGmailWatch } from "./gmailWatch.js";
 import type { GmailMonitorCriteria } from "@rainver/protocol";
-
-/**
- * A sync-only window inside the account quota (60/min, 2000/day): one full
- * sync (≤ 50 sends incl. watch) fits a minute, and background sync never takes
- * the owner's whole minute or day. A follow-up beyond it waits for the window.
- */
-export const GMAIL_SYNC_QUOTA = Object.freeze([{ window: "minute", limit: 50 }, { window: "day", limit: 1500 }] as const);
 
 let guardOverride: OutboundGuard | undefined;
 /** Tests inject a DNS-stubbed guard; production uses the strict instance guard. */
@@ -95,7 +108,7 @@ export type GmailSyncOutcome =
   | { status: "busy" | "idle" | "inactive" | "gone" | "superseded" | "waiting" }
   | { status: "failed"; code: string };
 
-interface SyncRow {
+interface SyncRow extends GmailPushEvidence {
   gmail_connection_id: string;
   space_id: string;
   owner_user_id: string;
@@ -107,12 +120,15 @@ interface SyncRow {
   lease_until: string | Date | null;
   last_success_at: string | Date | null;
   sync_requested_at: string | Date | null;
-  watch_expires_at: string | Date | null;
   failure_count: number;
   record_history_id: string | null;
   record_offset: number;
   retry_not_before: string | Date | null;
-  watch_error_code: string | null;
+  quota_hold: GmailQuotaHold | null;
+  last_attempt_at: string | Date | null;
+  last_push_published_at: string | Date | null;
+  scan_history_id: string | null;
+  scan_message_ids: unknown;
   watch_retry_at: string | Date | null;
   watch_failure_count: number;
   now: string;
@@ -143,21 +159,34 @@ interface Claim {
   lastSuccessMs: number | null;
   /** In-record progress the previous sync left: messages of this record (sorted ids) already checked. */
   record: { historyId: string; offset: number } | null;
+  /** The rest of an unfinished dated scan: the mailbox position read before it, and the message ids still to read. */
+  scan: { historyId: string; messageIds: string[] } | null;
   /** The request mark this claim consumed; a failed sync puts it back. */
   consumedRequestAt: string | null;
   renewWatch: boolean;
+  /** How many messages this sync may read: the per-sync bound, or what the minute's quota still allows. */
+  messageLimit: number;
   nowMs: number;
   rules: ClaimedRule[];
   automations: ClaimedAutomation[];
-  applicationRecovery: { automation: ClaimedAutomation; afterMs: number } | null;
+  /** `catchUp`: the rule's daily catch-up check (`gmailApplicationCatchUp.ts`), listing several pages and skipping recorded mail. */
+  applicationRecovery: { automation: ClaimedAutomation; afterMs: number; messageIds: string[] | null; catchUp: boolean } | null;
+  /** An unfinished application recovery waits while this sync is the mailbox's own check. */
+  recoveryWaiting: boolean;
 }
 
 /** Codes that mean this sync lost its authority (not Google load): never swallowed by the watch step. */
-const AUTHORITY_CODES: ReadonlySet<string> = new Set(["gmail_authority_revoked", "gmail_connection_changed", "gmail_sync_superseded", "gmail_reauth_required", "gmail_not_configured"]);
-const backoffMs = (failures: number) => Math.min(60_000 * 2 ** Math.min(failures, 9), 6 * 60 * 60_000);
+const AUTHORITY_CODES: ReadonlySet<string> = new Set(["gmail_authority_revoked", "gmail_connection_changed", "gmail_sync_superseded", "gmail_reauth_required", "gmail_not_configured",
+  "gmail_credential_unreadable", "gmail_oauth_client_rejected"]);
+const backoffMs = gmailSyncBackoffMs;
 
 const ms = (value: string | Date | null) => value === null ? null : new Date(value).getTime();
 const iso = (value: number) => new Date(value).toISOString();
+const isoOrNull = (value: number | null) => value === null ? null : iso(value);
+/** The stored rest of a scan; only well-formed ids are ever read. */
+const storedIds = (value: unknown): string[] | null => Array.isArray(value) ? value.map(gmailId).filter((id): id is string => id !== null) : null;
+/** This account's own quota ran out before a send (another sync or the owner's reads used it meanwhile): nothing was sent. */
+const quotaEnded = (error: unknown) => error instanceof GmailSyncError && error.code === "gmail_quota_exhausted";
 
 /** Person → owner mutex → connection → sync row: the one order every Gmail monitor writer uses. */
 async function lockSync(db: Queryable, connectionId: string, mode: "UPDATE" | "SHARE"): Promise<{ row: SyncRow; connection: GmailConnectionRow | null; personActive: boolean } | null> {
@@ -176,13 +205,16 @@ async function lockSync(db: Queryable, connectionId: string, mode: "UPDATE" | "S
   return { row, connection, personActive };
 }
 
-/**
- * The next scheduled check. Only a current, healthy watch (no renewal error)
- * earns the long catch-up interval, and never past the watch's expiry.
- */
-function nextPollMs(config: ServerConfig, watch: { expiresMs: number | null; errorCode: string | null }, nowMs: number): number {
-  const healthy = config.gmailPush !== null && watch.expiresMs !== null && watch.expiresMs > nowMs && watch.errorCode === null;
-  return healthy ? Math.min(nowMs + GMAIL_SYNC_LIMITS.pushedPollIntervalMs, watch.expiresMs!) : nowMs + GMAIL_SYNC_LIMITS.pollIntervalMs;
+/** The next scheduled check, and the floor the day's or minute's quota or Google's own wait puts under every wake-up (`gmailSyncPace.ts`). */
+async function nextCheck(config: ServerConfig, db: Queryable, current: Pick<Claim, "googleSubject" | "ownerUserId" | "connectionId">, input: { evidence: GmailPushEvidence; more: boolean; nowMs: number }) {
+  const { n: peers, poll } = (await db.query<{ n: number; poll: boolean }>(`SELECT ${gmailSyncPeersSql("$1")} AS n,${gmailSyncPollWantedSql("$2")} AS poll`,
+    [current.googleSubject, current.connectionId])).rows[0] ?? { n: 1, poll: true };
+  const push = gmailPushState(config.gmailPush !== null, input.evidence, input.nowMs);
+  // Only daily checks want this mailbox: no frequent check, only what keeps its push working (pushes and daily checks wake it).
+  return gmailNextCheck({
+    intervalMs: poll ? gmailCheckIntervalMs(push === "confirmed", peers) : gmailIdleIntervalMs(push), peers: Math.max(1, peers),
+    allowance: await gmailSyncAllowance(db, current, input.nowMs), more: input.more, nowMs: input.nowMs,
+  });
 }
 
 async function claim(config: ServerConfig, db: Queryable, connectionId: string): Promise<Claim | Exclude<GmailSyncOutcome, { status: "synced" | "failed" }>> {
@@ -199,21 +231,25 @@ async function claim(config: ServerConfig, db: Queryable, connectionId: string):
     await db.query(
       `UPDATE gmail_mailbox_sync_states SET lease_id=NULL,lease_until=NULL,sync_requested_at=NULL,last_error_code=$2,
               next_poll_at=$3,updated_at=$4 WHERE gmail_connection_id=$1`,
-      [connectionId, code, iso(nowMs + GMAIL_SYNC_LIMITS.pushedPollIntervalMs), iso(nowMs)]);
+      [connectionId, code, iso(nowMs + GMAIL_SYNC_LIMITS.maxPollIntervalMs), iso(nowMs)]);
     return { status } as const;
   };
   if (!connection) return { status: "gone" };
   if (!personActive) return park("gmail_authority_revoked", "inactive");
   if (connection.status !== "active") return park(connection.status === "reauth_required" ? "gmail_reauth_required" : "gmail_connection_inactive", "inactive");
-  if (!config.gmailOAuth) return park("gmail_not_configured", "inactive");
+  if (!config.gmailOAuth) {
+    // This instance's own configuration, not the owner's authorization: kept in the connection's fault history.
+    await recordGmailConnectionFault(db, [connectionId], { faultClass: "configuration_unavailable", code: "gmail_not_configured", source: "mailbox_check" });
+    return park("gmail_not_configured", "inactive");
+  }
   const rules = (await db.query<{ id: string; criteria: unknown; active_since: string | Date; version: string }>(
     `SELECT id,criteria,active_since,active_since::text AS version FROM gmail_monitor_rules WHERE gmail_connection_id=$1 AND status='active' ORDER BY created_at,id`,
     [connectionId])).rows.flatMap((rule) => {
     const criteria = parseGmailMonitorCriteria(rule.criteria);
     return criteria ? [{ id: rule.id, version: rule.version, criteria, activeSinceMs: ms(rule.active_since)! }] : [];
   });
-  const automationRows = (await db.query<{ id: string; covered_until: string | Date; version: string; sent_from: string | null; mail_recovery_after: string | Date | null }>(
-    `SELECT d.id,d.covered_until,d.proposal_id || '/' || d.covered_until::text AS version,d.runtime_binding->>'sent_from' AS sent_from,d.mail_recovery_after
+  const automationRows = (await db.query<{ id: string; covered_until: string | Date; version: string; sent_from: string | null; mail_recovery_after: string | Date | null; mail_recovery_message_ids: unknown; updated_at: string | Date; catch_up_started_at: string | Date | null }>(
+    `SELECT d.id,d.covered_until,d.proposal_id || '/' || d.covered_until::text AS version,d.runtime_binding->>'sent_from' AS sent_from,d.mail_recovery_after,d.mail_recovery_message_ids,d.updated_at,d.catch_up_started_at
        FROM gmail_digests d
        JOIN plugin_data_grants g ON g.id=d.grant_id AND g.status='active' AND g.connection_id=d.gmail_connection_id AND g.connection_generation=$2
       WHERE d.gmail_connection_id=$1 AND d.kind='application' AND d.status='active' ORDER BY d.created_at,d.id`,
@@ -221,25 +257,43 @@ async function claim(config: ServerConfig, db: Queryable, connectionId: string):
   const automationOf = (row: typeof automationRows[number]): ClaimedAutomation => ({ id: row.id, version: row.version,
     activeSinceMs: ms(row.covered_until)!, sentFromMs: ms(row.sent_from) });
   const automations = automationRows.map(automationOf);
-  const recovery = automationRows.find((row) => row.mail_recovery_after !== null);
   if (!rules.length && !automations.length) return park(null, "idle");
+  const recoveryRow = automationRows.find((row) => row.mail_recovery_after !== null);
+  const recoveryIds = storedIds(recoveryRow?.mail_recovery_message_ids);
+  // A recovery in parts takes turns with the mailbox's own checks, so neither holds the other up: when the last attempt was
+  // one of its parts (which wrote the rule afterwards), this one is an ordinary check.
+  // A daily catch-up check first lets the mailbox's own check catch up from its cursor, so the scan finds that mail in the
+  // ledger and reads only what the cursor missed.
+  const catchUpStarted = ms(recoveryRow?.catch_up_started_at ?? null);
+  const catchUpBehind = catchUpStarted !== null && recoveryIds === null && (ms(row.last_success_at) ?? 0) < catchUpStarted;
+  const recoveryWaiting = catchUpBehind || (recoveryIds !== null && ms(recoveryRow!.updated_at)! >= (ms(row.last_attempt_at) ?? 0));
+  const recovery = recoveryWaiting ? undefined : recoveryRow;
+  const scanIds = row.state === "ok" || row.scan_history_id === null ? null : storedIds(row.scan_message_ids);
+  const scan = scanIds === null ? null : { historyId: row.scan_history_id!, messageIds: scanIds };
+  const renewWatch = gmailWatchDue(config.gmailPush !== null, row, nowMs);
+  // The requests beside the message reads: one listing; the position and one listing; or the history pages.
+  const opening = recovery ? recoveryIds ? 0 : recovery.catch_up_started_at !== null ? GMAIL_SYNC_LIMITS.catchUpPagesPerCheck : 1 : row.state === "ok" ? 1 : scan ? 0 : 2;
+  const allowance = await gmailSyncAllowance(db, { googleSubject: connection.google_subject, ownerUserId: row.owner_user_id }, nowMs);
+  const deferral = gmailSyncDeferral(allowance, opening + 1);
+  if (deferral) {
+    await db.query(`UPDATE gmail_mailbox_sync_states SET retry_not_before=$2,quota_hold=$3,updated_at=$4 WHERE gmail_connection_id=$1`,
+      [connectionId, iso(deferral.untilMs), deferral.hold, iso(nowMs)]);
+    return { status: "waiting" };
+  }
   const leaseId = randomUUID();
   await db.query(
     `UPDATE gmail_mailbox_sync_states SET lease_id=$2,lease_until=$3,last_attempt_at=$4,sync_requested_at=NULL,updated_at=$4 WHERE gmail_connection_id=$1`,
     [connectionId, leaseId, iso(nowMs + GMAIL_SYNC_LIMITS.leaseMs), iso(nowMs)]);
-  const watchExpires = ms(row.watch_expires_at);
-  const watchRetry = ms(row.watch_retry_at);
   return {
     leaseId, connectionId, spaceId: row.space_id, ownerUserId: row.owner_user_id, generation: connection.generation,
     googleSubject: connection.google_subject, state: row.state, historyId: row.history_id,
     recoveryAfterMs: ms(row.recovery_after), lastSuccessMs: ms(row.last_success_at),
     record: row.state === "ok" && row.record_history_id !== null && row.record_offset > 0 ? { historyId: row.record_history_id, offset: row.record_offset } : null,
     consumedRequestAt: row.sync_requested_at === null ? null : new Date(row.sync_requested_at).toISOString(),
-    // Renew when none is current, when it nears expiry, or after a failed renewal — but not before that failure's retry time.
-    renewWatch: config.gmailPush !== null && (watchRetry === null || watchRetry <= nowMs)
-      && (watchExpires === null || watchExpires - nowMs < GMAIL_SYNC_LIMITS.watchRenewBeforeMs || row.watch_error_code !== null),
-    nowMs, rules, automations,
-    applicationRecovery: recovery ? { automation: automationOf(recovery), afterMs: ms(recovery.mail_recovery_after)! } : null,
+    scan, renewWatch,
+    messageLimit: gmailMessageAllowance(allowance, recovery ? opening : (row.state === "ok" ? GMAIL_SYNC_LIMITS.historyPagesPerSync : opening) + (renewWatch ? 1 : 0)),
+    nowMs, rules, automations, recoveryWaiting,
+    applicationRecovery: recovery ? { automation: automationOf(recovery), afterMs: ms(recovery.mail_recovery_after)!, messageIds: recoveryIds, catchUp: recovery.catch_up_started_at !== null } : null,
   };
 }
 
@@ -267,10 +321,15 @@ interface Fetched {
   more: boolean;
   /** In-record progress to persist: the record after the cursor that this sync only partly checked. */
   record: { historyId: string; offset: number } | null;
+  /** What an unfinished dated scan still has to read. */
+  scan: Claim["scan"];
   matches: { ruleId: string; messageId: string }[];
   /** New inbox messages for the claimed application-update automations (ids and receipt times only). */
   mailItems: { digestId: string; messageId: string; receivedMs: number }[];
-  applicationRecovery?: { automation: ClaimedAutomation; partial: boolean };
+  /** `partial`: the scan's one page or its age bound left mail out; null when an earlier part already said so. */
+  applicationRecovery?: { automation: ClaimedAutomation; partial: boolean | null; rest: string[] };
+  /** Receipt time of the newest inbox message this sync read from the mailbox history. */
+  latestArrivalMs: number | null;
 }
 
 /** What the `users.watch` step did, recorded apart from the sync result. */
@@ -288,7 +347,7 @@ function transport(config: ServerConfig, scope: GmailPageScope, current: Claim) 
     }
   };
   const keys = gmailQuotaGroups({ googleSubject: current.googleSubject, ownerUserId: current.ownerUserId });
-  const syncKey = sourceQuotaGroup(`gmail:sync:${current.googleSubject}`, "gmail-sync");
+  const syncKey = gmailSyncQuotaKey(current.googleSubject);
   const quotaGroups = [{ key: keys.account, windows: GMAIL_ACCOUNT_QUOTA }, { key: keys.owner, windows: GMAIL_OWNER_QUOTA }, { key: syncKey, windows: GMAIL_SYNC_QUOTA }];
   const tokenSnapshot = { connectionId: current.connectionId, ownerUserId: current.ownerUserId, spaceId: current.spaceId, generation: current.generation };
   const bearer = async () => {
@@ -297,7 +356,11 @@ function transport(config: ServerConfig, scope: GmailPageScope, current: Claim) 
         refusal ??= new GmailSyncError(error.code === "gmail_authority_revoked" ? "gmail_authority_revoked"
           : error.code === "gmail_reauth_required" ? "gmail_reauth_required"
           : error.code === "gmail_connection_changed" ? "gmail_connection_changed"
-          : error.code === "gmail_not_configured" ? "gmail_not_configured" : "gmail_refresh_unavailable");
+          : error.code === "gmail_not_configured" ? "gmail_not_configured"
+          // The key that opens the stored credential is missing or another one, or Google refuses this instance's OAuth
+          // client: not the mailbox, and not the owner's to fix.
+          : error.code === "gmail_credential_unreadable" ? "gmail_credential_unreadable"
+          : error.code === "gmail_oauth_client_rejected" ? "gmail_oauth_client_rejected" : "gmail_refresh_unavailable");
       }
       throw error;
     }
@@ -331,6 +394,14 @@ function transport(config: ServerConfig, scope: GmailPageScope, current: Claim) 
   return {
     // Keep a full physical-send deadline and time to persist the exact cursor.
     canContinue: () => scope.deadlineAt - Date.now() > GMAIL_SYNC_LIMITS.perSendDeadlineMs + 5_000,
+    /** Of `ids` (in order), those not yet in automation `digestId`'s ledger: a daily catch-up check reads only these. */
+    async unrecorded(digestId: string, ids: string[]): Promise<string[]> {
+      if (!ids.length) return ids;
+      return run(async (tx) => (await tx.query<{ id: string }>(
+        `SELECT listed.id FROM unnest($2::varchar[]) WITH ORDINALITY AS listed(id,position)
+          WHERE NOT EXISTS (SELECT 1 FROM gmail_digest_mail_items i WHERE i.digest_id=$1 AND i.google_message_id=listed.id)
+          ORDER BY listed.position`, [digestId, ids])).rows.map((row) => row.id));
+    },
     async get(url: string): Promise<{ kind: "ok"; json: Record<string, unknown> } | { kind: "not_found" }> {
       sequence += 1;
       let response;
@@ -405,6 +476,7 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
   const recovery = current.applicationRecovery;
   const rules = recovery ? [] : current.rules;
   const automations = recovery ? [recovery.automation] : current.automations;
+  let latestArrivalMs: number | null = null;
   const readMetadata = async (messageId: string) => {
     const response = await io.get(gmailMessageMetadataUrl(messageId));
     seen.add(messageId);
@@ -412,6 +484,7 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
     const message = response.json;
     const labelIds = list(message.labelIds).filter((label): label is string => typeof label === "string");
     const receivedMs = typeof message.internalDate === "string" && /^[0-9]{1,16}$/.test(message.internalDate) ? Number(message.internalDate) : null;
+    if (receivedMs !== null && labelIds.includes("INBOX")) latestArrivalMs = Math.max(latestArrivalMs ?? 0, receivedMs);
     const headers = obj(message.payload).headers;
     const header = { from: headerValue(headers, "From"), subject: headerValue(headers, "Subject"), labelIds };
     for (const rule of rules) {
@@ -425,28 +498,49 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
       }
     }
   };
-  const scanRecentMail = async (wanted: number) => {
-    const floor = current.nowMs - GMAIL_SYNC_LIMITS.recoveryMaxDays * 86_400_000;
-    const after = Math.max(wanted, floor);
-    // Gmail's after: has second granularity. Per-rule receipt time and the
-    // mail ledger absorb the overlap.
-    const page = await io.get(gmailRecoveryListUrl({ afterEpochSeconds: Math.floor(after / 1000) - 1 }));
-    if (page.kind === "not_found") throw new GmailSyncError("gmail_upstream_error");
-    for (const message of list(page.json.messages)) {
-      const id = gmailId(obj(message).id);
-      if (!id || seen.has(id)) continue;
-      if (seen.size >= GMAIL_SYNC_LIMITS.messagesPerSync || seen.size > 0 && !io.canContinue()) return { from: after, partial: true };
-      await readMetadata(id);
+  /**
+   * One dated listing, made once (`pending`: its rest from an earlier part) and read as far as the bound, time and quota
+   * allow: one page, or for a daily catch-up check (`catchUpOf`: its automation) up to `catchUpPagesPerCheck` pages whose
+   * messages already in that automation's ledger are not read again.
+   */
+  const scanRecentMail = async (wanted: number, pending: string[] | null, catchUpOf: string | null = null): Promise<{ partial: boolean | null; rest: string[] }> => {
+    let ids = pending, partial: boolean | null = null;
+    if (!ids) {
+      const after = Math.max(wanted, current.nowMs - GMAIL_SYNC_LIMITS.recoveryMaxDays * 86_400_000);
+      // Gmail's after: has second granularity. Per-rule receipt time and the
+      // mail ledger absorb the overlap.
+      const afterEpochSeconds = Math.floor(after / 1000) - 1;
+      const listed: string[] = [];
+      let token: string | null = null, pages = 0;
+      for (;;) {
+        const page = await io.get(catchUpOf ? gmailCatchUpListUrl({ afterEpochSeconds, pageToken: token }) : gmailRecoveryListUrl({ afterEpochSeconds }));
+        if (page.kind === "not_found") throw new GmailSyncError("gmail_upstream_error");
+        listed.push(...list(page.json.messages).map((message) => gmailId(obj(message).id)).filter((id): id is string => id !== null));
+        pages += 1;
+        token = typeof page.json.nextPageToken === "string" ? page.json.nextPageToken : null;
+        if (!catchUpOf || token === null || pages >= GMAIL_SYNC_LIMITS.catchUpPagesPerCheck || !io.canContinue()) break;
+      }
+      ids = [...new Set(listed)];
+      if (catchUpOf) ids = await io.unrecorded(catchUpOf, ids);
+      partial = after > wanted || token !== null;
     }
-    return { from: after, partial: typeof page.json.nextPageToken === "string" };
+    let read = 0;
+    for (; read < ids.length; read += 1) {
+      if (seen.size >= current.messageLimit || seen.size > 0 && !io.canContinue()) break;
+      try { await readMetadata(ids[read]!); } catch (error) {
+        if (!quotaEnded(error) || pending && read === 0) throw error;
+        break;
+      }
+    }
+    return { partial, rest: ids.slice(read) };
   };
   if (recovery) {
-    const scan = await scanRecentMail(recovery.afterMs);
+    const scan = await scanRecentMail(recovery.afterMs, recovery.messageIds, recovery.catchUp ? recovery.automation.id : null);
     return { nextState: current.state, historyId: current.historyId, recoveryAfterMs: current.recoveryAfterMs,
-      recoveryPartial: null, more: true, record: current.record, matches, mailItems,
-      applicationRecovery: { automation: recovery.automation, partial: scan.partial || scan.from > recovery.afterMs } };
+      recoveryPartial: null, more: true, record: current.record, scan: current.scan, matches, mailItems, latestArrivalMs: null,
+      applicationRecovery: { automation: recovery.automation, ...scan } };
   }
-  let fetched: Omit<Fetched, "matches" | "mailItems">;
+  let fetched: Omit<Fetched, "matches" | "mailItems" | "latestArrivalMs">;
   if (current.state === "ok" && current.historyId) {
     let token: string | null = null;
     let pages = 0;
@@ -455,8 +549,13 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
     let expired = false;
     let final: string = current.historyId;
     let record: Fetched["record"] = null;
+    const progressed = () => seen.size > 0 || historyIdGreater(lastSafe, current.historyId!);
     for (;;) {
-      const page = await io.get(gmailHistoryUrl({ startHistoryId: current.historyId, pageToken: token }));
+      let page: Awaited<ReturnType<typeof io.get>>;
+      try { page = await io.get(gmailHistoryUrl({ startHistoryId: current.historyId, pageToken: token })); } catch (error) {
+        if (!quotaEnded(error) || !progressed()) throw error;
+        more = true; final = lastSafe; break;
+      }
       if (page.kind === "not_found") { expired = true; break; }
       let stopped = false;
       for (const entry of list(page.json.history)) {
@@ -468,8 +567,11 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
         for (; position < ids.length; position += 1) {
           const id = ids[position]!;
           if (seen.has(id)) continue;
-          if (seen.size >= GMAIL_SYNC_LIMITS.messagesPerSync || seen.size > 0 && !io.canContinue()) break;
-          await readMetadata(id);
+          if (seen.size >= current.messageLimit || seen.size > 0 && !io.canContinue()) break;
+          try { await readMetadata(id); } catch (error) {
+            if (!quotaEnded(error) || !progressed()) throw error;
+            break;
+          }
         }
         if (position < ids.length) {
           // The bound falls inside this record: the cursor stays before it and the record's progress is
@@ -495,39 +597,48 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
       // oldest still-active monitor was accepted; the scan bound applies later.
       const oldest = oldestActiveSince(current);
       const from = Math.max(oldest, (current.lastSuccessMs ?? current.nowMs) - 10 * 60_000);
-      return { nextState: "recovering", historyId: current.historyId, recoveryAfterMs: from, recoveryPartial: null, more: true, record: null, matches: [], mailItems: [] };
+      return { nextState: "recovering", historyId: current.historyId, recoveryAfterMs: from, recoveryPartial: null, more: true, record: null, scan: null, matches: [], mailItems: [], latestArrivalMs: null };
     }
-    fetched = { nextState: "ok", historyId: final, recoveryAfterMs: null, recoveryPartial: null, more, record };
+    fetched = { nextState: "ok", historyId: final, recoveryAfterMs: null, recoveryPartial: null, more, record, scan: null };
   } else {
-    // Baseline or recovery: the position first, so mail arriving during the scan is history the next sync reads.
-    const profile = await io.get(gmailProfileUrl());
-    if (profile.kind === "not_found" || !isHistoryId(profile.json.historyId)) throw new GmailSyncError("gmail_upstream_error");
-    const oldest = oldestActiveSince(current);
-    const wanted = current.state === "recovering" && current.recoveryAfterMs !== null ? current.recoveryAfterMs : oldest;
-    const scan = await scanRecentMail(wanted);
-    const position = profile.json.historyId as string;
-    fetched = {
+    // Baseline or recovery: the position first, so mail arriving during the scan is history the next sync reads. A scan in
+    // parts keeps the position its first part read.
+    let position = current.scan?.historyId ?? null;
+    if (position === null) {
+      const profile = await io.get(gmailProfileUrl());
+      if (profile.kind === "not_found" || !isHistoryId(profile.json.historyId)) throw new GmailSyncError("gmail_upstream_error");
+      position = profile.json.historyId;
+    }
+    const wanted = current.state === "recovering" && current.recoveryAfterMs !== null ? current.recoveryAfterMs : oldestActiveSince(current);
+    const { partial, rest } = await scanRecentMail(wanted, current.scan?.messageIds ?? null);
+    fetched = rest.length ? {
+      nextState: current.state, historyId: null, recoveryAfterMs: current.recoveryAfterMs, recoveryPartial: partial, more: true, record: null,
+      scan: { historyId: position, messageIds: rest },
+    } : {
       nextState: "ok",
       historyId: current.historyId && !historyIdGreater(position, current.historyId) ? current.historyId : position,
       recoveryAfterMs: null,
-      recoveryPartial: scan.partial || scan.from > wanted,
-      more: false,
-      record: null,
+      recoveryPartial: partial,
+      // The position of a scan in parts is that of its first part: what arrived since is checked at once.
+      more: current.scan !== null,
+      record: null, scan: null,
     };
   }
-  return { ...fetched, matches, mailItems };
+  // Only mail read from the history cursor was new since the last check; a dated scan also returns older mail.
+  return { ...fetched, matches, mailItems, latestArrivalMs: current.state === "ok" ? latestArrivalMs : null };
 }
 
 /**
- * Settle the increment. `keepLease` (a watch renewal follows) keeps this
- * sync's lease, refreshed, so the renewal's per-send recheck still holds and
- * its outcome is settled under the same lease; the increment itself is
- * committed now and never waits for the renewal.
+ * Settle the increment. When a watch call follows (`renewWatch`: due at the
+ * claim, or because this sync found mail whose push never came), this sync's
+ * lease is kept, refreshed, so the call's per-send recheck still holds and its
+ * outcome is settled under the same lease; the increment itself is committed
+ * now and never waits for it.
  */
-async function settle(config: ServerConfig, db: Queryable, current: Claim, fetchedResult: Fetched, keepLease: boolean): Promise<GmailSyncOutcome> {
+async function settle(config: ServerConfig, db: Queryable, current: Claim, fetchedResult: Fetched): Promise<{ outcome: GmailSyncOutcome; renewWatch: boolean }> {
   let fetched = fetchedResult;
   const locked = await lockSync(db, current.connectionId, "UPDATE");
-  if (!locked || locked.row.lease_id !== current.leaseId) return { status: "superseded" };
+  if (!locked || locked.row.lease_id !== current.leaseId) return { outcome: { status: "superseded" }, renewWatch: false };
   const nowMs = ms(locked.row.now)!;
   // Lost authority is a failure of this sync (recorded by `settleFailure` with its code), never a settle.
   if (!locked.personActive) throw new GmailSyncError("gmail_authority_revoked");
@@ -564,6 +675,7 @@ async function settle(config: ServerConfig, db: Queryable, current: Claim, fetch
     }
   }
   const automationVersion = new Map(current.automations.map((automation) => [automation.id, automation.version]));
+  let recordedMail = 0;
   if (fetched.mailItems.length) {
     // Only an automation still active in the version this sync checked records mail: one resumed or
     // reconfirmed meanwhile has a new `covered_until`. The primary key records each message once.
@@ -582,23 +694,32 @@ async function settle(config: ServerConfig, db: Queryable, current: Claim, fetch
         fetched.mailItems.map((item) => iso(item.receivedMs)), fetched.mailItems.map((item) => automationVersion.get(item.digestId)!),
         current.connectionId, locked.row.now, current.generation])).rows[0];
     newMatches += inserted?.n ?? 0;
+    recordedMail = inserted?.n ?? 0;
   }
   if (fetched.applicationRecovery) {
-    const { automation, partial } = fetched.applicationRecovery;
-    await db.query(`UPDATE gmail_digests d SET mail_recovery_after=NULL,mail_recovery_partial=$3,updated_at=$4
+    const { automation, partial, rest } = fetched.applicationRecovery;
+    // A daily catch-up check keeps its own count and bound (`catch_up_*`); once done its window's end is where the next starts.
+    await db.query(`UPDATE gmail_digests d SET mail_recovery_after=CASE WHEN $7::jsonb IS NULL THEN NULL ELSE d.mail_recovery_after END,
+        mail_recovery_message_ids=$7::jsonb,
+        mail_recovery_partial=CASE WHEN d.catch_up_started_at IS NULL THEN d.mail_recovery_partial OR $3 ELSE d.mail_recovery_partial END,
+        catch_up_partial=CASE WHEN d.catch_up_started_at IS NULL THEN d.catch_up_partial ELSE d.catch_up_partial OR $3 END,
+        catch_up_last_found=CASE WHEN d.catch_up_started_at IS NULL THEN d.catch_up_last_found ELSE d.catch_up_last_found+$8 END,
+        catch_up_checked_until=CASE WHEN d.catch_up_started_at IS NOT NULL AND $7::jsonb IS NULL THEN d.catch_up_started_at ELSE d.catch_up_checked_until END,
+        catch_up_last_at=CASE WHEN d.catch_up_started_at IS NOT NULL AND $7::jsonb IS NULL THEN $4::timestamptz ELSE d.catch_up_last_at END,
+        catch_up_started_at=CASE WHEN $7::jsonb IS NULL THEN NULL ELSE d.catch_up_started_at END,updated_at=$4
       WHERE d.id=$1 AND d.status='active' AND d.mail_recovery_after IS NOT NULL
         AND (d.proposal_id || '/' || d.covered_until::text)=$2
         AND EXISTS (SELECT 1 FROM plugin_data_grants g WHERE g.id=d.grant_id AND g.status='active'
           AND g.connection_id=$5 AND g.connection_generation=$6)`,
-    [automation.id, automation.version, partial, locked.row.now, current.connectionId, current.generation]);
+    [automation.id, automation.version, partial === true, locked.row.now, current.connectionId, current.generation, rest.length ? JSON.stringify(rest) : null, recordedMail]);
     // A dated scan restores only this rule. Keep the mailbox's history and
     // in-record progress for every other rule, then request the regular sync.
-    await db.query(`UPDATE gmail_mailbox_sync_states SET sync_requested_at=$2,
-      lease_id=CASE WHEN $3 THEN lease_id ELSE NULL END,
-      lease_until=CASE WHEN $3 THEN $4::timestamptz ELSE NULL END,
-      retry_not_before=NULL,failure_count=0,updated_at=$2 WHERE gmail_connection_id=$1`,
-    [current.connectionId, locked.row.now, keepLease, iso(nowMs + GMAIL_SYNC_LIMITS.leaseMs)]);
-    return { status: "synced", newMatches, more: true, applicationRecoveryCompleted: true };
+    // Recovery is followed by a regular sync, which also calls the watch if due.
+    const next = await nextCheck(config, db, current, { evidence: locked.row, more: true, nowMs });
+    await db.query(`UPDATE gmail_mailbox_sync_states SET sync_requested_at=$2,lease_id=NULL,lease_until=NULL,
+      retry_not_before=$3,quota_hold=$4,failure_count=0,updated_at=$2 WHERE gmail_connection_id=$1`,
+    [current.connectionId, locked.row.now, isoOrNull(next.floorMs), next.hold]);
+    return { outcome: { status: "synced", newMatches, more: true, ...(rest.length ? {} : { applicationRecoveryCompleted: true as const }) }, renewWatch: false };
   }
   const stored = locked.row.history_id;
   const storedRecord = locked.row.record_history_id !== null && locked.row.record_offset > 0
@@ -620,19 +741,32 @@ async function settle(config: ServerConfig, db: Queryable, current: Claim, fetch
     const keep = locked.row.state;
     fetched = { ...fetched, historyId: null, nextState: keep === "ok" ? "ok" : keep === "recovering" ? "recovering" : "baseline",
       recoveryAfterMs: keep === "recovering" ? ms(locked.row.recovery_after) : null, recoveryPartial: null, more: true,
-      record: keep === "ok" ? storedRecord : null };
+      record: keep === "ok" ? storedRecord : null,
+      scan: keep !== "ok" && locked.row.scan_history_id !== null ? { historyId: locked.row.scan_history_id, messageIds: storedIds(locked.row.scan_message_ids) ?? [] } : null };
   }
   const history = fetched.historyId && (!stored || historyIdGreater(fetched.historyId, stored)) ? fetched.historyId : stored;
   // In-record progress belongs to the cursor it was read from; a cursor that moved past it drops it.
   const record = fetched.nextState === "ok" && fetched.record && history && historyIdGreater(fetched.record.historyId, history) ? fetched.record : null;
-  const nextPoll = nextPollMs(config, { expiresMs: ms(locked.row.watch_expires_at), errorCode: locked.row.watch_error_code }, nowMs);
+  // New mail this check found minutes after it arrived, with no push published since: delivery is unproven until a push
+  // comes. Gmail's receipt time and the publish time are both Google's. Where this server's clock is needed, the receipt
+  // time is moved onto it by what the last push took to arrive, which includes any difference between the two clocks.
+  const lastPush = ms(locked.row.last_push_at), published = ms(locked.row.last_push_published_at), watchedAt = ms(locked.row.watch_checked_at);
+  const arrival = fetched.latestArrivalMs;
+  const arrivedAt = arrival === null || lastPush === null || published === null || published >= arrival ? null : arrival + (lastPush - published);
+  const pushMissed = arrivedAt !== null && watchedAt !== null && arrivedAt > watchedAt && current.nowMs - arrivedAt >= GMAIL_SYNC_LIMITS.pushMissedAfterMs
+    && gmailPushState(config.gmailPush !== null, locked.row, nowMs) === "confirmed";
+  const evidence: SyncRow = pushMissed ? { ...locked.row, push_unconfirmed_since: iso(nowMs - GMAIL_SYNC_LIMITS.pushGraceMs) } : locked.row;
+  const renewWatch = current.renewWatch || gmailWatchDue(config.gmailPush !== null, evidence, nowMs);
+  // A recovery in parts that waited for this check is asked for again.
+  const more = fetched.more || current.recoveryWaiting;
+  const next = await nextCheck(config, db, current, { evidence, more, nowMs });
   const caughtUp = fetched.nextState === "ok" && !fetched.more;
   await db.query(
     `UPDATE gmail_mailbox_sync_states
         SET history_id=$2,state=$3::varchar,recovery_after=$4,recovery_partial=COALESCE($5,recovery_partial),
             lease_id=CASE WHEN $12 THEN lease_id ELSE NULL END,
             lease_until=CASE WHEN $12 THEN $13::timestamptz ELSE NULL END,
-            retry_not_before=NULL,
+            retry_not_before=$14,quota_hold=$16,push_unconfirmed_since=$15,scan_history_id=$17,scan_message_ids=$18::jsonb,
             last_success_at=CASE WHEN $6 THEN $7::timestamptz ELSE last_success_at END,
             failure_count=0,last_error_code=CASE WHEN $3::varchar='recovering' THEN 'gmail_history_expired' ELSE NULL END,
             sync_requested_at=CASE WHEN $8 THEN $7::timestamptz ELSE sync_requested_at END,
@@ -640,9 +774,13 @@ async function settle(config: ServerConfig, db: Queryable, current: Claim, fetch
             updated_at=$7
       WHERE gmail_connection_id=$1`,
     [current.connectionId, history, fetched.nextState, fetched.recoveryAfterMs === null ? null : iso(fetched.recoveryAfterMs),
-      fetched.recoveryPartial, caughtUp, iso(nowMs), fetched.more, iso(nextPoll),
-      record?.historyId ?? null, record?.offset ?? 0, keepLease, iso(nowMs + GMAIL_SYNC_LIMITS.leaseMs)]);
-  return { status: "synced", newMatches, more: fetched.more };
+      fetched.recoveryPartial, caughtUp, iso(nowMs), more, iso(next.nextPollMs),
+      record?.historyId ?? null, record?.offset ?? 0, renewWatch, iso(nowMs + GMAIL_SYNC_LIMITS.leaseMs),
+      isoOrNull(next.floorMs), isoOrNull(ms(evidence.push_unconfirmed_since)), next.hold,
+      fetched.scan?.historyId ?? null, fetched.scan ? JSON.stringify(fetched.scan.messageIds) : null]);
+  // Google answered with this authorization and this instance could use it: temporary faults ended by themselves.
+  await resolveSelfHealedGmailFaults(db, [current.connectionId], { refreshed: false });
+  return { outcome: { status: "synced", newMatches, more }, renewWatch };
 }
 
 /**
@@ -651,6 +789,11 @@ async function settle(config: ServerConfig, db: Queryable, current: Claim, fetch
  * transaction, so a renewal that used up its deadline is still recorded
  * (`gmail_watch_timeout`). A lease lost meanwhile (reconnect, a later sync)
  * records nothing; the next sync renews again.
+ *
+ * A failed renewal alone never delays the increments: it waits on its own
+ * `watch_retry_at`. A wait Google asked for (its Retry-After on a 429 or 503)
+ * cools the whole account down, so it also becomes the floor of the next sync,
+ * which would otherwise only run into it.
  */
 async function settleWatch(config: ServerConfig, db: Queryable, current: Claim, watch: WatchResult): Promise<void> {
   const locked = await lockSync(db, current.connectionId, "UPDATE");
@@ -661,19 +804,31 @@ async function settleWatch(config: ServerConfig, db: Queryable, current: Claim, 
   const retry = watch.kind === "ok" ? null
     : iso(Math.max(watch.retryAt ? Date.parse(watch.retryAt) || 0 : 0, nowMs + backoffMs(locked.row.watch_failure_count)));
   const expires = watch.kind === "ok" ? watch.expiresAt : locked.row.watch_expires_at === null ? null : new Date(locked.row.watch_expires_at).toISOString();
-  const nextPoll = nextPollMs(config, { expiresMs: expires === null ? null : Date.parse(expires), errorCode: error }, nowMs);
+  // Google pushes at once after a successful watch: until a push received since this sync began, delivery is unproven.
+  const received = ms(locked.row.last_push_at), since = ms(locked.row.push_unconfirmed_since);
+  const answered = received !== null && received >= current.nowMs;
+  const unconfirmed = watch.kind !== "ok" ? since : answered ? null : since ?? current.nowMs;
+  // An earlier push before the first watch since a reconnect or restart answered the former one.
+  const lastPush = watch.kind === "ok" && !answered && locked.row.watch_checked_at === null ? null : received;
+  const next = await nextCheck(config, db, current, { more: locked.row.sync_requested_at !== null, nowMs,
+    evidence: { watch_expires_at: expires, watch_checked_at: iso(nowMs), watch_error_code: error, push_unconfirmed_since: isoOrNull(unconfirmed), last_push_at: isoOrNull(lastPush) } });
+  const settled = ms(locked.row.retry_not_before);
+  const [floor, hold] = next.floorMs !== null && next.floorMs > (settled ?? 0) ? [next.floorMs, next.hold] : [settled, locked.row.quota_hold];
   await db.query(
     `UPDATE gmail_mailbox_sync_states
         SET lease_id=NULL,lease_until=NULL,watch_expires_at=$2,watch_checked_at=$3,watch_error_code=$4,watch_retry_at=$5,
-            watch_failure_count=$6,next_poll_at=$7,updated_at=$3
+            watch_failure_count=$6,next_poll_at=$7,push_unconfirmed_since=$9,last_push_at=$10,retry_not_before=$11,quota_hold=$12,updated_at=$3
       WHERE gmail_connection_id=$1 AND lease_id=$8`,
-    [current.connectionId, expires, iso(nowMs), error, retry, failures, iso(nextPoll), current.leaseId]);
+    [current.connectionId, expires, iso(nowMs), error, retry, failures, iso(Math.max(next.nextPollMs, floor ?? 0)), current.leaseId, isoOrNull(unconfirmed),
+      isoOrNull(lastPush), isoOrNull(floor), hold]);
 }
 
 /**
  * A failed sync keeps the cursor and its record progress, sets the durable
  * retry floor (backoff, or Google's / the quota's retry time if later) that
  * every wake-up honours, and puts back the request mark its claim consumed.
+ * A quota used up by others meanwhile is the same wait as at the claim, not a
+ * failure.
  */
 async function settleFailure(db: Queryable, current: Claim, error: GmailSyncError): Promise<void> {
   const row = (await db.query<{ failure_count: number; now: string | Date }>(
@@ -690,10 +845,18 @@ async function settleFailure(db: Queryable, current: Claim, error: GmailSyncErro
     return;
   }
   const nowMs = ms(row.now)!;
+  if (quotaEnded(error)) {
+    const wait = gmailSyncDeferral(await gmailSyncAllowance(db, current, nowMs), 2);
+    await db.query(
+      `UPDATE gmail_mailbox_sync_states SET lease_id=NULL,lease_until=NULL,retry_not_before=$2,quota_hold=$3,
+              sync_requested_at=COALESCE(sync_requested_at,$4::timestamptz),updated_at=$4 WHERE gmail_connection_id=$1 AND lease_id=$5`,
+      [current.connectionId, iso(Math.max(wait?.untilMs ?? 0, error.retryAt ? Date.parse(error.retryAt) || 0 : 0, nowMs + 1_000)), wait?.hold ?? null, iso(nowMs), current.leaseId]);
+    return;
+  }
   const retry = error.retryAt ? Math.max(Date.parse(error.retryAt) || 0, nowMs + 60_000) : nowMs + backoffMs(row.failure_count);
   await db.query(
     `UPDATE gmail_mailbox_sync_states SET lease_id=NULL,lease_until=NULL,failure_count=failure_count+1,last_error_code=$2,
-            next_poll_at=$3,retry_not_before=$3,sync_requested_at=COALESCE(sync_requested_at,$6::timestamptz),updated_at=$4
+            next_poll_at=$3,retry_not_before=$3,quota_hold=NULL,sync_requested_at=COALESCE(sync_requested_at,$6::timestamptz),updated_at=$4
       WHERE gmail_connection_id=$1 AND lease_id=$5`,
     [current.connectionId, /^gmail_[a-z_]{1,58}$/.test(error.code) ? error.code : "gmail_upstream_error", iso(retry), iso(nowMs), current.leaseId, current.consumedRequestAt]);
 }
@@ -714,24 +877,22 @@ export async function syncGmailMailbox(config: ServerConfig, pool: Pool, connect
     const known = error instanceof GmailSyncError ? error : new GmailSyncError("gmail_upstream_error");
     try { await withGmailReadTransaction(fresh(), (tx) => settleFailure(tx, current, known)); } catch { /* the lease expires */ }
     if (known.code === "gmail_sync_superseded") return { status: "superseded" };
+    if (quotaEnded(known)) return { status: "waiting" };
     return { status: "failed", code: known.code };
   };
-  // Recovery is followed by a regular sync, which renews the watch if due.
-  const topic = current.renewWatch && config.gmailPush && !current.applicationRecovery
-    ? config.gmailPush.topicName : null;
-  let outcome: GmailSyncOutcome;
+  let outcome: GmailSyncOutcome, renewWatch: boolean;
   try {
     const fetched = await fetchChanges(transport(config, scope, current), current);
     // The increment is committed first; a renewal that follows never delays or undoes it.
-    outcome = await withGmailReadTransaction(scope, (tx) => settle(config, tx, current, fetched, topic !== null));
+    ({ outcome, renewWatch } = await withGmailReadTransaction(scope, (tx) => settle(config, tx, current, fetched)));
   } catch (error) {
     return fail(error);
   }
-  if (topic === null || outcome.status !== "synced") return outcome;
+  if (!renewWatch || !config.gmailPush || outcome.status !== "synced") return outcome;
   // The renewal has its own deadline (not what the increment left over) and its own settlement.
   let watch: WatchResult;
   try {
-    watch = await transport(config, gmailPageScope(config, pool, signal), current).watch(topic);
+    watch = await transport(config, gmailPageScope(config, pool, signal), current).watch(config.gmailPush.topicName);
   } catch (error) {
     // Lost authority in the renewal's recheck: recorded as this sync's failure (the increment stays committed).
     return fail(error);

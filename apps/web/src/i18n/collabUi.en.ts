@@ -2,7 +2,7 @@
 export const collabUiEn = { collab_ui: {
   mobile: { conversations: 'Conversations and Room details', search: 'Search conversations', back: 'Back to Project page' },
   nav: {
-    pulse: 'Pulse', board: 'Board', agents: 'Agents', rooms: 'Rooms', updates: 'Updates', areas: 'Areas', needs_attention: 'Needs attention',
+    updates: 'Updates', needs_attention: 'Needs attention',
   },
   common: {
     retry: 'Try again', load_more: 'Load more', loading: 'Loading…', close: 'Close', cancel: 'Cancel', dismiss: 'Dismiss',
@@ -27,7 +27,6 @@ export const collabUiEn = { collab_ui: {
     use: 'Use in this Project',
     add_to_room: 'Add to Room',
     configure: 'Configure',
-    work_history: 'Work history',
     remove: 'Remove from Project',
     remove_named: 'Remove {{name}} from this Project',
     remove_title: 'Remove {{name}} from this Project?',
@@ -160,6 +159,7 @@ export const collabUiEn = { collab_ui: {
     in_room: 'In {{room}}',
     back: 'Conversations in {{room}}',
     members_line: 'Can see this: {{people}} people, {{agents}} agents',
+    details: 'Conversation details and notes',
     recipients_hint: 'Who answers is chosen per message below; it never changes who can see this conversation.',
     members_link: 'Members',
     navigation: 'Room and conversation navigation',
@@ -173,7 +173,6 @@ export const collabUiEn = { collab_ui: {
     new: 'New conversation',
     new_short: 'New',
     carry: 'Carry into a new thread',
-    run_settings: 'Run settings',
     run_settings_hint: 'Each Agent’s runtime is confirmed in the execution context before the first message.',
     project_state: 'Project state',
     project_state_unavailable: 'Project state unavailable.',
@@ -198,6 +197,7 @@ export const collabUiEn = { collab_ui: {
     visible_to: 'Visible to: {{audience}}',
     hide_switcher: 'Back to the conversation',
     title: 'Project chat',
+    empty: 'Ask about this Project, or the Task or file you have open.',
     in_room: 'In {{room}}',
     open_room: 'Open in Room',
     open: 'Chat',

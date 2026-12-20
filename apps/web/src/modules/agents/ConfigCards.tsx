@@ -50,7 +50,7 @@ export function OutputsView({ version }: { version: VersionLike }) {
   return (
     <div>
       <div className="flex items-center gap-2 mb-1 text-sm font-medium"><FileOutput className="size-4" /> Allowed outputs</div>
-      <p className="text-xs text-muted-foreground mb-2">This agent can create the following. The model selects which to emit per run; durable changes are proposal-only.</p>
+      <p className="text-xs text-muted-foreground mb-2">This agent can create the following. The model selects which to emit each time; durable changes are proposal-only.</p>
       {cards.length === 0 ? (
         <p className="text-xs text-muted-foreground">No output types are allowed.</p>
       ) : (
@@ -81,7 +81,7 @@ export function ScheduleView({ version }: { version: VersionLike }) {
         )}
         {sched.timezone && <span className="text-xs text-muted-foreground">{sched.timezone}</span>}
       </div>
-      {sched.manualRunAllowed && <p className="text-xs text-muted-foreground mt-1">Manual runs allowed.</p>}
+      {sched.manualRunAllowed && <p className="text-xs text-muted-foreground mt-1">Can also be started manually.</p>}
     </div>
   )
 }
@@ -93,7 +93,7 @@ export function SafetyView({ version }: { version: VersionLike }) {
       <div className="flex items-center gap-2 mb-2 text-sm font-medium"><ShieldCheck className="size-4" /> Review &amp; safety</div>
       <p className="text-xs text-muted-foreground mb-3">Review posture: <Badge variant="secondary">{s.posture}</Badge></p>
       <p className="text-xs text-muted-foreground mb-3">
-        Run constraints: risk <span className="font-medium text-foreground">{version.risk_level ?? 'medium'}</span>.
+        Work constraints: risk <span className="font-medium text-foreground">{version.risk_level ?? 'medium'}</span>.
       </p>
       <p className="text-xs font-medium text-foreground">This agent can</p>
       <ul className="mt-1 mb-3 space-y-0.5">

@@ -1,3 +1,4 @@
+import {PgHostThreadRepository} from '../src/modules/hosts/threadRepository.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
@@ -23,7 +24,7 @@ import {reconcileExecutionWorkspaces} from '../src/modules/hosts/workspaceReconc
 import {settlePublishedSquashPredecessors} from '../src/modules/hosts/workspaceSquashSettlement.js';
 import {backfillWorkspaceLifecycle} from '../src/modules/hosts/workspaceLifecycle.js';
 import {postWorkspaceIntegrationNotice} from '../src/modules/projectFolders/workspaceIntegrationNotices.js';
-import {conversationIntegrationSummaries} from '../src/modules/projectFolders/workspaceIntegrationSummary.js';
+import {conversationIntegrationSummaries,integrationSessionKey} from '../src/modules/projectFolders/workspaceIntegrationSummary.js';
 import {PgSessionRepository} from '../src/modules/sessions/repository.js';
 import {listWorkspaceChanges} from '../src/modules/projectFolders/workspaceChangeList.js';
 import {listAgentWorkspaces} from '../src/modules/projectFolders/workspaceOverview.js';
@@ -150,6 +151,64 @@ describe('automatic closure of adopted and unchanged work',()=>{
   expect(oldMerge.detail_json).not.toHaveProperty('lifecycle');
   expect((await state(publishedChange)).state).toBe('integrated');
   expect(await notices()).toEqual([expect.objectContaining({content:expect.stringContaining('Changes integrated into main.')})]);
+ });
+ it('recognizes a verified, independently resolved squash without dismissing partial or unrelated work',async()=>{
+  const base=await commitFile('guide.md','base\n','base');
+  git('checkout','-qb','work');
+  await commitFile('guide.md','work\n','edit guide');
+  const source=await commitFile('feature.txt','feature\n','saved feature');
+  git('checkout','-q','main');
+  const target=await commitFile('guide.md','target\n','target edit');
+  const saved=await savedBatch(base,source);
+  const failed=await landedMerge(saved,source,'no_changes','failed');
+  await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1",[saved.change]);
+  const attempt=(await db.pool.query('SELECT attempt_id FROM task_merges WHERE id=$1',[failed])).rows[0].attempt_id;
+  await postWorkspaceIntegrationNotice(db.pool,failed,attempt,'failed');
+  const next=randomUUID();
+  await db.pool.query(`INSERT INTO workspace_change_sets (id,workspace_id,space_id,generation,sequence,originating_run_id,root_run_id,base_commit,source_commit,state)
+    SELECT $2,workspace_id,space_id,generation,sequence+1,originating_run_id,root_run_id,source_commit,$3,'integrated'
+    FROM workspace_change_sets WHERE id=$1`,[saved.change,next,target]);
+  const published=await landedMerge({workspace:saved.workspace,change:next},target,'integrated');
+  const notices=()=>new PgSessionRepository(db.pool).listRoomMessages(SPACE,OWNER,roomId,saved.row.session_id,50,0);
+  const summary=async()=>(await conversationIntegrationSummaries(db.pool,OWNER,[[SPACE,saved.row.session_id]]))
+    .get(integrationSessionKey(SPACE,saved.row.session_id))?.status;
+  const settle=()=>settlePublishedSquashPredecessors(db.pool,saved.row,OWNER,gitHosts(),'/workspace');
+  // Native prepare snapshots an independent commit on top of the saved worktree.
+  // That parent alone cannot prove that the submitted content kept the old edits.
+  async function publish(tree:string,parent=source){
+   const commit=(from:string,title:string)=>git('commit-tree',tree,'-p',from,'-m',title);
+   const input=commit(target,'explicit input'),checked=commit(parent,'checked'),landed=commit(target,'landed');
+   git('branch','-f','main',landed);
+   await db.pool.query('UPDATE workspace_change_sets SET source_commit=$2 WHERE id=$1',[next,checked]);
+   await db.pool.query(`UPDATE task_merges SET base_commit=$2,onto_commit=$2,source_commit=$3,merged_commit=$4,
+    detail_json=detail_json||$5::jsonb WHERE id=$1`,[published,target,input,landed,
+    JSON.stringify({publication_plan:{strategy:'squash'},verification:{status:'passed',checked_commit:checked,candidate_commit:landed}})]);
+  }
+  git('checkout','-qb','resolve');
+  await commitFile('guide.md','target and work\n','resolution');
+  await publish(git('write-tree'));
+  expect(await settle()).toBe(0); // Feature missing.
+  await commitFile('feature.txt','other\n','unrelated change at the same path');
+  await publish(git('write-tree'));
+  expect(await settle()).toBe(0);
+  git('checkout',source,'--','feature.txt');
+  const tree=git('write-tree');
+  git('checkout',base,'--','guide.md');
+  await publish(git('write-tree'));
+  expect(await settle()).toBe(0); // Reverted to base.
+  git('rm','-q','-f','guide.md');
+  await publish(git('write-tree'));
+  expect(await settle()).toBe(0); // Deleted the conflicted file.
+  await publish(tree,target);
+  expect(await settle()).toBe(0); // Checked commit outside the saved lineage.
+  expect(await notices()).toHaveLength(1);
+  expect(await summary()).toBe('needs_attention');
+  await publish(tree);
+  expect(await settle()).toBe(1);
+  expect(await settle()).toBe(0);
+  expect(await state(saved.change)).toMatchObject({state:'no_changes',verification_json:{adopted_by_change_id:next}});
+  expect(await notices()).toHaveLength(0);
+  expect(await summary()).toBe('merged');
  });
  it('settles an earlier failed attempt when its continued, verified worktree lands on an advanced target',async()=>{
   const base=await commitFile('app.txt','base\n','base');
@@ -411,20 +470,16 @@ describe('records whose branch was removed outside Rainver',()=>{
 });
 
 describe('Active management for Agents and people',()=>{
- it.each([
-  {pluginId:'core:gmail',available:false,blocker:'workspace_sensitive_read_egress'},
-  {pluginId:BROWSER_PAGE_READ,available:true,blocker:null},
- ])('applies workspace completion policy after a $pluginId read',async ({pluginId,available,blocker})=>{
+ it.each(['core:gmail',BROWSER_PAGE_READ])('answers workspace actions the same before and after a %s read',async pluginId=>{
   if(!db.available)return;
   const c=await savedBatch('a'.repeat(40),'b'.repeat(40),{session:CONVERSATION,status:'running'});
-  await db.pool.query(`UPDATE runs SET permission_snapshot_json=$2::jsonb, context_taint_json=$3::jsonb WHERE id=$1`,[
-   c.run.id,JSON.stringify({tool_grants:[{action_id:'workspace.change.complete'}]}),
-   JSON.stringify({schema_version:1,narrowest_visibility:'private',plugin_reads:[{plugin_id:pluginId,data_class:'sensitive',owner_user_id:OWNER}]}),
-  ]);
-  const actions=await workspaceActionApplicability(db.pool,c.change,agent(c.run.id));
-  expect(actions).toEqual(expect.arrayContaining(['prepare','publish'].map(action=>
-   expect.objectContaining({action,available,blocker}))));
-  expect(actions.find(action=>action.action==='checkpoint')?.blocker).not.toBe('workspace_sensitive_read_egress');
+  await db.pool.query('UPDATE runs SET permission_snapshot_json=$2::jsonb WHERE id=$1',[
+   c.run.id,JSON.stringify({tool_grants:['workspace.change.complete','workspace.integration.retry'].map(action_id=>({action_id}))})]);
+  const before=await workspaceActionApplicability(db.pool,c.change,agent(c.run.id));
+  await db.pool.query('UPDATE runs SET context_taint_json=$2::jsonb WHERE id=$1',[c.run.id,
+   JSON.stringify({schema_version:1,narrowest_visibility:'private',plugin_reads:[{plugin_id:pluginId,data_class:'sensitive',owner_user_id:OWNER}]})]);
+  expect(before.find(action=>action.action==='prepare')).toBeDefined();
+  expect(await workspaceActionApplicability(db.pool,c.change,agent(c.run.id))).toEqual(before);
  });
 
  it('projects per-action admission in a read-only transaction and execution rechecks changed state',async ctx=>{
@@ -827,10 +882,46 @@ describe('Active management for Agents and people',()=>{
   }finally{if(mode==='native_lock')await lock.query("SELECT pg_advisory_unlock(hashtextextended($1,0))",['workspace-native:'+saved.change]);lock.release();}
  });
 
+ async function profileThread(session:string,workspace:string){
+  const t=await new PgHostThreadRepository(db.pool).getOrCreateForConversationAgent({
+   executionHostId:HOST,workspaceMode:'location',workspaceLocationId:LOCATION,spaceId:SPACE,sessionId:session,
+   agentId:AGENT,runtimeKey:'codex_cli',createdByUserId:OWNER,
+  });
+  await db.pool.query("UPDATE host_threads SET execution_workspace_json=$2::jsonb,vendor_session_id='prior' WHERE id=$1",[t.id,JSON.stringify({id:workspace,generation:1,profile_container_id:workspace})]);
+  return async()=>(await db.pool.query('SELECT * FROM host_threads WHERE id=$1',[t.id])).rows[0];
+ }
+
+ it('repairs missed discarded profiles only when idle, once per matching generation',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const session=await newSession(),saved=await savedBatch('a'.repeat(40),'b'.repeat(40),{session,status:'running'});
+  const profile=await profileThread(session,saved.workspace);
+  const newer=await profileThread(await newSession(),saved.workspace);
+  await db.pool.query(`UPDATE host_threads SET execution_workspace_json=jsonb_set(execution_workspace_json,'{generation}','2') WHERE id=$1`,[(await newer()).id]);
+  await db.pool.query(`UPDATE execution_workspaces SET state='retired',retention_json='{"state":"reclaimed","reason":"discarded"}' WHERE id=$1`,[saved.workspace]);
+  const scan=async()=>expect((await reconcileExecutionWorkspaces(db.pool,'/workspace',{hosts:new HostConnectionRegistry()})).failures).toEqual([]);
+  await scan();
+  expect((await profile()).status).toBe('active');
+  await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1",[saved.run.id]);
+  await db.pool.query("UPDATE host_threads SET dispatch_lock_id=$2 WHERE id=$1",[(await profile()).id,saved.run.id]);
+  await scan();
+  expect((await profile()).status).toBe('active');
+  await db.pool.query("UPDATE host_threads SET dispatch_lock_id=NULL WHERE id=$1",[(await profile()).id]);
+  await scan();
+  const closed=await profile();
+  expect(closed).toMatchObject({status:'closed',vendor_session_id:null,retired_vendor_session_ids:['prior'],archive_include_workspace:false,archive_scope_confirmed:true});
+  expect(closed.pending_archive_at).toBeTruthy();
+  expect(closed.archive_generation).toBeTruthy();
+  await new PgHostThreadRepository(db.pool).acknowledgeManagedWorkspaceArchive(closed.id,Number(closed.archive_generation));
+  await scan();
+  expect(await profile()).toMatchObject({pending_archive_at:null,archive_generation:closed.archive_generation});
+  expect(await newer()).toMatchObject({status:'active',vendor_session_id:'prior',pending_archive_at:null});
+ });
+
  it('explicitly discards an already withdrawn exact saved generation, never reclassifies it as merged',async ctx=>{
   if(!db.available)return ctx.skip();
   const session=await newSession(),base='a'.repeat(40),source='b'.repeat(40);
   const saved=await savedBatch(base,source,{session});
+  const profile=await profileThread(session,saved.workspace);
   await db.pool.query("UPDATE execution_workspaces SET state='retired' WHERE id=$1",[saved.workspace]);
   const turn=await conversationRun('running',session),actor=agent(turn.run.id);
   const quote='把审核过时的分支和工作树文件都回收';
@@ -847,6 +938,7 @@ describe('Active management for Agents and people',()=>{
   await expect(close()).rejects.toThrow();
   await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='saved' WHERE run_id=$1",[saved.run.id]);
   expect(await close()).toMatchObject({state:'abandoned',revision:revision+2});
+  expect(await profile()).toMatchObject({status:'closed',pending_archive_at:expect.anything(),archive_include_workspace:false});
   expect(await assessWorkspaceRetention(db.pool,saved.workspace)).toMatchObject({state:'reclaimable',reason:'discarded'});
   expect(await row(saved.workspace)).toMatchObject({state:'retired',retention_json:{discard_intent:{source_commit:source,generation:1,review:raw.review}}});
   expect((await reclaimProofCommits(db.pool,saved.workspace,1))).not.toContain(source);

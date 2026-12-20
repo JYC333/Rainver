@@ -207,7 +207,7 @@ describe('one Run this viewer can no longer read', () => {
 
     // Releasing the read to be asked again would repeat it on every render.
     expect(runsApi.turn).toHaveBeenCalledTimes(1)
-    expect(screen.getByTestId('turn-run-private')).toHaveTextContent('The details of this Run are not shared with you.')
+    expect(screen.getByTestId('turn-run-private')).toHaveTextContent('The details of this work are not shared with you.')
     expect(screen.queryByText('Loading result…')).not.toBeInTheDocument()
     expect(screen.getByText('Shared instruction')).toBeVisible()
     expect(onReadError).not.toHaveBeenCalled()
@@ -249,7 +249,7 @@ describe('one Run this viewer can no longer read', () => {
     next(page([ask('Check the private inbox', ['run-summary'])]))
     vi.mocked(runsApi.get).mockResolvedValue(run('run-summary', 'running', { effective_access_level: 'summary' }))
     render(<Surface />)
-    expect(await screen.findByText('The details of this Run are not shared with you.')).toBeVisible()
+    expect(await screen.findByText('The details of this work are not shared with you.')).toBeVisible()
     expect(screen.queryByText('Starting…')).not.toBeInTheDocument()
     expect(runsApi.streamTurn).not.toHaveBeenCalled()
     expect(runsApi.turn).not.toHaveBeenCalled()

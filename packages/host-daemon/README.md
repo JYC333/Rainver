@@ -99,8 +99,9 @@ Without automatic updates, update manually at any time:
 rainver-host update
 ```
 
-Updating is not optional in the long run. The control plane requires a minimum
-daemon version (currently 0.4.4) and refuses an older one at `hello` with
+The control plane enforces its
+[`MIN_HOST_DAEMON_VERSION`](../../server/src/modules/hosts/daemonCompatibility.ts)
+at `hello` and refuses older daemons with
 `daemon_outdated`: the Host shows as offline, executes no Runs, and stays that
 way until this machine is updated with the command above (or by turning
 automatic updates on). The daemon keeps retrying on a long interval and logs
@@ -124,8 +125,8 @@ setup, login, status and logout commands (see `.agent/modules/hosts.md`).
 
 Version 0.4.5 reports ordinary CLI tools (`git`, `curl`, `jq`, `rg`, `lark-cli`)
 and accepts their catalog-pinned install/register/remove requests under
-`<config dir>/ordinary-tools/`. An older daemon stays connected; only
-ordinary-tool management asks for an update (see `.agent/modules/hosts.md`).
+`<config dir>/ordinary-tools/`. Ordinary-tool management uses the daemon's
+reported capabilities (see `.agent/modules/hosts.md`).
 
 Version 0.4.4 confirms when an exact stopped Run attempt is already absent,
 allowing a restarted control plane to recover interrupted work without leaving
@@ -174,12 +175,14 @@ and a Claude version supporting that selector (verified with 2.1.312).
 On a native paired Host the running Claude CLI owns renewal. Quota refreshes
 only read usage, and a renewable stale token shows that usage updates when Claude
 next runs. Background catalog probes defer during the ten-minute renewal margin.
-For a network-enabled Run that mounts this login read-only, the Host prepares
-it before launch. Near expiry the Host invokes Claude's native auth status
-command and verifies the saved token expiry. This renewal sends no model prompt.
+For a network-enabled Linux sandbox the Host prepares Claude access before
+launch and renews it while the sandbox runs. The Host invokes Claude's native
+auth status command and verifies the saved expiry. The sandbox sees an
+access-only directory mounted read-only from tmpfs (`/dev/shm`). Atomic file
+replacement delivers updates to running clients. The last client releases
+the directory. Offline sandboxes receive no Claude login mount.
 Run guidance differentiates a rejected login from a temporary renewal failure.
-The built-in Host keeps that directory read-only inside Runs; its vendor login
-and helpers renew credentials outside the Run namespace.
+The installation login and refresh token stay outside the Run namespace.
 Unsupported installation methods return an explanation rather than creating a
 managed copy or using sudo. The ACP adapter pack remains separately versioned.
 
@@ -207,6 +210,13 @@ lingering once if the service must remain alive after the final logout:
 sudo loginctl enable-linger "$USER"
 ```
 
+MiniMax Code Agent runs require an updated Linux Host with bubblewrap, even
+for trusted writes. Sign in at the installation with one active region.
+Rainver presents its two private login files read-only at their original
+paths, with separate session storage per Agent and container. Renew the login
+at the installation if it expires. After building, run
+`node test/pathBoundLogin.acceptance.mjs` for an offline isolation check.
+
 ## Rolling release model
 
 Managed CLI programs use versioned directories under the host config's `tools/`.
@@ -215,6 +225,14 @@ Their login, native history, Skills and user configuration use the stable
 removing binaries does not delete it. Agent-run native sessions remain under
 `agents/<agent_id>/profiles/`. Include both directories in host-state backups.
 Binary rollback does not roll back the vendor data format.
+
+The Host keeps retired profiles recoverable for 30 days after archival.
+It may drop re-downloadable Codex plugin and tool downloads and Codex or
+Claude catalogs on archive or after 24 hours idle in an isolated workspace.
+The next launch might need network access to refresh them. The cache sweep
+preserves session files, credentials, installed plugin registrations, local
+plugins and Skills. See [profile retention](../../.agent/modules/hosts.md#archiving-what-an-agent-leaves-behind)
+for the exact paths and launch protection.
 
 There are three fixed rolling build tags: `host-stable` from `master`,
 `host-edge` from every relevant `dev` push, and `host-nightly` from the nightly
@@ -454,3 +472,28 @@ source release; unknown-owner legacy evidence
 is logged for review, never erased on age alone. An exact legacy replay can bind
 its owner for subsequent expiry. Incomplete journals/preimages and unknown assets
 remain recoverable. See the [Host lifecycle guide](../../.agent/modules/hosts.md#idle-reclamation-preservation-and-checkpoint-pin-lifecycle).
+
+## Browser acceptance on Linux
+
+Install dependencies and build the Host package. Use Chrome for Testing and
+the official Playwright Extension 0.7.0 unpacked in a temporary directory
+with its original manifest key. This check uses a fresh profile and a
+synthetic page. The test selects a non-root page for one private task and
+verifies the original tab stays open. It uses no personal extension token.
+
+```sh
+CHROMIUM_EXECUTABLE=/path/to/chrome PLAYWRIGHT_EXTENSION_DIR=/path/to/extension \
+  xvfb-run -a node test/browserExtension.acceptance.mjs
+```
+
+Set `BROWSER_CONFIRMATION_SHOT` to save the synthetic selection screen.
+The additional test binary and profile flags are confined to this check.
+
+The test requires OpenSSL and an available ephemeral loopback HTTPS port.
+Repeat with `BROWSER_LOSS_CHECK=1` to close the disposable browser, verify
+the production MCP child exits and ensure a monitor cannot reconnect.
+The child uses the official MCP context callback with the pinned core's
+extension endpoint. A rejected or disconnected connection is never replaced
+inside that process. WSL stages the same entry and pinned core for Windows
+Node. The packaging test uses a temporary directory and synthetic configuration.
+It cannot establish Windows interop, UNC access or desktop focus behavior.

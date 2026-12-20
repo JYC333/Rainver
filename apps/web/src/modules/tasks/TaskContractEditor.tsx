@@ -120,7 +120,7 @@ export default function TaskContractEditor({ task, boards, agents, submitLabel, 
           <ChevronDown className={advancedOpen ? 'size-4 rotate-180 transition-transform' : 'size-4 transition-transform'} />
         </button>
         {advancedOpen && <div className="grid gap-3 border-t border-border p-3 sm:grid-cols-3">
-          <div className="space-y-1.5"><Label htmlFor="task-edit-max-runs">Max runs</Label><Input id="task-edit-max-runs" type="number" min="1" step="1" value={maxRuns} onChange={event => setMaxRuns(event.target.value)} placeholder="No limit" /></div>
+          <div className="space-y-1.5"><Label htmlFor="task-edit-max-runs">Max attempts</Label><Input id="task-edit-max-runs" type="number" min="1" step="1" value={maxRuns} onChange={event => setMaxRuns(event.target.value)} placeholder="No limit" /></div>
           <div className="space-y-1.5"><Label htmlFor="task-edit-max-cost">Max cost</Label><Input id="task-edit-max-cost" type="number" min="0" step="0.01" value={maxCost} onChange={event => setMaxCost(event.target.value)} placeholder="No limit" /></div>
           <div className="space-y-1.5"><Label htmlFor="task-edit-max-duration">Max duration (seconds)</Label><Input id="task-edit-max-duration" type="number" min="1" step="1" value={maxDuration} onChange={event => setMaxDuration(event.target.value)} placeholder="No time limit" /></div>
         </div>}

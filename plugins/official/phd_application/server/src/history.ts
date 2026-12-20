@@ -7,14 +7,14 @@ const person = "current_setting('rainver.user_id')";
 const scope = (alias: string) => `${alias}.space_id=${space} AND ${alias}.project_id=$1`;
 
 type Target = {project_id: string; application_id?: string; application_ids?: string[]; applies_to?: string[];
-  funding_id?: string; deadline_id?: string; material_id?: string; source_id?: string; generation_id?: string; contact_id?: string};
+  funding_id?: string; item_id?: string; material_id?: string; source_id?: string; generation_id?: string; contact_id?: string};
 type Scalar = string | boolean | null;
 type State = {application_id: string; owner: string; shared: boolean; previous_values_private: boolean; area: string; item: string; private_to: string | null;
   fields: Record<string, Scalar>; redacted: Record<string, Scalar>; private_fields: Record<string, Scalar>};
 type Change = {area: string; field: string; before: Scalar; after: Scalar};
 const tracked = new Set<ApplicationsOperation>([
   'application.create', 'application.share', 'application.update', 'application.update_status', 'application.record_submission',
-  'application.propose_status', 'deadline.add', 'deadline.update', 'deadline.confirm_attendance', 'deadline.remove', 'material.add', 'material.update',
+  'item.create', 'item.update', 'application.propose_status', 'item.confirm_attendance', 'material.add', 'material.update',
   'material.remove', 'material.link_note', 'material.add_source', 'material.remove_source', 'material.mark_reviewed',
   'material.apply_generation', 'funding.link', 'funding.unlink', 'contact.create', 'contact.update', 'contact.log_event',
   'opportunity.prepare_outreach', 'opportunity_search.save',
@@ -22,7 +22,7 @@ const tracked = new Set<ApplicationsOperation>([
 
 async function targets({db}: PluginOperationContext, key: ApplicationsOperation, input: Target) {
   const rows = await db.query<{id: string}>(`
-    SELECT application_id AS id FROM application_deadlines d WHERE ${scope('d')} AND d.id=$2
+    SELECT application_id AS id FROM application_items d WHERE ${scope('d')} AND d.id=$2
     UNION SELECT application_id FROM application_materials m WHERE ${scope('m')} AND (
       m.id=$3 OR m.id IN (
         SELECT material_id FROM application_material_sources s WHERE ${scope('s')} AND s.id=$4
@@ -31,7 +31,7 @@ async function targets({db}: PluginOperationContext, key: ApplicationsOperation,
     UNION SELECT l.application_id FROM application_contact_links l
       WHERE ${scope('l')} AND l.contact_id=$6
     UNION SELECT a.id FROM applications a WHERE ${scope('a')} AND $7 AND a.opportunity_id IS NOT NULL
-  `, [input.project_id, input.deadline_id, input.material_id, input.source_id, input.generation_id,
+  `, [input.project_id, input.item_id, input.material_id, input.source_id, input.generation_id,
     input.contact_id, key === 'opportunity_search.save']);
   return [...new Set([
     ...rows.rows.map(row => row.id), ...(input.application_ids ?? []), ...(input.applies_to ?? []),
@@ -53,8 +53,8 @@ async function snapshot({db}: PluginOperationContext, project: string, ids: stri
           'shared',a.project_shared,'submitted',a.submission_recorded_at IS NOT NULL) AS fields,
         NULL::text AS private_to, '{}'::jsonb AS private_fields, jsonb_build_object('details',jsonb_build_array(a.institution,a.program,a.department,a.intake,a.notes,a.source_label,a.source_url)::text,
           'result',a.result_note) AS redacted FROM a
-      UNION ALL SELECT a.id,'deadline',d.id,jsonb_build_object('kind',d.kind,'due_on',d.due_on,'attended',d.attended),
-        NULL,'{}'::jsonb,jsonb_build_object('label',d.label) FROM a JOIN application_deadlines d
+      UNION ALL SELECT a.id,'deadline',d.id,jsonb_build_object('kind',d.kind,'due_on',d.due_on,'attended',d.attended,'state',d.state,'source',d.source_kind,'settled',d.settled_task_at IS NOT NULL),
+        NULL,'{}'::jsonb,jsonb_build_object('label',d.label,'evidence',d.evidence,'reference',d.task_id) FROM a JOIN application_items d
         ON d.space_id=a.space_id AND d.project_id=a.project_id AND d.application_id=a.id AND d.user_id=a.user_id
       UNION ALL SELECT a.id,'material',m.id,jsonb_build_object('kind',m.kind,'status',m.status,'required',m.required),
         NULL,jsonb_build_object('reference',jsonb_build_array(m.ref_type,m.ref_id,m.note_id)::text,

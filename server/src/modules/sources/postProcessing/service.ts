@@ -9,10 +9,15 @@ import type { CredentialSpendBasis } from "../../policy/credentialSpend.js";
 import { loadViewerSpaceRole } from "../../retrieval/sourcePolicy.js";
 import { getDbPool, type Pool } from "../../../db/pool.js";
 import { tryWithDedicatedSessionAdvisoryLock } from "../../../db/advisoryLock.js";
-import type {
-  RetrievalObjectType,
-  RetrievalSearchResult,
+import {
+  PROCESSING_RULE_OUTPUTS,
+  type RetrievalObjectType,
+  type RetrievalSearchResult,
+  type SourceProcessingRequested,
 } from "@rainver/protocol";
+import { createHash } from "node:crypto";
+import { admitSourceWorkRun, ensureSourceWorkUse, requestSourceWork, sourceWorkAuthority, sourceWorkManager, type SourceWorkAuthority } from "../../projectResources/sourceWork.js";
+import { checkGrantedRun, recordGrantedRunStarted, reserveGrantedRun } from "../../projectResources/grants.js";
 import { PgAgentRepository } from "../../agents/repository.js";
 import { PgJobQueueRepository } from "../../jobs/repository.js";
 import { PgRunRepository, type RunRecord } from "../../runs/repository.js";
@@ -51,7 +56,7 @@ import { assertSourcePromptEgressAllowed, resolveAgentPromptEgressDestination } 
 import { lineagesRelease } from "../../retrieval/lineageRelease.js";
 import { publicSummaryCitations, citedSourceLineages, retrievalLineageRef } from "../../retrieval/objectSourceConnections.js";
 import { assertSourceConnectionManageable, assertSourceConnectionReadable } from "../sourceConnectionAccess.js";
-import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation, writableProjectIds } from "../../projects/access.js";
+import { assertProjectReadable, assertProjectWriter, canWriteProject, lockActiveProjectForMutation, writableProjectIds } from "../../projects/access.js";
 import { canReadAgent } from "../../agents/agentAccess.js";
 import { sourceItemFullContentReadClause } from "../sourceItemAccess.js";
 import { itemColumnsForAlias, type EvidenceRow, type SourceItemRow, type SourceConnectionRow } from "../sourceRepositoryRows.js";
@@ -206,13 +211,24 @@ export class SourcePostProcessingService {
     const statusOnly = (rule: SourcePostProcessingRuleOut) => ({
       ...rule, trigger_config_json: null, input_config_json: null, actions_json: null, cursor_json: null,
     });
+    const projectIds = [connection.project_id, ...rules.map(rule => rule.project_id)].filter((id): id is string => id !== null);
     try {
       await assertSourceConnectionManageable(this.db, identity, connection.id);
     } catch (error) {
-      if (error instanceof HttpError && (error.statusCode === 403 || error.statusCode === 404)) return rules.map(statusOnly);
-      throw error;
+      if (!(error instanceof HttpError && (error.statusCode === 403 || error.statusCode === 404))) throw error;
+      // Not its manager (ADR 0039 §1–2): the Source's own Project's rules are the Project's work, in full for a writer of
+      // it who may manage them now (within the owner's offer for their actions) and for the person each runs as; the
+      // rest by status only (a reader of a shared Source sees which rules run on it, never their settings).
+      const writable = await writableProjectIds(this.db, spaceId, userId, projectIds);
+      const manages = await sourceWorkManager(this.db, identity, connectionId, "processing_rule");
+      const out: Array<SourcePostProcessingRuleOut | ReturnType<typeof statusOnly>> = [];
+      for (const rule of rules) {
+        const own = rule.responsible_user_id === userId || rule.created_by_user_id === userId;
+        const projectRule = !!rule.project_id && rule.project_id === connection.project_id && writable.has(rule.project_id);
+        out.push(projectRule && (own || await manages(ruleOutputs(normalizeActions(rule.actions_json)))) ? rule : statusOnly(rule));
+      }
+      return out;
     }
-    const projectIds = [connection.project_id, ...rules.map(rule => rule.project_id)].filter((id): id is string => id !== null);
     const writable = await writableProjectIds(this.db, spaceId, userId, projectIds);
     return rules.map(rule =>
       (!connection.project_id || writable.has(connection.project_id)) && (!rule.project_id || writable.has(rule.project_id))
@@ -220,53 +236,89 @@ export class SourcePostProcessingService {
     );
   }
 
+  /**
+   * A rule on the channel. Its Source's manager writes it as before; a Project writer who is not one writes a rule for
+   * the Source's own Project within its owner's offer for processing rules (ADR 0039 §2: the actions it takes are the
+   * offer's outputs, and it takes one of its tasks), and runs it as themselves under that offer. Outside the offer
+   * nothing is created: the owner is asked (`requested`), and their approval creates exactly this rule as this person's.
+   * `sourceAuthorized`: the caller already authorized this person's use of the Source (a monitoring's own relevance rule).
+   */
   async createRule(
     identity: SpaceUserIdentity,
     connectionId: string,
     body: Record<string, unknown>,
-  ): Promise<SourcePostProcessingRuleOut> {
-    const connection = await this.requireManagedConnection(identity, connectionId);
+    options: { sourceAuthorized?: boolean; approvedResourceRequestId?: string | null; runId?: string | null; agentId?: string | null } = {},
+  ): Promise<SourcePostProcessingRuleOut | SourceProcessingRequested> {
     const triggerType = normalizeTriggerType(body.trigger_type);
-    const triggerConfig = normalizeTriggerConfig(body.trigger_config_json, triggerType);
+    const triggerConfig = normalizeTriggerConfig(body.trigger_config_json, triggerType, null);
     const inputConfig = normalizeInputConfig(body.input_config_json);
     const actions = normalizeActions(body.actions_json);
+    const projectId = optionalString(body.project_id);
+    const { connection, authority } = options.sourceAuthorized
+      ? { connection: await this.requireReadableConnection(identity, connectionId), authority: null }
+      : await this.requireRuleAuthority(identity, connectionId, { ruleId: null, projectId, actions, approvedRequestId: options.approvedResourceRequestId ?? null });
     this.assertActions(actions);
     await this.enforceSourceTargets(connection, actions);
     const agentId = await this.resolveAgentId(identity, optionalString(body.agent_id));
-    const projectId = optionalString(body.project_id);
     if (projectId) {
       await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
       await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
     }
     this.validateInputContextBinding(projectId, inputConfig, actions);
+    if (authority?.basis === "outside") {
+      const requestId = await requestSourceWork(this.db, authority, {
+        spaceId: identity.spaceId, requesterUserId: identity.userId, purpose: "processing_rule",
+        operation: { kind: "source_processing_rule.create", rule: body, source_channel_id: connectionId },
+        runId: options.runId ?? null, agentId: options.agentId ?? null,
+        key: `rule:${connectionId}:${createHash("sha256").update(JSON.stringify(body)).digest("hex")}`,
+      });
+      return {
+        state: "requested", request_id: requestId, exceeded: authority.exceeded, source_channel_id: connectionId,
+        explanation: "No rule was created: this Source is another member's and their offer to this Project does not cover this rule. The request went to them; once they approve it, the rule is created as yours. Declined or unanswered within 7 days, nothing happens.",
+      };
+    }
     const name = optionalString(body.name) ?? defaultRuleName(triggerType, actions);
-    return new PgSourcePostProcessingRepository(this.db).createRule({
-      spaceId: identity.spaceId,
-      sourceChannelId: connectionId,
-      agentId,
-      projectId,
-      name,
-      triggerType,
-      triggerConfig,
-      inputConfig,
-      actions,
-      createdByUserId: identity.userId,
+    return withQueryableTransaction(this.db, async (tx) => {
+      const rule = await new PgSourcePostProcessingRepository(tx).createRule({
+        spaceId: identity.spaceId,
+        sourceChannelId: connectionId,
+        agentId,
+        projectId,
+        name,
+        triggerType,
+        triggerConfig,
+        inputConfig,
+        actions,
+        createdByUserId: identity.userId,
+      });
+      // Under the offer's lock its scope and task cap are read again; refused, the rule is not created.
+      if (authority) await ensureSourceWorkUse(tx, authority, { spaceId: identity.spaceId, purpose: "processing_rule", subjectId: rule.id, responsibleUserId: identity.userId, outputs: ruleOutputs(actions) });
+      return rule;
     });
   }
 
+  /**
+   * Changes, pauses or resumes a rule (see the notes inside on who may, and who it then runs for). Beyond the offer of
+   * its Source's owner a change or resume is not applied: the owner is asked, frozen at the rule's configuration now
+   * (`requested`), and their approval applies exactly it once (`approvedResourceRequestId`, refused when the rule no
+   * longer matches `expectedConfigSha256`).
+   */
   async updateRule(
     identity: SpaceUserIdentity,
     connectionId: string,
     ruleId: string,
     body: Record<string, unknown>,
-  ): Promise<SourcePostProcessingRuleOut> {
+    options: { approvedResourceRequestId?: string | null; expectedConfigSha256?: string; runId?: string | null; agentId?: string | null } = {},
+  ): Promise<SourcePostProcessingRuleOut | SourceProcessingRequested> {
     if(Object.hasOwn(body,'name')&&(typeof body.name!=='string'||!body.name.trim()))throw new SourceProcessingInputError(422,'Rule name is required');
+    const projectId = Object.hasOwn(body, "project_id") ? optionalString(body.project_id) : undefined;
     const repo = new PgSourcePostProcessingRepository(this.db);
     const existing = await repo.getRule(identity.spaceId, ruleId);
     if (!existing || existing.source_channel_id !== connectionId) {
       throw new HttpError(404, "Post-processing rule not found");
     }
-    const connection = await this.requireManagedConnection(identity, connectionId);
+    if (options.expectedConfigSha256 && sourceProcessingRuleFingerprint(existing) !== options.expectedConfigSha256)
+      throw new HttpError(409, "This rule changed since the change was asked for; nothing was applied.", { code: "source_rule_changed" });
     if (existing.project_id) {
       await assertProjectWriter(this.db, identity.spaceId, existing.project_id, identity.userId);
       await assertProjectReadable(this.db, identity.spaceId, existing.project_id, identity.userId);
@@ -275,7 +327,8 @@ export class SourcePostProcessingService {
       ? normalizeTriggerType(body.trigger_type)
       : existing.trigger_type;
     const triggerConfig = Object.hasOwn(body, "trigger_config_json")
-      ? normalizeTriggerConfig(body.trigger_config_json, triggerType)
+      ? normalizeTriggerConfig(body.trigger_config_json, triggerType,
+        existing.trigger_type === triggerType ? existing.trigger_config_json as unknown as Record<string, unknown> : null)
       : undefined;
     const inputConfig = Object.hasOwn(body, "input_config_json")
       ? normalizeInputConfig(body.input_config_json)
@@ -283,6 +336,40 @@ export class SourcePostProcessingService {
     const actions = Object.hasOwn(body, "actions_json")
       ? normalizeActions(body.actions_json)
       : undefined;
+    // ADR 0039 §1: a Project's rule is managed by its writers. A pause (or archiving) alone hands nothing over: any writer
+    // of its Project who reads the Source may stop it. Any other change, or turning it back on, makes the person doing it
+    // responsible — its unattended runs are theirs from then on — so they must manage the Source or be within its
+    // owner's offer for processing rules for exactly the actions it will take (`ensureSourceWorkUse` records them).
+    // Nobody's change runs on the previous person's offer use or approval.
+    const keys = Object.keys(body);
+    const stopsOnly = keys.length > 0 && keys.every((key) => key === "status") && ["paused", "archived"].includes(String(body.status));
+    const nextActions = actions ?? normalizeActions(existing.actions_json);
+    const nextProjectId = projectId === undefined ? existing.project_id : projectId;
+    let connection: SourceConnectionRow;
+    let authority: SourceWorkAuthority | null = null;
+    if (stopsOnly && existing.project_id) {
+      connection = await this.requireReadableConnection(identity, connectionId);
+    } else {
+      ({ connection, authority } = await this.requireRuleAuthority(identity, connectionId, { ruleId, projectId: nextProjectId, actions: nextActions, approvedRequestId: options.approvedResourceRequestId ?? null }));
+    }
+    if (authority?.basis === "outside") {
+      // Only a change of the Project's own rule is the owner's to approve (`requireRuleAuthority` refused anything else).
+      if (actions) this.assertActions(actions);
+      // An Agent named with it must be the requester's to use before the owner is asked (rechecked at approval); null is
+      // the system Source processing Agent, resolved then.
+      const namedAgent = Object.hasOwn(body, "agent_id") ? optionalString(body.agent_id) : null;
+      if (namedAgent) await this.assertAgentUsable(identity, namedAgent);
+      const requestId = await requestSourceWork(this.db, authority, {
+        spaceId: identity.spaceId, requesterUserId: identity.userId, purpose: "processing_rule",
+        operation: { kind: "source_processing_rule.update", rule_id: ruleId, expected_config_sha256: sourceProcessingRuleFingerprint(existing), changes: body, source_channel_id: connectionId },
+        runId: options.runId ?? null, agentId: options.agentId ?? null,
+        key: `rule-update:${ruleId}:${sourceProcessingRuleFingerprint(existing)}:${createHash("sha256").update(JSON.stringify(body)).digest("hex")}`.slice(0, 255),
+      });
+      return {
+        state: "requested", request_id: requestId, exceeded: authority.exceeded, source_channel_id: connectionId,
+        explanation: "Nothing was changed: this Source is another member's and their offer to this Project does not cover this change (the rule would then run for you). The request went to them; once they approve it, exactly this change is applied to the rule as it is now, and it runs for you. Declined, unanswered within 7 days, or the rule changed meanwhile, nothing happens.",
+      };
+    }
     if (actions) {
       this.assertActions(actions);
       await this.enforceSourceTargets(connection, actions);
@@ -290,25 +377,33 @@ export class SourcePostProcessingService {
     const agentId = Object.hasOwn(body, "agent_id")
       ? await this.resolveAgentId(identity, optionalString(body.agent_id))
       : undefined;
-    const projectId = Object.hasOwn(body, "project_id") ? optionalString(body.project_id) : undefined;
     if (projectId && projectId !== existing.project_id) {
       await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
       await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
     }
-    this.validateInputContextBinding(
-      projectId === undefined ? existing.project_id : projectId,
-      inputConfig ?? normalizeInputConfig(existing.input_config_json),
-      actions ?? normalizeActions(existing.actions_json),
-    );
-    return repo.updateRule(identity.spaceId, ruleId, {
-      name: Object.hasOwn(body, "name") ? requiredString(body.name, "name") : undefined,
-      agentId,
-      projectId,
-      status: Object.hasOwn(body, "status") ? normalizeRuleStatus(body.status) : undefined,
-      triggerType: Object.hasOwn(body, "trigger_type") ? triggerType : undefined,
-      triggerConfig,
-      inputConfig,
-      actions,
+    this.validateInputContextBinding(nextProjectId, inputConfig ?? normalizeInputConfig(existing.input_config_json), nextActions);
+    // A new Agent of the person taking it over is theirs to use; the previous person's stays theirs.
+    if (authority && !stopsOnly && agentId === undefined && existing.responsible_user_id !== identity.userId) await this.assertAgentUsable(identity, existing.agent_id);
+    return withQueryableTransaction(this.db, async (tx) => {
+      if (options.expectedConfigSha256) {
+        // The approved change applies only to the rule exactly as it was asked about, read again under its lock.
+        const locked = (await tx.query<SourcePostProcessingRuleRow>(`SELECT * FROM source_post_processing_rules WHERE space_id=$1 AND id=$2 FOR UPDATE`, [identity.spaceId, ruleId])).rows[0];
+        if (!locked || sourceProcessingRuleFingerprint(locked) !== options.expectedConfigSha256)
+          throw new HttpError(409, "This rule changed since the change was asked for; nothing was applied.", { code: "source_rule_changed" });
+      }
+      // Under the offer's lock its scope is read again for this person and these actions; refused, nothing changes.
+      if (authority && !stopsOnly) await ensureSourceWorkUse(tx, authority, { spaceId: identity.spaceId, purpose: "processing_rule", subjectId: ruleId, responsibleUserId: identity.userId, outputs: ruleOutputs(nextActions) });
+      return new PgSourcePostProcessingRepository(tx).updateRule(identity.spaceId, ruleId, {
+        name: Object.hasOwn(body, "name") ? requiredString(body.name, "name") : undefined,
+        agentId,
+        projectId,
+        status: Object.hasOwn(body, "status") ? normalizeRuleStatus(body.status) : undefined,
+        triggerType: Object.hasOwn(body, "trigger_type") ? triggerType : undefined,
+        triggerConfig,
+        inputConfig,
+        actions,
+        responsibleUserId: authority && !stopsOnly ? identity.userId : undefined,
+      });
     });
   }
 
@@ -323,7 +418,7 @@ export class SourcePostProcessingService {
     if (!rule || rule.source_channel_id !== connectionId) {
       throw new HttpError(404, "Post-processing rule not found");
     }
-    await this.requireManagedConnection(identity, connectionId);
+    await this.requireRuleRun(identity, connectionId, rule);
     if(rule.project_id)await assertProjectWriter(this.db,identity.spaceId,rule.project_id,identity.userId);
     await this.assertAgentUsable(identity,rule.agent_id);
     return this.claimForManualRun(identity.spaceId, ruleId, async () => {
@@ -380,7 +475,7 @@ export class SourcePostProcessingService {
       boundRule = { projectId: rule.project_id, fingerprint: executionFingerprint };
     }
     if (!triggerType || (triggerType === "manual" && !actorUserId)) return null;
-    const viewerUserId = actorUserId ?? rule.created_by_user_id;
+    const viewerUserId = actorUserId ?? rule.responsible_user_id;
     const baseInputConfig = normalizeInputConfig(rule.input_config_json);
     if (!baseInputConfig.deep_analysis.enabled) return null;
     this.validateInputContextBinding(rule.project_id, baseInputConfig, normalizeActions(rule.actions_json));
@@ -434,6 +529,8 @@ export class SourcePostProcessingService {
     itemIds: string[];
     monitoringOperationId?: string;
     recoveryScope?: { projectId: string; channelId: string };
+    /** Who this run is for (a monitoring's collection: the person it runs as); default the rule's responsible person. */
+    actorUserId?: string;
   }): Promise<SourcePostProcessingRunOut | null> {
     if (input.itemIds.length === 0) return null;
     if (input.itemIds.length > SOURCE_POST_PROCESSING_LIMITS.researchStructuredOutputBatchSize) {
@@ -458,7 +555,7 @@ export class SourcePostProcessingService {
       sourceChannelId: rule.source_channel_id,
       inputConfig,
       cursor: null,
-      viewerUserId: rule.created_by_user_id,
+      viewerUserId: input.actorUserId ?? rule.responsible_user_id,
       explicitItemIds: input.itemIds,
     });
     if (batch.items.length === 0 && batch.evidence.length === 0) return null;
@@ -469,7 +566,7 @@ export class SourcePostProcessingService {
       agentId: rule.agent_id,
       projectId: rule.project_id,
       triggerType: "items_materialized",
-      actorUserId: rule.created_by_user_id,
+      actorUserId: input.actorUserId ?? rule.responsible_user_id,
       actions,
       inputConfig,
       triggerConfig,
@@ -493,7 +590,7 @@ export class SourcePostProcessingService {
     if (!firstRule || firstRule.source_channel_id !== connectionId) {
       throw new HttpError(404, "Post-processing rule not found");
     }
-    await this.requireManagedConnection(identity,connectionId);
+    await this.requireRuleRun(identity, connectionId, firstRule);
     if(firstRule.project_id)await assertProjectWriter(this.db,identity.spaceId,firstRule.project_id,identity.userId);
     await this.assertAgentUsable(identity,firstRule.agent_id);
     const maxBatches = normalizeInputConfig(firstRule.input_config_json).max_batches_per_event;
@@ -1056,7 +1153,7 @@ export class SourcePostProcessingService {
       try {
         return await this.executeRule(current, {
           triggerType: "schedule",
-          actorUserId: current.created_by_user_id,
+          actorUserId: current.responsible_user_id,
         });
       } catch (error) {
         if (error instanceof ScheduledSourceRuleChangedError) return null;
@@ -1092,7 +1189,7 @@ export class SourcePostProcessingService {
       }
       const run = await this.executeRule(rule, {
         triggerType: "items_materialized",
-        actorUserId: rule.created_by_user_id,
+        actorUserId: rule.responsible_user_id,
       });
       runs.push(run);
       if (run.status === "skipped") {
@@ -1144,13 +1241,25 @@ export class SourcePostProcessingService {
         cursorBefore: cursor,
         cursorAfter: cursor,
       });
-      await repo.recordRuleFire(rule.space_id, rule.id);
+      await repo.recordRuleRun(rule.space_id, rule.id);
       return repo.markRunFinished({
         runId: run.id,
         spaceId: rule.space_id,
         status: "skipped",
         summary: "Research question changed; source processing is paused until the new question is applied to future runs.",
       });
+    }
+    const refused = await this.grantedRuleRefusal(rule, options.actorUserId, options.triggerType === "manual");
+    if (refused) {
+      const repo = new PgSourcePostProcessingRepository(this.db);
+      const cursor = cursorWatermark(rule.cursor_json);
+      // The refusal paused the rule itself, so this record of it is not bound to the rule's earlier configuration.
+      const run = await repo.createRun({
+        expectedRuleFingerprint: undefined, spaceId: rule.space_id, ruleId: rule.id, sourceChannelId: rule.source_channel_id, agentId: rule.agent_id,
+        projectId: rule.project_id, triggeredByUserId: options.actorUserId, triggerType: options.triggerType,
+        inputItemIds: [], inputEvidenceIds: [], cursorBefore: cursor, cursorAfter: cursor,
+      });
+      return repo.markRunFinished({ runId: run.id, spaceId: rule.space_id, status: "skipped", summary: refused });
     }
     const connection = await this.requireConnection(rule.space_id, rule.source_channel_id);
     const actions = normalizeActions(rule.actions_json);
@@ -1181,7 +1290,7 @@ export class SourcePostProcessingService {
         cursorBefore: batch.cursorBefore,
         cursorAfter: batch.cursorAfter,
       });
-      await repo.recordRuleFire(rule.space_id, rule.id);
+      await repo.recordRuleRun(rule.space_id, rule.id);
       return repo.markRunFinished({
         runId: run.id,
         spaceId: rule.space_id,
@@ -1453,7 +1562,7 @@ export class SourcePostProcessingService {
             ruleId: input.rule.id,
             cursor: batch.cursorAfter,
           });
-          await txRepo.recordRuleFire(input.rule.space_id, input.rule.id);
+          await txRepo.recordRuleRun(input.rule.space_id, input.rule.id);
         }
         return outputs;
       });
@@ -2322,12 +2431,68 @@ export class SourcePostProcessingService {
     return connection;
   }
 
-  /** Writing or running a channel's rules takes authority over its connection. */
-  private async requireManagedConnection(identity: SpaceUserIdentity, channelId: string): Promise<SourceConnectionRow> {
+  /**
+   * Writing a channel's rules takes authority over its connection, or the Source owner's offer for processing rules to
+   * the Source's own Project (ADR 0039 §2; `outside` when it does not cover this rule). A rule under the offer is
+   * Project work: it names that Project.
+   */
+  private async requireRuleAuthority(identity: SpaceUserIdentity, channelId: string, input: {
+    ruleId: string | null; projectId: string | null; actions: SourcePostProcessingActions; approvedRequestId?: string | null;
+  }): Promise<{ connection: SourceConnectionRow; authority: SourceWorkAuthority }> {
     const connection = await this.requireConnection(identity.spaceId, channelId);
-    await assertSourceConnectionManageable(this.db, identity, connection.id);
+    const authority = await sourceWorkAuthority(this.db, identity, { channelId, projectId: input.projectId, purpose: "processing_rule", subjectId: input.ruleId,
+      outputs: ruleOutputs(input.actions), approvedRequestId: input.approvedRequestId ?? null });
+    if (authority.basis !== "manager" && input.projectId !== authority.target.projectId)
+      throw new HttpError(403, "A rule on another member's Source is work for the Source's own Project: name that Project.", { code: "source_grant_required" });
     if(connection.project_id)await assertProjectWriter(this.db,identity.spaceId,connection.project_id,identity.userId);
-    return connection;
+    return { connection, authority };
+  }
+
+  /** Running a rule now as `identity`: its Source's manager, or covered by the owner's offer the rule is under. */
+  private async requireRuleRun(identity: SpaceUserIdentity, channelId: string, rule: SourcePostProcessingRuleRow): Promise<void> {
+    const connection = await this.requireConnection(identity.spaceId, channelId);
+    await admitSourceWorkRun(this.db, identity, { channelId, projectId: rule.project_id, purpose: "processing_rule", subjectId: rule.id, outputs: ruleOutputs(normalizeActions(rule.actions_json)) });
+    if(connection.project_id)await assertProjectWriter(this.db,identity.spaceId,connection.project_id,identity.userId);
+  }
+
+  /**
+   * Whether this run of a rule may read its Source now (ADR 0039 §1–2), for `actorUserId` — the rule's responsible person
+   * for an unattended run, the person who started a manual one (already admitted for themselves by `requireRuleRun`):
+   *
+   * - A manager of the Source runs it on their own authority; a Project rule also needs them still a writer of it.
+   * - Otherwise the rule's use of the owner's offer must still be admitted (`checkGrantedRun`: live, unexpired, its
+   *   person still covered and a writer, the Source unchanged), and an unattended run must be for the very person that
+   *   use names — never for an earlier one. It then takes one of the offer's daily runs.
+   *
+   * Refused, the use ends (when it was the offer's refusal) and the rule is paused; the reason is returned for a skipped
+   * run. With the day's runs used up it skips this run only.
+   */
+  private async grantedRuleRefusal(rule: SourcePostProcessingRuleRow, actorUserId: string, manual: boolean): Promise<string | null> {
+    return withQueryableTransaction(this.db, async (tx) => {
+      const pause = async (why: string) => {
+        await tx.query(`UPDATE source_post_processing_rules SET status='paused',updated_at=now() WHERE id=$1 AND space_id=$2 AND status='active'`, [rule.id, rule.space_id]);
+        return why;
+      };
+      const actor = { spaceId: rule.space_id, userId: actorUserId };
+      const connection = await new PgSourcePostProcessingRepository(tx).getConnection(rule.space_id, rule.source_channel_id);
+      const manages = !!connection && await assertSourceConnectionManageable(tx, actor, connection.id).then(() => true, (error: unknown) => {
+        if (error instanceof HttpError && [403, 404].includes(error.statusCode)) return false;
+        throw error;
+      });
+      if (manages) {
+        if (rule.project_id && !await canWriteProject(tx, rule.space_id, rule.project_id, actorUserId))
+          return pause("The person this rule runs for no longer edits its Project; it is paused and read nothing. A writer of the Project can resume it.");
+        return null;
+      }
+      const admission = await checkGrantedRun(tx, "source_processing_rule", rule.id);
+      if (!admission.ok) return pause(`The Source owner's offer to this Project no longer covers this rule (${admission.code}); it is paused and read nothing.`);
+      if (!admission.use || (!manual && admission.use.responsible_user_id !== actorUserId))
+        return pause("The person this rule runs for no longer manages its Source nor holds the owner's offer for it; it is paused and read nothing. A covered writer of the Project can resume it.");
+      const reserved = await reserveGrantedRun(tx, admission.use);
+      if (!reserved.ok) return `The Source owner's daily runs for this Project are used up; this run read nothing (next window ${reserved.retryAt.toISOString()}).`;
+      await recordGrantedRunStarted(tx, admission.use);
+      return null;
+    });
   }
 
   /**
@@ -3033,4 +3198,9 @@ function inCooldown(lastFiredAt: unknown, cooldownSeconds: number): boolean {
   const ts = Date.parse(String(lastFiredAt));
   if (Number.isNaN(ts)) return false;
   return Date.now() - ts < cooldownSeconds * 1000;
+}
+
+/** What a rule's actions produce, in the vocabulary of a Source offer's processing-rule outputs. */
+export function ruleOutputs(actions: SourcePostProcessingActions): string[] {
+  return PROCESSING_RULE_OUTPUTS.filter((output) => actions[output]);
 }

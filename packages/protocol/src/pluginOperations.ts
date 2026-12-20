@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { SystemActionGateClassSchema } from './systemActionGates.js';
 import type { Queryable } from './plugins.js';
 import type { OperationActor, OperationOutcome } from './operations.js';
+import type { ScheduleSpec } from './schedules.js';
 export type PluginOperationId = `plugin.${string}.${string}.${string}`;
 const schemaValue = z.custom<z.ZodType>(v => typeof (v as z.ZodType)?.safeParse === 'function');
 export const PluginWebEntrySchema = z.object({
@@ -30,7 +31,7 @@ export function pluginFrontendEntries(manifest: {
     placements: e.placements
   }));
 }
-export const PLUGIN_CORE_PORTS = ['tasks.create', 'relations.person.create', 'memory.propose', 'artifacts.create', 'references.resolve', 'notes.read', 'notes.draft'] as const;
+export const PLUGIN_CORE_PORTS = ['tasks.create', 'tasks.edit', 'relations.person.create', 'memory.propose', 'artifacts.create', 'references.resolve', 'notes.read', 'notes.draft'] as const;
 export type PluginCorePortId = typeof PLUGIN_CORE_PORTS[number];
 export const PluginOperationManifestSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9_]{0,23}$/),
@@ -226,6 +227,7 @@ export interface PluginDb extends Queryable {
   }, fn: (db: Queryable) => Promise<T>): Promise<T>;
 }
 export interface PhdSearchSelection {
+  watch_urls?: string[];
   batch_id: string | null;
   frequency: 'daily' | 'weekly';
   timezone: string;
@@ -235,9 +237,18 @@ export interface PhdSearchSelection {
   source_preset?: 'uk_then_europe';
 }
 
+/** Which of a person's searches in a Project a call means: one by id, or a new one even when an identical one exists. */
+export interface PhdSearchTarget {
+  search_id?: string;
+  create_new?: boolean;
+}
+
 export type PhdSearchReadiness = 'ready' | 'agent_unavailable' | 'runtime_unavailable' | 'scheduler_disabled' | 'instance_updating';
 
 export interface PhdSearchScheduleView {
+  /** This search's own id. A person may keep several independent searches in one Project (ADR 0039 §3). */
+  search_id: string;
+  watch_urls?: string[];
   batch_id: string | null;
   frequency: PhdSearchSelection['frequency'];
   timezone: string;
@@ -245,6 +256,9 @@ export interface PhdSearchScheduleView {
   scope_kind: PhdSearchSelection['scope_kind'] | null;
   source_preset: PhdSearchSelection['source_preset'] | null;
   revision: string;
+  /** A recurring time rule set through schedule control; when present it replaces the daily/weekly cadence. */
+  schedule?: ScheduleSpec;
+  schedule_description?: string;
   status: 'active' | 'paused' | 'archived';
   next_run_at: string | null;
   immediate_pending: boolean;
@@ -257,6 +271,10 @@ export interface PhdSearchScheduleView {
 
 export interface PluginOperationContext {
   readonly db: PluginDb;
+  /** Public URLs confirmed for a scheduled search. Never supplied by a tool call. */
+  readonly phdWatchUrls?: readonly string[];
+  /** One verified shared mail fact. The host derives the Task and its fields. */
+  readonly syncMailItem?: (itemId: string) => Promise<{id: string; updated: string} | null>;
   readonly actor: Readonly<OperationActor>;
   /** Decision attribution only. The original requester still authorizes the effect. */
   readonly approval?: {readonly approved_by_user_id: string};
@@ -267,9 +285,12 @@ export interface PluginOperationContext {
   /** Host-owned scheduler access for the bundled PhD opportunity search operations. */
   readonly phdSearchSchedule?: {
     readiness(): Promise<PhdSearchReadiness>;
-    read(): Promise<PhdSearchScheduleView | null>;
-    configure(selection: PhdSearchSelection | null, expectedRevision?: string | null): Promise<unknown>;
-    control(action: 'pause' | 'resume' | 'run_now', revision: string): Promise<unknown>;
+    /** The person's searches in this Project, oldest first. */
+    list(): Promise<PhdSearchScheduleView[]>;
+    /** One search: the one named, or the person's only one here (several and none named: refused, with the candidates). */
+    read(target?: PhdSearchTarget): Promise<PhdSearchScheduleView | null>;
+    configure(selection: PhdSearchSelection | null, expectedRevision?: string | null, target?: PhdSearchTarget): Promise<unknown>;
+    control(action: 'pause' | 'resume' | 'run_now', revision: string, target?: PhdSearchTarget): Promise<unknown>;
   };
   /** Resolve only original text actually delivered by this Run, under current access. */
   readonly originalEvidence?: (refs: string[]) => Promise<ReadonlyMap<string, {
@@ -279,6 +300,8 @@ export interface PluginOperationContext {
   readonly phdSearchNotices?: {
     changed(change: {application_id: string; recipient: string; opportunity_id: string; title: string;
       old_at: string | null; new_at: string | null; source: string; checked_at: string; closed: boolean}): Promise<void>;
+    /** Public evidence changed for this shared record. The host still requires a confirmed monitor. */
+    investigate?(applicationId:string, itemId:string|null):void;
     newMatches(batchId: string, titles: string[]): Promise<void>;
   };
   /** The host found a sensitive source read in the originating Applications command or proposal. */
@@ -299,8 +322,24 @@ export interface PluginOperationContext {
  * that core action's own actor eligibility and policy; there is no general
  * core SQL or entity API. Memory is proposal-only (B10).
  */
+export interface PluginTaskSchedule {
+  status: string;
+  due_at: string | null;
+  due_date_only: boolean;
+  updated_at: string;
+  reopened_at: string | null;
+  cancelled_at: string | null;
+}
+
 export interface PluginCorePorts {
   tasks?: { create(input: { project_id: string; title: string; description?: string; due_at?: string }): Promise<{ task_id: string }> };
+  taskEdits?: {
+    /** Bound Project, command only. Null means absent, undefined means unavailable to the actor. */
+    read(input: {project_id: string; task_id: string}): Promise<PluginTaskSchedule | null | undefined>;
+    update(input: {project_id: string; task_id: string; due_at: string | null}): Promise<void>;
+    setStatus(input: {project_id: string; task_id: string; status: 'inbox' | 'done' | 'cancelled'; if_open?: boolean;
+      expected_update?: string}): Promise<string | undefined>;
+  };
   relations?: { createPerson(input: { project_id: string; title: string }): Promise<{ object_id: string }> };
   memory?: { propose(input: { title: string; content: string }): Promise<{ proposal_id: string }> };
   /** Commands only: a private inline Artifact (at most 64 KiB) in a Project the person writes. */
@@ -313,7 +352,7 @@ export interface PluginCorePorts {
    * to the bound Project. Both refuse another Project's object for a Project-bound operation.
    */
   references?: {
-    resolve(ref: { type: 'task' | 'artifact' | 'space_object'; id: string; includeTaskStatus?: boolean }): Promise<{ type: string; id: string; title: string | null; status?: string } | null>;
+    resolve(ref: { type: 'task' | 'artifact' | 'space_object'; id: string; includeTaskStatus?: boolean }): Promise<{ type: string; id: string; title: string | null; status?: string; due_at?: string | null; due_date_only?: boolean; reopened_at?: string | null } | null>;
     verify(ref: { type: 'task' | 'artifact' | 'space_object'; id: string }): Promise<boolean>;
   };
   /**

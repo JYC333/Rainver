@@ -1,7 +1,8 @@
-import type {
-  RuntimeSessionConfigDroppedSelection,
-  RuntimeSessionConfigOption,
-  RuntimeSessionConfigSelection,
+import {
+  isCursorVariantModelValue,
+  type RuntimeSessionConfigDroppedSelection,
+  type RuntimeSessionConfigOption,
+  type RuntimeSessionConfigSelection,
 } from "@rainver/protocol";
 import { retainedModelHandoffRequired } from "../runtimeAdapters/acpFailure.js";
 import type { RunRecord } from "../runs/runRepositoryTypes.js";
@@ -16,6 +17,7 @@ export function conversationConfigOptions(
 ): RuntimeSessionConfigOption[] {
   return options.map(option => {
     if (option.category !== "model" || option.type !== "select") return option;
+    if (option.options.length === 0) return option;
     return {
       ...option,
       current_value: "default",
@@ -25,23 +27,87 @@ export function conversationConfigOptions(
   });
 }
 
+export interface ValidateSessionConfigOptions {
+  /** Selections already persisted on this exact conversation binding. */
+  existing?: readonly RuntimeSessionConfigSelection[];
+  /** Native runtime key (undefined for Provider-bound backends). */
+  nativeRuntimeKey?: string;
+}
+
+function isPreservedCursorLegacyVariant(
+  selection: RuntimeSessionConfigSelection,
+  advertised: RuntimeSessionConfigOption[],
+  options?: ValidateSessionConfigOptions,
+): boolean {
+  if (
+    options?.nativeRuntimeKey !== "acp_cursor"
+    || selection.category !== "model"
+    || selection.type !== "select"
+    || typeof selection.value !== "string"
+    || !isCursorVariantModelValue(selection.value)
+  ) {
+    return false;
+  }
+  const alreadySaved = options.existing?.some(
+    (saved) =>
+      saved.id === selection.id
+      && saved.type === selection.type
+      && saved.category === selection.category
+      && saved.value === selection.value,
+  );
+  if (!alreadySaved) return false;
+  const modelOption = advertised.find(
+    (option): option is Extract<RuntimeSessionConfigOption, { type: "select" }> =>
+      option.category === "model" && option.type === "select",
+  );
+  // Only preserve when the runtime currently exposes parameterized choices (no
+  // bracketed variants) or no selectable models yet; if the runtime itself is
+  // actively advertising a variant catalog and omitted this variant, treat it
+  // as unavailable.
+  if (!modelOption || modelOption.options.length === 0) return true;
+  return !modelOption.options.some((choice) => isCursorVariantModelValue(choice.value));
+}
+
 /**
  * Validates a selection the person asked for in this request. Strict: an
  * option or value the backend no longer advertises is refused with 422, so
  * the person sees at once that the choice they just made cannot be honoured.
+ *
+ * When a native Cursor conversation already persisted a legacy variant value
+ * (e.g. `default[]`) and the user saves another setting (such as `mode`) while
+ * the runtime now advertises parameterized models, that already-persisted
+ * legacy value is preserved verbatim without guessing a mapping or relaxing
+ * validation for any new or changed model choice.
  */
 export function validateSessionConfig(
   requested: RuntimeSessionConfigSelection[],
   advertised: RuntimeSessionConfigOption[],
+  options?: ValidateSessionConfigOptions,
 ): RuntimeSessionConfigSelection[] {
   const seen = new Set<string>();
   return requested.map((selection) => {
     if (seen.has(selection.id)) throw new ConversationSessionConfigError(`Session option '${selection.id}' was selected more than once`, 422);
     seen.add(selection.id);
     const problem = selectionProblem(selection, advertised);
-    if (problem) throw new ConversationSessionConfigError(problem.message, 422);
+    if (problem && !isPreservedCursorLegacyVariant(selection, advertised, options)) {
+      throw new ConversationSessionConfigError(problem.message, 422);
+    }
     return selection;
   });
+}
+
+/**
+ * The runtime whose live session may still confirm a saved model its cached
+ * picker omits. A Provider-bound backend has no CLI session to ask, so this
+ * stays undefined; `retainsBoundServiceModel` keeps that service's own choice.
+ */
+export function savedModelRuntime(backend: { runtime_key: string; backend_mode?: string; model_provider_id?: string | null }): string | undefined {
+  return backend.backend_mode === "model_provider" || backend.model_provider_id ? undefined : backend.runtime_key;
+}
+
+/** A model the person chose on an already bound service stays theirs until they save another. */
+export function retainsBoundServiceModel(backend: { backend_mode?: string | null; model_provider_id?: string | null }): boolean {
+  return backend.backend_mode === "model_provider" || Boolean(backend.model_provider_id);
 }
 
 /**
@@ -52,12 +118,15 @@ export function validateSessionConfig(
  * conversation hostage to a setting the person did not touch. The stale entry
  * is dropped instead — the runtime keeps its own default for it — and named in
  * `dropped`, which the Run records so the conversation can say so. Saved
- * conversation model choices are preserved for live validation.
+ * conversation model choices are preserved for live validation. A model of an
+ * already bound service is also preserved: dispatch refuses it when the
+ * catalog cannot confirm it, instead of billing another model.
  */
 export function reconcileSavedSessionConfig(
   saved: unknown,
   advertised: RuntimeSessionConfigOption[],
   runtimeKey?: string,
+  retainUnlistedModel = false,
 ): { selections: RuntimeSessionConfigSelection[]; dropped: RuntimeSessionConfigDroppedSelection[] } {
   const selections: RuntimeSessionConfigSelection[] = [];
   const dropped: RuntimeSessionConfigDroppedSelection[] = [];
@@ -67,9 +136,11 @@ export function reconcileSavedSessionConfig(
     if (!selection || seen.has(selection.id)) continue;
     seen.add(selection.id);
     const problem = selectionProblem(selection, advertised);
-    // Let the live conversation session confirm a saved model, including an
-    // already-current model missing from the Host's cached picker.
-    if (problem && !(runtimeKey !== undefined && selection.category === "model")) {
+    // A native live session may still confirm a saved model the cached picker
+    // omits. A bound service keeps the person's model even when this read
+    // cannot list it; the launch refuses that turn rather than substituting one.
+    const keepModel = selection.category === "model" && (runtimeKey !== undefined || retainUnlistedModel);
+    if (problem && !keepModel) {
       dropped.push({ id: selection.id, category: selection.category, value: selection.value, reason: problem.reason });
     } else {
       selections.push(selection);
@@ -108,9 +179,10 @@ export async function resolveSessionConfig(
   saved: () => Promise<unknown>,
   advertised: RuntimeSessionConfigOption[],
   runtimeKey?: string,
+  retainUnlistedModel = false,
 ): Promise<ResolvedSessionConfig> {
   if (requested) return { selections: validateSessionConfig(requested, advertised), dropped: [], source: "request" };
-  return { ...reconcileSavedSessionConfig(await saved(), advertised, runtimeKey), source: "saved" };
+  return { ...reconcileSavedSessionConfig(await saved(), advertised, runtimeKey, retainUnlistedModel), source: "saved" };
 }
 
 /**

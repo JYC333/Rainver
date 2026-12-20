@@ -1,3 +1,4 @@
+import { stageScopedPrompt } from "../agents/scopedNoteContext.js";
 import type { SystemActionId } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
@@ -85,12 +86,14 @@ const handoffAudienceSql = `NOT EXISTS (
 )`;
 
 export async function loadHandoffText(db: Queryable, spaceId: string, artifactId: string, userIds: readonly string[]): Promise<string | null> {
-  const result = await db.query<{ content: string | null }>(
-    `SELECT a.content FROM artifacts a
+  const result = await db.query<{ content: string | null; run_id: string | null }>(
+    `SELECT a.content,a.run_id FROM artifacts a
       WHERE a.space_id = $1 AND a.id = $2 AND a.artifact_type = $3 AND ${handoffAudienceSql} LIMIT 1`,
     [spaceId, artifactId, AGENT_HANDOFF_ARTIFACT_TYPE, userIds],
   );
-  return result.rows[0]?.content?.trim() || null;
+  const row = result.rows[0];
+  const text = row?.content?.trim();
+  return text ? row?.run_id ? stageScopedPrompt(db,spaceId,row.run_id,text) : text : null;
 }
 
 /** Reuse only the last settled turn's summary, with no intervening work to lose. */

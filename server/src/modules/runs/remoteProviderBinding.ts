@@ -7,13 +7,26 @@ import {
   providerProxyLeaseUrl,
   providerLeaseModel,
   providerProxyLeases,
+  type ProviderProxyLeaseInput,
   type ProviderProxyLeaseRegistry,
   type ProviderProxyRoute,
 } from "../providers/proxy/lease.js";
 import { adapterProviderApi, adapterProviderRequirement } from "./adapterProviderRequirement.js";
 import { resolveHostLeaseUrl } from "./hostProviderProxyAddress.js";
 import { codexModelCatalog, renderCodexProviderToml } from "./codexProviderConfig.js";
-import { applyOpenCodeProviderConfig, openCodeModelId } from "./opencodeProviderConfig.js";
+import {
+  applyOpenCodeProviderConfig,
+  OPENCODE_PROVIDER_ID,
+  openCodeBuiltInProviderId,
+  openCodeModelId,
+  openCodeProviderId,
+} from "./opencodeProviderConfig.js";
+import {
+  conversationSelectedModel,
+  liveMiniMaxConversationModels,
+  providerConversationModels,
+  resolveConversationModelChoice,
+} from "../sessions/providerConversationModels.js";
 import {
   authorizeCredentialSpend,
   CredentialSpendDeniedError,
@@ -179,7 +192,7 @@ export function runtimeProfileKey(
  * An unbound run gets the same profile shape as a bound run, minus the lease:
  * no `files`, no `env`, only the state-root variables and a reference to this
  * installation's login. A native credential-directory selector shares the
- * vendor's store and refresh locks; other runtimes use a file link. Sessions
+ * vendor's store and refresh locks. Other runtimes link or mount files. Sessions
  * and auto-memory stay in the Agent's own profile.
  *
  * A directory or file reference, rather than a token in the environment:
@@ -210,10 +223,11 @@ export function buildUnboundRuntimeProfile(
     profile_env: state.env,
     files: [],
     credential_source: "host_login",
-    login_link: {
+    login_link: state.path_bound_login ? { path_bound_login: state.path_bound_login } : {
       home_subdir: state.home_subdir,
       credential_file: state.credential_file,
       ...(state.shared_credential_env ? { shared_credential_env: state.shared_credential_env } : {}),
+      ...(state.login_embedded_since ? { login_embedded_since: state.login_embedded_since } : {}),
     },
   };
 }
@@ -243,10 +257,8 @@ function boundProfileEnv(runtimeKey: string, extra: Record<string, string> = {})
  * - OpenCode — the XDG roots. Its data directory is `$XDG_DATA_HOME/opencode`,
  *   falling back to `HOME/.local/share/opencode`. The bound path
  *   redirects `HOME`: `XDG_DATA_HOME` is not on B67's allowlist so there is
- *   nothing to point. Here there is. **This is the one state root not verified
- *   on a real host** — if OpenCode ignores `XDG_DATA_HOME`, its state stays
- *   machine-global. That is not the isolation this claims. Recorded in the
- *   deferred register.
+ *   nothing to point. Here there is. 2.5.1 honours it, with synthetic data
+ *   (`opencodeNativeLogin.acceptance.mjs`).
  */
 /**
  * `model_override_json.source` written after the selected Runtime Profile's
@@ -347,6 +359,11 @@ export interface RemoteProviderBinding {
   /** The model the lease was actually issued for, after every fallback. */
   used_model: string | null;
   /**
+   * `used_model` in the runtime's own ACP identifier space (`boundAcpModelId`), named by the same
+   * provider the frame's config declares; null when ACP is not how the runtime learns its model.
+   */
+  runtime_model: string | null;
+  /**
    * Set when the binding was composed for an egress-`none` launch: the frame's
    * URL names the namespace's loopback forwarder and this is what the daemon
    * relays it to — this lease's path on the proxy, and nothing else.
@@ -361,6 +378,10 @@ export class RemoteProviderBindingError extends Error {
     this.name = "RemoteProviderBindingError";
   }
 }
+
+/** What a lease reads of its Run. */
+export type RemoteBindingRun = Pick<AgentRunRecord, "id" | "space_id" | "agent_id" | "model_override_json" | "contract_snapshot_json"
+  | "trigger_origin" | "session_id" | "parent_run_id" | "root_run_id" | "run_group_id" | "project_id" | "project_folder_id">;
 
 export interface ResolvedRemoteBinding {
   provider_id: string;
@@ -475,13 +496,77 @@ export function providerLeaseTarget(runtimeKey: string, record: Record<string, u
 }
 
 /**
+ * A conversation may name another model of the same bound service. The profile
+ * model stays the default. A pinned trial or mail digest is not moved.
+ */
+async function conversationBindingModel(input: {
+  config: ServerConfig;
+  run: RemoteBindingRun;
+  binding: ResolvedRemoteBinding;
+  runtimeKey: string;
+  pinned: boolean;
+}, record: Record<string, unknown>, profileModel: string | null): Promise<string | null> {
+  if (input.pinned || !input.run.session_id) return profileModel;
+  const selected = conversationSelectedModel(input.run.model_override_json);
+  if (!selected) return profileModel;
+  const live = await liveMiniMaxConversationModels(input.config, {
+    spaceId: input.run.space_id,
+    providerId: input.binding.provider_id,
+    providerType: stringValue(record.provider_type),
+    spend: { kind: "run", run: input.run },
+  });
+  const staticModels = providerConversationModels({
+    fixed: profileModel,
+    defaultModel: stringValue(record.default_model),
+    configured: stringArray(record.available_models),
+  });
+  const allowed = new Set(providerConversationModels({
+    fixed: profileModel,
+    defaultModel: stringValue(record.default_model),
+    configured: stringArray(record.available_models),
+    live: live.models,
+  }));
+  const openCodeIds = openCodeSelectionProviderIds(input.runtimeKey, record);
+  const choice = resolveConversationModelChoice(selected, allowed, openCodeIds);
+  if ("rejected" in choice) {
+    const knownStatically = !("rejected" in resolveConversationModelChoice(selected, new Set(staticModels), openCodeIds));
+    if (!live.verified && !knownStatically) {
+      throw new RemoteProviderBindingError(
+        "provider_model_unverified",
+        `Could not verify model '${selected}' because this service's model list is unavailable. The saved choice is unchanged. Retry, or choose another model in Conversation settings.`,
+      );
+    }
+    throw new RemoteProviderBindingError(
+      "provider_model_not_offered",
+      `Model '${selected}' is not offered by the model service this conversation is bound to. Choose another model in Conversation settings.`,
+    );
+  }
+  return "keepProfile" in choice ? profileModel : choice.model;
+}
+
+/**
+ * The OpenCode provider ids a saved conversation choice may carry for this service: `rainver_provider`
+ * (also every choice saved before a built-in provider applied), and the built-in MiniMax id its
+ * official endpoint selects. Only the bare model is kept; the service and its region stay the binding's.
+ */
+function openCodeSelectionProviderIds(runtimeKey: string, record: Record<string, unknown>): string[] {
+  if (runtimeKey !== "opencode") return [OPENCODE_PROVIDER_ID];
+  const requirement = adapterProviderRequirement(runtimeKey, stringValue(record.provider_type));
+  const upstreamBaseUrl = requirement ? stringValue(record[requirement.base_url_field]) : null;
+  const builtIn = requirement && upstreamBaseUrl
+    ? openCodeBuiltInProviderId({ route: requirement.route, providerType: stringValue(record.provider_type), upstreamBaseUrl })
+    : null;
+  return builtIn ? [OPENCODE_PROVIDER_ID, builtIn] : [OPENCODE_PROVIDER_ID];
+}
+
+/**
  * Turns a resolved binding into a lease the host can use and the files its
  * runtime needs. The provider's real key is never part of this — the proxy
  * substitutes it inside the server process.
  */
 export async function buildRemoteProviderBinding(input: {
   config: ServerConfig;
-  run: AgentRunRecord;
+  run: RemoteBindingRun;
   hostId: string;
   runtimeKey: string;
   binding: ResolvedRemoteBinding;
@@ -504,6 +589,12 @@ export async function buildRemoteProviderBinding(input: {
    * was authorized for the destination its gate recorded on it; a lease wider than that is never minted.
    */
   deliveryId?: string | null;
+  /**
+   * A person's own trial of this binding (`runtimeTrial.ts`): no Run exists, so the spend is theirs, its usage is
+   * theirs and its `model_only` lease admits nothing but inference on the one model they chose: no tool of the
+   * provider's can act for it. `run` carries only the trial's identity; the lease names no Agent, Run or Project.
+   */
+  person?: { user_id: string; on_trial_event: NonNullable<ProviderProxyLeaseInput["on_trial_event"]> };
 }): Promise<RemoteProviderBinding> {
   if (!adapterProviderApi(input.runtimeKey)) {
     throw new RemoteProviderBindingError(
@@ -526,10 +617,18 @@ export async function buildRemoteProviderBinding(input: {
     );
   }
   const record = provider as Record<string, unknown>;
-  const bindingModel = input.binding.model ?? stringValue(recordValue(input.run.model_override_json).model);
+  const profileModel = input.binding.model ?? stringValue(recordValue(input.run.model_override_json).model);
+  const bindingModel = await conversationBindingModel({
+    config: input.config,
+    run: input.run,
+    binding: input.binding,
+    runtimeKey: input.runtimeKey,
+    pinned: Boolean(input.person) || Boolean(gmailDigestRunContext(input.run)),
+  }, record, profileModel);
   const { requirement, upstreamBaseUrl, providerName, availableModels, model } = providerLeaseTarget(input.runtimeKey, record, {
     model: bindingModel,
   });
+  const catalogModels = model && !availableModels.includes(model) ? [...availableModels, model] : availableModels;
   // A model-only channel's lease is held to one named model (ADR 0030 §4a):
   // without one, any model the upstream serves would do. Refused before a lease.
   if (input.modelChannel && !model) {
@@ -580,7 +679,7 @@ export async function buildRemoteProviderBinding(input: {
   try {
     authorization = await authorizeCredentialSpend(
       input.config,
-      { space_id: input.run.space_id, provider_id: input.binding.provider_id, basis: { kind: "run", run: input.run } },
+      { space_id: input.run.space_id, provider_id: input.binding.provider_id, basis: input.person ? { kind: "person", user_id: input.person.user_id } : { kind: "run", run: input.run } },
       { db: input.db, enforcer: input.enforcer },
     );
   } catch (error) {
@@ -615,7 +714,7 @@ export async function buildRemoteProviderBinding(input: {
   // admission, and authorized its content for that destination. One prepared for a local destination (a route
   // that was direct then, whatever admission saw before) never rides an external lease minted on a route
   // proxied since — the round trip external admission → local Delivery → external lease is refused here.
-  if (!localDestination && (await admittedLocalOnly(input.db, input.run, input.binding.provider_id)
+  if (!localDestination && !input.person && (await admittedLocalOnly(input.db, input.run, input.binding.provider_id)
     || (input.deliveryId && await preparedDeliveryDestination(input.db, input.run, input.deliveryId) !== "external_provider"))) {
     throw new RemoteProviderBindingError(
       "model_provider_route_not_local",
@@ -637,18 +736,20 @@ export async function buildRemoteProviderBinding(input: {
     route: requirement.route,
     upstream_base_url: upstreamBaseUrl,
     model,
-    pinned_model: localDestination || pinnedApplicationModel || pinnedDigestModel
+    pinned_model: localDestination || input.person || pinnedApplicationModel || pinnedDigestModel
       || recordValue(input.run.model_override_json).wechat_reply === true
       || recordValue(input.run.model_override_json).wechat_personal_reply === true ? model : null,
-    request_policy: input.modelChannel ? "model_only" : null,
+    request_policy: input.modelChannel || input.person ? "model_only" : null,
     runtime_key: input.runtimeKey,
-    session_id: input.run.session_id,
-    parent_run_id: input.run.parent_run_id ?? null,
-    root_run_id: input.run.root_run_id ?? null,
-    run_group_id: input.run.run_group_id ?? null,
-    agent_id: input.run.agent_id,
-    project_id: input.run.project_id,
-    project_folder_id: input.run.project_folder_id,
+    ...(input.person ? { person_user_id: input.person.user_id, on_trial_event: input.person.on_trial_event } : {
+      session_id: input.run.session_id,
+      parent_run_id: input.run.parent_run_id ?? null,
+      root_run_id: input.run.root_run_id ?? null,
+      run_group_id: input.run.run_group_id ?? null,
+      agent_id: input.run.agent_id,
+      project_id: input.run.project_id,
+      project_folder_id: input.run.project_folder_id,
+    }),
     trigger_origin: input.run.trigger_origin ?? null,
     host_id: input.hostId,
     // What each send is admitted against again (`leaseSendBindingHolds`): the Provider must still resolve to this
@@ -672,9 +773,9 @@ export async function buildRemoteProviderBinding(input: {
     throw new RemoteProviderBindingError(
       "provider_proxy_not_reachable",
       "No provider proxy address this host can reach. The built-in host needs the proxy listener "
-        + "running. A paired host needs its proxy address set in the Command Center, "
-        + "PROVIDER_PROXY_EXTERNAL_BASE_URL for the whole instance, or an http: PUBLIC_BASE_URL with a "
-        + "fixed PROVIDER_PROXY_PORT to derive one from.",
+        + "running. A paired host uses the authenticated API path on its control-plane origin when that "
+        + "origin has no extra path. Otherwise set an address in the Command Center or "
+        + "PROVIDER_PROXY_EXTERNAL_BASE_URL. Rainver will not guess a port or treat the plaintext listener as HTTPS.",
     );
   }
 
@@ -687,6 +788,10 @@ export async function buildRemoteProviderBinding(input: {
     registry.revoke(lease.id);
     throw new RemoteProviderBindingError("model_channel_unavailable", "The provider proxy address for this Host cannot carry a model-only channel.");
   }
+  const providerType = stringValue(record.provider_type);
+  const runtimeModel = boundAcpModelId(input.runtimeKey as VendorCliRuntimeKey, model, model
+    ? openCodeProviderId({ route: requirement.route, providerType, upstreamBaseUrl, model })
+    : OPENCODE_PROVIDER_ID);
   const renewal = setInterval(() => registry.renew(lease.id, input.ttlSeconds * 1000), 60_000);
   renewal.unref?.();
   try {
@@ -700,11 +805,14 @@ export async function buildRemoteProviderBinding(input: {
         leaseToken: lease.token,
         model,
         providerName,
-        availableModels,
+        availableModels: catalogModels,
         route: requirement.route,
-        modelOnly: Boolean(channel),
+        providerType,
+        upstreamBaseUrl,
+        modelOnly: Boolean(channel || input.person),
       }),
       used_model: model,
+      runtime_model: runtimeModel,
       revoke: () => { clearInterval(renewal); registry.revoke(lease.id); },
     };
   } catch (error) {
@@ -725,8 +833,10 @@ export async function buildRemoteProviderBinding(input: {
  * controller:
  *
  * - **OpenCode** addresses a model as `<providerId>/<model>`; a bound run's
- *   provider id is the one `applyOpenCodeProviderConfig` declares. The bare
- *   name names no provider OpenCode knows.
+ *   provider id is the one `applyOpenCodeProviderConfig` declares for it
+ *   (`openCodeProviderId`: `rainver_provider`, or a built-in MiniMax id),
+ *   passed here as `openCodeProvider`. The bare name names no provider
+ *   OpenCode knows.
  * - **Codex** resolves against the model catalog the binding writes, whose
  *   entries are keyed by the provider's own model name.
  * - **Claude** does not participate. Its model comes from `ANTHROPIC_MODEL`
@@ -746,9 +856,10 @@ export async function buildRemoteProviderBinding(input: {
 export function boundAcpModelId(
   runtimeKey: VendorCliRuntimeKey,
   model: string | null,
+  openCodeProvider: string = OPENCODE_PROVIDER_ID,
 ): string | null {
   if (!model || runtimeKey === "claude_code") return null;
-  if (runtimeKey === "opencode") return openCodeModelId(model);
+  if (runtimeKey === "opencode") return openCodeModelId(model, openCodeProvider);
   return model;
 }
 
@@ -762,6 +873,9 @@ function bindingFrame(input: {
   providerName: string;
   availableModels: string[];
   route: ProviderProxyRoute;
+  providerType: string | null;
+  /** The Provider's own URL the lease forwards to; it selects a built-in OpenCode provider, never a destination. */
+  upstreamBaseUrl: string;
   /** The lease is `model_only`: the runtime's own hosted provider tools are switched off where it has a switch. */
   modelOnly: boolean;
 }): RemoteProviderBindingFrame {
@@ -828,15 +942,17 @@ function bindingFrame(input: {
   }
 
   const document: Record<string, unknown> = {};
-  applyOpenCodeProviderConfig(document, {
+  const openCodeProvider = applyOpenCodeProviderConfig(document, {
     route: input.route,
+    providerType: input.providerType,
+    upstreamBaseUrl: input.upstreamBaseUrl,
     providerName: input.providerName,
     proxyBaseUrl: input.leaseUrl,
     leaseToken: input.leaseToken,
     model,
     availableModels: input.availableModels,
   });
-  document.model = openCodeModelId(model);
+  document.model = openCodeModelId(model, openCodeProvider);
   return {
     profile_key,
     env: {},

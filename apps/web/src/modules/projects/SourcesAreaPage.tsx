@@ -19,7 +19,7 @@ export default function SourcesAreaPage() {
   const fromSettings = params.get('from') === 'settings'
   const requested = params.get('tab')
   const tab = requested === 'sources' ? 'settings' : requested
-  const showingReading = !tab || ['materials', 'following', 'deep', 'overview', 'updates'].includes(tab)
+  const showingReading = !tab || ['materials', 'following', 'deep', 'overview', 'updates', 'information', 'library', 'all_sources'].includes(tab)
   const showingSettings = !showingReading && !['candidates', 'review', 'raw', 'digest'].includes(tab ?? '')
   const [visitedSettingsProject, setVisitedSettingsProject] = useState<string | null>(null)
   useEffect(() => {

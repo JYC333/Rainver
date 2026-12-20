@@ -1,7 +1,7 @@
 import {UnknownProposalApplierError} from './applierRegistry.js';
 import {HttpError} from '../routeUtils/common.js';
 import {CodePatchDecisionRefusal} from '../projectFolders/codePatchDecisionErrors.js';
-import type {OperationInput,OperationOutput,RegisteredSystemActionDefinition} from '@rainver/protocol';
+import type {OperationActor,OperationInput,OperationOutput,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationBusinessError,hidden,markedRefusal} from '../systemActions/operations/errors.js';
@@ -62,6 +62,8 @@ export function proposalApplyRegistrations(config:ServerConfig,definitions:Reado
   async authorize(db,raw,a){const i=raw as {proposal_id:string};const identity={spaceId:a.space_id,userId:a.on_behalf_of_user_id!};await proposalAuthority(()=>id==='proposal.accept'?service.authorizeAcceptOperationInTransaction(db,i.proposal_id,identity):service.authorizeRollbackOperationInTransaction(db,i.proposal_id,identity));},
   async authorizeResult(db,raw,a){const identity={spaceId:a.space_id,userId:a.on_behalf_of_user_id!};if(id==='proposal.accept')await proposalAuthority(()=>service.authorizeAcceptOperationInTransaction(db,(raw as OperationOutput<'proposal.accept'>).proposal.id,identity,true,{resultType:(raw as OperationOutput<'proposal.accept'>).result_type}));else await proposalAuthority(()=>service.authorizeRollbackOperationInTransaction(db,(raw as OperationOutput<'proposal.rollback'>).proposal_id,identity,true));},
   async execute(db,raw,a){const i=raw as OperationInput<'proposal.accept'>;const identity={spaceId:a.space_id,userId:a.on_behalf_of_user_id!};const result=id==='proposal.accept'?await service.acceptOperationInTransaction(db,i.proposal_id,identity,{confirmIncompletePatch:i.confirm_incomplete_patch===true||i.confirm_incomplete_patch==='true',ownerCardDecision:isPersonActingDirectly(a),...(i.expected_revision?{expectedRevision:i.expected_revision}:{})}):await service.rollbackInTransaction(db,i.proposal_id,identity);if(!result)throw hidden();return result;},
+  // A card's applied change may have its own post-commit step (a Following topic's pause stops its Runs).
+  ...(id==='proposal.accept'?{async afterCommit(raw:unknown,a:OperationActor){const {scheduleRequestAfterCommit}=await import('../monitoringStatus/scheduleRequests.js');await scheduleRequestAfterCommit(config,raw as {result_type?:unknown;result?:unknown},a);const {informationFollowAfterCommit}=await import('../informationCenter/followProposal.js');await informationFollowAfterCommit(config,raw as {result_type?:unknown;result?:unknown},a);}}:{}),
   successStatus:out=>id==='proposal.accept'?(out as OperationOutput<'proposal.accept'>).result_type==='code_patch_pending'?202:200:['pending','applying','compensating'].includes((out as OperationOutput<'proposal.rollback'>).status)?202:200,
   classifyError(e){
    if(e instanceof ProposalApplyHttpError)return proposalApplyRefusal(e);

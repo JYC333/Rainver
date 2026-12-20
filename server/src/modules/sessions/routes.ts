@@ -57,7 +57,7 @@ function sessionServices(context: ModuleContext): SessionServices {
 
 function executionContextService(context: ModuleContext): ExecutionContextService {
   if (executionContextServiceFactoryOverride) return executionContextServiceFactoryOverride(context);
-  return new ConversationExecutionContextService(dbPool(context.config));
+  return new ConversationExecutionContextService(dbPool(context.config), context.config);
 }
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {

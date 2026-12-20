@@ -51,7 +51,8 @@ export async function probeWorkspaceProofs(db:Queryable,hosts:HostConnectionRegi
    FROM execution_workspaces w JOIN hosts h ON h.id=w.execution_host_id
    WHERE ($1::varchar IS NULL OR w.execution_host_id=$1)
     AND COALESCE((w.retention_json->>'proof_probe_at')::timestamptz,'-infinity')<=now()-interval '5 minutes'
-    AND (w.retention_json->>'proof_refused_reason'='unmerged_source' OR EXISTS(SELECT 1 FROM jsonb_each(w.cleanup_json) r WHERE r.value->>'state'='retry_wait' AND r.value->>'error' LIKE 'checkpoint_not_in_%'))
+    AND ((w.retention_json->>'proof_refused_reason'='unmerged_source' AND w.retention_json->>'state' IS DISTINCT FROM 'reclaimed')
+      OR EXISTS(SELECT 1 FROM jsonb_each(w.cleanup_json) r WHERE r.value->>'state'='retry_wait' AND r.value->>'error' LIKE 'checkpoint_not_in_%'))
    ORDER BY (w.retention_json->>'proof_probe_at')::timestamptz NULLS FIRST,w.id
    LIMIT 4 FOR UPDATE OF w SKIP LOCKED`,[hostId??null])).rows;
   for(const w of rows)await claimWorkspaceProofProbe(tx,w.id);

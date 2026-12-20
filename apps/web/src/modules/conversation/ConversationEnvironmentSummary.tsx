@@ -74,5 +74,6 @@ function SummaryRow({ label, value, tone }: { label: string; value: string; tone
 export function localizedWorkspaceReason(reason:string|null|undefined,t:(key:string)=>string){
  if(reason==='waiting_for_baseline')return t('workspace_ui.execution.baseline_required');
  if(reason==='execution_workspace_host_upgrade_required')return t('workspace_ui.execution.host_upgrade_required');
+ if(reason==='provider_proxy_unreachable')return t('conversation_ui.preflight.reason.proxy_unreachable');
  return reason;
 }

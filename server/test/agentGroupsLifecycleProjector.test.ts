@@ -161,7 +161,8 @@ class FakeClient {
     if ((sql.includes("SELECT project.id FROM rooms room") && sql.includes("FOR KEY SHARE OF project"))
       || sql.includes("FROM rooms WHERE space_id = $1 AND id = $2 FOR SHARE")
       || sql.includes("FROM rooms WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE")
-      || sql.includes("FROM run_events pending")) {
+      || sql.includes("FROM run_events pending")
+      || sql.includes("repeated_tool_sequences")) {
       return { rows: [], rowCount: 0 };
     }
     if (sql.includes("SELECT id FROM runs WHERE space_id=$1 AND id=$2 AND status='queued' FOR UPDATE")) {
@@ -341,6 +342,14 @@ class FakeClient {
         (item) => item.space_id === params[0] && item.parent_run_id === params[1],
       );
       return { rows: rows as Row[], rowCount: rows.length };
+    }
+    if (sql.includes("JOIN sessions s ON s.id=r.session_id") && sql.includes("scoped_note_runs")) {
+      // These prompt-formatting fixtures have no producer Session to join.
+      // Session-backed note staging is covered in conversationNotesDb.
+      const producer = this.state.runs.get(String(params[1]));
+      expect(producer?.space_id).toBe(params[0]);
+      expect(producer?.session_id).toBeNull();
+      return { rows: [], rowCount: 0 };
     }
     if (sql.includes("FROM runs r") && sql.includes("WHERE r.space_id = $1 AND r.id = $2")) {
       const row = this.state.runs.get(String(params[1]));

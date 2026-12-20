@@ -1,6 +1,7 @@
 /** UI copy: App frame, shared UI components, graph and editor defaults. */
 export const coreUiZhCN = {
   core_ui: {
+    save_status: { saving: '正在保存…', saved: '已保存', dirty: '未保存', error: '保存失败', retry: '重试' },
     error_boundary: {
       title: '此页面出错了',
       retry: '重试',
@@ -136,11 +137,11 @@ export const coreUiZhCN = {
       empty_block: '（空块）',
       version_history: '版本历史',
       loading: '加载中…',
-      run: '运行',
       hide: '收起',
       changes: '变更',
       restore: '恢复',
       no_history: '还没有历史记录。',
+      ai_work: '来源工作',
       ai_edited_before: 'AI 编辑了这篇笔记（',
       ai_edited_after: '）。请检查更改或回滚。',
       undo_ai: '撤销 AI 更改',

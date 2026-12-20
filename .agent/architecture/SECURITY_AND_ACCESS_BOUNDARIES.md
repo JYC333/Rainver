@@ -397,8 +397,9 @@ matches are readable by their owner alone — the space-shared, grant and
 oversight branches of `contentAccessSql` do not apply, and the access level is
 `deny` for anyone else, in every oversight mode. Today it marks the Gmail
 monitor draft (`OWNER_ONLY_PROPOSAL_TYPES`), the Gmail match reminder
-(`OWNER_ONLY_ALERT_KINDS`), the Run that drafted such a proposal (its trace,
-turn, I/O and tool results name the draft), a Run that may read the owner's
+(`OWNER_ONLY_ALERT_KINDS`), the Run that drafted such a proposal or showed it
+again (`proposal_card_placements`; its trace, turn, I/O and tool results name
+the draft), a Run that may read the owner's
 mail (`OWNER_ONLY_RUN_TOOLS`) and every later Run of a conversation holding
 sensitive reads (`sensitive_conversation`, [ADR 0030](../decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing)): what a person is waiting for in
 their own mailbox, where an oversight read is itself the disclosure. Only the
@@ -909,6 +910,48 @@ route with no grant and is authorized by membership in that list.
 
 ### 8b. PersonalView (`/me`) Cross-Space Aggregation
 
+Project Notes editor detail uses the Space's audited Note detail gate and
+the same summary redaction as other Note reads. Oversight-only body reads
+and summary grants provide no write authority. The editor checks the
+ordinary write gate independently before restoring a draft.
+
+The Notes workbench reads `GET /me/notes` and `GET /me/notes/organizer`
+as the authenticated session person. The browsed Space is ignored. A snapshot
+applies active membership, Note visibility, current Project and Source lineage
+access per source. Body or hashtag matching requires full content access. The
+list returns metadata only. It checks current write eligibility to present
+archive, trash and restore controls. Every source command still enforces its own
+authority. The organizer returns authorized projects and their directories plus
+ordinary personal directories in the current person's own Personal Space.
+Inbox and team source folders are separate from personal filing targets.
+A background tab checks the authorized summary and full-read flag without
+a detail read or log entry. Source placement uses the original Space and
+the existing Project writer and explicit cross-Project sharing gates. Restore
+cannot rebind ownership or substitute another Project's entry.
+
+The workbench also reads `GET /me/notes/graph` and `GET /me/notes/preview`
+as the session person. Neither route accepts a caller identity or derives
+authority from the request Space. Both endpoints must pass their own active
+membership, Project/content scope, full read without oversight and current
+Note Source lineage within one snapshot. Global diagrams use active Notes.
+Local diagrams and citation lists also allow readable archived Notes.
+Indexed candidates are reauthorized before parsing. Traversal cannot bridge
+a withheld Note or a trashed Note.
+The preview rechecks the host and active target even for a historic version,
+records a target detail read, and returns inert text. An unchanged conditional
+read returns 304 after the same checks without another disclosure or log. Block previews refuse
+queries and nested references. Personal pointers confer no grant, copy no
+resolved content into the host and have no Space graph or Agent resolver.
+Both responses are private and no-store.
+
+The person-only organizer command records favorites, folder references,
+positions and Project display flags under the current person's account. A
+stale reference is withheld on each read and can return when the source grant
+returns. The command and its receipt contain no title or body, and it never
+changes any canonical Note placement, grant or visibility. Editors open and
+save through the Note's existing source-Space endpoints. The workbench has no
+Agent entry.
+
 `GET /api/v1/me/summary`, `/api/v1/me/timeline`, `/api/v1/me/pending` are intentionally cross-space.
 They aggregate across all spaces the user has an active membership in (a `space_memberships`
 join in `server/src/modules/frontendSupport/`).
@@ -932,6 +975,58 @@ missing, invalid or expired session is still 401) and grants only reads; see [ag
 "My Agents"), `GET /me/agent-attention/stream` and
 `GET /me/agent-attention/snapshot`. Stream/snapshot windows may include authorized
 work titles and use the same source visibility gates below.
+`GET /me/information-center/follows`, `/items`, `/relations` and `/similar`
+are intentional user-level cross-Space readers: they resolve only the session
+person, ignore the browsed Space, and read each active-membership Space through
+`SourceGoalService.list` (including its unavailable-Source set), `goalVisibleSql`
+and `goalItemReadableSql` at request time, so lost access hides content
+immediately. A copy read only in summary carries no selection judgment, reason,
+evidenced change or Reader link, and relation history never names a topic the
+person no longer reads. Merged items keep per-Space
+provenance and are pointers, never copies. The keyed `information.*` commands
+write only the person's own relation and supply rows. A supply grant feeds a
+Project in the **same Space** only, re-checked on every
+`GET /projects/:projectId/information-supply` (owner still a member who manages
+the topic and writes the Project; only Sources the owner explicitly listed in
+the grant that are theirs, credential-free and whose consent names no other
+subject — a missing subject list proves nothing and refuses; and every current
+Project reader must read each item through its own gates, so supply never
+widens access; pointer metadata only). Cross-Space supply is refused
+(`information_supply_cross_space_unsupported`) until an ADR enumerates it as a
+B4 exception. See [Information Center](../modules/information-center.md).
+`GET /me/information-center/sources` ("All Sources") lists, per active-membership
+Space, each Source connection the person reads through its own
+`source_connection` read decision **without Space oversight**, its follows through
+`goalVisibleSql` and item counts through `goalItemReadableSql`; account use is
+told only to the Source's owner, Source settings links only to its owner or a
+Space owner/admin who reads it, and another person's private follows, bindings
+and change history are never named. A follow's Source choice
+(`source.goal.source_preference.set/undo`) is a keyed command of the goal's
+manager in the goal's own Space; it re-checks that the person still reads the
+Source and only changes what that follow collects.
+`GET /me/information-library`, `/entries/:entryId`, `/export` and `/backfill`
+read the person's own Information Library: retained copies of public originals
+stored in the Space they were collected in (never copied into another Space).
+Each entry's only read gate is its owner while an active member of that Space,
+independent of the follow, Project and Source, so leaving the Space hides it (B4)
+while stopping a follow, archiving or leaving a Project or deleting the Source
+does not; origin labels (follow, Project, Source name) show only while the owner
+still reads them. Intake keeps only what it can prove public and never assumes
+it: an `external_url`/`feed_entry` item the person reads in full, from a live,
+unarchived, credential-free Source whose consent names no other subject and
+whose current policy retains full text, with a body that is the latest
+deterministic, non-analysis, non-Agent original passing `sharedOriginalVersions`
+(full snapshot/Artifact/Source ACL and reader consent at capture time) and an
+http(s) address without credential parameters. It is automatic for a personal
+Space owner's follows there; in a shared Space only by the person's explicit star
+or keep of an item and Source shared Space-wide and restricted to no Project.
+Annotations, comments, notes, discussion and credentials never enter it; nothing
+in it is released to an Agent or model, shown to another member or Space admin,
+or announced. Exporting household/team copies is egress: it requires the Space's
+`member_copy_out_enabled` (withheld Spaces are listed, never silently dropped)
+and records a B11 read of each exported Source item for its owner. The keyed
+`information.library.*` commands change only the person's own rows; remove and
+block act on a merged same-text result whole or refuse.
 `PATCH /me/agent-attention/read-state` and `POST /me/agent-attention/views` write only
 the session user's personal reading row for a currently authorized source.
 Each source requires its own active Space membership and live Run/Task/Project/
@@ -1291,7 +1386,8 @@ current reader's own query returns. Classification is read from the raw
 plugin output; every released result, including command replays, passes one
 release gate that rechecks consent, audience, origin, pins, dependency
 enablement and actor under a single lock order. Sensitive reads taint the Run
-(merge-only), block outward writes and force Memory into gated proposals. B11
+(merge-only), keep its outputs private and force Memory into gated proposals;
+they do not restrict its other writes. B11
 cross-person logging is unchanged; Agent reads on the owner's behalf
 (same-owner included, from plugins, typed references, executor queries,
 retrieval and runtime-context injection) are attributed in
@@ -1320,19 +1416,16 @@ disconnect, reconnect, revocation, forget, leaving the Project and account
 disable end it and any pending request for it (`expired`, never revived);
 another Project and nobody else's Run uses it. Ended consents and approved
 requests stay as evidence and never block forgetting the connection.
-A Run that read Gmail refuses outward writes and materializes nothing from its
-output, and a conversation with such a read is not reflected into Memory; the
-read does not mark the conversation for isolation. Every later Run of that
-conversation inherits the read's taint regardless of its Host or isolation, so
-it too refuses outward writes and materializes nothing, and `memory.remember` /
-`memory.revise` refuse outright: mail-derived history never leaves its Project
-through Memory or an outward action. For PhD Application writes within that
-Project, the mailbox owner's manual turn can use their renewed on-demand
-consent for the same mailbox connection and Project (Applications and contact
-writes; Task writes need the original consent live). A Project editor's manual
-turn can use a live Project-wide share only for reads made under that share:
-a later share never covers reads made under an individual or owner-only grant
-or an ended share. Which shared mailbox a member's read uses is one server
+What a Run that read Gmail produces stays private, and a conversation with
+such a read is not reflected into Memory; the read does not mark the
+conversation for isolation. Every later Run of that conversation inherits the
+read's taint regardless of its Host or isolation, so its outputs are private
+too, and `memory.remember` / `memory.revise` refuse outright: mail-derived
+history never leaves its Project through Memory. The read does not restrict
+the Run's other writes. A Task, Note, Application, calendar or workspace write
+needs the acting person's and Agent's own authority over its target, and
+nothing else is asked of the history
+([ADR 0030](../decisions/0030-plugin-agent-data-access.md) decision 7). Which shared mailbox a member's read uses is one server
 resolution for the call, every send and the release (`resolveSharedMailbox`;
 the tool offer only needs some live share). Its refusal reports an ended share
 only to a current member with server evidence that it covered them (an
@@ -1344,11 +1437,10 @@ member the old share covered. A share that changed mid-read is not reported as
 ended, and a change committed between the last send and the release keeps its
 own refusal (`OperationReleaseRefusal`, the release rolled back). A person's own mailbox is never read under their
 own share but under their own consent, and an owner's private grant list
-(`source.gmail.delegation.list`) is never taken as the Project's sharing state. Coverage is decided only from the read provenance recorded
-at each release, never from a source the Agent names, and covers only the reads
-themselves: the mailbox owner's other private content in the same context is
-recorded apart (`ordinary_owner_user_ids`) and still blocks, and a taint
-summary written before that field counts all its other owners as such.
+(`source.gmail.delegation.list`) is never taken as the Project's sharing state. The mailbox owner's other private
+content in the same context is recorded apart from the reads
+(`ordinary_owner_user_ids`), and a taint summary written before that field
+counts all its other owners as such.
 A conversation's history is protected by source facts, not by who asked: every
 Run's taint also records each owner of ordinary private content it held,
 its own instructing person included (`ordinary_source_owner_user_ids`; the
@@ -1393,12 +1485,11 @@ whatever transaction the read runs in. This inheritance record
 the server's alone: no message read returns it (`readableMessageMetadata`), so
 a Room reader of a copy never learns whose reads, grants or private content its
 source conversation held. Every
-outward gate that admits the instructing person's own content asks one
+gate that admits only the instructing person's own content asks one
 predicate (`holdsRestrictedOrdinarySource`: a personal Memory grant, another
 person's private content, or a non-sensitive plugin read of anybody else's or
-of unknown owner) — Gmail-derived Project writes on every path, Calendar
-household writes, browser interaction, public original reads and workspace
-publication. Only a source-owner list marked with the current classification
+of unknown owner): Calendar household writes, browser interaction, public
+original reads and workspace publication. Sensitive reads are no part of it. Only a source-owner list marked with the current classification
 (`ordinary_source_owners_version: 2`) is complete as written. Older summaries
 took a message's images and file snapshots for its framing — an unmarked list
 and the Room turn baseline (`room_reply_baseline_only`) alike — so an empty
@@ -1415,20 +1506,10 @@ answer under the current mark. A base owner list (`input_owner_user_ids`,
 but malformed makes the whole summary unparseable, so protections read it
 conservatively and the conversation's facts are incomplete, never dropped
 entries read as "nobody".
-Unknown, other-Project or non-Gmail restricted reads, or reads outside a share,
-still block the conversation; a new conversation that reads again under the
-share is the isolated recovery. An approval-gated write
-(`application.propose_status`) is decided again from the requester's Run when
-its proposal applies, under the same grant locks in the applying transaction. The original read
+An approval-gated write (`application.propose_status`) is decided again from the
+requester's Run when its proposal applies. The original read
 provenance stays in the conversation and every Run reader must still read the
-Project. For a person's explicit request to cancel
-a duplicate, a manual Run may cancel a shared, unstarted Task within the
-verified Gmail Project with current Project-writer authority. Under the Task
-row lock, the core checks for execution and publication dependencies and
-requires the original mailbox owners' live Project consents. The reason
-`Duplicate task` bounds event text. The person's request supplies the intent
-and the server performs no duplicate check. See
-[Core Task lifecycle boundary](PROJECT_WORK.md#core-task-lifecycle-boundary).
+Project.
 Copies keep the taint too: a Room reference
 from such a conversation is fenced as untrusted and records the reads and the
 source Project in its provenance, the owner's shared excerpt records them on
@@ -1468,10 +1549,12 @@ in [ADR 0030](../decisions/0030-plugin-agent-data-access.md#vendor-session-isola
 the mail, `plugin.phd_application.mail_fact.apply`, admitted only for a message
 frozen for and released to it, an effect the owner allowed and no sensitive read
 besides the owner's own mail of that Project, and never a person's decision,
-deletion or anything sent. Its ledger (`mail_fact.list`) is answered only to the
+deletion or anything sent. Only a contact card that also disclosed structured progress
+permits progress codes, a numeric page limit and a fixed next step on a non-automatic contact.
+Old cards retain their narrower contract. Message outcomes stay owner-only. Its ledger (`mail_fact.list`) is answered only to the
 owner or into their private conversation, and a Run that receives it (or the
-automation's `.list`) holds it as a sensitive read of the owner's mail, so its
-outward writes stay refused. Changing it, or resuming a private automation or one
+automation's `.list`) holds it as a sensitive read of the owner's mail, so what
+it produces stays private. Changing it, or resuming a private automation or one
 paused for a reason, is a new owner card; a shared automation (enabled from a Room
 or the mainline) is visible content-free to every Project reader while its consent
 is live, and a Project editor may pause it or resume one paused by hand under that
@@ -1602,8 +1685,12 @@ flow.
   Proposal. A remote Location additionally requires its owning user and an
   online paired Host. History restore is draft-only and cannot mutate the
   Folder.
-- Protected-Folder, external-root, protected/restricted, full-diff, and secret-like
-  path reads force a durable `PolicyDecisionRecord`.
+- [B19A](../BOUNDARIES.md#project-folder-boundaries) requires a durable
+  `PolicyDecisionRecord` for protected-Folder, external-root, restricted/protected,
+  full-diff and secret-like reads. The [four repository audit reasons](../modules/policy.md#wired-enforcement-points)
+  include no independent external-root or restricted check. Local file and
+  scoped diff paths can be refused before this policy audit. Remote reads
+  force recording once they reach policy.
 - Forbidden path patterns include `.ssh`, `.aws`, `.gcp`, `.azure`, `.gnupg`,
   `credentials`, `instance/secrets`, `config/secrets`, `.config/gcloud`,
   `.git/config`, `.env`, `.env.*` except template examples, private key
@@ -1615,9 +1702,13 @@ flow.
   File reads are not redacted, so these are hidden from listings and refused
   rather than shown; `looksSecretLikePath` (the audit reason) covers the same
   set.
-- Full git diff output is bounded; secret-like diff paths are denied, a
-  whole-Folder diff is denied when any file it shows fails PathPolicy, and
-  secret-like key/value lines are redacted.
+- [Files & Code](../modules/project-files.md#invariants) requires single-file
+  path restrictions for scoped and whole-Folder diffs. For nonempty patches,
+  the [per-file check](../../packages/folder-read/src/read.ts) rejects blocked
+  names returned by `git diff --name-only -z --no-renames`. It ignores the
+  listing's exit code, so coverage depends on the names returned. Patch
+  output is bounded, secret-like header matches are refused and matching
+  key/value lines are redacted.
 - Forbidden write suffixes: `.py`, `.sh`, `.bash`, `.zsh`, `.fish`.
 - Paths resolved to absolute before validation; no symlink race conditions.
 
@@ -1727,35 +1818,49 @@ helper.** A list must not answer something the detail page refuses.
   body it hashes, and an import block names the imported copy only to the person
   who imported it.
 
-**Outbound HTTP to a user-influenced URL.** One boundary,
-`@rainver/outbound-guard`, reached from the server through `fetchGuarded`
-(`server/src/modules/sources/outboundUrlSafety.ts`). Every Source, Recipe,
-Custom Source and manual-URL fetch goes through it — the scan and backfill
-paths, the extract/snapshot paths, and the declarative interpreters'
-`fetch_page` / `follow_link` / `download_asset` / `paginate` steps.
+<a id="outbound-http"></a>**Outbound HTTP.** The control plane's
+[`fetchGuarded`](../../server/src/modules/sources/outboundUrlSafety.ts) adapter
+uses [`guardedFetch`](../../packages/outbound-guard/src/fetch.ts) from
+`@rainver/outbound-guard` for requests such as [Source downloads](../../server/src/modules/sources/sourceFetch.ts).
+Other transports can reuse just the [address checks and pinning](../../packages/outbound-guard/src/guard.ts).
+For example, the Folder clone proxy checks CONNECT targets while Git handles HTTP.
 
 - Only `http:`/`https:` URLs without embedded credentials.
 - The host is resolved and refused when **any** answer is private, loopback,
   link-local (including cloud metadata), unique-local, CGNAT, IPv6 multicast or
   site-local, or one of the IPv6 spellings that carries an IPv4 address inside
-  it (IPv4-compatible, NAT64, 6to4, Teredo). It is the same list the host
-  daemon's egress proxy blocks, because it is the same module.
+  it (IPv4-compatible, NAT64, 6to4, Teredo). The [Host proxy](#a-runs-network-reach-on-the-built-in-host)
+  shares the [block list](../../packages/outbound-guard/src/blockList.ts) for
+  local checks. Its transport determines how it handles synthetic answers.
 - **The connection is pinned to the address that was checked.** The guard hands
   the HTTP client a lookup that answers with that address, so a resolver cannot
   answer public for the check and private for the connect. TLS still validates
   against the hostname.
-- Redirects are followed manually and every hop is checked and pinned again.
-  A credential — a Source connection's API key header — is sent only while the
-  chain is still on the first origin, and an `https` → `http` redirect on a
-  credentialed fetch is refused outright. That holds for a credential the
-  caller passes as one: `credentialHeaders`, not `headers`. `headers` is sent
-  on every hop by definition, so merging a provider key into it defeats both
-  rules for any header name outside the three the guard always treats as
-  credentials. Do not merge a provider key into `headers`. Put it in
-  `credentialHeaders`.
-- Bodies are read with a byte ceiling and the rest is cancelled; a non-OK or 304
-  response's body is not read at all. The whole chain, name resolution included,
-  runs under a deadline.
+- `guardedFetch` handles redirects manually and checks and pins each hop.
+  `requireHttps` enforces HTTPS throughout. If the initial URL uses HTTPS
+  and the request has static credentials, the guard refuses any HTTP hop
+  even when it would strip those credentials.
+- On each hop matching the **initial origin**, the guard merges static
+  `credentialHeaders` over `headers`, including on a return to that origin.
+  For other origins it keeps only the static `headers` entries except
+  `Authorization`, `Cookie` and `Proxy-Authorization` (case-insensitive).
+  Those three names and all entries in `credentialHeaders` count as static
+  credentials. Never mix API keys or other secrets into `headers`. Put static
+  secrets in `credentialHeaders`.
+- After pinning, the guard merges both header sets returned by `headersForHop`
+  without applying the static origin or downgrade checks to them. The caller
+  must authorize credentials for that specific hop. The optional `beforeSend`
+  runs next, before each physical send. The [Source broker](../../server/src/modules/sources/sourceRequestBroker.ts)
+  checks the route, quota and authority there. [Gmail watch](../../server/src/modules/sources/gmail/gmailWatch.ts)
+  restricts its bearer to the fixed watch URL and checks admission before sending.
+- Request bodies require explicit `maxRedirects: 0`, a method other than GET
+  or HEAD and at most 64 KiB after encoding. The guard never replays a body.
+- A 304 is terminal. The guard cancels other 3xx bodies even if `Location`
+  is missing. It cancels non-OK terminal bodies unread by default. The Source
+  broker and [Gmail OAuth transport](../../server/src/modules/sources/gmail/gmailOAuthTransport.ts)
+  set `readErrorBody: true` to read them under the [same byte limit](../../packages/outbound-guard/src/body.ts)
+  as OK responses (`maxDownloadBytes`), cancelling excess data. One deadline
+  covers DNS, redirects and body reads.
 - A blocked address and a name that resolves nowhere answer with the same
   message and the same persisted diagnostics, so the refusal is not an oracle
   for which internal names exist.
@@ -1763,16 +1868,18 @@ paths, the extract/snapshot paths, and the declarative interpreters'
   `skills/skillSourceFetch.ts`, adding a same-host GitHub allowlist on every
   hop before connecting. File bodies have a 256 KiB read ceiling and GitHub
   metadata an 8 MiB ceiling; excess and unsuccessful bodies are cancelled.
-  The host daemon's egress proxy resolves without a DNS
-  timeout of its own; a hung resolver stalls that one CONNECT, which the Run's
-  own budget still bounds.
-- Provider (ModelProvider) calls are deliberately **outside** this boundary: a
-  `base_url` may name a private or loopback address, because a self-hosted
-  model server is a real deployment. A member can probe internal addresses
-  through the models list and the connection test; responses do not echo
-  upstream bodies. Whether such a Provider counts as a *local* egress
-  destination is a separate, declared fact (`modules/provider-policy.md`,
-  "Local deployments"), never inferred from the vendor or the URL alone.
+- The [Host CONNECT proxy](../../packages/host-daemon/src/egressProxy.ts)
+  has no separate timeout for target DNS lookup. The subsequent 15 s socket
+  or upstream CONNECT request timeout sets no end-to-end deadline. The Run's
+  own budget is separate.
+- ModelProvider calls are **outside** this HTTP guard. A `base_url` may name a
+  private or loopback address for a self-hosted model server. Live model
+  listing and connection tests can therefore probe internal endpoints.
+  A private address alone does not establish [local egress](../modules/provider-policy.md#local-deployments).
+  The [egress policy](../../server/src/modules/retrieval/egress/egressPolicy.ts)
+  requires a `trusted_local` declaration in the Provider's home Space, use
+  in that Space, a direct route to an instance-network endpoint and a
+  model that is not classified as cloud-served.
 - A Folder clone is the one git transport the server opens on a member's
   behalf, and it is inside the boundary: HTTPS only, through a per-clone
   loopback CONNECT proxy that resolves every host (including each redirect)
@@ -1834,24 +1941,35 @@ paths, the extract/snapshot paths, and the declarative interpreters'
   matching launch and live Run tool token. The daemon keeps the token out of
   the runtime and submits only typed tool requests from the private local
   bridge. Every request uses the existing Run-scoped grants and policy.
-  A GET whose effects reach past its response — the host and subscription login
-  streams, which start a vendor login on the owner's machine, the four
-  Project Folder reads, which spawn `git` there and write a policy-audit row
-  naming the requested path, and the Run file preview
-  (`GET /api/v1/runs/:runId/file-preview`), which reads through the same
-  Project Folder path — goes through `stateChangingReadAllowed`. It reads
-  three terms **in order**, and **fails closed**. An explicit `Origin` decides
-  it, judged against `PUBLIC_BASE_URL`: that is the browser naming who caused the
-  request, and it comes first so that a frontend served from a sibling host of
-  the API still works. With no `Origin`, `Sec-Fetch-Site` is what is left, and
-  only `same-origin` or `none` — the person's own address bar — is accepted;
-  `same-site` is not, because a top-level navigation from any host under the
-  same registrable domain sends exactly that, with no `Origin` and with the
-  `SameSite=Lax` cookie attached. And a request carrying neither header, and
-  none of this client's own, is refused rather than allowed — a top-level
-  cross-site navigation from a browser that sends no fetch metadata carries no
-  `Origin` either. Do not allow that case. `SameSite=Lax` sends the cookie on a
-  top-level cross-site GET, so these needed the check a POST gets for free. A
+  <a id="guarded-get-routes"></a>**Guarded GET routes.** A top-level cross-site
+  GET can carry a `SameSite=Lax` cookie even without an `Origin`. The following
+  handlers call [`stateChangingReadAllowed`](../../server/src/gateway/csrfOrigin.ts)
+  before checking identity. The streams can start [Host runtime installation
+  login or logout](../../server/src/modules/hosts/routes.ts), [ordinary tool
+  account setup or login](../../server/src/modules/hosts/ordinaryToolAccountRoutes.ts)
+  or [managed subscription login](../../server/src/modules/providers/commands/routes.ts).
+  [Project Folder routes](../../server/src/modules/projectFolders/routes.ts) guard
+  `tree`, `file`, `file/note-backlinks`, `git/status` and `git/diff`. Backlinks
+  first reuse the file read. Host I/O, Git commands and [policy audit
+  records](../../server/src/modules/projectFolders/repository.ts) depend on the
+  operation and location. [Run file preview](../../server/src/modules/runs/routes.ts)
+  (`GET /api/v1/runs/:runId/file-preview`) can read a [Run output, isolated
+  workspace or Project Folder file](../../server/src/modules/runs/filePreview.ts).
+  [Material processing status](../../server/src/modules/sources/materialProcessing/routes.ts)
+  (`GET /api/v1/sources/items/:itemId/processing`) retains the historical guard
+  as an exception for a read-only poll. [Run finalization](../../server/src/modules/sources/materialProcessing/items.ts)
+  settles the result.
+  The GET check **fails closed**. A nonempty `Origin` decides first, even when
+  `Sec-Fetch-Site` is present. Its parsed origin must match `PUBLIC_BASE_URL`,
+  which allows a configured sibling frontend. A malformed or foreign origin
+  fails immediately. When `Origin` is absent or empty, a nonempty
+  `Sec-Fetch-Site` decides. Only `same-origin` and `none` pass. A sibling site
+  can initiate a `same-site` navigation with the cookie, so that value fails.
+  Only when both headers are absent or empty can a nonempty `X-Rainver-Space-Id`,
+  `Authorization` or [`X-Rainver-Internal-Token`](../../server/src/gateway/internalAuth.ts)
+  satisfy the check. These are client signals only. Each route still authenticates
+  the caller and checks authority separately. Refuse requests with none of these
+  signals because a cross-site navigation can lack both browser headers. A new
   route whose only effect is its response must not use it. The host usage route
   reads `host_runtime_usage`; the probe is the POST beside it. Its subscription-usage
   account projection also only reads the cache, including the full login email
@@ -1901,6 +2019,26 @@ The production frontend nginx sends `nosniff`, `X-Frame-Options: DENY`,
 breaks Capture, and only in production. The same-origin CSP is defined **once** in `apps/web/security-headers.conf` and
 `include`d by every location that sets a header of its own. Do not keep a
 second copy: the copies disagree.
+One response differs, through one nginx `map` variable inside that single copy:
+the offline Notes SQLite worker script (`/assets/sqlite.worker-<hash>.js`, from
+the current build or the retained previous one) gets `'wasm-unsafe-eval'` in
+`script-src`. A dedicated worker runs under its own response's CSP, and without
+this the browser refused to compile SQLite's WebAssembly, so offline Notes never
+started in production. Pages and all other responses keep `script-src 'self'`;
+JavaScript `'unsafe-eval'` and inline scripts stay off everywhere. Widen neither
+the pattern nor the token. Caches keep a hashed script with the headers it
+arrived with, so the build derives that worker's address from both nginx files
+(`apps/web/sqliteWorkerAddress.ts`): a policy change always ships as a new
+address. A rolled-back server can still answer for a newer address first. Clients
+skip and refetch such a copy ([Failure messages](../modules/sync-and-conflicts.md#failure-messages))
+and never rewrite the headers of any response.
+The service worker's Notes downloads use `credentials: 'same-origin'`, so a sign-in
+proxy can keep `/assets/` protected. The paths come only from the build's inventory,
+redirects are errors and each body must match its SHA-256. The hashed-asset cache
+refuses redirected answers. Do not exempt static files from such a proxy, follow its
+redirects, or loosen these checks. `notesSignInProxy.browser.ts` covers them.
+`frontendProxy.test.ts` covers both rules, the Notes browser fixture
+sends these headers, and `notesNginx.browser.ts` compares them with a real nginx.
 `img-src` allows `https:`, and that is deliberate: the Library reader renders a
 captured article with the article's own remote images
 (`image_policy: "remote_reference"`), so this header cannot be the layer that
@@ -1973,12 +2111,12 @@ placeholder. D5's promise holds for the ordinary case.
 
 The PWA service worker must not cache authenticated `GET /api/v1/*` bodies; the
 app deletes that cache unconditionally at boot as well as on logout and on a
-401, because a cache written by an older build outlives the code that stopped
+confirmed session expiry, because a cache written by an older build outlives the code that stopped
 writing it. Logout clears local and session storage against a list of what to
 **keep**, not what to delete — a delete-list retained every new content key
 until somebody remembered to add its prefix — and announces itself to this
 browser's other tabs, which would otherwise keep a rendered page full of the
-previous person's content. A 401 announces the same way, since a session
+previous person's content. A confirmed `/me` 401 announces the same way, since a session
 revoked server-side otherwise reaches only the tab that happened to ask. The
 keep-list holds appearance and layout only; one entry, `rainver:scene-collapsed`,
 is a map keyed by scene id, which is safe while scene ids come from the static
@@ -2004,22 +2142,22 @@ server-side. Avatar images accept `http(s)` and refuse `data:`.
 
 ### What a spawned process inherits, and what is written down about it
 
-- **One environment builder per kind of spawn.** A Run gets either the ambient
-  allowlist (`filterAmbientEnv`, for a bound or strict Run, where the container
-  contributes nothing) or the machine's environment minus the vendor
-  credentials (`clearVendorCredentialEnv`, for a host-login Run on the owner's
-  own machine, which needs its PATH, git and ssh configuration. Do not drop
-  those). Every
-  helper the daemon spawns *that runs a vendor runtime* — an adapter installer,
-  the `--version` and `login --help` probes, the Codex usage probe, an ACP
-  `session/list` — goes through `helperProcessEnv`, the same credential-cleared
-  rule. `keepStateRoots` is the one exception, for a helper that reads
-  the machine's *own* history: `CLAUDE_CONFIG_DIR` and `CODEX_HOME` name where
-  state lives, not a credential, and clearing them by prefix sent
-  `session/list` to the default location and reported the machine as empty. The
-  daemon's non-vendor spawns — `git`, `systemctl`, the installer shell script a
-  person typed — take the machine's environment as it is: fixed arguments,
-  trusted binaries, and nothing that echoes an environment back.
+- **One environment builder per kind of spawn.** [Run launch](../../packages/host-daemon/src/execution.ts)
+  separates the ambient base from launch overrides. `provider_lease` uses
+  the B67 allowlist. Only the binding may select the backend. `host_login`
+  and absent bindings strip runtime vendor prefixes, plus four XDG roots
+  for relocating `host_login`. Strict Hosts always rebuild from the allowlist.
+  Personal read-only and mixed namespaces reapply the selected base before
+  derived settings. Both namespace paths force a per-Run `HOME`.
+  Use [`helperProcessEnv`](../modules/hosts.md#helper-process-env) for vendor
+  helpers, including installers, probes and history discovery. Keep provider
+  API keys and managed OAuth tokens out of helper environments and never log
+  secrets. Some non-vendor callers supply narrow inputs to this builder.
+  [daemonLease.ts](../../packages/host-daemon/src/daemonLease.ts) supplies only
+  `PATH` for `flock`. [sourceLibraries.ts](../../packages/host-daemon/src/sourceLibraries.ts)
+  supplies a fixed `PATH` and `LANG=C` for `ldd`. [sourceCapability.ts](../../packages/host-daemon/src/sourceCapability.ts)
+  supplies a fixed `PATH` plus `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`
+  when set for `systemctl --user show-environment`.
 - **Credential-bearing daemon requests do not follow redirects**: the
   control-plane calls each carry this host's bearer token (registration
   exchanges a pairing code for a long-lived one), and the Claude usage probe
@@ -2090,29 +2228,29 @@ Three profiles, stated by the dispatch and applied by the daemon:
 | Profile | What it means |
 | --- | --- |
 | `none` | No network. The namespace is unshared, so this is the only one that **confines**. A provider-bound Run pinning sensitive plugin tools (ADR 0030 §4a) keeps exactly one path: its model channel — a loopback forwarder inside the namespace, a read-only-bound Unix socket, and a daemon relay that forwards only `POST` under `/<route>/<lease_id>` of this Run's provider-proxy lease (no CONNECT, upgrade, absolute-form target, other path or destination). That lease is `model_only` at the proxy: inference requests on the leased model with an allowlisted structure, no hosted provider tool, URL/file-sourced content or file/batch/stored-resource endpoint, so the provider cannot egress for the Run either. Native sockets, the Host, other loopback ports and DNS stay unreachable. |
-| `default` | The general web, git and the vendor a subscription belongs to, through the host's egress proxy. Package registries are refused with a reason the runtime prints. |
-| `install` | `default` plus package registries. Comes only from the dispatch, which the server composes; a standing grant on the Agent runtime profile is refused, because writing one takes only read access to an ordinary Agent. No product surface grants it yet (deferred register). |
+| `default` | The proxy permits general web, Git and subscription vendor traffic but refuses listed package registry and download hosts. |
+| `install` | [Per-Run dispatch](../modules/hosts.md#dispatch-the-runtime-decides-not-the-machine) lifts the registry restriction. The same address checks apply. Agent Runtime Profiles cannot grant `install`. |
 
-**`default` and `install` are policy and a record, not containment.** The
-container reaches the Internet over its own bridge, and a strict namespace
-without `--unshare-net` keeps that network; `HTTP_PROXY` *points* a Run at the
-proxy, and every vendor CLI, git and package manager follows it. A process that
-deliberately opens its own socket does not. Do not read the refusal of a
-package registry as a guarantee that a Run cannot fetch one — read it as the
-policy a cooperating runtime is held to, plus a per-Run record of what it
-reached, reported on the Run's events.
+**`default` and `install` share the container's network.** Only cooperating
+clients follow the [launch proxy settings](../modules/hosts.md#host-egress-transport).
+Clients can open sockets outside the proxy's policy and log because the
+[namespace](../../packages/host-daemon/src/strictNamespace.ts) keeps the
+`host-egress` bridge. The optional [completion log](../../packages/protocol/src/hostWire.ts)
+holds at most 200 entries. On overflow the [proxy](../../packages/host-daemon/src/egressProxy.ts)
+reserves the last slot for an `allowed: false` truncation marker.
+[Orchestration](../../server/src/modules/runs/orchestrationService.ts) attempts
+one `egress_refused` warning for the first 20 `allowed: false` entries, if
+any. These can include policy refusals, tunnel setup failures and the marker
+itself. An allowed tunnel does not prove delivery.
 
-**One part of it does hold regardless.** The proxy refuses any address inside
-this instance's own network — RFC 1918, loopback, link-local, unique-local,
-carrier-grade NAT, and the cloud metadata endpoint — under every profile,
-`install` included, and it checks the *resolved* address rather than the name,
-so a public name pointing at a private address is refused too. That is the
-proxy declining rather than the client neglecting to ask, so it is a boundary
-against a Run reaching the database, a sibling container, or instance
-credentials. It is not a boundary against a Run that bypasses the proxy
-entirely, which the `host-egress` bridge still permits; making it one needs a
-userspace network helper under `--unshare-net`, recorded in the deferred
-register.
+**The proxy checks CONNECT targets locally, including under `install`.**
+After the name policy it checks the literal IP or all local DNS answers
+against the [shared block list](#outbound-http). A private or metadata
+answer still blocks the target even alongside a synthetic answer. Direct
+connections, including upstream bypasses, dial a checked address. Only
+`system_tun` and `http_proxy` when actually using the upstream permit synthetic
+DNS answers for hostnames. Local checks cannot pin the address an upstream
+proxy resolves for the original hostname.
 
 Current limits, not closed by the rules above: pairing-code display, Origin + `SameSite=Lax`
 CSRF without a token, CSP `style-src 'unsafe-inline'`, invite tokens in URLs,
@@ -2155,15 +2293,19 @@ one spawn-environment builder, and one place that decides what a browser may
 fetch and keep.
 
 The dev Vite `/internal` proxy forwards only `/internal/hosts/ws`, which is
-what production nginx forwards. Cookie-authenticated writes, and the GETs whose
-effects reach past their response, take a `Sec-Fetch-Site` term beside the
-`Origin` check. Chat markdown does not load an external image.
+what production nginx forwards. On writes the [gateway check](../../server/src/gateway/csrfOrigin.ts)
+allows only `same-origin`, `same-site` or `none` for nonempty `Sec-Fetch-Site`,
+then checks nonempty `Origin` against `PUBLIC_BASE_URL`. Both may be absent.
+[Guarded GET routes](#guarded-get-routes) use the first nonempty signal in
+order of `Origin`, `Sec-Fetch-Site` (only `same-origin` or `none`), then a
+recognized client header. They refuse requests without a signal. Chat
+markdown does not load an external image.
 
 Accepted gaps: CSP `style-src 'unsafe-inline'` stays,
 because the UI library writes inline styles and a nonce needs a request context
 a static file server does not have. CSRF is still Origin plus `Sec-Fetch-Site`
 plus `SameSite=Lax`, with no token. A ModelProvider `base_url` may still name a
-private address (D2). An external *link* in chat can still carry data in its URL
+private address (see [ModelProvider egress](../modules/provider-policy.md#local-deployments)). An external *link* in chat can still carry data in its URL
 when a person clicks it — rendering cannot close that, because the root is
 prompt injection into the model's output, and the link is shown with its
 confirmation step rather than removed; external *images* do not load on their

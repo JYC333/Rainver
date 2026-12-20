@@ -79,7 +79,12 @@ export async function checkSearchEvidence(ctx: PluginOperationContext, results: 
   });
   const checkedSources = [...checkedUrls.values()];
   const checked = checkedSources.length;
-  const incomplete = search.sources.some(value => {
+  const missingWatch = ctx.phdWatchUrls?.some(value => {
+    const url = new URL(value);
+    url.hash = '';
+    return !covered.has(url.href);
+  });
+  const incomplete = missingWatch || search.sources.some(value => {
     const url = new URL(value);
     url.hash = '';
     return !covered.has(url.href);

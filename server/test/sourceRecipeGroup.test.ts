@@ -17,7 +17,8 @@ import { analyzeSourceRecipe, SOURCE_RECIPE_PRIMITIVE_REGISTRY } from "../src/mo
 import { SourceRecipeCreateService } from "../src/modules/sources/sourceRecipes/recipeCreateService.js";
 import { SourceRecipeDryRunService } from "../src/modules/sources/sourceRecipes/recipeDryRunService.js";
 import { insertSourceRecipeVersion } from "../src/modules/sources/sourceRecipes/recipeVersionStore.js";
-import { enqueueDueSourceRecipeScans, reclaimStuckSourceRecipeScans } from "../src/modules/sources/sourceRecipes/recipeScanWorker.js";
+import { reclaimStuckSourceRecipeScans } from "../src/modules/sources/sourceRecipes/recipeScanWorker.js";
+import { enqueueDueSourceGoals } from "../src/modules/sources/goals/worker.js";
 import { listSourceRuns } from "../src/modules/sources/sourceRunReadModel.js";
 import { seedCustomSourceWorld, upsertCustomSourceSpacePolicy } from "./support/customSourceWorld.js";
 import { resetTables } from "./support/resetTables.js";
@@ -82,6 +83,17 @@ describe("sourceRecipeCreateFlow", () => {
     return `http://127.0.0.1:${address.port}/feed.xml`;
   }
 
+  /** A connection's Channel collection tick (its channel topic's), with the topic's Agent. */
+  function channelTicks(connectionId: string) {
+    return db.pool.query<{ status: string; next_run_at: string | null; agent_id: string | null }>(
+      `SELECT st.status, st.next_run_at, g.agent_id
+         FROM scheduler_tasks st JOIN source_goals g ON g.id = st.task_key
+         JOIN source_channels ch ON ch.id = g.legacy_channel_id
+        WHERE st.task_type = 'source_goal_tick' AND ch.source_connection_id = $1`,
+      [connectionId],
+    );
+  }
+
   async function createDryRunActivatedRecipeSource(endpointUrl: string) {
     const plan = await createService!.planSource(IDENTITY, {
       name: "Recipe Feed",
@@ -104,16 +116,10 @@ describe("sourceRecipeCreateFlow", () => {
     });
     expect(created.connection.handler_kind).toBe("recipe");
     expect(created.connection.status).toBe("paused");
-    // A paused channel keeps the requested rule without a next run;
-    // activation schedules it.
+    // A paused channel keeps the requested rule without a next run or a topic;
+    // activation schedules it on its channel topic's tick.
     expect(created.connection.schedule_rule).toEqual(HOURLY_SCHEDULE_RULE);
-    const draftTask = await db.pool.query<{ status: string; next_run_at: string | null }>(
-      `SELECT st.status, st.next_run_at
-         FROM scheduler_tasks st JOIN source_channels ch ON ch.id = st.task_key
-        WHERE st.task_type = 'source_channel_scan' AND ch.source_connection_id = $1`,
-      [created.connection.id],
-    );
-    expect(draftTask.rows).toEqual([{ status: "paused", next_run_at: null }]);
+    expect((await channelTicks(created.connection.id)).rows).toEqual([]);
 
     const dryRun = await dryRunService!.dryRunRecipeVersion(IDENTITY, created.connection.id, {
       recipe_version_id: created.recipe_version.id,
@@ -127,6 +133,9 @@ describe("sourceRecipeCreateFlow", () => {
       schedule_rule: HOURLY_SCHEDULE_RULE,
     });
     expect(activation.status).toBe("active");
+    const tick = (await channelTicks(created.connection.id)).rows[0];
+    expect(tick).toMatchObject({ status: "active", agent_id: null });
+    expect(new Date(tick!.next_run_at!).getUTCMinutes()).toBe(HOURLY_SCHEDULE_RULE.minute);
 
     return { plan, created, dryRun, activation };
   }
@@ -343,11 +352,19 @@ describe("sourceRecipeCreateFlow", () => {
         [queued.id],
       );
       const makeDue = () => db.pool.query(
-        `UPDATE scheduler_tasks SET next_run_at = now() - interval '1 minute' WHERE task_type = 'source_channel_scan' AND task_key = $1`,
+        `UPDATE scheduler_tasks t SET next_run_at = now() - interval '1 minute' FROM source_goals g
+          WHERE t.task_type = 'source_goal_tick' AND t.task_key = g.id AND g.legacy_channel_id = $1`,
         [channelId],
       );
+      const queuedScans = async () => {
+        const count = async () => (await db.pool.query<{ n: number }>(`SELECT count(*)::int n FROM extraction_jobs WHERE metadata_json->>'source_channel_id' = $1`, [channelId])).rows[0]!.n;
+        const before = await count();
+        await enqueueDueSourceGoals(db.pool, config!);
+        return (await count()) - before;
+      };
       await makeDue();
-      expect(await enqueueDueSourceRecipeScans(db.pool)).toBe(0);
+      // The scan still running is this slot's collection.
+      expect(await queuedScans()).toBe(0);
 
       expect(await reclaimStuckSourceRecipeScans(db.pool)).toBe(1);
       const job = await db.pool.query<{ status: string; error_code: string | null }>(
@@ -356,7 +373,7 @@ describe("sourceRecipeCreateFlow", () => {
       );
       expect(job.rows[0]).toEqual({ status: "failed", error_code: "stuck_reclaimed" });
       await makeDue();
-      expect(await enqueueDueSourceRecipeScans(db.pool)).toBe(1);
+      expect(await queuedScans()).toBe(1);
     });
 
     it("fails a recipe scan whose source cannot be loaded instead of leaving it running", async () => {

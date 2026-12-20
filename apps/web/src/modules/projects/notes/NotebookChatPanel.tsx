@@ -1,4 +1,5 @@
 import { spacePath } from '../../../core/navigation'
+import { useNoteDock } from '../../../components/editor/NoteDock'
 import { useConversationDraft } from '../../conversation/useConversationDraft'
 import { useAppTranslation } from '../../../i18n'
 import { useEffect, useState } from 'react'
@@ -19,6 +20,7 @@ interface ChatMessage {
   role: string
   content: string
   error?: boolean
+  review?: boolean
   notebookEdit?: NotebookEdit | null
 }
 
@@ -47,21 +49,25 @@ function writeNotebookSessionId(userId: string | undefined, projectId: string, s
  */
 export function NotebookChatPanel({
   projectId,
+  initialSession,
   spaceId,
   providers,
   noteTitleById,
   onNotebookChanged,
 }: {
   projectId: string
+  initialSession?: string
   spaceId?: string
   providers: ModelProviderOut[]
   noteTitleById: Map<string, string>
   onNotebookChanged: () => void
 }) {
+  const show = useNoteDock()?.show
+  useEffect(() => { if (initialSession) show?.('assistant') }, [initialSession, show])
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const { currentUser } = useAuth()
   const userId = currentUser?.id
-  const [sessionId, setSessionId] = useState<string | undefined>(() => readNotebookSessionId(userId, projectId))
+  const [sessionId, setSessionId] = useState<string | undefined>(() => initialSession ?? readNotebookSessionId(userId, projectId))
   const { t } = useAppTranslation()
   const draftKey = `notebook:${spaceId ?? ''}:${projectId}:${sessionId ?? 'new'}`
   const { value: input, setValue: setInput } = useConversationDraft({
@@ -83,12 +89,13 @@ export function NotebookChatPanel({
     }
     let cancelled = false
     setLoadingHistory(true)
-    sessionsApi.messages(sessionId)
+    sessionsApi.messages(sessionId, { spaceId })
       .then((rows: Message[]) => {
         if (cancelled) return
         setMessages(rows.map(m => ({
           id: m.id, role: m.role, content: m.content,
           error: Boolean(m.metadata_json?.error),
+          review: m.metadata_json?.notebook_review === true,
           notebookEdit: (m.metadata_json?.notebook_edit as NotebookEdit | null | undefined) ?? null,
         })))
       })
@@ -114,10 +121,10 @@ export function NotebookChatPanel({
       setSessionId(result.session_id)
       writeNotebookSessionId(userId, projectId, result.session_id)
       if (result.ok) {
-        setMessages(m => [...m, { role: 'assistant', content: result.reply ?? '', notebookEdit: result.notebook_edit ?? null }])
+        setMessages(m => [...m, { role: 'assistant', content: result.reply ?? '', review: result.notebook_review, notebookEdit: result.notebook_edit ?? null }])
         if (result.notebook_edit) onNotebookChanged()
       } else {
-        setMessages(m => [...m, { role: 'assistant', content: result.error ?? 'The notebook chat could not complete this turn.', error: true }])
+        setMessages(m => [...m, { role: 'assistant', content: result.error ?? t('conversation_ui.notebook.failed'), error: true }])
       }
     } catch (e) {
       toast.error(errMsg(e))
@@ -129,8 +136,8 @@ export function NotebookChatPanel({
 
   return (
     <div className="flex h-full min-h-[24rem] flex-col gap-2">
-      <p className="text-xs text-muted-foreground">Discuss and edit the project's notes. Edits apply immediately and can be undone until the note changes again.</p>
-      <Select value={provider} onChange={setProvider} ariaLabel="AI provider" options={providers.map((p) => ({ value: p.id, label: p.name }))} />
+      <p className="text-xs text-muted-foreground">{t('conversation_ui.notebook.help')}</p>
+      <Select value={provider} onChange={setProvider} ariaLabel={t('conversation_ui.notebook.provider')} options={providers.map((p) => ({ value: p.id, label: p.name }))} />
       <div className="min-h-0 flex-1">
         <ConversationView
           entries={messages.map((m, index) => ({
@@ -138,14 +145,19 @@ export function NotebookChatPanel({
             role: m.role === 'user' ? 'user' as const : 'assistant' as const,
             content: m.content,
             error: m.error,
-            extra: m.notebookEdit ? (
+            extra: m.review ? (
+              <p role="status" className="mt-2 rounded-md border border-border p-3 text-sm">
+                {t('conversation_ui.notebook.review')}
+              </p>
+            ) : m.notebookEdit ? (
               <NotebookEditCard
                 edit={m.notebookEdit}
-                title={noteTitleById.get(m.notebookEdit.note_id) ?? 'a note'}
+                title={noteTitleById.get(m.notebookEdit.note_id) ?? t('conversation_ui.notebook.note')}
                 onUndone={onNotebookChanged}
               />
             ) : null,
           }))}
+          projectId={projectId}
           sending={sending}
           loadingHistory={loadingHistory}
           input={input}
@@ -153,7 +165,7 @@ export function NotebookChatPanel({
           onSend={() => void send()}
           voiceDestination={spaceId && sessionId && provider ? {
             title: t('conversation_ui.voice.open_original'),
-            href: spacePath(spaceId, `/projects/${encodeURIComponent(projectId)}/notes`),
+            href: spacePath(spaceId, `/projects/${encodeURIComponent(projectId)}/notes?notebookSession=${encodeURIComponent(sessionId)}`),
             spaceId,
             draftKey,
             verifyWritable: async signal => {
@@ -166,9 +178,9 @@ export function NotebookChatPanel({
             }, key, { spaceId, signal }),
           } : undefined}
           onVoiceSend={text => void send([input.trim(), text].filter(Boolean).join('\n\n'))}
-          placeholder="Ask about or update the project's notes…"
-          emptyTitle="Discuss the notes"
-          emptyDescription="Ask a question or ask for an update — edits are applied immediately and can be undone."
+          placeholder={t('conversation_ui.notebook.ask')}
+          emptyTitle={t('conversation_ui.notebook.title')}
+          emptyDescription={t('conversation_ui.notebook.help')}
         />
       </div>
     </div>
@@ -176,6 +188,7 @@ export function NotebookChatPanel({
 }
 
 function NotebookEditCard({ edit, title, onUndone }: { edit: NotebookEdit; title: string; onUndone: () => void }) {
+  const { t } = useAppTranslation()
   const [undoing, setUndoing] = useState(false)
   const [undone, setUndone] = useState(false)
 
@@ -186,7 +199,7 @@ function NotebookEditCard({ edit, title, onUndone }: { edit: NotebookEdit; title
       // once the note moved on; that later work would otherwise vanish.
       await notesApi.rollback(edit.note_id, edit.version - 1, edit.version)
       setUndone(true)
-      toast.success('Change undone.')
+      toast.success(t('conversation_ui.notebook.done'))
       onUndone()
     } catch (error) {
       toast.error(errMsg(error))
@@ -198,11 +211,11 @@ function NotebookEditCard({ edit, title, onUndone }: { edit: NotebookEdit; title
   return (
     <div className="mt-2 rounded-md border border-border bg-background p-3 text-foreground">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium">{edit.conflict ? `Appended a labeled update to "${title}"` : `Updated "${title}"`}</span>
+        <span className="text-xs font-medium">{t(edit.conflict ? 'conversation_ui.notebook.conflict' : 'conversation_ui.notebook.updated', {title})}</span>
         {undone ? (
-          <span className="text-[11px] text-muted-foreground">Undone</span>
+          <span className="text-[11px] text-muted-foreground">{t('conversation_ui.notebook.undone')}</span>
         ) : (
-          <Button size="sm" variant="outline" onClick={() => void undo()} disabled={undoing}>{undoing ? 'Undoing…' : 'Undo'}</Button>
+          <Button size="sm" variant="outline" onClick={() => void undo()} disabled={undoing}>{t(undoing ? 'conversation_ui.notebook.undoing' : 'conversation_ui.notebook.undo')}</Button>
         )}
       </div>
     </div>

@@ -25,13 +25,14 @@ export function registerSourceGoalRoutes(app:FastifyInstance,context:ModuleConte
  registerOperationAdapters(app,context.config,[
   {method:'POST',url:'/api/v1/sources/goal-setup/begin',operation:'source.goal.setup.begin'},
   {method:'POST',url:'/api/v1/sources/goal-setup/message',operation:'source.goal.setup.message'},
-  {method:'POST',url:'/api/v1/sources/goal-setup/legacy',operation:'source.goal.setup.legacy'},
-  {method:'POST',url:'/api/v1/sources/goal-setup/compatibility_rollback',operation:'source.goal.setup.compatibility_rollback'},
   {method:'POST',url:'/api/v1/sources/goals',operation:'source.goal.create'},
   {method:'POST',url:'/api/v1/sources/goals/:goalId/repairs/:repairId/publish',operation:'source.goal.repair.publish',params:{...goal,repairId:'repair_id'}},
   {method:'POST',url:'/api/v1/sources/goals/:goalId/bindings/:bindingId/source-confirmation',operation:'source.goal.binding.confirm_source',params:{...goal,bindingId:'binding_id'}},
   ...(['edit','explore','save','follow','feedback','check','resume','pause','delete'] as const).map(action=>({method:'POST' as const,url:`/api/v1/sources/goals/:goalId/${action}`,operation:`source.goal.${action}`,params:goal})),
   {method:'POST',url:'/api/v1/sources/goals/:goalId/preview',operation:'source.goal.preview.request',params:goal},
   {method:'POST',url:'/api/v1/sources/goals/:goalId/rollback',operation:'source.goal.binding.rollback',params:goal},
+  // A follow's own Source choices (sourcePreferences.ts): pin / exclude / clear, and undo of the latest change.
+  {method:'POST',url:'/api/v1/sources/goals/:goalId/source-preferences',operation:'source.goal.source_preference.set',params:goal},
+  {method:'POST',url:'/api/v1/sources/goals/:goalId/source-changes/:changeId/undo',operation:'source.goal.source_preference.undo',params:{...goal,changeId:'change_id'}},
  ]);
 }

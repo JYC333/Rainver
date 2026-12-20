@@ -1,3 +1,4 @@
+import {notifyStoppedBindings} from './sourceFailureNotice.js';
 import {sourceGoalError} from './dispatchError.js';
 import type {ServerConfig} from '../../../config.js';
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
@@ -22,7 +23,9 @@ export async function checkRepairCalibration(db:Queryable,config:ServerConfig,id
    const authorizationError=error instanceof HttpError&&([403,404].includes(error.statusCode)||['source_authority_revoked','source_goal_source_inactive'].includes((error.responseBody as {error?:string}|undefined)?.error??''))||error instanceof Error&&error.message==='source_policy_refused';
    if(!authorizationError)throw error;
    if(!pauseRevoked)throw sourceGoalError(error instanceof HttpError?error.statusCode:403,'source_authority_revoked');
-   unavailable=true;await db.query(`UPDATE source_goal_bindings SET status='paused',retry_at=NULL,fixture_json=COALESCE(fixture_json,'{}'::jsonb)||$2::jsonb,updated_at=now() WHERE id=$1`,[b.id,{repair_block_reason:'source_authority_revoked'}]);
+   unavailable=true;const revoked=await db.query<{source_connection_id:string;was:string}>(`UPDATE source_goal_bindings n SET status='paused',retry_at=NULL,fixture_json=COALESCE(n.fixture_json,'{}'::jsonb)||$2::jsonb,updated_at=now() FROM source_goal_bindings o WHERE n.id=$1 AND o.id=n.id RETURNING n.source_connection_id,o.status AS was`,[b.id,{repair_block_reason:'source_authority_revoked'}]);
+   // Revoked authority stops this Source for the follow (once: an already paused binding was told before).
+   await notifyStoppedBindings(db,g,revoked.rows.filter(r=>r.was!=='paused'),'source_authority_revoked');
   }
  }
  return !unavailable;

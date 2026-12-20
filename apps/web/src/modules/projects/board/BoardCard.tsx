@@ -67,7 +67,7 @@ const BoardCard = memo(function BoardCard({ card, projectId, canMove, onAction }
         setContextPoint({x:event.clientX,y:event.clientY})
       }}
       className={[
-        'shrink-0 rounded-lg border bg-card p-3 text-left shadow-sm transition-shadow',
+        'shrink-0 rounded-lg border bg-card p-3 text-left shadow-xs hover:shadow-sm transition-shadow',
         canMove?'cursor-grab select-none active:cursor-grabbing':'',
         isDragging ? 'opacity-60 shadow-md' : 'hover:shadow',
         blocked ? 'border-destructive/60' : 'border-border',
@@ -121,10 +121,9 @@ const BoardCard = memo(function BoardCard({ card, projectId, canMove, onAction }
         {card.active_run_count > 0 && (
           <span
             className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
-            title={`${card.active_run_count} active run${card.active_run_count === 1 ? '' : 's'}`}
           >
             <CircleDot className="size-3 animate-pulse" />
-            {card.active_run_count}
+            {t('agent_work.groups.working')}
           </span>
         )}
       </div>

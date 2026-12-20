@@ -19,31 +19,44 @@ The worker makes one send attempt per dispatched command.
 
 ### Browser
 
-Open **Connectors → Browser** and generate a pairing code. Paste it into the
-[installed extension](../../apps/browser-extension/README.md) while a target
-tab is selected. The code is single-use and the browser profile stays paired
-to that Rainver account until disconnected or replaced. Keep a signed-in
-Rainver tab or installed PWA open in the same Chrome profile, and open the
-extension from the toolbar on the tab to share. The Connectors page can inspect that tab
-and navigate its same-origin links without starting a conversation. A person
-can also ask an Agent in a direct chat, Project chat, or Room to use the tab.
-Use **Read next section** for longer text. A final capture-limit message
-directs the reader back to the tab. Selecting another tab clears the old
-inspection even when both tabs have the same site address.
-The Room reply follows the conversation's usual member visibility. Other Room
-members use their own browser connection when they send a turn.
-On selection the server advertises `supports_wait`. An idle extension then
-uses a seven-second long poll, which wakes when a command arrives or sharing
-ends. The server waits outside a database transaction and rechecks the person,
-binding and applicable Run authority before delivery. Earlier peers continue
-using ordinary polls.
+Open **Connectors → Browser**. Install the official extension in the
+Default profile, select your personal Host, detect browsers and choose
+**Connect and test**. Approve a dedicated anchor tab locally. Confirm the
+account yourself. The connection can serve later authorized checks without
+further prompts while it remains live. After disconnect reconnect here.
+Never paste a token. The pinned upstream version exposes it in launch arguments.
+
+Choose an owned Agent and a Run, owned Task or future default. The first
+HTTPS origin and browser are the default. Add up to seven more origin and
+browser pairs and refer to them by number starting at one. The same permissions
+apply to all entries. Edit may autosave. Unknown effects include payments,
+sending and deletion. Enable only if you accept those risks. Revoke and
+recreate to change a grant. Use Custom for Task sharing, scheduled checks,
+delegation, local browser launch, retention and approved summary indicators.
+For shared operations list the exact allowed control labels and enable the
+corresponding effect. No page text or images are shared with the group.
+
+The connection reports active and paused tab counts. Pause stops the grant.
+Review any effect on the actual page before resuming and inspecting again.
+Take over keeps the current tabs for your use and detaches them. After
+resuming, inspect the page again. After a Host restart, reconnect and locally
+approve the selected tab again before using it. Form submission requires
+both navigation and unknown-effect permission. Stop connection affects all
+tasks on the channel.
+An unexpected navigation may require takeover. Do not repeat uncertain writes.
+See [wire and authorization](client-server-protocol.md#browser-connector).
 
 ### Gmail
 
 Open **Connectors → Gmail** to connect a Google mailbox once. **Manage Project
 access** assigns on-demand reading in the owner's own turns to selected
 Projects across Spaces. The owner can save several assignments at once.
-**Gmail rules and monitors** opens the existing rules in the selected Space.
+**Gmail rules and monitors** opens the existing rules in the selected Space,
+with the status of every monitored mailbox: real time, scheduled checks,
+delayed or stopped, the last successful check, the next one and what to do.
+When monitoring stays broken, or an automatic application update pauses for
+a reason, its owner gets one private Inbox notice, and another when it works again.
+An Agent answers "is my mail monitoring working?" in your own turn without reading mail.
 See [Sources and Gmail](sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-legacy-project-selections).
 
 ### WeChat
@@ -71,8 +84,12 @@ shows **Scan to connect** again. Project opt-ins apply to future events once
 the new binding is ready.
 
 Open **Notifications** on a Project to change your own WeChat preference. Inbox
-delivery is always enabled. The dialog shows whether your personal binding is
-ready. The Web personal Assistant shares the browser preference read, with the
+delivery is always enabled. On open, the dialog reads your Project WeChat
+preference and personal WeChat connection status independently. It shows the
+checkbox once the preference loads and the connection status once that read
+succeeds. If either read fails, the dialog shows **Could not load notification
+settings.** and **Retry**. Retry repeats only the failed reads.
+The Web personal Assistant shares the browser preference read, with the
 same Project access check and the Project's Space egress policy for model delivery.
 You can save your opt-in before connecting. Once the binding is ready,
 the preference applies to future eligible events in that Project. The switch is
@@ -85,18 +102,24 @@ changes or item summaries and link to Project Reading. If a known briefing has n
 and links to Project Reading without exposing restricted items. An empty daily
 digest explicitly says it contains no new entries. Other events
 can still use a generic reminder. From the personal route, send `/notifications`
-or ask about recent project notifications to retrieve successful sends from the
-current binding. “刚才那条通知” selects the latest one. A bare follow-up such
-as “具体内容是什么” refers to notifications only when a push arrived after the
-preceding user message. Multiple matches offer up to three numbered options.
+or ask about recent Project notifications to retrieve deliveries accepted by
+iLink for the current binding and Projects you can still read. “刚才那条通知”
+selects the latest eligible delivery. Explicit notification queries report when
+no eligible delivery is found. A bare follow-up such as “具体内容是什么” uses the
+notification flow only if an otherwise eligible delivery was recorded as
+accepted in the past 24 hours with no intervening incoming message on that
+binding. With no match, it follows the ordinary personal message flow.
+Multiple matches offer up to three numbered options.
 The bridge re-resolves the original event and checks read access at delivery.
 If the selected notification has no shareable summary, the reply links to the Inbox in the Space of that delivery.
 The Inbox links to the authorized opportunity
 or task, or opens Project Reading for a daily digest notice.
 
-A lost save response or server error leaves the switch pending while the
-dialog reads the stored preference. If that read fails, reconnecting or using
-Retry reads the preference again. Recovery sends no additional save request.
+If a save response is lost or the server returns a 5xx error, the dialog shows
+**Checking your saved WeChat preference…** in place of the **Also remind me in
+WeChat** checkbox while it reads the stored preference. If that read fails,
+select **Retry** or reconnect to the network to read it again. Recovery sends
+no additional save request.
 
 ## Personal and Project conversations over WeChat
 
@@ -120,8 +143,9 @@ reply the connector sends a link to its saved answer in Connectors. Proposal
 review stays on the existing approval surfaces.
 
 Personal Settings configures the model preference shared by the Web and WeChat personal assistant. Automatic selection
-uses zero-cost text models that both the built-in Server Host's OpenCode installation
-and the provider pricing catalog advertise. Explicit choices include the personal
+uses text models that the built-in Server Host's OpenCode installation offers and
+itself prices at zero ([hosts](hosts.md), `native_free_models`); without that
+report there is no automatic free candidate. Explicit choices include the personal
 Assistant's eligible managed native CLI profiles and OpenCode profiles backed
 by registered model providers. Provider-backed profiles require OpenCode.
 Saved legacy provider selections resolve to a matching eligible OpenCode

@@ -36,9 +36,9 @@ export default function ResetPasswordPage() {
   }
 
   return (
-    <div className="relative min-h-screen flex items-center justify-center bg-background">
+    <div className="relative min-h-screen flex items-center justify-center bg-canvas px-4 py-16">
       <PublicLocaleSwitcher />
-      <form onSubmit={submit} className="w-full max-w-sm space-y-4 p-6 rounded-xl border border-border bg-card">
+      <form onSubmit={submit} className="w-full max-w-sm space-y-4 p-6 rounded-xl border border-border bg-card shadow-sm">
         <h1 className="text-xl font-semibold">{t('public_auth.reset.title')}</h1>
         <p className="text-sm text-muted-foreground">
           {t('public_auth.reset.choose_new', { min: passwordMinLength, max: passwordMaxLength })}
@@ -48,14 +48,14 @@ export default function ResetPasswordPage() {
           value={password}
           onChange={event => setPassword(event.target.value)}
           placeholder={t('public_auth.reset.new_password')}
-          className="w-full h-10 px-3 rounded-lg border border-border bg-background"
+          className="w-full h-10 px-3 rounded-lg border border-border bg-input"
         />
         <input
           type="password"
           value={confirm}
           onChange={event => setConfirm(event.target.value)}
           placeholder={t('public_auth.reset.confirm_password')}
-          className="w-full h-10 px-3 rounded-lg border border-border bg-background"
+          className="w-full h-10 px-3 rounded-lg border border-border bg-input"
         />
         {message && <p className="text-sm text-muted-foreground" role="status">{t(message)}</p>}
         <Button disabled={busy || !canSubmit} className="w-full h-10">

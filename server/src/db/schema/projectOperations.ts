@@ -45,7 +45,7 @@ export const projectOperations = pgTable("project_operations", {
 	foreignKey({columns:[t.researchStepId,t.projectId,t.spaceId],foreignColumns:[inquiryThreadSteps.id,inquiryThreadSteps.projectId,inquiryThreadSteps.spaceId],name:"research_problem_step_scope_fkey"}).onDelete("no action"),
 	check("ck_research_problem_call",sql`(research_call_json IS NULL AND research_step_id IS NULL AND research_call_key IS NULL) OR (research_call_json IS NOT NULL AND research_step_id IS NOT NULL AND kind='research' AND research_call_json->>'schema_version'='research_call.v1' AND research_call_json->>'operation_id'=id AND research_call_json->>'step_id'=research_step_id AND research_call_key IS NOT NULL) IS TRUE`),
 	check("ck_research_problem_attempt",sql`research_attempt>0`),
-	uniqueIndex("uq_project_operations_monitoring_day").on(t.spaceId,t.projectId,sql`(progress_json->>'local_date')`).where(sql`kind='custom' AND progress_json->>'purpose'='information_monitoring' AND progress_json->>'run_kind'='daily'`),
+	uniqueIndex("uq_project_operations_monitoring_day").on(t.spaceId,t.projectId,sql`(progress_json->>'monitoring_id')`,sql`(progress_json->>'local_date')`).where(sql`kind='custom' AND progress_json->>'purpose'='information_monitoring' AND progress_json->>'run_kind'='daily'`),
 	check("ck_project_operations_monitoring_day",sql`NOT (kind='custom' AND progress_json->>'purpose'='information_monitoring' AND progress_json->>'run_kind'='daily') OR (progress_json->>'local_date' IS NOT NULL AND progress_json->>'local_date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$')`),
 	index("ix_project_operations_project_status").on(t.projectId, t.status),
 	uniqueIndex("uq_project_operations_active_research_workflow").using(

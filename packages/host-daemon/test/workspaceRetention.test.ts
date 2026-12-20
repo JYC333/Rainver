@@ -1012,6 +1012,31 @@ it('retires only explicitly declared exact roots across generations, including a
  expect(existsSync(join(base,'files','output','cache'))).toBe(false);
  expect(existsSync(join(configDir,'task-worktrees-quarantine','folder-1','generation-two-preserved-ignored'))).toBe(false);
 });
+it('accepts regular dist build stamps only under an owner declaration and preserves undeclared siblings',async()=>{
+ const {declareIgnoredRoot,preserveIgnoredWorkspaceFiles,sweepRetiredIgnored}=await import('../src/workspaceIgnored.js');
+ const {prepared}=await savedRun({id:randomUUID(),generation:1,target_ref:'refs/heads/main'},'.gitignore','server/dist/\nother/dist/\n');
+ const dist=join(prepared.root,'server/dist');
+ await mkdir(join(dist,'official-plugins'),{recursive:true});
+ await mkdir(join(prepared.root,'other/dist'),{recursive:true});
+ await writeFile(join(prepared.root,'other/dist/.tsbuildinfo'),'unknown');
+ for(const file of ['.tsbuildinfo','.lock-sha256','.official-plugins-build.lock','official-plugins/.build-inputs.json'])
+  await writeFile(join(dist,file),'generated');
+ await declareIgnoredRoot(configDir,'folder-1',prepared.root,'server/dist',true);
+ for(const file of ['.env','.unknown','official-plugins/.tsbuildinfo']){
+  await writeFile(join(dist,file),'keep');
+  await expect(preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1','build')).rejects.toThrow('sensitive');
+  await rm(join(dist,file));
+ }
+ await rm(join(dist,'.tsbuildinfo'));
+ await mkdir(join(dist,'.tsbuildinfo'));
+ await expect(declareIgnoredRoot(configDir,'folder-1',prepared.root,'server/dist',true)).rejects.toThrow('sensitive');
+ await rm(join(dist,'.tsbuildinfo'),{recursive:true});
+ const tx=await preserveIgnoredWorkspaceFiles(prepared.root,configDir,'folder-1','build');await tx.commit();
+ await sweepRetiredIgnored(configDir,'folder-1',Date.now()+31*86400_000);
+ const files=join(configDir,'task-worktrees-quarantine/folder-1/build-preserved-ignored/files');
+ expect(existsSync(join(files,'server/dist'))).toBe(false);
+ expect(await readFile(join(files,'other/dist/.tsbuildinfo'),'utf8')).toBe('unknown');
+});
 it('rejects traversal, symlinks and sensitive content for continuous root declarations',async()=>{
  const {declareIgnoredRoot,preserveIgnoredWorkspaceFiles,governIgnored}=await import('../src/workspaceIgnored.js');
  const {prepared}=await savedRun({id:randomUUID(),generation:1,target_ref:'refs/heads/main'},'.gitignore','cache/\n');

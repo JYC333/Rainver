@@ -17,7 +17,7 @@ export function DropdownMenuContent({
       <DropdownMenuPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'z-50 min-w-[9rem] rounded-lg bg-card border border-border p-1 shadow-lg',
+          'z-50 min-w-[9rem] rounded-lg bg-popover border border-border p-1 shadow-lg',
           'data-[state=open]:animate-in   data-[state=closed]:animate-out',
           'data-[state=open]:fade-in-0    data-[state=closed]:fade-out-0',
           'data-[state=open]:zoom-in-95   data-[state=closed]:zoom-out-95',
@@ -129,7 +129,7 @@ export function DropdownMenuSubContent({ className, ...props }: React.ComponentP
   return (
     <DropdownMenuPrimitive.SubContent
       className={cn(
-        'z-50 min-w-[9rem] rounded-lg bg-card border border-border p-1 shadow-lg',
+        'z-50 min-w-[9rem] rounded-lg bg-popover border border-border p-1 shadow-lg',
         'data-[state=open]:animate-in   data-[state=closed]:animate-out',
         'data-[state=open]:fade-in-0    data-[state=closed]:fade-out-0',
         'data-[state=open]:zoom-in-95   data-[state=closed]:zoom-out-95',

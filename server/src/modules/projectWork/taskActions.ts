@@ -187,7 +187,7 @@ export async function reportOnTask(
   db: Queryable,
   context: AgentActionContext,
   input: { task_id: string; summary: string; outcome?: string; refs?: readonly { type: string; id: string }[] },
-): Promise<{ task_id: string; event_id: string }> {
+): Promise<{ task_id: string; event_id: string; task_status: string }> {
   const task = await requireProjectTask(db, context.spaceId, input.task_id, context.instructedByUserId, context.projectId);
   const event = await appendProjectWorkEvent(db, {
     spaceId: context.spaceId,
@@ -205,7 +205,7 @@ export async function reportOnTask(
       refs: input.refs ?? [],
     },
   });
-  return { task_id: task.id, event_id: event.id };
+  return { task_id: task.id, event_id: event.id, task_status: task.status };
 }
 
 /**
@@ -349,11 +349,14 @@ export async function setTaskStatus(
  * The authorization for closing at all is the origin gate: `task.complete` is
  * origin-gated like `task.create`, so an Agent reaches it because a person
  * asked in the turn, or because an unattended close was approved.
+ *
+ * `reported_event_id` is the turn's own `done` report when the close follows it (`runCloseOut.ts`): the account already
+ * exists, so the close names it as its cause instead of writing it twice.
  */
 export async function completeTask(
   db: Queryable,
   context: AgentActionContext,
-  input: { task_id: string; summary: string },
+  input: { task_id: string; summary: string; reported_event_id?: string },
 ): Promise<{ task_id: string; status: string; event_id: string }> {
   return withQueryableTransaction(db, async (tx) => {
     const task = await requireProjectTask(tx, context.spaceId, input.task_id, context.instructedByUserId, context.projectId, { lock: true });
@@ -389,10 +392,11 @@ export async function completeTask(
       actorId: context.actorId,
       correlationId: context.runId,
       runId: context.runId,
+      causationId: input.reported_event_id ?? null,
       idempotencyKey: `task.flow_changed:done:${context.idempotencyKey}`,
       data: { from: task.status, to: "done", via: "agent", summary: input.summary, overridden },
     });
-    await appendProjectWorkEvent(tx, {
+    if (!input.reported_event_id) await appendProjectWorkEvent(tx, {
       spaceId: context.spaceId,
       projectId: task.project_id,
       eventKind: "task.reported",

@@ -3,11 +3,14 @@ import type { Queryable } from "../routeUtils/common.js";
 import { renderAgentIdentityPrompt } from "./agentIdentityPrompt.js";
 import {
   ACTION_RESULT_REPORTING_POLICY,
+  TASK_CLOSE_OUT_POLICY,
   ASK_THE_PERSON_POLICY,
   CONCLUSION_ACTION_POLICY,
   DURABLE_ACTION_CLAIM_POLICY,
   IDENTIFIER_POLICY,
   ACTION_FAILURE_RECOVERY_POLICY,
+  MONITORING_STATUS_POLICY,
+  SCHEDULE_CONTROL_POLICY,
   PLAN_ACTION_POLICY,
   PROJECT_DEFINITION_ACTION_POLICY,
   PROPOSAL_DECISION_POLICY,
@@ -48,7 +51,10 @@ export function roomExecutionRules(): string {
     CONCLUSION_ACTION_POLICY,
     RESEARCH_EXECUTION_POLICY,
     PROPOSAL_DECISION_POLICY,
+    TASK_CLOSE_OUT_POLICY,
     ACTION_RESULT_REPORTING_POLICY,
+    MONITORING_STATUS_POLICY,
+    SCHEDULE_CONTROL_POLICY,
     ASK_THE_PERSON_POLICY,
   ].join("\n");
 }
@@ -60,13 +66,19 @@ export async function renderRoomStandingContext(
    * narrower than the Room's (`room_conversation_audiences`), and notes are
    * delivered against the audience actually present.
    */
-  input: { spaceId: string; agentId: string; roomId: string; sessionId?: string | null; review?: boolean },
+  input: { spaceId: string; agentId: string; roomId: string; sessionId?: string | null; review?: boolean; writer?: boolean },
 ): Promise<RoomStandingContext> {
   const identity = await renderAgentIdentityPrompt(db, input);
-  const rules = input.review ? [
-    "[Room code review rules]",
-    "Review the assigned version and report actionable findings with evidence and verification limits. Preserve the authorized workspace, audience, and approval boundaries. Follow relevant repository rules; use the supplied changes and document sections to focus a follow-up review.",
-    "When you have the prior review in this session, reuse readings of unchanged sources and revisit files or document sections that changed or affect a finding.",
+  const rules = input.review || input.writer ? [
+    ...(input.review ? [
+      "[Room code review rules]",
+      "Review the assigned version and report actionable findings with evidence and verification limits. Preserve the authorized workspace, audience, and approval boundaries. Follow relevant repository rules; use the supplied changes and document sections to focus a follow-up review.",
+      "When you have the prior review in this session, reuse readings of unchanged sources and revisit files or document sections that changed or affect a finding.",
+    ] : [
+      "[Room implementation rules]",
+      "Complete the assigned change within its workspace, audience and approval limits. Follow repository instructions. Check existing work before editing and focus on the remaining changes. Batch related reads and run targeted checks. Repeat a check only for a new change, failure or required gate.",
+      "Report changes, verification and remaining issues to the coordinator. Leave overall planning and Task closure to the coordinator unless explicitly assigned.",
+    ]),
     IDENTIFIER_POLICY,
     ACTION_FAILURE_RECOVERY_POLICY,
     DURABLE_ACTION_CLAIM_POLICY,

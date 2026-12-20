@@ -27,6 +27,23 @@ export function backgroundMergeOwnsAttempt(merge:WorkspaceIntegrationRow){
   (status==='queued'||(['verifying','resolving'].includes(status)&&detail.reply_owner_run_id===detail.background_merge_run_id));
 }
 
+// Worker failure and a moved target after a busy checkout both resume
+// the original click. Retain its chain, but never carry a publish receipt,
+// live handoff or verification into the next preparation.
+export async function restartBackgroundMerge(db:Queryable,m:WorkspaceIntegrationRow,runId:string,cause:'worker'|'target'){
+ const attemptId=randomUUID();
+ const detail={...frozenPublicationDetail(m.detail_json),background_merge_run_id:runId,
+  previous_attempt:m.attempt_id,materialization_epoch:m.detail_json.materialization_epoch,slot_use_id:m.detail_json.slot_use_id,
+  background_merge_retries:Number(m.detail_json.background_merge_retries??0)+(cause==='worker'?1:0),
+  native_target_retry_used:cause==='target'||m.detail_json.native_target_retry_used===true};
+ await db.query(`UPDATE task_merges SET status='queued',revision=revision+1,attempt_id=$2,resolution_run_id=NULL,
+  completed_at=NULL,onto_commit=NULL,task_commit=NULL,merged_commit=NULL,detail_json=$3::jsonb,updated_at=now() WHERE id=$1`,
+  [m.id,attemptId,JSON.stringify(detail)]);
+ await db.query(`UPDATE workspace_change_sets SET state='integrating',revision=revision+1,completion_basis=$2,
+  verification_json=verification_json-'native_progress'-'native_request',updated_at=now() WHERE id=$1`,[m.change_set_id,runId]);
+ await postWorkspaceIntegrationNotice(db,m.id,attemptId,'repair_started');
+}
+
 /** The original button's durable authorization owns recovery of this exact batch. */
 export async function advanceBackgroundWorkspaceMerge(db:Queryable,config:ServerConfig,snapshot:WorkspaceIntegrationRow,dispatch=dispatchWorkspaceRepair){
  const outcome=await withQueryableTransaction(db,async tx=>{
@@ -76,13 +93,7 @@ export async function advanceBackgroundWorkspaceMerge(db:Queryable,config:Server
    const next=remaining>0&&readable&&origin&&origin.session_id===w.session_id&&!bodyWithheld(origin.effective_access_level)
     ?await dispatch(tx,null,config,m,w,origin,[],'start',{reason,maxCost:remaining}):null;
    if(next){
-    const attemptId=randomUUID();
-    await tx.query(`UPDATE task_merges SET status='queued',revision=revision+1,attempt_id=$2,resolution_run_id=NULL,completed_at=NULL,
-     onto_commit=NULL,task_commit=NULL,detail_json=(detail_json-'native_integration'-'reply_owner_run_id'-'native_progress'-'publication'-'verification'-'error')||$3::jsonb,updated_at=now() WHERE id=$1`,
-    [m.id,attemptId,JSON.stringify({background_merge_run_id:next,background_merge_retries:retries+1,previous_attempt:m.attempt_id})]);
-    await tx.query(`UPDATE workspace_change_sets SET revision=revision+1,completion_basis=$2,
-     verification_json=verification_json-'native_progress'-'native_request',updated_at=now() WHERE id=$1`,[m.change_set_id,next]);
-    await postWorkspaceIntegrationNotice(tx,m.id,attemptId,'repair_started');
+    await restartBackgroundMerge(tx,m,next,'worker');
     return 'waiting';
    }
   }

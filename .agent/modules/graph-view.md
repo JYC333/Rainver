@@ -99,8 +99,14 @@ details-panel rendering.
 ## Renderer Boundary
 
 The module registry and Project Inquiry's **Relations** tab load GraphView on
-demand. Its renderer adapter imports `core/graphEngine.ts` once the projection
-contains nodes. Opening an empty graph loads the controls and empty state.
+demand. GraphView starts creating the renderer only when its canvas container
+exists and the projection has at least one node. The renderer adapter then
+dynamically imports `core/graphEngine.ts`. On an initial render with no
+projection or a zero-node projection, GraphView renders its controls without
+starting the renderer. Loading and error overlays render independently. The
+empty overlay requires a zero-node projection with neither loading nor an
+error. Returning to a zero-node projection destroys any mounted renderer
+instance. The engine module may already have been loaded.
 A nonempty graph registers G6's circle and rectangle nodes, line edges, light
 base theme, configured behaviors, layouts and required transforms. The WebGL
 backend loads when selected. Product modules access these through GraphView.
@@ -149,8 +155,9 @@ around the shared view:
 
 - calls `graphApi.projection` for `global`, `local`, `cluster`, and `search`;
 - validates user-entered query requirements before requesting a projection;
-- merges one-hop expansion results into the current projection with a client
-  node budget;
+- expands a double-clicked object node with a one-hop Local projection or a
+  double-clicked cluster node with a Cluster projection, then merges the result
+  into the current projection within the client node budget;
 - persists view state under `scope_key='core:graph'` for the space graph,
   `scope_key='core:graph:<lens_id>'` for lens-scoped space graphs,
   `scope_key='project:graph:<project_id>'` for Project corpus graphs, and
@@ -172,11 +179,14 @@ Domain modules may choose node/edge kinds and theme hints through the projection
 contract. They must not import renderer packages directly and must not create
 domain-specific graph renderer forks.
 
-Notes lazily mounts the shared GraphView in compact mode from the editor's
+Project Notes lazily mounts the shared GraphView in compact mode from the editor's
 **Relations** panel. Compact mode uses a concentric layout with viewport
 controls and delegates destination navigation to its caller. The
 [Notes guide](knowledge-base.md#block-references) documents the authorization
-and navigation contract for the one-hop Note projection.
+and navigation contract for the one-hop Note projection. The
+[personal workbench](knowledge-base.md#personal-references-and-graph) uses
+the same GraphView with a separate session-scoped producer. Its global and
+local views never add edges to a Space graph.
 
 ## Scale Policy
 

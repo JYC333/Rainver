@@ -7,8 +7,8 @@ import type { ServerConfig } from "../../../config.js";
 import { HttpError, objectValue, optionalString, requiredString, type Queryable, type SpaceUserIdentity, withQueryableTransaction } from "../../routeUtils/common.js";
 import { normalizeSourceConnectionCreateGovernance } from "../sourceConsent.js";
 import { SourceProviderCatalogService, type ResolvedSourceProviderConnector } from "../catalog/sourceProviderCatalogService.js";
-import { upsertSourceChannelScanTask } from "../sourceConnectionScheduler.js";
-import { computeNextRunAtFromScheduleRule, type SourceScheduleRule } from "../sourceScheduleInput.js";
+import { channelTopicSql, syncChannelCollectionSchedule } from "../sourceConnectionScheduler.js";
+import { computeNextRunAtFromScheduleRule, parseSourceScheduleRule, sourceScheduleRuleFromSpec, type SourceScheduleRule } from "../sourceScheduleInput.js";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { PgProposalApplyService } from "../../proposals/applyService.js";
 import { CustomSourceCredentialService } from "../customSources/customSourceCredentialService.js";
@@ -378,11 +378,7 @@ export class SourceChannelService {
     );
     await openSubscriptionWindow(this.db, { spaceId: identity.spaceId, channelId: channel.id, userId: identity.userId, at: now });
     }
-    await upsertSourceChannelScanTask(this.db, {
-      channel: { id: channel.id, space_id: identity.spaceId, owner_user_id: identity.userId, status, fetch_frequency: frequency },
-      nextRunAt: schedule.nextRunAt,
-      updatedAt: now,
-    });
+    await syncChannelCollectionSchedule(this.db, channel.id, { nextRunAt: schedule.nextRunAt });
     // Read the actual parent metadata, not caller-supplied root defaults when
     // this is a child of an existing Source (name, Project and capture policy).
     const created=await this.getRaw(identity,channel.id);
@@ -448,11 +444,7 @@ export class SourceChannelService {
       [randomUUID(), identity.spaceId, channelId, identity.userId, now],
     );
     await openSubscriptionWindow(this.db, { spaceId: identity.spaceId, channelId: channelId, userId: identity.userId, at: now });
-    await upsertSourceChannelScanTask(this.db, {
-      channel: { id: channelId, space_id: identity.spaceId, owner_user_id: identity.userId, status: "active", fetch_frequency: "daily" },
-      nextRunAt: schedule.nextRunAt,
-      updatedAt: now,
-    });
+    await syncChannelCollectionSchedule(this.db, channelId, { nextRunAt: schedule.nextRunAt });
     return this.channelOut({
       ...channelResult.rows[0]!,
       source_name: sourceName,
@@ -588,7 +580,8 @@ export class SourceChannelService {
         [identity.spaceId, channelId, sourceName, new Date().toISOString()],
       );
     }
-    await upsertSourceChannelScanTask(this.db, { channel: { id: row.id, space_id: row.space_id, owner_user_id: identity.userId, status: row.status, fetch_frequency: row.fetch_frequency }, nextRunAt: schedule.nextRunAt, updatedAt: row.updated_at as string });
+    // Its owner setting the status to active resumes a topic held paused; other edits leave a hold in place.
+    await syncChannelCollectionSchedule(this.db, row.id, { nextRunAt: schedule.nextRunAt, resume: optionalString(body.status) === "active" });
     return this.get(identity, channelId);
   }
 
@@ -729,10 +722,11 @@ export class SourceChannelService {
                          AND c.connector_key='agent_native_search'
                          AND g.id=ch.query_json->>'goal_id' AND g.space_id=ch.space_id
                          AND g.owner_user_id=ch.created_by_user_id AND g.owner_user_id=sc.owner_user_id
-                         AND g.project_id IS NOT DISTINCT FROM sc.project_id AND g.status<>'deleted')
+                         AND g.project_id IS NOT DISTINCT FROM sc.project_id AND g.status<>'deleted'),
+                     ct.id
                    ) AS goal_id, sc.capture_policy, sc.project_id, sc.owner_user_id AS source_owner_user_id, sc.visibility AS connection_visibility,
-                   st.status AS scan_status, st.metadata_json AS scan_metadata_json,
-                   st.next_run_at AS scan_next_run_at, st.last_run_at AS scan_last_run_at,
+                   ctt.status AS scan_status, st.metadata_json AS scan_metadata_json,
+                   ctt.next_run_at AS scan_next_run_at, COALESCE(st.last_run_at, ctt.last_run_at) AS scan_last_run_at,
                    ss.compiled_provider_query_json AS search_spec_provider_query_json,
                    ss.query_fingerprint AS search_spec_query_fingerprint,
                    ss.research_query_attempt_id
@@ -743,7 +737,11 @@ export class SourceChannelService {
               JOIN source_connectors c ON c.id=spc.connector_id
               LEFT JOIN source_search_specs ss ON ss.source_channel_id=ch.id AND ss.space_id=ch.space_id
               LEFT JOIN scheduler_tasks st
-                ON st.task_type='source_channel_scan' AND st.task_key=ch.id AND st.space_id=ch.space_id`;
+                ON st.task_type='source_channel_scan' AND st.task_key=ch.id AND st.space_id=ch.space_id
+              LEFT JOIN source_goals ct
+                ON ct.space_id=ch.space_id AND ct.legacy_channel_id=ch.id AND ${channelTopicSql("ct")} AND ct.status<>'deleted'
+              LEFT JOIN scheduler_tasks ctt
+                ON ctt.task_type='source_goal_tick' AND ctt.task_key=ct.id AND ctt.space_id=ch.space_id`;
   }
 
   private channelOut(row: SourceChannelRow) {
@@ -840,8 +838,12 @@ function genericChannelFingerprint(providerKey: string, connectorKey: string, en
 export function resolveChannelSchedule(body: Record<string, unknown>, frequency: string, status: string, existingRule?: unknown): { nextRunAt: string | null; rule: SourceScheduleRule | null } {
   if (frequency === "manual") return { nextRunAt: null, rule: null };
   const raw = body.schedule_rule && typeof body.schedule_rule === "object" ? body.schedule_rule as Record<string, unknown> : null;
+  // The channel's own stored rule is read as stored (a one-time or ended rule stays itself, with nothing due), never
+  // re-validated as a new request.
+  const stored = !raw && objectValue(existingRule).frequency === frequency ? parseSourceScheduleRule(existingRule) : null;
   const rule: SourceScheduleRule = raw
     ? normalizeRule(raw, frequency)
+    : stored ? stored
     : objectValue(existingRule).frequency === frequency
       ? normalizeRule(existingRule as Record<string, unknown>, frequency)
       : frequency === "hourly"
@@ -853,6 +855,12 @@ export function resolveChannelSchedule(body: Record<string, unknown>, frequency:
 }
 
 function normalizeRule(raw: Record<string, unknown>, frequency: string): SourceScheduleRule {
+  if (raw.schedule !== undefined && raw.schedule !== null) {
+    let rule: ReturnType<typeof sourceScheduleRuleFromSpec>;
+    try { rule = sourceScheduleRuleFromSpec(raw.schedule); } catch (error) { throw new SourceChannelMutationError(422, (error as Error).message); }
+    if (rule.frequency !== frequency) throw new SourceChannelMutationError(422, `fetch_frequency must be ${rule.frequency} for this rule`);
+    return rule;
+  }
   if (raw.frequency !== frequency) throw new SourceChannelMutationError(422, "schedule_rule.frequency must match fetch_frequency");
   const number = (key: string, min: number, max: number) => {
     const value = Number(raw[key]);

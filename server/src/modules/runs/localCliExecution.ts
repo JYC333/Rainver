@@ -1,4 +1,4 @@
-import type { CanonicalModelUsage, CanonicalUsage, HostDaemonFrameOf } from "@rainver/protocol";
+import type { CanonicalModelUsage, CanonicalUsage, HostDaemonFrameOf, RuntimeSessionConfigOption } from "@rainver/protocol";
 import type { AcpRuntimeFailure } from "../runtimeAdapters/acpFailure.js";
 
 export interface CliExecutionResult {
@@ -151,6 +151,11 @@ export interface CliStdioController {
     single_text_reply?: boolean;
     /** Runtime evidence for the current answer, independent of configured model selection. */
     reply_model?: string;
+    /**
+     * The models the runtime's vendor named for this session's own answers, as the runtime passed them on per
+     * message (`_claude/model`). Never the selected option, nor a usage row, which Codex fills from its configuration.
+     */
+    answer_models?: string[];
     external_session_id?: string | null;
     usage?: CanonicalUsage | null;
     model_usage?: CanonicalModelUsage[];
@@ -166,6 +171,11 @@ export interface CliStdioController {
     usage_updates?: { count: number; used_total: number } | null;
     /** ACP prompts sent, not the model calls inside those prompts. */
     acp_prompt_count?: number;
+    cache_ttl_seconds?: 300 | 3600;
+    /** Whether `session/prompt` was actually sent over ACP. */
+    prompt_sent?: boolean;
+    /** Last ACP protocol phase reached by the controller. */
+    last_phase?: string;
     /** The runtime's own question that ended the turn (`vendorQuestion.ts`). */
     asked_user?: { question: string; options: string[] } | null;
     /** Saved session options the live session did not offer or apply; the runtime kept its default. */
@@ -175,6 +185,8 @@ export interface CliStdioController {
       value: string | boolean;
       reason: "option_unavailable" | "value_unavailable" | "not_applied";
     }>;
+    /** Canonical ACP configOptions observed from a completed session. */
+    observed_session_config_options?: RuntimeSessionConfigOption[];
   };
 }
 

@@ -52,6 +52,89 @@ export const RuntimeSessionConfigOptionSchema = z.discriminatedUnion("type", [
 ]);
 export type RuntimeSessionConfigOption = z.infer<typeof RuntimeSessionConfigOptionSchema>;
 
+const MAX_ACP_OPTION_ID = 256;
+const MAX_ACP_OPTION_DESCRIPTION = 2000;
+const MAX_ACP_OPTION_CATEGORY = 128;
+const MAX_ACP_OPTION_CHOICES = 500;
+
+function acpRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function acpTrimmedString(value: unknown, maxLength: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= maxLength ? value : null;
+}
+
+function acpDescription(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  return value.slice(0, MAX_ACP_OPTION_DESCRIPTION);
+}
+
+function parseAcpWireChoice(value: unknown, group: string | null): RuntimeOptionChoice | null {
+  const entry = acpRecord(value);
+  const id = acpTrimmedString(entry.value, MAX_ACP_OPTION_ID);
+  if (!id) return null;
+  return {
+    value: id,
+    name: acpTrimmedString(entry.name, MAX_ACP_OPTION_ID),
+    description: acpDescription(entry.description),
+    group,
+  };
+}
+
+function parseAcpWireChoices(value: unknown): RuntimeOptionChoice[] {
+  if (!Array.isArray(value)) return [];
+  const choices: RuntimeOptionChoice[] = [];
+  for (const item of value) {
+    if (choices.length >= MAX_ACP_OPTION_CHOICES) break;
+    const entry = acpRecord(item);
+    if (Array.isArray(entry.options)) {
+      const group = acpTrimmedString(entry.name, MAX_ACP_OPTION_ID) ?? acpTrimmedString(entry.group, MAX_ACP_OPTION_ID);
+      for (const choice of entry.options) {
+        if (choices.length >= MAX_ACP_OPTION_CHOICES) break;
+        const parsed = parseAcpWireChoice(choice, group);
+        if (parsed) choices.push(parsed);
+      }
+      continue;
+    }
+    const parsed = parseAcpWireChoice(entry, null);
+    if (parsed) choices.push(parsed);
+  }
+  return choices;
+}
+
+/**
+ * Canonical parser for ACP wire `configOptions` (camelCase `currentValue`,
+ * grouped select choices, boolean options). Shared by the Host capability probe
+ * and the server's live ACP controller so both emit the exact same bounded shape.
+ */
+export function parseAcpWireConfigOptions(raw: unknown): RuntimeSessionConfigOption[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((value): RuntimeSessionConfigOption[] => {
+    const option = acpRecord(value);
+    const id = acpTrimmedString(option.id, MAX_ACP_OPTION_ID);
+    const name = acpTrimmedString(option.name, MAX_ACP_OPTION_ID) ?? id;
+    if (!id || !name) return [];
+    const base = {
+      id,
+      name,
+      description: acpDescription(option.description),
+      category: acpTrimmedString(option.category, MAX_ACP_OPTION_CATEGORY),
+    };
+    if (option.type === "boolean" && typeof option.currentValue === "boolean") {
+      return [{ ...base, type: "boolean", current_value: option.currentValue }];
+    }
+    if (option.type === "select" && typeof option.currentValue === "string") {
+      return [{ ...base, type: "select", current_value: option.currentValue, options: parseAcpWireChoices(option.options) }];
+    }
+    return [];
+  });
+}
+
 export const RuntimeSessionConfigSelectionSchema = z.object({
   id: z.string().trim().min(1).max(256),
   type: z.enum(["select", "boolean"]),
@@ -89,6 +172,15 @@ export const RuntimeAuthMethodSchema = z.object({
   env: z.record(z.string(), z.string()),
 });
 export type RuntimeAuthMethod = z.infer<typeof RuntimeAuthMethodSchema>;
+
+/**
+ * Cursor's legacy `variants` model picker represents models with a bracketed
+ * variant suffix (e.g. `default[]`, `sonnet-4[thinking=high]`), whereas its
+ * parameterized picker returns plain model identifiers (e.g. `default`, `gpt-5.2`).
+ */
+export function isCursorVariantModelValue(value: string): boolean {
+  return /^.+\[[^\]]*\]$/.test(value);
+}
 
 /**
  * Whether an ACP JSON-RPC error means "authenticate first". The protocol's
@@ -134,6 +226,14 @@ export const RuntimeOptionsSchema = z.object({
   session_available: z.boolean().nullable().optional(),
   /** ACP initialize prompt capabilities; null means the probe could not establish them. */
   prompt_capabilities: RuntimePromptCapabilitiesSchema.nullable().optional(),
+  /**
+   * OpenCode only: model ids (`opencode/<id>`) that the copy's own model list,
+   * read in an empty state root with no account, prices at zero in every
+   * reported tier. A model with no price is not in it. Null when the copy could
+   * not be asked or answered in an unknown shape; absent from an older daemon.
+   * Neither null nor absent means any model is free.
+   */
+  native_free_models: z.array(z.string().min(1).max(256)).max(500).nullable().optional(),
 });
 export type RuntimeOptions = z.infer<typeof RuntimeOptionsSchema>;
 export type { RuntimePromptCapabilities };
@@ -162,6 +262,12 @@ export const RuntimeInstallationSchema = z.object({
   options: RuntimeOptionsSchema.nullable(),
   /** Present only for a CLI whose login spec declares an accounts format; the list may be empty. */
   accounts: z.array(RuntimeAccountSchema).optional(),
+  /**
+   * This copy keeps its login inside its own state store, so isolated Agent
+   * sessions cannot use it; `logged_in` is then unknown and `options` lists
+   * what an Agent session really gets. Absent otherwise.
+   */
+  login_unshareable: z.literal(true).optional(),
   /** Native CLI rollback version for repository bridges, Agent package version otherwise. */
   rollback_version: z.string().nullable().optional(),
   /**
@@ -234,6 +340,8 @@ export const HostCapabilitiesSchema = z.object({
    * data stays unreleased to Runs on this Host (ADR 0030 §4a).
    */
   model_channel: z.literal(1).optional(),
+  /** Codex and Claude Code can be signed in without a terminal (`guidedLogin.ts`). Absent: only the terminal login is offered. */
+  guided_login: z.literal(1).optional(),
 });
 export type HostCapabilities = z.infer<typeof HostCapabilitiesSchema>;
 
@@ -246,10 +354,19 @@ export const HostExecutionTargetLocationSchema = z.object({
 }).strict();
 export type HostExecutionTargetLocation = z.infer<typeof HostExecutionTargetLocationSchema>;
 
+/** A copy as an execution choice: enough to say which version runs and what its own account can do for an Agent. */
+export const HostExecutionTargetInstallationSchema = RuntimeInstallationSchema
+  .pick({ id: true, version: true, logged_in: true, runtime_version: true, login_unshareable: true })
+  .extend({
+    /** How many models the copy itself listed at its last report; null when it listed none it could confirm. */
+    native_model_count: z.number().int().nonnegative().nullable().optional(),
+  });
+export type HostExecutionTargetInstallation = z.infer<typeof HostExecutionTargetInstallationSchema>;
+
 export const HostExecutionTargetRuntimeSchema = z.object({
   runtime_key: z.string().trim().min(1),
   display_name: z.string().trim().min(1),
-  installations: z.array(RuntimeInstallationSchema.pick({ id: true, version: true, logged_in: true })),
+  installations: z.array(HostExecutionTargetInstallationSchema),
 }).strict();
 export type HostExecutionTargetRuntime = z.infer<typeof HostExecutionTargetRuntimeSchema>;
 
@@ -384,6 +501,7 @@ export const HostUsageQuotaSchema = z.object({
     scope: z.enum(["account", "model", "family"]).optional(),
     label: z.string().max(256),
     used_pct: z.number().finite().nonnegative().nullable(),
+    starts_at: z.string().datetime().optional(),
     resets: z.string().max(512).nullable(),
   })).max(64).optional(),
   session_pct: z.number().nullable(),
@@ -411,6 +529,7 @@ export const SubscriptionQuotaPoolSchema = z.object({
   label: z.string(),
   windows: z.array(z.object({
     id: z.string(), scope: z.enum(["account", "model", "family"]).optional(), label: z.string(), used_pct: z.number().nonnegative().nullable(),
+    starts_at: z.string().datetime().optional(),
     resets: z.string().nullable(), checked_at: ISODateTimeSchema,
   })),
   connections: z.array(z.object({
@@ -420,6 +539,24 @@ export const SubscriptionQuotaPoolSchema = z.object({
   })),
 }).strict();
 export type SubscriptionQuotaPool = z.infer<typeof SubscriptionQuotaPoolSchema>;
+
+/**
+ * An installed CLI copy whose runtime declares no subscription quota reader
+ * (`SUBSCRIPTION_USAGE_PROBES`). Listed under the same Host read gate as the
+ * pools so its owner sees it is unsupported; never probed, never pooled.
+ */
+export const SubscriptionQuotaUnsupportedConnectionSchema = z.object({
+  host_id: IdSchema, host_name: z.string(), runtime_key: z.string(), runtime_name: z.string(), installation: z.string(),
+}).strict();
+export type SubscriptionQuotaUnsupportedConnection = z.infer<typeof SubscriptionQuotaUnsupportedConnectionSchema>;
+
+/** `GET /api/v1/hosts/subscription-usage`. */
+export const SubscriptionUsageListSchema = z.object({
+  items: z.array(SubscriptionQuotaPoolSchema),
+  /** Absent from older control planes. */
+  unsupported: z.array(SubscriptionQuotaUnsupportedConnectionSchema).optional(),
+}).strict();
+export type SubscriptionUsageList = z.infer<typeof SubscriptionUsageListSchema>;
 
 /** One recorded change to a host's runtimes, as the Updates page lists them. */
 export const HostRuntimeChangeSchema = z.object({
@@ -451,6 +588,8 @@ export const HostRuntimeProvisioningStatusSchema = z.object({
     installation_id: z.string().nullable(),
     logged_in: z.boolean().nullable(),
     accounts: z.array(RuntimeAccountSchema).nullable(),
+    /** As on the installation: Agents cannot use an account this copy holds. */
+    login_unshareable: z.literal(true).optional(),
   }).strict(),
 }).strict();
 export type HostRuntimeProvisioningStatus = z.infer<typeof HostRuntimeProvisioningStatusSchema>;

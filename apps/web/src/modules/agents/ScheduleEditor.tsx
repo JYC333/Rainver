@@ -7,17 +7,16 @@ export {
   scheduleEditorFromConfig,
   type ScheduleEditorValue,
 } from './scheduleEditorState'
-import { SCHEDULE_CADENCE_OPTIONS } from './scheduleEditorState'
+import { SCHEDULE_CADENCES } from './scheduleEditorState'
+import { useAppTranslation } from '../../i18n'
 
 /**
  * The stored config may carry a `timezone` the editor preserves but does not
- * edit. Do not label the hour UTC when that timezone is set.
+ * edit. Do not call the hour UTC when that timezone is set.
  */
-function hourLabel(value: ScheduleEditorValue): string {
+function hourTimezone(value: ScheduleEditorValue): string {
   const timezone = value.preserved?.timezone
-  return typeof timezone === 'string' && timezone.trim()
-    ? `Hour (${timezone.trim()})`
-    : 'Hour (UTC)'
+  return typeof timezone === 'string' && timezone.trim() ? timezone.trim() : 'UTC'
 }
 
 export function ScheduleEditorFields({
@@ -27,22 +26,24 @@ export function ScheduleEditorFields({
   value: ScheduleEditorValue
   onChange: (value: ScheduleEditorValue) => void
 }) {
+  const { t } = useAppTranslation()
+  const hour = t('schedule_editor.hour', { timezone: hourTimezone(value) })
   return (
     <>
       <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Cadence</label>
+        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('schedule_editor.cadence')}</label>
         <Select
-          ariaLabel="Cadence"
+          ariaLabel={t('schedule_editor.cadence')}
           value={value.mode}
           onChange={mode => onChange({ ...value, mode: mode as ScheduleEditorMode })}
-          options={SCHEDULE_CADENCE_OPTIONS}
+          options={SCHEDULE_CADENCES.map(value => ({ value, label: t(`schedule_editor.${value}`) }))}
         />
       </div>
       {value.mode === 'daily' && (
         <div className="space-y-1.5">
-          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{hourLabel(value)}</label>
+          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{hour}</label>
           <Input
-            aria-label={hourLabel(value)}
+            aria-label={hour}
             type="number"
             min={0}
             max={23}
@@ -55,9 +56,9 @@ export function ScheduleEditorFields({
       )}
       {value.mode === 'interval' && (
         <div className="space-y-1.5">
-          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Interval (hours)</label>
+          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('schedule_editor.interval_hours')}</label>
           <Input
-            aria-label="Interval (hours)"
+            aria-label={t('schedule_editor.interval_hours')}
             type="number"
             min={1}
             step={1}
@@ -70,9 +71,9 @@ export function ScheduleEditorFields({
       )}
       {value.mode === 'cron' && (
         <div className="space-y-1.5">
-          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Cron expression</label>
+          <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('schedule_editor.cron_expression')}</label>
           <Input
-            aria-label="Cron expression"
+            aria-label={t('schedule_editor.cron_expression')}
             required
             value={value.cron}
             onChange={event => onChange({ ...value, cron: event.target.value })}
@@ -87,7 +88,7 @@ export function ScheduleEditorFields({
             checked={value.enabled}
             onChange={event => onChange({ ...value, enabled: event.target.checked })}
           />
-          Enabled
+          {t('schedule_editor.enabled')}
         </label>
       )}
     </>

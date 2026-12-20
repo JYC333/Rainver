@@ -236,10 +236,10 @@ describe('plugin typed core-object ports', () => {
     expect((await call(run, opId, {project_id: project, only_artifact: true, artifact_project_id: elsewhere})).httpStatus).toBe(404);
     const scheduled = await agentRun({user: owner, project, origin: 'automation'});
     expect((await call(scheduled, opId, {project_id: project, only_artifact: true})).httpStatus).not.toBe(200);
-    // After a sensitive plugin read, the egress invariant refuses the Artifact write.
+    // An earlier sensitive read does not refuse it, and the Artifact is private as before.
     await db.pool.query(`UPDATE runs SET context_taint_json='{"schema_version":1,"narrowest_visibility":"private","input_owner_user_ids":[],"non_instructing_owner_user_ids":[],"personal_memory_grant_ids":[],"plugin_reads":[{"plugin_id":"x","data_class":"sensitive"}]}'::jsonb WHERE id=$1`, [run]);
-    expect((await call(run, opId, {project_id: project, only_artifact: true})).httpStatus).toBe(404);
-    expect((await db.pool.query(`SELECT count(*)::int AS n FROM artifacts WHERE space_id=$1 AND artifact_type='plugin_output'`, [space])).rows[0].n).toBe(1);
+    expect((await call(run, opId, {project_id: project, only_artifact: true})).httpStatus).toBe(200);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM artifacts WHERE space_id=$1 AND artifact_type='plugin_output' AND visibility='private'`, [space])).rows[0].n).toBe(2);
   });
 
   it('attributes Agent reads released outside the executor (retrieval, runtime context) to the Run; a failed audit releases nothing', async () => {

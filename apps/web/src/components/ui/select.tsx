@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, useId, useLayoutEffect, type CSSProperties, type KeyboardEvent } from 'react'
+import { useRef, useState, useEffect, useId, useLayoutEffect, Fragment, type CSSProperties, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown, Check, Loader2 } from 'lucide-react'
 import { cn } from '../../lib/utils'
@@ -13,6 +13,8 @@ export interface SelectOption {
   /** Activity adornment; never disables selection or changes the label. */
   busyLabel?: string
   unreadLabel?: string
+  /** Shown once above this option and the following options that repeat it. Not itself a choice. */
+  groupLabel?: string
 }
 
 interface SelectProps {
@@ -200,13 +202,17 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
       onKeyDown={onMenuKeyDown}
       style={overlay ? undefined : menuStyle ?? measureStyle}
       className={cn(
-        'z-[1000] overflow-auto rounded-lg border border-border bg-card shadow-md',
+        'z-[1000] overflow-auto rounded-lg border border-border bg-popover shadow-md',
         !overlay && (renderInPlace ? 'absolute left-0 right-0' : 'fixed'),
       )}
     >
-      {options.map(opt => (
+      {options.map((opt, index) => {
+        const heading = opt.groupLabel && opt.groupLabel !== options[index - 1]?.groupLabel
+          ? <div role="presentation" className="px-3 pb-1 pt-2 text-xs font-medium text-muted-foreground">{opt.groupLabel}</div>
+          : null
+        return <Fragment key={opt.value}>
+        {heading}
         <button
-          key={opt.value}
           type="button"
           role="option"
           aria-selected={opt.value === value}
@@ -232,7 +238,8 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
           {!opt.busyLabel && opt.unreadLabel && <span role="status" aria-label={opt.unreadLabel} title={opt.unreadLabel} className="size-2 shrink-0 rounded-full bg-primary" />}
           {opt.busyLabel && <Loader2 role="status" aria-label={opt.busyLabel} size={12} className="shrink-0 animate-spin" />}
         </button>
-      ))}
+        </Fragment>
+      })}
     </div>
   )
 
@@ -270,7 +277,9 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
         const target = items.find(item => item.getAttribute('aria-selected') === 'true') ?? items[0]
         target?.focus()
       }} onCloseAutoFocus={event => event.preventDefault()}
-      className="z-[1000] w-max min-w-[var(--radix-popover-trigger-width)] p-0">
+      className={cn('z-[1000] w-max min-w-[var(--radix-popover-trigger-width)] p-0',
+        // Wrapped labels need a bound, or max-content keeps them on one line past the dialog.
+        wrapLabels && 'max-w-[min(20rem,var(--radix-popover-content-available-width))]')}>
       {menu}
     </PopoverContent>
   </Popover> : <div className={cn('relative', className)} ref={triggerRef}>

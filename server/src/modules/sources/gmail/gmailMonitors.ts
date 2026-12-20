@@ -11,33 +11,36 @@
  */
 import { randomUUID } from "node:crypto";
 import {
-  GmailMonitorProposalPayloadSchema, type GmailMailboxSyncStatus, type GmailMonitor, type GmailMonitorList,
+  GmailMonitorProposalPayloadSchema, type GmailMonitor, type GmailMonitorList,
   GMAIL_MONITOR_LIMITS,
 } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
 import { lockActivePerson } from "../../access/activePerson.js";
 import type { ProposalApplierRegistry } from "../../proposals/applierRegistry.js";
 import { type Queryable } from "../../routeUtils/common.js";
-import { hidden, OperationError } from "../../systemActions/operations/errors.js";
+import { hidden, OperationError, OperationRefusal } from "../../systemActions/operations/errors.js";
 import { canReadProject } from "../../projects/access.js";
 import { gmailLockedNow, lockGmailOwner } from "./gmailConnections.js";
 import { gmailWebUrl } from "./gmailMessageText.js";
-import { parseGmailMonitorCriteria } from "./gmailMonitorCriteria.js";
+import { identicalGmailMonitor, parseGmailMonitorCriteria } from "./gmailMonitorCriteria.js";
+import { gmailMailboxHealthRows, gmailMailboxStatus } from "./gmailMonitoringHealth.js";
 import { GMAIL_SYNC_LIMITS } from "./gmailSyncContract.js";
-import { requestGmailMailboxSync } from "./gmailSyncRequests.js";
+import { GMAIL_SYNC_JOB, requestGmailMailboxSync } from "./gmailSyncRequests.js";
 
 export { GMAIL_SYNC_JOB, enqueueDueGmailMailboxSyncs, requestGmailMailboxSync } from "./gmailSyncRequests.js";
 type Identity = { spaceId: string; userId: string };
 
 interface MonitorRow {
   id: string; space_id: string; owner_user_id: string; gmail_connection_id: string; project_id: string | null; purpose: string;
-  criteria: unknown; status: "active" | "paused"; active_since: string | Date; match_count: number; last_matched_at: string | Date | null;
+  criteria: unknown; status: "active" | "paused" | "retired"; active_since: string | Date; match_count: number; last_matched_at: string | Date | null;
   created_at: string | Date; updated_at: string | Date;
 }
 const isoOf = (value: string | Date) => new Date(value).toISOString();
 const isoOrNull = (value: string | Date | null) => value === null ? null : isoOf(value);
 
 function monitorDto(row: MonitorRow): GmailMonitor | null {
+  // A monitor the upgrade retired is history only: its matches stay listed below, the rule itself is gone for the owner.
+  if (row.status === "retired") return null;
   const criteria = parseGmailMonitorCriteria(row.criteria);
   if (!criteria) return null;
   return {
@@ -50,21 +53,31 @@ function monitorDto(row: MonitorRow): GmailMonitor | null {
 /**
  * The cursor row a monitor needs. When the connection had no other active
  * monitor, monitoring (re)starts from `baseline`: the current mailbox position
- * plus only mail received since `activeSince`, never the inbox's history.
+ * plus only mail received since `activeSince`, never the inbox's history
+ * (`restart`). `resumed` is the wider case, also when the cursor is kept for a
+ * recovery: nothing was checked and pushes were ignored meanwhile, so health is
+ * judged from now and the watch is asked again and has to prove itself. A
+ * further rule on a mailbox already monitored changes neither.
  */
-export async function ensureGmailSyncState(db: Queryable, input: { connectionId: string; spaceId: string; ownerUserId: string; restart: boolean; now: string }): Promise<void> {
+export async function ensureGmailSyncState(db: Queryable, input: { connectionId: string; spaceId: string; ownerUserId: string; restart: boolean; resumed?: boolean; now: string }): Promise<void> {
   await db.query(
     `INSERT INTO gmail_mailbox_sync_states (gmail_connection_id,space_id,owner_user_id,history_id,state,recovery_after,recovery_partial,
-       sync_requested_at,next_poll_at,failure_count,created_at,updated_at)
-     VALUES ($1,$2,$3,NULL,'baseline',NULL,false,$4,$4,0,$4,$4)
+       sync_requested_at,next_poll_at,failure_count,monitoring_since,created_at,updated_at)
+     VALUES ($1,$2,$3,NULL,'baseline',NULL,false,$4,$4,0,$4,$4,$4)
      ON CONFLICT (gmail_connection_id) DO UPDATE SET
        state=CASE WHEN $5 THEN 'baseline' ELSE gmail_mailbox_sync_states.state END,
        recovery_after=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.recovery_after END,
        record_history_id=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.record_history_id END,
        record_offset=CASE WHEN $5 THEN 0 ELSE gmail_mailbox_sync_states.record_offset END,
        recovery_partial=CASE WHEN $5 THEN false ELSE gmail_mailbox_sync_states.recovery_partial END,
+       scan_history_id=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.scan_history_id END,
+       scan_message_ids=CASE WHEN $5 THEN NULL ELSE gmail_mailbox_sync_states.scan_message_ids END,
+       monitoring_since=CASE WHEN $6 THEN $4 ELSE gmail_mailbox_sync_states.monitoring_since END,
+       watch_checked_at=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.watch_checked_at END,
+       last_push_at=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.last_push_at END,
+       push_unconfirmed_since=CASE WHEN $6 THEN NULL ELSE gmail_mailbox_sync_states.push_unconfirmed_since END,
        sync_requested_at=$4,next_poll_at=LEAST(gmail_mailbox_sync_states.next_poll_at,$4::timestamptz),updated_at=$4`,
-    [input.connectionId, input.spaceId, input.ownerUserId, input.now, input.restart],
+    [input.connectionId, input.spaceId, input.ownerUserId, input.now, input.restart, input.restart || input.resumed === true],
   );
 }
 
@@ -97,6 +110,9 @@ export async function authorizeGmailMonitorCommand(db: Queryable, identity: Iden
 export async function setGmailMonitorStatusIn(db: Queryable, identity: Identity, monitorId: string, status: "active" | "paused") {
   await lockOwner(db, identity);
   const row = await lockOwnedMonitor(db, identity, monitorId);
+  if (row.status === "retired") {
+    throw new OperationRefusal(409, "gmail", "This monitor ended with the upgrade and cannot be turned back on; ask for a new one.", { code: "gmail_monitor_retired" });
+  }
   if (row.status !== status) {
     const now = await gmailLockedNow(db);
     if (status === "active") {
@@ -126,12 +142,28 @@ export async function deleteGmailMonitorIn(db: Queryable, identity: Identity, mo
  * turn drafted it — may accept, and only while they still own the connection
  * and it is active; anyone else (Space owner or admin included) is the hidden
  * 404. `active_since` is the acceptance instant on the database clock.
+ *
+ * A card that offers a mailbox choice (`mailbox_choices`, drafted where others
+ * read) applies only once the owner chose one of those mailboxes on it and
+ * accepts the revision they were shown (`revisionConfirmed`); a list entry that
+ * cannot show the choice never accepts it (`proposalChosenOnCard`). An identical
+ * monitor of the owner on that mailbox is reused instead of duplicated: an
+ * active one stays as it is. A paused one resumes from now only when the card
+ * said so (`existing_monitor_id`/`_status` name that paused monitor); an older
+ * card that described it as active or absent never resumes what the owner
+ * paused since — it is refused, and the owner resumes it themselves or asks
+ * again. Accepting a card twice, or two cards for the same monitor, never
+ * creates a second one (the identical lookup runs under the owner's locks).
  */
 export function registerGmailMonitorProposalApplier(registry: ProposalApplierRegistry): void {
-  registry.register("gmail_monitor_create", async ({ db, proposal, userId, ownerCardDecision }) => {
+  registry.register("gmail_monitor_create", async ({ db, proposal, userId, ownerCardDecision, revisionConfirmed }) => {
     const payload = GmailMonitorProposalPayloadSchema.parse(proposal.payload_json);
     // Only the owner, deciding directly on their card (never an Agent carrying the decision).
     if (!ownerCardDecision || !proposal.owner_user_id || proposal.owner_user_id !== userId || proposal.visibility !== "private") throw hidden();
+    if (payload.mailbox_choices && (!payload.connection_id || !payload.mailbox_choices.includes(payload.connection_id) || !revisionConfirmed)) {
+      throw new OperationRefusal(409, "gmail", "Choose the mailbox on the card in its conversation, then accept it there.", { code: "gmail_monitor_mailbox_not_chosen" });
+    }
+    if (!payload.connection_id) throw new OperationError("operation_conflict", 409);
     const identity = { spaceId: proposal.space_id, userId };
     await lockOwner(db, identity);
     const connection = (await db.query<{ id: string; status: string }>(
@@ -139,7 +171,20 @@ export function registerGmailMonitorProposalApplier(registry: ProposalApplierReg
       [payload.connection_id, identity.spaceId, userId])).rows[0];
     if (!connection) throw hidden();
     if (connection.status !== "active") throw new OperationError("operation_conflict", 409);
-    const count = (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM gmail_monitor_rules WHERE gmail_connection_id=$1`, [connection.id])).rows[0]!.n;
+    // Explicitly another one (ADR 0039 §3): never folded into an identical monitor; the per-mailbox limit still applies.
+    const same = payload.create_new ? null : await identicalGmailMonitor(db, { spaceId: identity.spaceId, ownerUserId: userId, connectionId: connection.id, criteria: payload.criteria, lock: true });
+    if (same) {
+      // Never a second rule for the same thing: an active one is kept, a paused one resumes as the owner's own resume
+      // does — but only when this card told them so; a pause made after it was drafted is never silently undone.
+      if (same.status === "paused") {
+        if (payload.existing_monitor_id !== same.id || payload.existing_monitor_status !== "paused") {
+          throw new OperationRefusal(409, "gmail", "You have this same monitor on this mailbox, paused since this card was drafted. Accepting it would not resume it: resume it yourself under Connectors → Gmail or in your status panel, or ask for a new card.", { code: "gmail_monitor_card_outdated" });
+        }
+        await setGmailMonitorStatusIn(db, identity, same.id, "active");
+      }
+      return { result_type: "gmail_monitor", result: { monitor_id: same.id, connection_id: connection.id, reused: true } };
+    }
+    const count = (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM gmail_monitor_rules WHERE gmail_connection_id=$1 AND status<>'retired'`, [connection.id])).rows[0]!.n;
     if (count >= GMAIL_MONITOR_LIMITS.rulesPerConnection) throw new OperationError("operation_conflict", 409);
     // The Project is a label the owner can still read; otherwise the monitor simply carries none.
     const projectId = payload.target_project_id && await canReadProject(db, identity.spaceId, payload.target_project_id, userId) ? payload.target_project_id : null;
@@ -157,25 +202,13 @@ export function registerGmailMonitorProposalApplier(registry: ProposalApplierReg
   });
 }
 
-/** The caller's monitors, content-free sync status and recent match ids/links. */
+/** The caller's monitors, pending monitor cards, content-free sync status and recent match ids/links. */
 export async function listGmailMonitors(db: Queryable, config: ServerConfig, identity: Identity): Promise<GmailMonitorList> {
   const monitors = (await db.query<MonitorRow>(
     `SELECT r.* FROM gmail_monitor_rules r WHERE r.space_id=$1 AND r.owner_user_id=$2 ORDER BY r.created_at DESC,r.id LIMIT 1000`,
     [identity.spaceId, identity.userId])).rows.map(monitorDto).filter((row): row is GmailMonitor => row !== null);
-  const sync = (await db.query<{
-    gmail_connection_id: string; state: GmailMailboxSyncStatus["state"]; last_success_at: string | Date | null; next_poll_at: string | Date;
-    recovery_partial: boolean; last_error_code: string | null; watch_expires_at: string | Date | null; watch_error_code: string | null; now: string | Date;
-  }>(
-    `SELECT s.*,clock_timestamp() AS now FROM gmail_mailbox_sync_states s
-       JOIN gmail_connections c ON c.id=s.gmail_connection_id AND c.space_id=$1 AND c.owner_user_id=$2
-      ORDER BY s.created_at LIMIT 100`, [identity.spaceId, identity.userId])).rows.map((row): GmailMailboxSyncStatus => ({
-    connection_id: row.gmail_connection_id, state: row.state,
-    // A watch whose last renewal failed is not shown as active, even before its old expiry.
-    push: !config.gmailPush ? "not_configured"
-      : row.watch_error_code === null && row.watch_expires_at !== null && new Date(row.watch_expires_at) > new Date(row.now) ? "active" : "inactive",
-    last_success_at: isoOrNull(row.last_success_at), next_check_at: isoOf(row.next_poll_at), recovery_partial: row.recovery_partial,
-    last_error_code: row.last_error_code && /^gmail_[a-z_]{1,58}$/.test(row.last_error_code) ? row.last_error_code : null,
-  }));
+  const sync = (await gmailMailboxHealthRows(db, "c.space_id=$1 AND c.owner_user_id=$2 ORDER BY s.created_at LIMIT 100", [identity.spaceId, identity.userId]))
+    .map((row) => gmailMailboxStatus(config, row));
   const recent = (await db.query<{ rule_id: string; google_message_id: string; matched_at: string | Date; mailbox_email: string }>(
     `SELECT m.rule_id,m.google_message_id,m.matched_at,c.mailbox_email FROM gmail_monitor_matches m
        JOIN gmail_monitor_rules r ON r.id=m.rule_id JOIN gmail_connections c ON c.id=r.gmail_connection_id
@@ -183,7 +216,27 @@ export async function listGmailMonitors(db: Queryable, config: ServerConfig, ide
     [identity.spaceId, identity.userId])).rows.map((row) => ({
     monitor_id: row.rule_id, google_message_id: row.google_message_id, gmail_url: gmailWebUrl(row.mailbox_email, row.google_message_id), matched_at: isoOf(row.matched_at),
   }));
-  return { push_configured: config.gmailPush !== null, monitors, sync, recent_matches: recent };
+  // The caller's own pending cards, wherever they were drafted: the generic Proposal list carries no payload, so this is
+  // where Connectors → Gmail reads their mailbox and criteria for a decision.
+  const drafts = (await db.query<{ id: string; created_at: string | Date; payload_json: unknown }>(
+    `SELECT id,created_at,payload_json FROM proposals WHERE space_id=$1 AND owner_user_id=$2 AND proposal_type='gmail_monitor_create'
+        AND visibility='private' AND status='pending' AND (expires_at IS NULL OR expires_at>now()) ORDER BY created_at DESC,id LIMIT 50`,
+    [identity.spaceId, identity.userId])).rows.flatMap((row) => {
+    const payload = GmailMonitorProposalPayloadSchema.safeParse(row.payload_json);
+    return payload.success ? [{
+      id: row.id, created_at: isoOf(row.created_at), connection_id: payload.data.connection_id, purpose: payload.data.purpose,
+      criteria: payload.data.criteria, chooses_mailbox: Array.isArray(payload.data.mailbox_choices),
+    }] : [];
+  });
+  return { push_configured: config.gmailPush !== null, monitors, sync, recent_matches: recent, drafts };
+}
+
+/** Retention of finished sync Jobs: the short schedule leaves hundreds a day per mailbox, and the cursor row holds the outcome. */
+export async function pruneGmailSyncJobs(db: Queryable, now = new Date()): Promise<number> {
+  const cutoff = new Date(now.getTime() - GMAIL_SYNC_LIMITS.finishedJobRetentionDays * 86_400_000).toISOString();
+  const finished = `j.job_type=$1 AND j.status IN ('completed','failed','cancelled') AND j.updated_at<$2`;
+  await db.query(`DELETE FROM job_events e USING jobs j WHERE e.job_id=j.id AND ${finished}`, [GMAIL_SYNC_JOB, cutoff]);
+  return (await db.query(`DELETE FROM jobs j WHERE ${finished}`, [GMAIL_SYNC_JOB, cutoff])).rowCount ?? 0;
 }
 
 /** Retention of the dedup ledger: far older than any history overlap or recovery window. */

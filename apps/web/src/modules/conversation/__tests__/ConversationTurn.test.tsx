@@ -235,15 +235,15 @@ describe('ConversationTurn states', () => {
     expect(screen.getByText('Result not reported')).toBeInTheDocument()
   })
 
-  it('keeps an ended retry wait in diagnostics and keeps the current wait in progress', () => {
+  it('shows only the current retry wait, without a diagnostics log', () => {
     show(<ConversationTurn turn={turn('working', [
       { type: 'diagnostic', index: 0, level: 'info', error_code: 'runtime_retry_waiting', text: '2026-12-11T10:00:00Z' },
       { type: 'diagnostic', index: 1, level: 'info', error_code: 'runtime_retry_finished', text: '' },
       { type: 'diagnostic', index: 2, level: 'info', error_code: 'runtime_retry_waiting', text: '2026-12-11T11:00:00Z' },
     ])} />)
     expect(screen.getAllByText(/The runtime is waiting to retry/)).toHaveLength(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Diagnostic logs' }))
-    expect(screen.getAllByText(/The runtime is waiting to retry/)).toHaveLength(2)
+    expect(screen.queryByRole('button', { name: /diagnostic/i })).not.toBeInTheDocument()
+    expect(document.body.textContent).not.toMatch(/runtime_retry/)
   })
 
   it('done: the reply stays prominent and completed tools remain in the work disclosure', () => {
@@ -275,7 +275,9 @@ describe('ConversationTurn states', () => {
       { ...tool(1, 'write', 'failed'), output: 'Upstream refused.' },
       { type: 'diagnostic', index: 2, level: 'error', text: 'Upstream refused.', error_code: 'provider_unavailable' },
     ])} />)
-    expect(screen.getByText('Upstream refused.')).toBeInTheDocument()
+    // The raw error stays in the record; the person is told what to do.
+    expect(screen.queryByText('Upstream refused.')).not.toBeInTheDocument()
+    expect(screen.getByText(/This request did not finish/)).toBeInTheDocument()
     expect(screen.queryByText(/tool call completed/)).not.toBeInTheDocument()
     expect(screen.queryByText('inspect')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Tools.*1 failed/ })).toBeInTheDocument()
@@ -283,29 +285,70 @@ describe('ConversationTurn states', () => {
     fireEvent.click(screen.getByRole('button', { name: /Tools.*1 failed/ }))
     expect(screen.getByText('inspect')).toBeInTheDocument()
     fireEvent.click(screen.getByText('write'))
-    expect(screen.getAllByText('Upstream refused.')).toHaveLength(2)
+    expect(screen.getAllByText('Upstream refused.')).toHaveLength(1)
     expect(screen.queryByText('null')).not.toBeInTheDocument()
   })
 
-  it('blocked: says what it is waiting for, and where to go', () => {
+  it.each([
+    ['runtime_nonzero_exit', 'ACP agent exited: host_disconnected', /lost its connection/],
+    ['runtime_nonzero_exit', 'exit status 1', /did not finish/],
+    ['runtime_auth_required', 'OAuth token expired', /sign in again/],
+    ['subscription_quota_exhausted', 'HTTP 429', /usage limit/],
+    ['verification_failed', 'npm test exited 1', /checks did not pass/],
+    ['route_no_candidate', 'no eligible profile', /selected model or options/],
+    ['execution_host_unavailable', 'resolved none', /lost its connection/],
+    ['gmail_digest_not_delivered', 'not delivered', /Connectors → Gmail/],
+    ['a_code_added_later', 'stack trace', /did not finish/],
+  ])('words a %s failure for a person and never shows its code or text (%s)', (code, text, said) => {
+    const { container } = show(<ConversationTurn turn={turn('failed', [
+      { type: 'text', index: 0, text: 'Half of the report.' },
+      { type: 'diagnostic', index: 1, level: 'error', text, error_code: code },
+      { type: 'diagnostic', index: 2, level: 'error', text, error_code: code },
+    ])} />)
+    expect(screen.getAllByText(said)).toHaveLength(1)
+    expect(screen.getByText('Half of the report.')).toBeInTheDocument()
+    expect(container.textContent).not.toContain(text)
+    expect(container.textContent).not.toContain(code)
+  })
+
+  it('does not mistake the Agent quoting a Host token for a lost Host', () => {
+    show(<ConversationTurn turn={turn('done', [{ type: 'text', index: 0, text: 'The log says host_disconnected.' }])} />)
+    expect(screen.getByText('The log says host_disconnected.')).toBeInTheDocument()
+    expect(screen.queryByText(/lost its connection/)).not.toBeInTheDocument()
+  })
+
+  it('keeps what a retry got past silent, and a retried publication out of the conversation', () => {
+    const parts: TurnPart[] = [
+      { type: 'diagnostic', index: 0, level: 'error', text: 'exit 1', error_code: 'runtime_nonzero_exit' },
+      { type: 'diagnostic', index: 1, level: 'warning', text: 'Publishing this reply failed (attempt 1 of 5); it will be retried.', error_code: 'chat_finalization_failed' },
+    ]
+    const working = show(<ConversationTurn turn={turn('working', parts)} />)
+    expect(screen.queryByText(/did not finish|Publishing/)).not.toBeInTheDocument()
+    working.unmount()
+    show(<ConversationTurn turn={turn('done', [...parts, { type: 'text', index: 2, text: 'Done.' }])} />)
+    expect(screen.queryByText(/did not finish|Publishing/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('show work (1 step)'))
+    expect(screen.getByText(/did not finish/)).toBeInTheDocument()
+    expect(screen.queryByText(/Publishing/)).not.toBeInTheDocument()
+  })
+
+  it('blocked: says what it is waiting for; its surface shows the controls', () => {
     show(<ConversationTurn
       turn={turn('blocked', [tool(0, 'write_file', 'succeeded')], 'authorization')}
-      runHref="/runs/run-1"
     />)
     expect(screen.getByText('approval needed')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Review request' })).toBeInTheDocument()
+    expect(screen.queryByRole('link')).not.toBeInTheDocument()
     expect(screen.getByText('write_file')).toBeInTheDocument()
     expect(screen.queryByText(/tool call completed/)).not.toBeInTheDocument()
   })
 
   it('blocked on a supervisor decision reads differently from an approval', () => {
-    show(<ConversationTurn turn={turn('blocked', [], 'run_decision')} runHref="/runs/run-1" />)
+    show(<ConversationTurn turn={turn('blocked', [], 'run_decision')} />)
     expect(screen.getByText('waiting for a decision')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Resolve Run' })).toBeInTheDocument()
   })
 
   it('blocked on the workspace says so and sends nobody anywhere', () => {
-    show(<ConversationTurn turn={turn('blocked', [], 'workspace')} runHref="/runs/run-1" />)
+    show(<ConversationTurn turn={turn('blocked', [], 'workspace')} />)
     expect(screen.getByText(/waiting for the directory/)).toBeInTheDocument()
     expect(screen.queryByRole('link')).not.toBeInTheDocument()
   })
@@ -329,7 +372,7 @@ describe('ConversationTurn states', () => {
   })
 
   it('does not append run navigation to a completed conversation turn', () => {
-    show(<ConversationTurn turn={turn('done', [{ type: 'text', index: 0, text: 'Done.' }])} runHref="/runs/run-1" />)
+    show(<ConversationTurn turn={turn('done', [{ type: 'text', index: 0, text: 'Done.' }])} />)
     expect(screen.queryByRole('link', { name: /Open run/i })).not.toBeInTheDocument()
   })
 })

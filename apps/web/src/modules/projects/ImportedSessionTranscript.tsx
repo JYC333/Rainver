@@ -97,9 +97,9 @@ function RecordBody({ record }: { record: ImportedSessionRecord }) {
   if (record.kind === 'user_message' || record.kind === 'agent_message') {
     const user = record.kind === 'user_message'
     return <div className={user
-      ? 'rounded-2xl rounded-br-sm bg-primary px-3 py-2 text-primary-foreground'
+      ? 'rounded-2xl rounded-br-sm bg-accent px-3 py-2 text-foreground'
       : 'rounded-2xl rounded-bl-sm border border-border bg-muted/60 px-3 py-2'}>
-      <div className={`mb-1 text-[11px] font-medium ${user ? 'text-primary-foreground/75' : 'text-muted-foreground'}`}>
+      <div className="mb-1 text-xs font-medium text-muted-foreground">
         {t(user ? 'conversation_ui.imported.you' : 'conversation_ui.imported.agent')}
       </div>
       <TranscriptContent text={record.text ?? ''} truncated={record.truncated} raw={record.raw_json} />
@@ -138,14 +138,14 @@ function TranscriptContent({ text, truncated = false, raw, technical = false }: 
       <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{inline.text}{truncated && !omitted && ' …'}</p>
     )}
     {images.map((image, index) => <TranscriptImage key={index} image={image} />)}
-    {omitted && <p className="text-xs opacity-75">{t('conversation_ui.imported.image_unavailable')}</p>}
+    {omitted && <p className="text-xs text-muted-foreground">{t('conversation_ui.imported.image_unavailable')}</p>}
   </div>
 }
 
 function TranscriptImage({ image }: { image: AmbientImage }) {
   const { t } = useAppTranslation()
   const [failed, setFailed] = useState(false)
-  if (failed) return <p className="text-xs opacity-75">{t('conversation_ui.imported.image_unavailable')}</p>
+  if (failed) return <p className="text-xs text-muted-foreground">{t('conversation_ui.imported.image_unavailable')}</p>
   return <img className="max-h-[24rem] max-w-full rounded-lg object-contain" loading="lazy" decoding="async"
     src={`data:${image.mime_type};base64,${image.data}`} alt={t('conversation_ui.imported.image_alt')}
     onError={() => setFailed(true)} />

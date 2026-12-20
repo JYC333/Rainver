@@ -187,11 +187,11 @@ export const evolutionApi = {
     operationAt<OperationOutput<'evolution.bundle.decide'>>('POST', `/evolution/bundles/${encodeURIComponent(id)}/decide`, { decisions }, crypto.randomUUID()).then(() => evolutionApi.bundle(id)),
   rollbackBundle: (id: string) => operationAt<OperationOutput<'evolution.bundle.rollback'>>('POST', `/evolution/bundles/${encodeURIComponent(id)}/rollback`, {}, crypto.randomUUID()).then(() => evolutionApi.bundle(id)),
   /** Read-only query on the retained URL. */
-  previewWorkflowFromRun: (body: OperationInput<'evolution.workflow.preview'>) =>
-    queryAt<Record<string, unknown>>('/evolution/workflows/from-run/preview', body),
+  previewWorkflowFromRun: (body: OperationInput<'evolution.workflow.preview'>, options?: RequestOptions) =>
+    queryAt<Record<string, unknown>>('/evolution/workflows/from-run/preview', body, options),
   /** Keyed command; the receipt says whether a draft was saved or a Proposal filed. */
-  saveWorkflowFromRun: async (body: OperationInput<'evolution.workflow.save'>, key: string = crypto.randomUUID()): Promise<SaveWorkflowFromRunResult> => {
-    const { space_id: _space, ...receipt } = await commandReceipt('evolution.workflow.save', body, key)
+  saveWorkflowFromRun: async (body: OperationInput<'evolution.workflow.save'>, key: string = crypto.randomUUID(), options?: RequestOptions): Promise<SaveWorkflowFromRunResult> => {
+    const { space_id: _space, ...receipt } = await commandReceipt('evolution.workflow.save', body, key, options)
     return receipt
   },
 }

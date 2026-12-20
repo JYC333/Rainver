@@ -216,6 +216,47 @@ export const AgentRuntimeProfileCreateBodySchema = z.object({
 export type AgentRuntimeProfileCreateBody = z.infer<typeof AgentRuntimeProfileCreateBodySchema>;
 
 /**
+ * The model source chosen while creating an Agent: what its one default
+ * Runtime Profile is made from, in the same transaction. Left out, the Profile
+ * comes from the Space's default for new Agents. It is always a managed
+ * workspace, because a Project Location needs an Agent the Project already
+ * uses; everything else about a Profile is changed after creation.
+ */
+export const AgentInitialRuntimeSchema = z.object({
+  runtime_key: RuntimeKeySchema,
+  execution_host_id: IdSchema,
+  runtime_installation: z.string().trim().min(1).max(64),
+  /** Null: the copy's own account. A service always comes with its model. */
+  model_provider_id: IdSchema.nullable(),
+  model_name: z.string().trim().min(1).max(512).nullable(),
+}).strict().refine((value) => (value.model_provider_id === null) === (value.model_name === null), {
+  message: "A model service and its model are chosen together", path: ["model_name"],
+});
+export type AgentInitialRuntime = z.infer<typeof AgentInitialRuntimeSchema>;
+
+/**
+ * What an Agent created in this Space right now, with no source of its own,
+ * would run on. `preparing`: Rainver is installing or upgrading that runtime
+ * on its Server Host; `failed`: the installation failed and waits for an
+ * administrator; `not_installed`: the Server Host has no copy of it and
+ * nothing is installing one. Only `ready` names an installed copy, and a
+ * creation can hold the server to it (`expected_default_runtime`).
+ */
+export const SpaceAgentRuntimeDefaultTargetSchema = z.object({
+  state: z.enum(["ready", "needs_repair", "preparing", "failed", "not_installed"]),
+  runtime_key: RuntimeKeySchema,
+  execution_host_id: IdSchema,
+  runtime_installation: z.string().min(1).nullable(),
+  model_provider_id: IdSchema.nullable(),
+  model_name: z.string().min(1).nullable(),
+}).strict();
+export type SpaceAgentRuntimeDefaultTarget = z.infer<typeof SpaceAgentRuntimeDefaultTargetSchema>;
+
+/** Codes (operation `error.metadata.code`) of a creation refused because `expected_default_runtime` no longer holds; nothing was written. */
+export const SPACE_RUNTIME_DEFAULT_CHANGED = "space_runtime_default_changed";
+export const SPACE_RUNTIME_DEFAULT_NOT_READY = "space_runtime_default_not_ready";
+
+/**
  * Error code (operation `error.metadata.code`) of a 409 whose `expected` basis
  * (an Agent's current version, or a Runtime Profile's fields) no longer matches
  * what is stored: nothing was written and the caller should reread. Any other

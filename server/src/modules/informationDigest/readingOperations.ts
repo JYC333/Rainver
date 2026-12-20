@@ -44,6 +44,9 @@ export function readingPreferenceRegistration(definitions: ReadonlyMap<string, R
   };
 }
 
+/** A person's own Reading request sees their private Project links; nothing else does (`ReadingRepository.rows`). */
+const own = (actor: OperationActor) => ({ privateLinks: actor.principal.kind === 'user' });
+
 export function readingItemRegistrations(definitions: ReadonlyMap<string, RegisteredSystemActionDefinition>): OperationRegistration[] {
   return (['reading.favorite.set', 'reading.project_state.set', 'reading.personal_state.set'] as const).map(id => {
     type Input = OperationInput<typeof id>;
@@ -51,8 +54,8 @@ export function readingItemRegistrations(definitions: ReadonlyMap<string, Regist
       if (input.space_id !== actor.space_id) throw hidden();
       const project = 'project_id' in input ? input.project_id : undefined;
       const current = async () => {
-        if ('favorite' in input) await assertFavoriteMaterial(db, person(actor), project!, input.item_id);
-        else await new ReadingService(db).requireState(person(actor), input.item_id, input, project);
+        if ('favorite' in input) await assertFavoriteMaterial(db, person(actor), project!, input.item_id, own(actor));
+        else await new ReadingService(db).requireState(person(actor), input.item_id, input, project, own(actor));
       };
       await current();
       await lockReadingMutation(db, person(actor), input.item_id, project);
@@ -75,8 +78,8 @@ export function readingItemRegistrations(definitions: ReadonlyMap<string, Regist
         const input = raw as Input;
         const project = 'project_id' in input ? input.project_id : undefined;
         const result = 'favorite' in input
-          ? await favoriteMaterial(db, person(actor), project!, input.item_id, input.favorite)
-          : await new ReadingService(db).state(person(actor), input.item_id, input, project);
+          ? await favoriteMaterial(db, person(actor), project!, input.item_id, input.favorite, own(actor))
+          : await new ReadingService(db).state(person(actor), input.item_id, input, project, own(actor));
         return { space_id: actor.space_id, item_id: input.item_id, ...(project ? { project_id: project } : {}), user_id: actor.on_behalf_of_user_id!, ...('topic_change_id' in input && input.topic_change_id ? { topic_change_id: input.topic_change_id } : {}), ...result };
       },
     };

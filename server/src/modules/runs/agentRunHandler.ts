@@ -1,3 +1,4 @@
+import { withResumeCheck, ResumeCheckBusy } from "./resumeCheck.js";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import type { RunMaterializationService } from "./materializationService.js";
@@ -13,7 +14,8 @@ import type { JobHandlerResult } from "../jobs/handlerRegistry.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { currentAgentRunJobSql, RUN_CANCELLATION_RECONCILE_JOB } from "../jobs/agentRunGeneration.js";
 import { finalizeChatTurn } from "./chatTurnFinalizer.js";
-import { hostThreadDispatchInputs } from "../hosts/threadDispatchInputs.js";
+import { refreshScopedResume } from "../agents/scopedNoteContext.js";
+import { hasPendingRoomPrompt, hostThreadDispatchInputs } from "../hosts/threadDispatchInputs.js";
 import { protocolRunStatus } from "./orchestrationResults.js";
 import { withDbTransaction } from "../routeUtils/common.js";
 import {
@@ -205,6 +207,19 @@ export async function handleAgentRun(
     throw new JobDeferredError(TASK_RUN_AHEAD, 30_000);
   }
   const hostThread = hostThreadDispatchInputs(queuedRun ?? { host_task_thread_id: null, model_override_json: null });
+  const { thread_id, resume_session_id } = hostThread;
+  if (queuedRun && hasPendingRoomPrompt(queuedRun)) {
+    // Only the locked claim can supply this turn's actual resume target.
+    hostThread.resume_session_id = null;
+  } else if (queuedRun?.session_id && queuedRun.status === "queued" && thread_id && resume_session_id && config.databaseUrl) {
+    try {
+      if (await withResumeCheck(getDbPool(config.databaseUrl), tx =>
+        refreshScopedResume(tx,queuedRun,thread_id,resume_session_id,config))) hostThread.resume_session_id = null;
+    } catch (error) {
+      if (error instanceof ResumeCheckBusy) throw new JobDeferredError(error.message, 5_000);
+      throw error;
+    }
+  }
   let result: Awaited<ReturnType<RunOrchestrationService["executeRun"]>>;
   try {
     result = await orchestration.executeRun({
@@ -219,7 +234,7 @@ export async function handleAgentRun(
       // so a retry keeps it.
       adapter_config: {
         ...recordValue(job.payload.adapter_config),
-        ...(hostThread.resume_session_id ? { remote_resume_session_id: hostThread.resume_session_id } : {}),
+        ...(thread_id ? { remote_resume_session_id: hostThread.resume_session_id } : {}),
       },
       timeout_ms: numberValue(job.payload.timeout_ms),
     });

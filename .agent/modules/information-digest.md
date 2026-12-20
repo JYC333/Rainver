@@ -163,9 +163,12 @@ first instant whose local date is that day. Candidates are chosen by that interv
 A scheduled pass reports the local day before its schedule slot, decided from
 the slot the Automation was due at (`next_run_at`), not from when a worker gets
 to it: a fire delayed past midnight, or replayed after a restart, still names
-the slot's day and finds the same snapshot. The reader's UI language and
-timezone never change which day a snapshot is; the UI labels the stored date
-with the stored timezone.
+the slot's day and finds the same snapshot.
+
+The browser's timezone never shifts a snapshot's stored calendar date. In
+personal Reading, **Daily editions** (**每日版**) opens `/library/digests`.
+The date arrows set `?date=` to the adjacent calendar day, including days
+without a snapshot. The next-day arrow stops at the latest complete day.
 
 Every snapshot persists `digest_date`, `timezone`, `period_start_utc`,
 `period_end_utc`, `generation_kind` (`scheduled` or `backfill`) and
@@ -702,7 +705,8 @@ never generates either.
 Monitoring coverage belongs to the snapshot's local period. Generation selects
 operations created in `[period_start, period_end)`, preferring a daily operation
 whose frozen local_date and scheduled slot also belong to that period, then the
-latest manual/check operation in the interval. Earlier quota/no-new outcomes and
+latest scheduled rule `slot` operation, then the latest manual/check operation in
+the interval. However often a rule collects, the snapshot stays one complete day. Earlier quota/no-new outcomes and
 future operations do not stand in for a missing day: no match freezes `not_run`.
 A settlement after the day cutoff is represented as analysis pending, not copied
 back as a completed historical state. Matching operations supply their frozen

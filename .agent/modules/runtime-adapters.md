@@ -44,7 +44,7 @@ keep in step.
 
 | Runtime key | Current status | ACP launch | Backend modes |
 |---|---|---|---|
-| `opencode` | implemented | `opencode acp` | Host-native login or ModelProvider proxy |
+| `opencode` | implemented | `opencode acp` | ModelProvider proxy, or Host-native login with 1.x ([2.x cannot share it](hosts.md#embedded-logins-opencode-2x)) |
 | `claude_code` | implemented | managed `claude-agent-acp` distribution | Host-native login |
 | `codex_cli` | implemented | managed `codex-acp` distribution | Host-native login |
 
@@ -58,6 +58,13 @@ Beside these builtins, each ACP registry agent an instance admin enables in
 login only. The ACP Agent list loads installation hosts for enabled adapters
 in one query and excludes revoked hosts. Only nonempty installation arrays
 count. Disabling an adapter uses the same check for remaining installations.
+
+ACP installation and authentication do not describe private session storage.
+Registry adapters declare verified state selectors and login locations in
+`acpAgents/stateBoundaries.ts`. MiniMax Code uses the shared path-bound login
+mechanism because the account identity depends on the absolute login path.
+See [Host login lifecycle](hosts.md#login-state-one-per-host--installation)
+for Linux requirements and renewal limits.
 
 Antigravity (`acp_antigravity_acp`) uses the official Google CLI’s `agy acp`
 entrypoint over ACP v1. Its install/update catalog comes from Google’s CLI
@@ -309,6 +316,63 @@ Reuse / Dependency Check:
    protocol. Rainver retains Run finalization, cancellation/recovery,
    artifacts, usage, tool authorization and audit ownership.
 
+At the attempt bind, `agents/noteRecall.ts` may add one related Note from
+the current Space to the ACP reference section. Topic terms come from the
+assigned task (`noteRecallTopicTerms`): request, approval, question and
+discourse words are dropped, identifier-like words rank first, and the six
+most specific search the authorized Notes. A term many found Notes share adds
+less to a Note's rank. A staged delegation task is expanded under the launch's live
+authorization and used in memory. A withheld or unresolved fragment skips
+recall for that task. Generic follow-ups produce no search terms. The live launch destination
+and the same reader as an explicit Note request govern release. The
+transaction records the selector, model delivery, lineage and Agent read.
+
+Within the chosen Note, `agents/noteRecallPassage.ts` scores paragraphs
+(long ones sentence by sentence) by the topic terms they cover, each term
+weighted by its rarity in that Note, so one generic word cannot steer the
+passage. The best unit and up to two others scoring at least half as well
+seed at most three excerpts; such a unit directly before or after another seed
+(the next paragraph on the same subject) joins that excerpt instead of being
+dropped, still using one of the three seed places, so a word every paragraph
+shares cannot chain the Note together. An excerpt grows only into neighbouring text it
+depends on, never to fill the budget: the rest of a hard-cut sentence, a
+same-paragraph sentence that also holds a topic term, the sentence before one
+that opens by referring back (`这`/`该`/`this`/`however`…), a following
+sentence or paragraph that opens with a reason, condition, limit, contrast,
+next step or back-reference (`因为`/`仅`/`除非`/`only`/`unless`/`next`…), a
+heading paragraph directly above, and the body after a heading or `:` lead-in.
+A unit that opens by naming its subject (a topic term, or the leading name its
+neighbour also opens with, as in `AmberSignal 仅适用于…`) is judged by the words
+after that name, in both directions.
+Growth runs from the primary excerpt first and keeps every excerpt within the
+800-character text budget; unrelated text around a hit is left out. A short
+paragraph (at most 240 characters) is one unit and arrives whole.
+A sentence too long for one unit is hard-cut, but never inside a
+topic term, a surrogate pair or a combining sequence. One gated `notes.get`
+read of the same Note version spans them (at most 8,000 characters). The span
+is planned with the gate's own cut (`notePassageRange`: block spans and
+escaped text can end a read early), so excerpts the read would not reach give
+way — those after the primary first — and a primary the gate still cuts ends
+there, starting at its best paragraph if needed. Each excerpt is cut from the
+released text and kept only if it holds a topic term by itself; a read that
+does not hold the primary omits the Note rather than send a secondary in its
+place. The eight block spans go to the primary excerpt first. A single excerpt keeps the
+original `text`/`text_offset`/`blocks` shape; several are sent as `excerpts`,
+each with its own offsets and blocks. All excerpts together are limited to
+800 text characters and the serialized reference to 2,400 characters. If every
+excerpt does not fit the serialized or prompt limit, the primary excerpt alone
+is tried before the Note is omitted; an omission's trace ranges are those of
+the excerpts last serialized, not the wider read. The receipt keeps the read
+selector and adds the delivered `note_recall_ranges`.
+The adapter checks the final prompt budget including headers. An optional
+read failure rolls back to its savepoint and omits the passage. The optional
+read skips a busy audience or Session row. Bind retries
+discard the prior candidate. The reference contains no executable authority.
+Bounded candidate, omission, and passage-truncation metrics from `noteRecall.ts`
+plus factual ACP dispatch stage evidence (`last_confirmed_stage`, section
+lengths, and hashes — never bodies, titles, or search terms) flow into the Run's
+authorized `context_trace` on `GET /api/v1/runs/{id}/trace`.
+
 A spec may declare `invocation.max_prompt_chars`, the most text one ACP
 prompt may carry when the runtime refuses anything longer (Codex: 1,048,576,
 its app-server's limit; codex-acp reports a refusal only as "Internal
@@ -337,6 +401,37 @@ the prompt ends without a standard result. Timed-out turns retain measured
 counts. A killed process or lost controller with no recoverable receipt still
 has unknown usage. Context occupancy measures the session size at a point in time.
 Unreported model calls remain unknown, including vendor helper/title calls.
+
+For native Claude ACP 0.101.0, the adapter checkpoints cumulative numeric
+receipts on the running adapter step, fenced by attempt and launch. A
+standard prompt result replaces that prompt's SDK counts. The final result
+remains the normal accounting source. Recovery after confirmed controller
+loss can record the last checkpoint once with unknown scope if that attempt
+has no ledger entry. Provider-bound launches retain proxy accounting.
+
+Delegated ACP launches emit a thread warning at 100 distinct tool starts and
+each doubling. Repeated updates for one tool call count once.
+Across Host ACP launches, three consecutive matching read, search or command
+cycles (one or two operations per cycle) produce one notice per streak.
+Only in-memory hashes of visible inputs, outcomes and results are compared.
+The next wait continuation for the direct parent can use the recorded
+signal to request a narrower check or a different diagnosis. Required checks
+and stop controls are unchanged. Per-launch `cli_usage` diagnostics include
+`tool_starts`, `repeated_tool_sequences`, and on resume
+`omitted_history_items` and `omitted_prefix_chars`. A launch split across
+model rows has the same diagnostics on each row. Count each launch once.
+
+Native Claude's validated root result can establish `cache_ttl_seconds`
+from positive, reconciled 5-minute and 1-hour writes. Mixed writes use
+5 minutes. For delegated follow-ups at 200,000 context tokens or more,
+a matching successful session receipt can select fresh placement after
+5 minutes or 54 minutes respectively, measured from completion. Unknown
+durations leave normal eligibility unchanged. This adapts Orca's
+[idle compaction](https://github.com/stablyai/orca/blob/e28abbea41d3c783cafb7c9104f0d104d2fd53f9/src/main/native-chat/agent-session-wire/recovery/structured-agent-session-idle-compaction.ts)
+to short-lived launches. Rainver evaluates the next authorized delegation
+without running an idle prompt or resetting the conversation. The timing
+is a heuristic. Only provider receipts establish actual token counts.
+
 Cursor CLI 2026.11.22's ACP prompt implementation returns a stop reason
 without turn usage. The same release can emit optional usage in CLI print
 mode, a separate execution entry point. Cursor SDK also exposes per-turn
@@ -421,7 +516,27 @@ Anthropic prompt-cache breakpoints); an `openai_completions` vendor binds on
 its `openai_compatible_base_url` with an `openai`-route lease as
 `@ai-sdk/openai-compatible`. Any other protocol is refused
 (`provider_protocol_unsupported`) before a lease is minted. The OpenCode
-provider id is `rainver_provider` either way. Retrieval egress classification
+provider id is `rainver_provider` either way, with one exception
+(`runs/opencodeProviderConfig.ts` `openCodeProviderId`): a Provider recorded as
+`minimax` whose Claude-compatible URL is an official MiniMax Anthropic root
+(`providers/miniMaxEndpoints.ts`: `https://api.minimax.io/anthropic` →
+`minimax`; `https://api.minimax.cn/anthropic` and the legacy
+`https://api.minimaxi.com/anthropic` → `minimax-cn`; optional `/v1`), bound to
+a `MiniMax-M*` model, is declared as OpenCode's built-in provider of that
+region. Its block carries only the lease URL (`/v1` added, as for any
+Anthropic route) and the lease token, no `npm`, and the document sets
+`enabled_providers` to that one id, so OpenCode's free hosted models and other
+registry providers are not offered in that session. The proxy still forwards
+to the Provider's own URL; no other upstream, region or direct connection is
+introduced, and the display name and key are never read. Custom or gateway
+URLs, the OpenAI-compatible root, other vendors and other models keep
+`rainver_provider` unchanged. The config, the ACP model selection
+(`RemoteProviderBinding.runtime_model`, used by Runs and runtime trials) and a
+conversation's saved choice (`rainver_provider/` or that built-in prefix; the
+bare model must still be one the service offers) use the same id. OpenCode
+2.5.1 lists its built-in catalog for that provider (its `whitelist` does not
+narrow the ACP list), so a listed model the service does not offer is refused
+when the conversation setting is saved or the Run is launched. Retrieval egress classification
 (`runtimeProviderEgressDestination`) reads the same resolution. An OpenCode
 profile bound to an Anthropic-protocol Provider that has
 only an OpenAI-compatible URL fails its dispatch with
@@ -554,16 +669,18 @@ percentages remain unknown. The server also corrects older cached Antigravity
 summaries and prefers Claude's named shared meters. A refusal with independently
 scoped allowances is not itself proof that the entire login is exhausted.
 
-Interrupted native-login Runs offer an explicit “allow another model and
-continue” action when the same installation advertises an alternative. The action
-revalidates that catalog, records the selected model in the Run, and enables the
-existing recovery scheduler without waiting for the failed model's reset. It
-keeps the Host, login, workspace, native session and all other session options.
-The existing authority/changed-conversation checks, dispatch locks, cost and
-Supervisor attempt caps still apply. The vendor confirms the replacement through
-normal ACP model selection; availability not exposed by quota telemetry is
-unknown and a further refusal consumes the remaining attempt budget. This is
-consent for this interrupted Run, not a global model-routing preference.
+<a id="quota-model-switch"></a>
+A [recovery switch](../architecture/RUNS_AND_OUTPUTS.md#quota-recovery) changes
+only the interrupted Run's requested ACP model. Given a known current model,
+the server selects the first distinct non-default option on the same native
+CLI installation, excluding recognized aliases. A measured shared window at or above
+reserve blocks selection. For a retained conversation, selection and admission
+require a matching vendor session and known context usage at most 4,096 tokens
+and at most a quarter of the window.
+
+The choice preserves login, workspace, native session and other options. It authorizes
+no Host or funding change and guarantees neither the route nor vendor acceptance.
+Another refusal still counts against the Supervisor's attempt budget.
 
 Reuse / Dependency Check: reuses quota recovery, the Supervisor's attempt budget,
 Host-advertised ACP model options and shared Run controls. This is Rainver-owned
@@ -575,14 +692,12 @@ addition to spec-declared vendor wording. Generic 429/rate limits retain their
 existing classification; Provider-bound executions do not enter native-login
 quota recovery.
 
-Conversation settings may save advance model-switch consent. It is off by
-default and scoped to the conversation's Agent, the person saving it, runtime
-profile and runtime key in `sessions.metadata_json.quota_model_switch`. It is
-Rainver recovery policy, never an ACP option. The existing authorized settings
-transaction saves it with the CLI options. Recovery selects an alternative from
-the same installation without another question only when this consent matches;
-the normal Supervisor attempt/cost limits still apply. Revocation is checked
-again before scheduler admission. Changing person/profile/runtime does not
+Conversation settings can save advance switch consent (off by default) with
+the CLI options in the authorized settings transaction. This Rainver policy
+lives in `sessions.metadata_json.quota_model_switch`, outside ACP. A match for
+the conversation, Agent, user who saved it, runtime Profile and runtime key
+lets recovery select an eligible alternative without another prompt.
+Other users, Profiles and runtimes do not
 inherit consent. Without an alternative, recovery retains its waiting controls.
 
 Reuse / Dependency Check: extends the existing settings command, session metadata,

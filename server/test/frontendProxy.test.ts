@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+import { frontendHeaders } from "./support/frontendHeaders.js";
 
 // The production web image is the only public entrypoint of a hosted
 // instance, so what its nginx forwards to the server is a security boundary
@@ -18,6 +21,9 @@ function locationBlock(matcher: string): string {
   expect(start, `no location block for ${matcher}`).toBeGreaterThan(-1);
   return nginxConf.slice(start, nginxConf.indexOf("\n    }", start));
 }
+
+const scriptSrc = (path: string) =>
+  (/script-src ([^;]+);/.exec(frontendHeaders(path)["content-security-policy"]!)?.[1] ?? "").split(/\s+/).filter(Boolean);
 
 describe("production nginx proxy", () => {
   it("forwards the API with WebSocket upgrade to the server service", () => {
@@ -128,8 +134,7 @@ describe("production nginx proxy", () => {
     expect(imgSrc).toContain("'self'");
     // An inline `<script>` must stay unrunnable. Otherwise it comes back
     // silently and works in dev while doing nothing in production.
-    const scriptSrc = (/script-src ([^;]+);/.exec(securityHeaders)?.[1] ?? "").split(/\s+/).filter(Boolean);
-    expect(scriptSrc).toEqual(["'self'"]);
+    expect(scriptSrc("/index.html")).toEqual(["'self'"]);
     // Nowhere but img-src may take a bare scheme.
     for (const directive of ["connect-src", "font-src", "frame-src", "object-src", "worker-src"]) {
       const sources = (new RegExp(`${directive} ([^;]+);`).exec(securityHeaders)?.[1] ?? "").split(/\s+/).filter(Boolean);
@@ -137,5 +142,52 @@ describe("production nginx proxy", () => {
         expect(sources, `${directive} ${bad}`).not.toContain(bad);
       }
     }
+  });
+
+  // Offline Notes runs SQLite in a dedicated worker. It compiles WebAssembly
+  // under the policy of its own script response, so first use failed in
+  // production while dev and header-less fixtures worked.
+  it("lets only the SQLite worker script compile WebAssembly", () => {
+    expect(scriptSrc("/assets/sqlite.worker-DfW7_j-r.js")).toEqual(["'self'", "'wasm-unsafe-eval'"]);
+    for (const path of ["/", "/index.html", "/sw.js", "/theme.js", "/notes-static-1.js", "/assets/index-DfW7fjwr.js",
+      "/assets/sqlite3-worker1-B5SCQ7OI.js", "/assets/sqlite3-1OfyVWLO.wasm", "/assets/other-sqlite.worker-DfW7fjwr.js",
+      "/assets/sqlite.worker-DfW7fjwr.js.map", "/assets/x/sqlite.worker-DfW7fjwr.js", "/api/assets/sqlite.worker-DfW7fjwr.js"]) {
+      expect(scriptSrc(path), path).toEqual(["'self'"]);
+    }
+    const worker = frontendHeaders("/assets/sqlite.worker-DfW7fjwr.js");
+    expect({ ...worker, "content-security-policy": worker["content-security-policy"]!.replace(" 'wasm-unsafe-eval'", "") })
+      .toEqual(frontendHeaders("/index.html"));
+    // Neither file may grant JavaScript eval or inline scripts on any path.
+    for (const conf of [securityHeaders, nginxConf]) {
+      expect(conf.replace(/^\s*#.*$/gm, "")).not.toMatch(/(?<!wasm-)unsafe-eval|script-src[^;]*unsafe-inline/);
+    }
+  });
+
+  // Caches keep an immutable script with the headers it arrived with. The
+  // worker's address therefore has to change with its policy, or an installed
+  // app keeps the refused one until the person clears site data.
+  it("gives the SQLite worker a new address when only its response policy changes", async () => {
+    const webRequire = createRequire(join(webDir, "package.json"));
+    const { build } = await import(pathToFileURL(webRequire.resolve("vite")).href);
+    const { sqliteWorkerAddress, sqliteWorkerPolicy } = await import(pathToFileURL(join(webDir, "sqliteWorkerAddress.ts")).href);
+    const policy: string = sqliteWorkerPolicy(webDir);
+    expect(policy).toContain("add_header Content-Security-Policy");
+    expect(policy).toContain("'wasm-unsafe-eval'");
+    const names = async (served: string) => {
+      const [{ output }] = await build({
+        root: webDir, configFile: false, logLevel: "silent",
+        worker: { format: "es", plugins: () => [sqliteWorkerAddress(served)] },
+        build: { write: false, lib: { entry: "src/modules/knowledge/offline/store.ts", formats: ["es"] } },
+      }) as [{ output: { fileName: string }[] }];
+      const assets = output.map((file) => file.fileName).filter((file) => file.startsWith("assets/")).sort();
+      const worker = assets.find((file) => file.includes("sqlite.worker"))!;
+      return { worker, rest: assets.filter((file) => file !== worker) };
+    };
+    const first = await names(policy);
+    expect(scriptSrc("/" + first.worker)).toContain("'wasm-unsafe-eval'");
+    expect(await names(policy)).toEqual(first);
+    const changed = await names(policy.replace("connect-src 'self'", "connect-src 'none'"));
+    expect(changed.worker).not.toBe(first.worker);
+    expect(changed.rest).toEqual(first.rest);
   });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
-import { agentsApi, providersApi } from '../../api/client'
+import { agentsApi } from '../../api/client'
+import { readProviderModels } from '../providers/providerModels'
 import type { AgentRuntimeProfileOut } from '../../types/api'
 import { useAppTranslation } from '../../i18n'
 import { Button } from '../../components/ui/button'
@@ -60,6 +61,7 @@ export default function AgentDefaultModelCard({ agentId, profiles, profilesFaile
   const binding = profile?.provider_binding
   const providerMode = profile?.backend_mode === 'model_provider'
   const providerId = providerMode && binding?.state === 'bound' ? binding.provider_id : null
+  const providerType = profile?.model?.provider_type ?? ''
   const current = providerId ? binding?.model ?? '' : ''
   const locked = pending !== null
   const [catalog, setCatalog] = useState<Catalog | null>(null)
@@ -84,11 +86,11 @@ export default function AgentDefaultModelCard({ agentId, profiles, profilesFaile
     let live = true
     // A missing or failing catalog read becomes the free-text path, never a crash.
     Promise.resolve()
-      .then(() => providersApi.models(providerId))
-      .then(result => { if (live) setCatalog({ providerId, models: result?.models ?? [], failed: false }) })
+      .then(() => readProviderModels({ id: providerId, provider_type: providerType }))
+      .then(models => { if (live) setCatalog({ providerId, models, failed: false }) })
       .catch(() => { if (live) setCatalog({ providerId, models: [], failed: true }) })
     return () => { live = false }
-  }, [providerId, editable])
+  }, [providerId, providerType, editable])
 
   async function apply(next: string) {
     const model = next.trim()

@@ -377,7 +377,7 @@ describe('streamTurnParts — how a stream is allowed to end', () => {
     ) as unknown as typeof fetch
 
     await expect(streamTurnParts('run-1', { onTurn: () => {} }))
-      .rejects.toThrow(/ended before the turn settled/)
+      .rejects.toThrow(/stopped before the reply was finished/)
   })
 
   it('accepts a stream that ended while the turn was blocked', async () => {

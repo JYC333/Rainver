@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import { HttpError } from "../routeUtils/common.js";
 import { isStale } from "../hosts/liveness.js";
-import type { AmbientSessionCount, HostExecutionTarget, HostExecutionTargetRuntime } from "@rainver/protocol";
+import type { AmbientSessionCount, HostExecutionTarget, HostExecutionTargetRuntime, RuntimeOptions } from "@rainver/protocol";
 import { isGitRepo, runLocationGit } from "@rainver/folder-read";
 import { normalizeHostCapabilities } from "../hosts/capabilities.js";
 import { getLocalCliRuntimeAdapterSpec, listRuntimeAdapterSpecs } from "../runtimeAdapters/index.js";
@@ -79,6 +79,12 @@ interface HostWorkspaceOut {
 const COLUMNS = `id, space_id, project_folder_id, execution_host_id, execution_host_kind,
   display_path, root_path, branch, git_head, dirty, execution_ready, status, last_seen_at,
   created_at, updated_at`;
+
+/** Models one copy listed for itself, whatever select groups them. */
+function nativeModelCount(options: RuntimeOptions): number {
+  return new Set(options.config_options.flatMap((option) =>
+    option.category === "model" && option.type === "select" ? option.options.map((choice) => choice.value) : [])).size;
+}
 
 export class PgWorkspaceLocationRepository {
   constructor(private readonly db: Queryable) {}
@@ -211,7 +217,12 @@ export class PgWorkspaceLocationRepository {
         return [{
           runtime_key: spec.runtime_key,
           display_name: spec.display_name,
-          installations: installations.map(({ id, version, logged_in }) => ({ id, version, logged_in })),
+          installations: installations.map(({ id, version, logged_in, runtime_version, login_unshareable, options }) => ({
+            id, version, logged_in,
+            ...(runtime_version ? { runtime_version } : {}),
+            ...(login_unshareable ? { login_unshareable } : {}),
+            native_model_count: options ? nativeModelCount(options) : null,
+          })),
         }];
       }).sort((a, b) => a.display_name.localeCompare(b.display_name) || a.runtime_key.localeCompare(b.runtime_key));
     }

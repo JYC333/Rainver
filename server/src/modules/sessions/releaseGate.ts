@@ -11,6 +11,7 @@ import { visibleRoomTranscriptSql } from "./messagePath.js";
  */
 export function directSessionReadableSql(alias: string, userExpr: string): string {
   return `${alias}.user_id=${userExpr} AND ${alias}.room_id IS NULL AND ${alias}.status='active'
+    AND ${alias}.metadata_json->'private_participant' IS DISTINCT FROM 'true'::jsonb
     AND ${alias}.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
     AND (${alias}.project_id IS NULL OR ${projectReadAccessSql(`${alias}.space_id`, `${alias}.project_id`, userExpr)})`;
 }

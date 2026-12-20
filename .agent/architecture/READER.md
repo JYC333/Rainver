@@ -236,11 +236,26 @@ guide](../modules/knowledge-base.md) for the shared backlink contract.
 The Source Reader header's **Version history** opens a paginated list of retained
 extracted snapshots (25 per page, newest first, timestamp with seconds, current
 artifact marked). `GET /api/v1/reader/source-items/:itemId/versions` accepts a
-nonnegative `offset`; `.../versions/:snapshotId` reads one version. These are
-body versions, separate from Reading method/prompt versions. No new storage or
-migration is involved. A snapshot must belong to that item, and the parent item,
-Source consent, snapshot, Artifact and originating Room gates all still apply;
-summary-only or denied versions do not appear. Each request rechecks authority.
+nonnegative `offset` and lists eligible extracted snapshots only when the reader
+has `full` access to both the snapshot and its Artifact.
+`GET /api/v1/reader/source-items/:itemId/versions/:snapshotId` reads an exact
+extracted snapshot or a snapshot stored with `snapshot_type=summary` and
+`reading_role=analysis`. Reading the body requires `full` access to the snapshot
+and goes through the Reader's current Artifact authorization, which also requires
+`full` access. The `summary` storage type is independent of summary-only access.
+When opening a specified version, Project Reader verifies that snapshot via
+`snapshot_id` on the [Project records endpoint](#project-originalanalysis-record-contract-r1)
+before requesting its body through the version endpoint. These are body
+versions, separate from Reading method/prompt versions. No new storage or
+migration is involved. A snapshot must belong to that item, and each request
+rechecks the applicable parent item, Source consent, snapshot, Artifact and
+originating Room gates.
+
+Opening the dialog reads from offset 0. The dialog shows **Loading versions…**
+while a page is pending and **No retained reading versions.** after a successful
+empty result. **Load more** requests the next offset and appends the results.
+On a temporary list read failure, the dialog shows the error and keeps any
+versions already loaded. **Try again** repeats the failed offset.
 
 Library keeps the selected snapshot in `?version=…`, preserving Project/origin
 and return navigation. The retained body uses the shared Reader with its own
@@ -252,7 +267,9 @@ annotations, Markdown conversion, document-note creation and reprocessing are
 not offered there. A private position on the snapshot is independent of the
 current item's position. Restoring an old version and visual diffs are not
 part of this viewing surface. Missing/denied bodies never fall back to another
-version while pretending the requested version was opened.
+version while pretending the requested version was opened. If the specified
+snapshot is missing, the Reader shows the missing-document state with
+**Back to latest**. Selecting it clears `version` and loads the current item.
 
 ### Reading position, appearance and reading tools
 
@@ -584,56 +601,126 @@ features over the unified Reading list (source items only).
   failure, and the next stop also retries ordinary reports. A superseded
   report shows that a newer position was saved. A stale document version
   asks the person to reopen the document and stops reporting from that version.
-  A failed load (not a refusal) shows an error with retry, and nothing is
-  saved until the position has loaded. Reports go 1.5 s after scrolling stops,
+  An ordinary position load failure leaves the text readable and shows a
+  dismissible alert with “Try again” outside Focus mode. The button retries
+  the saved-position read for the current document and runs the usual restore
+  decision on success.
+  The progress panel's explicit reset can still send a write while the read
+  is pending or has failed. Reports go 1.5 s after scrolling stops,
   again after the dwell, and on `pagehide` / hidden tab / leaving the document
   with `keepalive`: the browser may complete it after the page is gone, but
-  that is best effort, not guaranteed. Nothing is reported until the restore
-  is decided, so opening never saves "the top".
-- **Restore.** After fonts are ready (≤1 s) the saved place is located: same
-  version → its `pm_pos`; otherwise its full quote, if it occurs once, or —
-  among all occurrences, never a capped list — exactly one with the same text
-  before it (a saved context shorter than 40 characters means the place was
-  that close to the start, so only the occurrence at that offset counts).
-  Within the same version a fraction is a layout aid. Across versions an
-  unlocated place does not move the reader: the notice says so and offers
-  "go to about the same point" or reading on from where they are. Layout
-  changes in the next 4 s (images) keep a restored place in view until the
-  person moves; if they move first, nothing jumps and "Back to where I was" is
-  offered. The progress bar shows the current place and a furthest marker;
+  that is best effort, not guaranteed. Automatic reports wait for a successful
+  position read and a restore decision, so opening never saves "the top".
+- **Restore.** With no saved place or a place saved at the start (zero progress
+  and text offset), the Reader stays put. Otherwise it waits for fonts to be
+  ready or 1 s to elapse, then for the next animation frame. When both content
+  and structure hashes match, the Reader first uses an in-bounds `pm_pos`.
+  Otherwise it searches for the full saved quote in the displayed text if the
+  trimmed quote is at least eight UTF-16 units long. It accepts a unique
+  occurrence or exactly one occurrence with matching preceding text, considering
+  all matches. For repeated quotes, a saved context shorter than 40 UTF-16 code units
+  also requires the occurrence to be at that offset from the start. When
+  location fails on the same version, the Reader falls back to the saved
+  fraction of the scrollable height.
+  Across versions, the Reader jumps to the located position when it finds a match.
+  If location fails, it stays put and offers "Go to about the same point"
+  or reading on from where the person is. A wheel event, touch movement, pointer
+  press or scroll key before the initial jump skips it and offers "Back to where
+  I was". After automatic placement, Reader surface resizes (for example, from
+  late images or fonts) reapply it for up to 4 s, ending early on the same user
+  input. The progress bar shows the current place and a furthest marker;
   the progress panel shows sync state and keeps going back and the explicit
   reset separate.
-- **Appearance** (Aa): size 14–26 px or automatic, line spacing, column width,
-  serif/sans, page colour (app / light / sepia / dark — the reading pane only)
-  and Restore defaults. Stored in the person's user settings
+- **Appearance** (Aa): Smaller text and Larger text step through 14, 15, 16,
+  17, 18, 19, 20, 22, 24 and 26 px. Auto uses 18 px, or 17 px when the
+  reading pane is at most 560 px wide. From Auto, the buttons set 17 or 19 px
+  respectively. Line spacing offers Compact, Normal and Relaxed. Column
+  width offers Narrow, Medium, Wide and Full width. Typeface offers Sans and
+  Serif. Page colour offers Match app, Light, Sepia and Dark for the reading
+  pane only. Restore defaults resets all five settings to Auto, Normal,
+  Full width, Sans and Match app. The popover also contains the separate,
+  per-document Automatically highlight selected text toggle, off by default.
+  On opening a Reader, the pane and controls use the current tab's cached
+  appearance or the defaults during the read, with no loading indicator.
+  The loaded settings apply unless the person has already made a local
+  change. An invalid response falls back to the defaults. A failed request
+  leaves the current appearance in place without an error message.
+  Size, spacing, width and typeface apply at once as column custom properties.
+  Page colour applies at once to the pane through `data-reader-theme`.
+  The preferences are stored in the person's user settings
   (`reader.appearance`, scope `user`, through `ScopedSettingsStore`;
-  `GET/PUT /api/v1/reader/preferences/appearance`), so it follows them across
-  devices and Spaces. Applied at once as column custom properties; saved 0.5 s
-  after the last change; a failed save says so and keeps what is shown.
+  `GET/PUT /api/v1/reader/preferences/appearance`), so they follow the person
+  across devices and Spaces. Changes are saved 0.5 s after the last change;
+  a failed save says so and keeps what is shown.
   The person's Web personal Assistant reads the same value through its
   `reader_appearance` account selector (`ReaderAppearanceSettings.forUser`;
   see [agents.md](../modules/agents.md#account-personal-assistant)).
-- **Contents** (`[`): the document's headings, current section marked, docked
-  left when the row is at least 1180 px wide and otherwise laid over the text;
-  overlays never stack (opening one closes the other).
-- **Find in this document** (`/`): case-insensitive, across marks, never across
-  blocks, ≤1000 matches; at most 300 are painted, centred on the current one
-  (the count and Enter cover all); Enter / Shift+Enter move;
-  Escape closes and returns to where finding started, the close button stays
-  at the match. The bar sits above the pane, so it never moves the text. It is
-  labelled as distinct from the Reading list search, which searches titles,
-  summaries and sources, not full text.
-- **Focus mode** (F): hides the Shell, Project navigation and side chat
-  (elements marked `data-shell-chrome`) and the wrapper header for this Reader
-  only; Esc, the floating exit button or leaving the Reader ends it.
-- **Code blocks** have a copy button (a widget outside the document tree: not
-  in quotes, anchors or block indexes) that copies the stored text exactly.
-- **Images** the document's policy rendered as `<img>` open larger in a dialog
-  with the address already loaded; an image shown as a link stays a link, so
-  enlarging never requests an image the policy withheld.
+- **Contents** opens from the Reader toolbar or the configurable shortcut
+  (default `[`), including when the document disallows annotations. Focus mode
+  hides the panel.
+  It lists non-blank top-level body headings in document order, indented by
+  level, and shows “This document has no headings.” when the list is empty.
+  While open, it marks the last heading at or before the reading position near
+  the top of the pane as current. Selecting a heading scrolls the reading pane
+  to it and sets the active block for keyboard navigation. The overlay closes
+  after the jump and the docked list stays open.
+  Contents docks on the left at a Reader row width of at least 1180 px and
+  overlays the text below that. Opening it as an overlay closes the inspector.
+  Toggling the inspector open as an overlay (Reader row below 960 px) closes
+  Contents. Resizing the row can leave both panels open, and creating a comment
+  can open the inspector alongside Contents.
+  Until the user explicitly opens or closes the inspector in the current Reader
+  instance, `ResizeObserver` closes both panels whenever it measures a row width
+  greater than 0 and below 960 px. Selecting an annotation whose body is available
+  opens the inspector and closes Contents if Contents is in overlay mode.
+- **Find in this document** opens from the Reader toolbar or the configurable
+  shortcut (default `/`). It trims the query and finds up to 1,000
+  non-overlapping literal matches within text blocks, including across
+  formatting marks. It lowercases the query and document text using the default
+  locale. If lowercasing changes the length of the document text, it searches
+  the original text with the already-lowercased query.
+  The first match is shown automatically. Enter and Shift+Enter in the search
+  field and the next and previous buttons cycle through all returned matches.
+  The count includes them all. At most 300 matches are painted around the
+  current one.
+  Escape in the search field closes the bar and restores the pane's scroll
+  offset from when the bar opened. The close button and the toolbar toggle
+  clear the highlights without restoring that offset. The bar sits above the
+  scrollable pane. Its placeholder distinguishes it from Reading list search,
+  which searches titles, summaries and sources.
+- **Focus mode** toggles from the Reader toolbar or its configurable shortcut
+  (default `F`). It hides Shell chrome, Project navigation and side chat (all
+  marked `data-shell-chrome`), the Reader header and banner, the restore notice,
+  Contents and the inspector. The Project area layout uses one column. The
+  document lead, any open Find bar and the dimmed Reader toolbar stay visible.
+  The research report's separate contents and references sidebar also stays
+  visible where its layout shows it.
+  Exit from the toolbar or floating **Exit focus mode** button, press the same
+  shortcut again, or press Esc when no earlier Escape action takes precedence.
+  Exiting restores normal layout with the current panel state and responsive
+  rules. Both toggles keep the same scroll pane. If its width changes, the
+  position hook restores the reading place from an available pre-reflow text
+  anchor. Leaving the Reader clears focus mode. Reopening starts in normal
+  layout with the usual panel preferences and saved reading-position restore.
+- **Code blocks** have a **Copy code** button that copies the stored text
+  exactly. The button briefly shows **Copied** or a message to copy the text
+  manually on failure, then returns to **Copy code**. The button is a widget
+  outside the document tree, so quotes, anchors and block indexes exclude it.
+- **Images** rendered as `<img>` open larger in a dialog when clicked or when
+  focused and activated with Enter or Space. The dialog uses the image's
+  existing address and can be dismissed with its **Close** button. An image
+  shown as a link stays a link, so enlarging never requests an image the policy
+  withheld.
 - **Annotations**: the selection toolbar and the selected annotation offer
-  copy; the notebook filters by type and by "not located"; a jump from the
-  notebook flashes the passage (no flash with reduced motion). Removing an
+  copy. The notebook starts on **All**. It shows filter buttons with counts
+  when there are at least two choices besides **All**, drawn from types
+  present in the list and **Not located** when any annotations are unlocated.
+  If the selected filter becomes unavailable, the list shows **All**.
+  The notebook shows an unlocated count and badges the affected rows.
+  Selecting an unlocated row opens its details without a document jump.
+  Selecting a located row scrolls its passage to the centre and briefly
+  flashes it. With reduced motion, the jump is instant and the passage gets
+  a static outline. Removing an
   annotation offers Undo, which is real: the server restores the archived row
   (owner only, `PATCH status: active`, and only while the document is readable
   — creation's rule) with its comment threads; an unsent draft is not

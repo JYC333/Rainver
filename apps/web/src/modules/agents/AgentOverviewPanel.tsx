@@ -8,7 +8,7 @@ import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { Button } from '../../components/ui/button'
 import { Card, CardTitle } from '../../components/ui/card'
-import { Badge, StatusBadge } from '../../components/ui/badge'
+import { Badge } from '../../components/ui/badge'
 import { Input } from '../../components/ui/input'
 import { Textarea } from '../../components/ui/textarea'
 import { promptLibraryPath } from '../prompts/paths'
@@ -148,13 +148,10 @@ function SourceCard({ agent, version }: { agent: AgentOut; version: AgentVersion
       ) : roleId ? (
         <p className="text-sm">
           {t('my_agents_ui.detail.source_role')}{' '}
-          <Link className="underline" to={`/agents/roles/${roleId}`}>{roleName ?? roleId}</Link>
+          <Link className="underline" to={`/agents/roles/${roleId}`}>{roleName ?? t('my_agents_ui.detail.source_role_open')}</Link>
         </p>
       ) : (
         <p className="text-sm">{t('my_agents_ui.detail.source_direct')}</p>
-      )}
-      {roleId && agent.source_role_version_id && (
-        <p className="text-xs text-muted-foreground break-words [overflow-wrap:anywhere]">{t('my_agents_ui.detail.source_role_version')} <span className="font-mono">{agent.source_role_version_id}</span></p>
       )}
       {roleId && <p className="text-xs text-muted-foreground">{t('my_agents_ui.detail.source_snapshot')}</p>}
       {promptRef && (
@@ -162,7 +159,6 @@ function SourceCard({ agent, version }: { agent: AgentOut; version: AgentVersion
           <FileCode2 className="size-3.5 shrink-0" />
           <span>{t('my_agents_ui.detail.source_prompt')}</span>
           <Link className="min-w-0 max-w-full truncate underline" to={promptLibraryPath(promptRef.assetKey)}>{promptRef.assetKey}</Link>
-          {promptRef.versionId && <span className="font-mono">v:{promptRef.versionId.slice(0, 12)}</span>}
         </p>
       )}
       {version && <p className="text-xs text-muted-foreground">{t('my_agents_ui.detail.current_version', { label: version.version_label })}</p>}
@@ -256,7 +252,7 @@ function StatusCard({ runs, proposals }: { runs: Run[]; proposals: Proposal[] })
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <span className="text-muted-foreground">{t('my_agents_ui.detail.last_run')}</span>
         {lastRun
-          ? <><StatusBadge status={lastRun.status} /><span className="text-muted-foreground">{formatDateTime(lastRun.created_at)}</span></>
+          ? <span>{formatDateTime(lastRun.created_at)}</span>
           : <span className="text-muted-foreground">{t('my_agents_ui.detail.no_runs')}</span>}
       </div>
       <p className="text-sm">
@@ -268,11 +264,10 @@ function StatusCard({ runs, proposals }: { runs: Run[]; proposals: Proposal[] })
   )
 }
 
-function promptRefFromProvenance(value: unknown): { assetKey: string; versionId: string | null } | null {
+function promptRefFromProvenance(value: unknown): { assetKey: string } | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const record = value as Record<string, unknown>
   const assetKey = typeof record.asset_key === 'string' && record.asset_key.trim() ? record.asset_key : null
   if (!assetKey) return null
-  const versionId = typeof record.version_id === 'string' && record.version_id.trim() ? record.version_id : null
-  return { assetKey, versionId }
+  return { assetKey }
 }

@@ -112,7 +112,8 @@ const VENDORS: readonly VendorDescriptor[] = [
     supportsStructuredOutput: true,
     supportsEmbedding: false,
     supportsRerank: false,
-    defaultBaseUrl: "https://api.minimaxi.com/anthropic",
+    // Custom connections must choose their own destination. Presets supply a regional URL.
+    defaultBaseUrl: null,
     apiKeyRequired: true,
     selfHostable: false,
     subscriptionOnly: false,

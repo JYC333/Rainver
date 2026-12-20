@@ -1,9 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { HostUsageQuotaSchema, SubscriptionAccountIdentitySchema } from "../src/hosts.js";
 import { RoomDiscussionDetailSchema, RoomDiscussionNoticeSchema } from "../src/roomDiscussions.js";
-import { ConversationSubscriptionLoginSchema, QuotaRecoverySchema, QuotaRecoveryUpdateSchema, SUBSCRIPTION_QUOTA_POLICY_DEFAULTS, SubscriptionQuotaPolicyUpdateSchema } from "../src/subscriptionQuota.js";
+import { ConversationPlanSourceSchema, ConversationSubscriptionLoginSchema, QuotaRecoverySchema, RoomConversationQuotaSchema, QuotaRecoveryUpdateSchema, SUBSCRIPTION_QUOTA_POLICY_DEFAULTS, SubscriptionQuotaPolicyUpdateSchema } from "../src/subscriptionQuota.js";
 
 describe("subscription quota contracts", () => {
+  it("carries a conversation's plan sources as display-only rows without copy or account identity", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const source = { key: `provider:${id}`, state: "available", provider_id: id, label: "Token Plan", agent_ids: [id], via: ["model_provider"] };
+    expect(RoomConversationQuotaSchema.parse({ warn_pct: 70, reserve_pct: 100, logins: [], holds: [], plan_sources: [source] }).plan_sources).toEqual([source]);
+    // Older servers omit the field.
+    expect(RoomConversationQuotaSchema.parse({ warn_pct: 70, reserve_pct: 100, logins: [], holds: [] }).plan_sources).toBeUndefined();
+    expect(ConversationPlanSourceSchema.safeParse({ ...source, host_id: id }).success).toBe(false);
+    expect(ConversationPlanSourceSchema.safeParse({ ...source, state: "guessed" }).success).toBe(false);
+    // `revision` is optional (older servers) and bounded.
+    expect(ConversationPlanSourceSchema.parse({ ...source, revision: "rev:0123" }).revision).toBe("rev:0123");
+    expect(ConversationPlanSourceSchema.safeParse({ ...source, revision: "" }).success).toBe(false);
+    expect(ConversationPlanSourceSchema.safeParse({ ...source, revision: "x".repeat(81) }).success).toBe(false);
+    expect(ConversationPlanSourceSchema.safeParse({ ...source, via: ["env_var"] }).success).toBe(false);
+  });
   it("keeps the continuation choice explicit and rejects caller-supplied scheduling authority", () => {
     expect(QuotaRecoveryUpdateSchema.parse({ auto_continue: true, switch_model: true })).toEqual({ auto_continue: true, switch_model: true });
     expect(QuotaRecoveryUpdateSchema.parse({ auto_continue: false })).toEqual({ auto_continue: false });

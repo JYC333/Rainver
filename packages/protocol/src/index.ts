@@ -4,6 +4,7 @@ export * from './contextReportOperations.js';
 export * from './noteControlOperations.js';
 export * from './sourceMonitorOperations.js';
 export * from './gmail.js';
+export * from './projectResources.js';
 export * from './sourceRecipeOperations.js';
 /**
  * @rainver/protocol — shared, framework-free wire contracts.
@@ -43,7 +44,10 @@ export * from "./providers.js";
 export * from "./networkProfiles.js";
 export * from "./hosts.js";
 export * from "./acp.js";
+export * from "./guidedLogin.js";
+export * from "./runtimeTrials.js";
 export * from "./hostWire.js";
+export * from "./subscriptionUsageProbes.js";
 export * from "./developmentVerification.js";
 export * from "./hostRunTools.js";
 export * from "./ordinaryTools.js";
@@ -178,12 +182,21 @@ export * from "./informationDigests.js";
 export * from "./informationBriefings.js";
 export * from "./agentAttention.js";
 export * from './projectInformationMonitoring.js';
+export * from './monitoringStatus.js';
+export * from './schedules.js';
+export * from './scheduleOperations.js';
 export * from './filePreviews.js';
 export * from './reading.js';
 
 export * from "./sourceExecution.js";
 
 export * from "./sourceGoals.js";
+export * from "./informationCenter.js";
+export * from "./informationSources.js";
+export * from "./informationLibrary.js";
+export * from "./informationRecommendation.js";
+export * from "./informationAlerts.js";
+export * from "./informationAssistant.js";
 
 export * from "./sourceMaterials.js";
 export * from './readingMethod.js';
@@ -198,6 +211,7 @@ export * from './operations.js';
 
 export * from "./pluginOperations.js";
 export * from './runtimeFailures.js';
+export * from './runNotices.js';
 
 export * from './taskLifecycle.js';
 export * from './taskSpacePlacement.js';
@@ -228,6 +242,7 @@ export * from './noteObjectOperations.js';
 
 export * from './knowledgeObjectOperations.js';
 export * from './sourceObjectOperations.js';
+export * from './libraryLinks.js';
 export * from './noteSourceBlockOperations.js';
 export * from './sourceGoalOperations.js';
 
@@ -320,3 +335,7 @@ export * from "./notifications.js";
 export * from "./noteBlockReferences.js";
 
 export * from "./noteQueries.js";
+
+export * from "./participantInstruction.js";
+export * from "./myNotes.js";
+export * from "./offlineNotes.js";

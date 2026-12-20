@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { useParams } from 'react-router-dom'
-import { notesCollectionsApi, providersApi, type ModelProviderOut } from '../../../api/client'
+import { useAppTranslation } from '../../../i18n'
+import { useParams, useSearchParams } from 'react-router-dom'
+import { sessionsApi, notesCollectionsApi, providersApi, type ModelProviderOut } from '../../../api/client'
 import { useSpace } from '../../../contexts/SpaceContext'
 import { EmptyState } from '../../../components/ui/empty-state'
 import { Skeleton } from '../../../components/ui/skeleton'
@@ -14,7 +15,7 @@ import { NotebookChatPanel } from './NotebookChatPanel'
  * every Area — doing an experiment, weighing a decision or finishing a Task,
  * there is somewhere in the Project to write it down.
  *
- * It is the *same* page as `/knowledge/notes`, hoisted to the Project's folder.
+ * It mounts the source collection tree and the shared editor in the Project's folder.
  * Do not keep a second notebook. Promote to knowledge, raise as a question,
  * and link to evidence live on this editor. One component, two scopes.
  *
@@ -22,7 +23,10 @@ import { NotebookChatPanel } from './NotebookChatPanel'
  * subtree, not what matches `primary_project_id`.
  */
 export default function ProjectNotesPage() {
+  const { t } = useAppTranslation()
   const { projectId = '' } = useParams()
+  const [params] = useSearchParams()
+  const requested = params.get('notebookSession')
   const { activeSpaceId } = useSpace()
   const [rootCollectionId, setRootCollectionId] = useState<string | null>(null)
   const [providers, setProviders] = useState<ModelProviderOut[]>([])
@@ -38,9 +42,17 @@ export default function ProjectNotesPage() {
     setError(null)
     // The folder is created on first visit rather than at project creation, so
     // opening a Project always has one.
+    async function verifySession() {
+      if (requested === null) return
+      if (!activeSpaceId || !/^[a-zA-Z0-9_-]{1,36}$/.test(requested)) throw new Error(t('agent_work.project_unavailable'))
+      const row = await sessionsApi.get(requested, { spaceId: activeSpaceId })
+      if (!row.notebook_chat || row.space_id !== activeSpaceId || row.project_id !== projectId || row.id !== requested)
+        throw new Error(t('agent_work.project_unavailable'))
+    }
     void Promise.all([
       notesCollectionsApi.ensureForProject(projectId),
       providersApi.usable().catch(() => [] as ModelProviderOut[]),
+      verifySession(),
     ])
       .then(([collection, nextProviders]) => {
         if (cancelled) return
@@ -50,7 +62,7 @@ export default function ProjectNotesPage() {
       .catch(caught => { if (!cancelled) setError(errMsg(caught)) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [activeSpaceId, projectId])
+  }, [activeSpaceId, projectId, requested, t])
 
   const scope = useMemo<NotesSurfaceScope | null>(() => {
     if (!rootCollectionId) return null
@@ -63,13 +75,15 @@ export default function ProjectNotesPage() {
       renderHeader: (actions: ReactNode) => (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <h1 className="text-lg font-semibold">Notes</h1>
+            <h1 className="text-lg font-semibold">{t('knowledge_ui.desk.notes')}</h1>
           </div>
           {actions}
         </div>
       ),
       renderAside: ({ noteTitleById, onNotesChanged }) => (
         <NotebookChatPanel
+          key={JSON.stringify([activeSpaceId, projectId, requested])}
+          initialSession={requested ?? undefined}
           spaceId={activeSpaceId ?? undefined}
           projectId={projectId}
           providers={providers}
@@ -78,7 +92,7 @@ export default function ProjectNotesPage() {
         />
       ),
     }
-  }, [activeSpaceId, projectId, providers, rootCollectionId])
+  }, [activeSpaceId, projectId, providers, rootCollectionId, requested, t])
 
   if (loading) {
     return (

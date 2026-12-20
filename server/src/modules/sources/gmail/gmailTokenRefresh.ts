@@ -23,10 +23,20 @@
  *
  * Outcomes: success stores the new access token (and a new refresh token if
  * Google ever returns one). A definite `invalid_grant` → `reauth_required`, the
- * credential deleted, generation +1. Google 429/5xx, another definite refusal
- * or a failure before sending → `transient`, retried after a short backoff.
+ * credential deleted, generation +1. Google refusing this instance's OAuth
+ * client (`invalid_client`, `unauthorized_client`) is not the person's
+ * authorization: → `configuration`, the credential kept and retried after a
+ * longer backoff. Google 429/5xx, another definite refusal or a failure before
+ * sending → `transient`, retried after a short backoff.
  * Sent without a complete answer → `uncertain`, retried only after the lease
  * (Google does not rotate web-client refresh tokens, so the token stays usable).
+ * A credential this instance cannot decrypt (its key was replaced or lost on a
+ * restore or update) is `gmail_credential_unreadable`, never a Google error and
+ * never a reason to remove the credential.
+ *
+ * Every outcome but success is written to the connection's fault history in the
+ * transaction that settles it; a success closes the temporary ones
+ * (`gmailConnectionFaults.ts`).
  */
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../../config.js";
@@ -35,7 +45,9 @@ import { runTransaction, type TransactionRunner } from "../../../db/tx.js";
 import { lockActivePerson } from "../../access/activePerson.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { loadOrCreateModelProviderApiKeyMasterKey, secretFingerprint } from "../../providers/secretRefCrypto.js";
-import { encryptGmailOAuthSecret, type GmailOAuthSecretV1 } from "./gmailCredentialCrypto.js";
+import { encryptGmailOAuthSecret, GmailCredentialCryptoError, type GmailOAuthSecretV1 } from "./gmailCredentialCrypto.js";
+import { SecretRefCompatibilityError } from "../../providers/secretRefCrypto.js";
+import { recordGmailConnectionFault, resolveGmailConnectionFaultCodes, resolveSelfHealedGmailFaults, type GmailFaultClass } from "./gmailConnectionFaults.js";
 import { changeGmailMailboxStatus, GMAIL_CREDENTIAL_TYPE, lockGmailOwner, readGmailCredentialIn, type GmailConnectionRow } from "./gmailConnections.js";
 import { refreshGmailAccessToken } from "./gmailOAuthTransport.js";
 import { evaluateGrantedGmailScopes } from "./gmailReadContract.js";
@@ -49,10 +61,12 @@ interface RefreshState {
   started_at: string;
   lease_until?: string;
   retry_after?: string;
+  /** Set when Google refused this instance's OAuth client: its backoff says so too, not just "unavailable". */
+  cause?: "oauth_client_rejected";
 }
 
 export class GmailTokenError extends Error {
-  constructor(readonly code: "gmail_authority_revoked" | "gmail_connection_changed" | "gmail_not_configured" | "gmail_reauth_required" | "gmail_refresh_unavailable" | "gmail_refresh_busy") {
+  constructor(readonly code: "gmail_authority_revoked" | "gmail_connection_changed" | "gmail_not_configured" | "gmail_reauth_required" | "gmail_refresh_unavailable" | "gmail_refresh_busy" | "gmail_credential_unreadable" | "gmail_oauth_client_rejected") {
     super(code);
     this.name = "GmailTokenError";
   }
@@ -61,6 +75,9 @@ export class GmailTokenError extends Error {
 const EXPIRY_MARGIN_MS = 60_000;
 const LEASE_MS = 30_000;
 const TRANSIENT_BACKOFF_MS = 30_000;
+/** An OAuth client Google refuses stays refused until its operator fixes it: retry seldom. */
+const CONFIGURATION_BACKOFF_MS = 10 * 60_000;
+const CLIENT_REFUSALS: ReadonlySet<string> = new Set(["invalid_client", "unauthorized_client"]);
 const WAIT_MS = 200;
 let clock: () => number = () => Date.now();
 export function __setGmailRefreshClockForTests(value: (() => number) | null): void { clock = value ?? (() => Date.now()); }
@@ -84,7 +101,12 @@ async function lockSnapshot(db: Queryable, config: ServerConfig, snapshot: Gmail
     [snapshot.connectionId, snapshot.ownerUserId, snapshot.spaceId],
   )).rows[0];
   if (!row || row.status !== "active" || row.generation !== snapshot.generation) throw new GmailTokenError("gmail_connection_changed");
-  const credential = await readGmailCredentialIn(db, config, row, true);
+  let credential: Awaited<ReturnType<typeof readGmailCredentialIn>>;
+  try { credential = await readGmailCredentialIn(db, config, row, true); } catch (error) {
+    // The stored credential is intact but this instance cannot open it (another key after a restore or update).
+    if (error instanceof GmailCredentialCryptoError || error instanceof SecretRefCompatibilityError) throw new GmailTokenError("gmail_credential_unreadable");
+    throw error;
+  }
   if (!credential) throw new GmailTokenError("gmail_connection_changed");
   return { row, credentialId: credential.credentialId, bindingId: credential.bindingId, secret: credential.secret, state: (credential.refreshState ?? null) as RefreshState | null };
 }
@@ -100,9 +122,28 @@ async function writeState(db: Queryable, credentialId: string, state: RefreshSta
   );
 }
 
+/** Configuration faults a successfully opened, still valid stored token proves over (`resolveToken`'s cache hit). */
+const CACHE_PROVEN_CODES = ["gmail_credential_unreadable", "gmail_not_configured"] as const;
+
+/** Every connection row this credential serves (one mailbox across Spaces): they share each outcome. */
+async function credentialRows(db: Queryable, credentialId: string): Promise<string[]> {
+  return (await db.query<{ id: string }>(`SELECT id FROM gmail_connections WHERE credential_id=$1`, [credentialId])).rows.map((row) => row.id);
+}
+
 /** Returns a usable access token for the snapshot or throws a `GmailTokenError`; never returns or logs the refresh token. */
 /** `pool` may be the caller's bounded runner (a mail-read page's deadline); every step then follows it. */
 export async function resolveGmailAccessToken(config: ServerConfig, pool: Pool | TransactionRunner, snapshot: GmailReadSnapshot, signal?: AbortSignal): Promise<string> {
+  try { return await resolveToken(config, pool, snapshot, signal); } catch (error) {
+    // Seen before Google was asked, so no settlement recorded it: the instance's own configuration or key.
+    if (error instanceof GmailTokenError && (error.code === "gmail_not_configured" || error.code === "gmail_credential_unreadable")) {
+      await runTransaction(pool, (tx) => recordGmailConnectionFault(tx, [snapshot.connectionId], { faultClass: "configuration_unavailable", code: error.code, source: "token_refresh" }))
+        .catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
+async function resolveToken(config: ServerConfig, pool: Pool | TransactionRunner, snapshot: GmailReadSnapshot, signal?: AbortSignal): Promise<string> {
   const oauth = config.gmailOAuth;
   if (!oauth) throw new GmailTokenError("gmail_not_configured");
   const deadline = clock() + LEASE_MS;
@@ -112,16 +153,22 @@ export async function resolveGmailAccessToken(config: ServerConfig, pool: Pool |
       const current = await lockSnapshot(tx, config, snapshot);
       const from = await secretFingerprint(config.rainverHome, current.secret.refresh_token);
       const pending = current.state?.from === from ? current.state : null;
-      if (current.secret.access_token_expires_at > clock() + EXPIRY_MARGIN_MS) return { kind: "ready" as const, token: current.secret.access_token };
+      if (current.secret.access_token_expires_at > clock() + EXPIRY_MARGIN_MS) {
+        // The stored credential opened with this instance's key and Gmail OAuth is configured: a fault recorded because it
+        // could not be read, or because no client was set up, is over. Google refusing the client is not proven over by a
+        // token it issued earlier, so that one stays open until a refresh succeeds.
+        await resolveGmailConnectionFaultCodes(tx, await credentialRows(tx, current.credentialId), "automatic", "configuration_unavailable", CACHE_PROVEN_CODES);
+        return { kind: "ready" as const, token: current.secret.access_token };
+      }
       if (pending?.state === "in_flight" && Date.parse(pending.lease_until ?? "") > clock()) return { kind: "wait" as const };
-      if (pending && pending.state !== "in_flight" && Date.parse(pending.retry_after ?? "") > clock()) return { kind: "backoff" as const };
+      if (pending && pending.state !== "in_flight" && Date.parse(pending.retry_after ?? "") > clock()) return { kind: "backoff" as const, clientRejected: pending.cause === "oauth_client_rejected" };
       // A new attempt; an expired in-flight lease is a lost process (Google keeps the refresh token valid).
       const attempt: RefreshState = { state: "in_flight", attempt_id: randomUUID(), from, started_at: at(clock()), lease_until: at(clock() + LEASE_MS) };
       await writeState(tx, current.credentialId, attempt);
       return { kind: "refresh" as const, attempt, credentialId: current.credentialId, secret: current.secret };
     });
     if (step.kind === "ready") return step.token;
-    if (step.kind === "backoff") throw new GmailTokenError("gmail_refresh_unavailable");
+    if (step.kind === "backoff") throw new GmailTokenError(step.clientRejected ? "gmail_oauth_client_rejected" : "gmail_refresh_unavailable");
     if (step.kind === "wait") {
       if (clock() >= deadline) throw new GmailTokenError("gmail_refresh_busy");
       await pause(WAIT_MS, signal);
@@ -162,17 +209,24 @@ async function settle(config: ServerConfig, pool: Pool | TransactionRunner, snap
     }
     if (current.credentialId !== credentialId) return { kind: "error" as const, code: "gmail_connection_changed" as const };
     if (current.state?.attempt_id !== attempt.attempt_id || current.state.state !== "in_flight") return { kind: "superseded" as const };
-    const reauth = async (errorClass: "invalid_grant" | "scope") => {
-      await changeGmailMailboxStatus(tx, current.row, { status: "reauth_required", error: errorClass });
+    const reauth = async (errorClass: "invalid_grant" | "scope", code?: "gmail_scope_missing" | "gmail_scope_excess") => {
+      await changeGmailMailboxStatus(tx, current.row, { status: "reauth_required", error: errorClass, ...(code ? { code } : {}) });
       return { kind: "error" as const, code: "gmail_reauth_required" as const };
     };
-    const retryLater = async (state: "transient" | "uncertain", retryAfterMs: number) => {
-      await writeState(tx, credentialId, { ...attempt, state, lease_until: undefined, retry_after: at(retryAfterMs) });
+    // Every row this credential serves (one mailbox across Spaces) shares the outcome.
+    const rows = () => credentialRows(tx, credentialId);
+    const retryLater = async (state: "transient" | "uncertain" | "configuration", retryAfterMs: number, fault: { faultClass: GmailFaultClass; code: string }) => {
+      const clientRejected = fault.code === "gmail_oauth_client_rejected";
+      await writeState(tx, credentialId, { ...attempt, state: state === "configuration" ? "transient" : state, lease_until: undefined, retry_after: at(retryAfterMs),
+        ...(clientRejected ? { cause: "oauth_client_rejected" as const } : {}) });
       await tx.query(`UPDATE gmail_connections SET last_error_class=$2,updated_at=now() WHERE credential_id=$1`, [credentialId, state]);
-      return { kind: "error" as const, code: "gmail_refresh_unavailable" as const };
+      await recordGmailConnectionFault(tx, await rows(), { ...fault, source: "token_refresh" });
+      // Only the operator can fix a refused client: say so, so that every status names who has to act.
+      return { kind: "error" as const, code: clientRejected ? "gmail_oauth_client_rejected" as const : "gmail_refresh_unavailable" as const };
     };
     if (outcome.kind === "ok") {
-      if (outcome.value.scope !== null && !evaluateGrantedGmailScopes(outcome.value.scope).ok) return reauth("scope");
+      const scopes = outcome.value.scope === null ? null : evaluateGrantedGmailScopes(outcome.value.scope);
+      if (scopes && !scopes.ok) return reauth("scope", scopes.code);
       const next: GmailOAuthSecretV1 = {
         refresh_token: outcome.value.refresh_token ?? secret.refresh_token,
         access_token: outcome.value.access_token,
@@ -180,10 +234,14 @@ async function settle(config: ServerConfig, pool: Pool | TransactionRunner, snap
       };
       await writeState(tx, credentialId, null, encryptGmailOAuthSecret(next, masterKey, { credentialId, connectionId: current.bindingId }));
       await tx.query(`UPDATE gmail_connections SET last_error_class=NULL,updated_at=now() WHERE credential_id=$1`, [credentialId]);
+      await resolveSelfHealedGmailFaults(tx, await rows(), { refreshed: true });
       return { kind: "token" as const, token: next.access_token };
     }
     if (outcome.kind === "refused" && outcome.error === "invalid_grant") return reauth("invalid_grant");
-    if (outcome.kind === "uncertain") return retryLater("uncertain", Date.parse(attempt.lease_until ?? "") || clock() + LEASE_MS);
-    return retryLater("transient", clock() + TRANSIENT_BACKOFF_MS);
+    if (outcome.kind === "refused" && outcome.error !== null && CLIENT_REFUSALS.has(outcome.error))
+      return retryLater("configuration", clock() + CONFIGURATION_BACKOFF_MS, { faultClass: "configuration_unavailable", code: "gmail_oauth_client_rejected" });
+    if (outcome.kind === "uncertain") return retryLater("uncertain", Date.parse(attempt.lease_until ?? "") || clock() + LEASE_MS, { faultClass: "transient", code: "gmail_refresh_uncertain" });
+    return retryLater("transient", clock() + TRANSIENT_BACKOFF_MS, { faultClass: "transient",
+      code: outcome.kind === "unavailable" ? "gmail_google_unavailable" : outcome.kind === "not_sent" ? "gmail_refresh_not_sent" : "gmail_refresh_refused" });
   });
 }

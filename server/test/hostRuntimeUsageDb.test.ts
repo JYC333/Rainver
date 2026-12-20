@@ -14,13 +14,14 @@ import {
   readHostUsage,
   recordHostRuntimeChange,
   refreshAllHostUsage,
+  refreshResetClaudeUsage,
   refreshHostUsage,
   invalidateHostUsage,
   usageFailureEndsReading,
   HOST_USAGE_REFRESH_INTERVAL_SECONDS,
 } from "../src/modules/hosts/usageService.js";
 import { cachedLoginReading, liveQuotaSource } from "../src/modules/rooms/subscriptionLogins.js";
-import { readSubscriptionQuotaPools } from "../src/modules/hosts/subscriptionUsage.js";
+import { readSubscriptionQuotaPools, readSubscriptionUsage } from "../src/modules/hosts/subscriptionUsage.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { waitForLockWaiter } from "./support/lockWait.js";
 import { loadConfig } from "../src/config.js";
@@ -105,7 +106,7 @@ describe("host subscription quota cache (real Postgres)", () => {
     expect(cached!.quota.session_pct).toBe(61);
   });
 
-  it("answers without a probe for a runtime that has no subscription to report", async (ctx) => {
+  it("refuses a runtime without a declared reader: no probe, no cached row", async (ctx) => {
     if (!db.available) return ctx.skip();
     let probed = false;
     const watching = {
@@ -113,13 +114,14 @@ describe("host subscription quota cache (real Postgres)", () => {
       requestUsageProbe: () => { probed = true; return Promise.resolve({} as never); },
     } as unknown as HostConnectionRegistry;
 
-    const answered = await refreshHostUsage(db.pool, "host-1", "opencode", "own", watching);
-
-    // OpenCode bills through whichever provider it is pointed at; launching it
-    // to be told there is nothing to say is a CLI launch for no information.
+    // OpenCode bills through whichever provider it is pointed at, and MiniMax
+    // Code's login has no trusted quota source. Launching either is a CLI
+    // launch for no information, and a row would enter the quota pools.
+    for (const runtime of ["opencode", "acp_minimax_code"]) {
+      await expect(refreshHostUsage(db.pool, "host-1", runtime, "own", watching)).rejects.toMatchObject({ statusCode: 422 });
+    }
     expect(probed).toBe(false);
-    expect(answered.quota.available).toBe(false);
-    expect(answered.quota.error).toMatch(/no subscription quota/);
+    expect(await readHostUsage(db.pool, "host-1")).toEqual([]);
   });
 
   it("sweeps only copies someone has logged into, on hosts that are actually connected", async (ctx) => {
@@ -244,6 +246,38 @@ describe("host subscription quota cache (real Postgres)", () => {
 describe("subscription account projection (real Postgres)", () => {
   const account = { provider: "anthropic" as const, product: "claude" as const, account_id: "a".repeat(64), organization_id: "b".repeat(64) };
   const quota = (session: number, identity: typeof account | null = account) => ({ available: true, account: identity, session_pct: session, session_resets: null, week_pct: null, week_resets: null, error: null });
+  it("carries Cursor billing boundaries through cache, Usage and Room display only", async ctx => {
+    if (!db.available) return ctx.skip();
+    await db.pool.query(`UPDATE hosts SET capabilities_json=jsonb_set(capabilities_json, '{installations,acp_cursor}', capabilities_json#>'{installations,claude_code}') WHERE id='host-1'`);
+    const window = { id: "cursor_billing_cycle", label: "Billing cycle", scope: "account", used_pct: 44,
+      starts_at: "2020-01-01T00:00:00.000Z", resets: "Resets 2099-01-01T00:00:00.000Z" };
+    await refreshHostUsage(db.pool, "host-1", "acp_cursor", "own", registry({
+      acp_cursor: { ...quota(0, null), session_pct: null, windows: [window] },
+    }));
+    const pools = await readSubscriptionQuotaPools(db.pool, "user-1", true);
+    expect(pools.flatMap(pool => pool.windows)).toMatchObject([window]);
+    const login = await cachedLoginReading(db.pool, { host_id: "host-1", host_name: "Server", runtime_key: "acp_cursor", installation: "own" });
+    expect(login.display_windows).toMatchObject([{ starts_at: window.starts_at, resets: window.resets, utilization: 44 }]);
+    expect(login.window).toBeNull();
+  });
+
+  it("checks one online Claude copy at a reset even when both windows cross, with no forced retry", async ctx => {
+    if (!db.available) return ctx.skip();
+    const end = Date.now() + 60_000;
+    const resets = "Resets " + new Date(end).toISOString();
+    await refreshHostUsage(db.pool, "host-1", "claude_code", "own", registry({
+      claude_code: { ...quota(3), session_resets: resets, week_pct: 9, week_resets: resets },
+    }));
+    const online = registry({ claude_code: quota(1) });
+    const probe = vi.spyOn(online, "requestUsageProbe");
+    expect(await refreshResetClaudeUsage(db.pool, end - 60_000, end - 1, online)).toBe(0);
+    expect(await refreshResetClaudeUsage(db.pool, end - 1, end, registry({}, false))).toBe(0);
+    expect(await refreshResetClaudeUsage(db.pool, end - 1, end, online)).toBe(1);
+    expect(await refreshResetClaudeUsage(db.pool, end, end + 60_000, online)).toBe(0);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe.mock.calls[0]![1].force).not.toBe(true);
+    expect((await readHostUsage(db.pool, "host-1"))[0]?.quota.session_pct).toBe(1);
+  });
   async function remote(id: string, owner = "user-1") {
     await db.pool.query(`INSERT INTO machines(id,owner_user_id,display_name,device_kind,created_at,updated_at) VALUES($1,$2,$1,'desktop',now(),now())`, [id, owner]);
     await db.pool.query(`INSERT INTO hosts(id,owner_user_id,machine_id,name,kind,environment_kind,status,capabilities_json,last_heartbeat_at,created_at,updated_at)
@@ -270,6 +304,34 @@ describe("subscription account projection (real Postgres)", () => {
     expect(member).toHaveLength(1);
     expect(member[0]?.connections.map(item => item.host_id)).toEqual(["visible-host"]);
     expect(member[0]?.windows[0]?.used_pct).toBe(20);
+  });
+  it("lists installed copies without a reader as unsupported, under the same Host gate and without probing", async ctx => {
+    if (!db.available) return ctx.skip();
+    await db.pool.query(`INSERT INTO users(id,display_name,status,email,registration_source,created_at,updated_at) VALUES('user-2','Other','active','other@test.invalid','system',now(),now())`);
+    for (const [id, owner] of [["visible-host", "user-1"], ["private-host", "user-2"]] as const) {
+      await db.pool.query(`INSERT INTO machines(id,owner_user_id,display_name,device_kind,created_at,updated_at) VALUES($1,$2,$1,'desktop',now(),now())`, [id, owner]);
+      await db.pool.query(`INSERT INTO hosts(id,owner_user_id,machine_id,name,kind,environment_kind,status,capabilities_json,last_heartbeat_at,created_at,updated_at)
+        VALUES($1,$2,$1,$1,'remote','linux_native','online',$3::jsonb,now(),now(),now())`, [id, owner, JSON.stringify({ installations: {
+          acp_minimax_code: [{ id: "managed:0.8.8", logged_in: true, version: "0.8.8", options: null }],
+          acp_cursor: [{ id: "own", logged_in: true, version: "1", options: null }],
+        } })]);
+    }
+    const probe = vi.fn();
+    const admin = await readSubscriptionUsage(db.pool, "user-1", true);
+    expect(admin.unsupported.map(item => [item.host_id, item.runtime_key, item.installation])).toEqual([
+      ["host-1", "opencode", "own"],
+      ["visible-host", "acp_minimax_code", "managed:0.8.8"],
+    ]);
+    expect(admin.unsupported.find(item => item.runtime_key === "acp_minimax_code")?.runtime_name).not.toBe("");
+    // Unsupported copies never enter a pool; Cursor stays a supported display-only pool.
+    expect(admin.items.flatMap(pool => pool.connections.map(item => item.runtime_key))).not.toContain("acp_minimax_code");
+    expect(admin.items.some(pool => pool.connections.some(item => item.runtime_key === "acp_cursor" && item.host_id === "visible-host"))).toBe(true);
+    expect(JSON.stringify(admin)).not.toContain("private-host");
+    const member = await readSubscriptionUsage(db.pool, "user-1", false);
+    expect(member.unsupported.map(item => item.host_id)).toEqual(["visible-host"]);
+    expect((await readSubscriptionUsage(db.pool, "user-2", false)).unsupported.map(item => item.host_id)).toEqual(["private-host"]);
+    expect(probe).not.toHaveBeenCalled();
+    expect(await db.pool.query("SELECT 1 FROM host_runtime_usage")).toMatchObject({ rowCount: 0 });
   });
   it("does not merge unidentified copies or independent organizations", async ctx => {
     if (!db.available) return ctx.skip();
@@ -477,7 +539,7 @@ describe("subscription account projection (real Postgres)", () => {
       __setAuthIdentityForTests({ spaceId: "space-1", userId: "non-owner" });
       const hidden = await app.inject({ method: "GET", url: "/api/v1/hosts/subscription-usage" });
       expect(hidden.statusCode).toBe(200);
-      expect(hidden.json()).toEqual({ items: [] });
+      expect(hidden.json()).toEqual({ items: [], unsupported: [] });
     } finally { __setAuthIdentityForTests(null); await app.close(); }
   });
 });

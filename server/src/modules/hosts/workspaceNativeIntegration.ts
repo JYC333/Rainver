@@ -28,7 +28,7 @@ import {recordNativeChildAdoption} from './workspaceNativeAdoption.js';
 import {PgVerificationRepository} from '../runs/verification/repository.js';
 import {frozenPublicationDetail,frozenPublicationPlan,requiresNativePublication,type PublicationPlan} from '../projectFolders/workspacePublicationPlan.js';
 
-interface Request {id:string;action:'prepare'|'checkpoint'|'publish'|'reconcile';run_id:string;user_id:string;verification:z.infer<typeof WorkspaceAgentVerificationSchema>|null;action_id?:string;submitted_commit?:string|null;publication?:PublicationPlan}
+interface Request {id:string;saved_replay_id?:string;action:'prepare'|'checkpoint'|'publish'|'reconcile';run_id:string;user_id:string;verification:z.infer<typeof WorkspaceAgentVerificationSchema>|null;action_id?:string;submitted_commit?:string|null;publication?:PublicationPlan}
 /** A Git operation requested by the still-running native Agent. No repair Run,
  * fresh profile, command executor or final-summary model call is created. */
 export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfig,changeId:string,spaceId:string,requestId:string,hosts:HostConnectionRegistry=sharedHostConnectionRegistry){
@@ -69,7 +69,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
       const detail={...frozenPublicationDetail(merge.detail_json),materialization_epoch:w!.materialization_epoch,
        slot_use_id:w!.retention_json?.slot_use_id??null,native_progress:progress,
        ...(merge.detail_json.native_target_retry_used?{native_target_retry_used:true}:{}),
-       ...(merge.detail_json.background_merge_run_id?{background_merge_run_id:merge.detail_json.background_merge_run_id}:{}),
+       ...(merge.detail_json.background_merge_run_id?{background_merge_run_id:merge.detail_json.background_merge_run_id,background_merge_retries:merge.detail_json.background_merge_retries}:{}),
        native_publication_handoff:{run_id:request!.run_id,launch_sequence:binding.launch_sequence,candidate_commit:commit,onto_commit:onto,
         source_commit:merge.source_commit,base_commit:merge.base_commit},
        previous_attempt:merge.attempt_id,previous_detail:{native_integration:true,native_progress:progress,verification}};
@@ -134,7 +134,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
    const m=merge,target=m?.target_ref??w?.target_ref;
    if(!w||!run||!m||!target)return false;
    const sourceFrame=await workspaceLocationFrame(pool,w,{id:w.id,generation:w.generation},config.workspaceRoot,request!.user_id);
-   const evidence=await withPublicationFolderLock(w,()=>hosts.requestTaskBranch(w.execution_host_id,'workspace_integration',{workspace:{...sourceFrame,execution_workspace:{id:w.id,generation:w.generation,integration_id:m.id}},action:'native_inspect',run_id:run.id,operation_id:requestId,source_commit:m.source_commit,base_commit:m.base_commit,target_ref:target,author:agentGitIdentity(run.agent_id,null),message:c!.summary}));
+   const evidence=await withPublicationFolderLock(w,()=>hosts.requestTaskBranch(w.execution_host_id,'workspace_integration',{workspace:{...sourceFrame,execution_workspace:{id:w.id,generation:w.generation,integration_id:request!.saved_replay_id??m.id}},action:'native_inspect',run_id:run.id,operation_id:requestId,source_commit:m.source_commit,base_commit:m.base_commit,target_ref:target,author:agentGitIdentity(run.agent_id,null),message:c!.summary}));
    if(evidence.ok&&(evidence.outcome==='merged'||evidence.outcome==='no_changes')){await save(evidence.outcome==='merged'?'merged':'no_changes',evidence.candidate_commit,evidence.onto_commit,[],null);return true;}
    if(!evidence.ok&&workspaceHostFailureIsTemporary(evidence.error))throw new JobDeferredError(evidence.error!,hostRetryMs);
    return false;
@@ -195,7 +195,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
    const recordedTip=(m?.detail_json?.publication as {chain_tip?:unknown}|undefined)?.chain_tip;
    if(requiresNativePublication(plan)&&request.action==='publish'&&typeof recordedTip!=='string')throw new Error('native_publication_chain_unrecorded');
    const targetRef=m?.target_ref??plan?.target_ref??w.target_ref;
-   const frame={workspace:{...sourceFrame,execution_workspace:{id:w.id,generation:w.generation,integration_id:m?.id??changeId}},action:`native_${request.action}` as 'native_prepare'|'native_checkpoint'|'native_publish'|'native_reconcile',run_id:run.id,operation_id:requestId,source_commit:source,base_commit:worktreeBase,target_ref:targetRef??`refs/heads/rainver/workspace-${w.id}-g${w.generation}`,author:agentGitIdentity(run.agent_id,null),message:c.summary,...(plan&&plan.strategy!=='squash'?{publication_strategy:plan.strategy,...(request.action==='publish'?{publication_chain_tip:recordedTip as string}:{})}:{}),...(request.verification?{verified_commit:request.verification.commit}:{}),...explicit};
+   const frame={workspace:{...sourceFrame,execution_workspace:{id:w.id,generation:w.generation,integration_id:request.saved_replay_id??m?.id??changeId}},action:`native_${request.action}` as 'native_prepare'|'native_checkpoint'|'native_publish'|'native_reconcile',run_id:run.id,operation_id:requestId,source_commit:source,base_commit:worktreeBase,target_ref:targetRef??`refs/heads/rainver/workspace-${w.id}-g${w.generation}`,author:agentGitIdentity(run.agent_id,null),message:c.summary,...(plan&&plan.strategy!=='squash'?{publication_strategy:plan.strategy,...(request.action==='publish'?{publication_chain_tip:recordedTip as string}:{})}:{}),...(request.verification?{verified_commit:request.verification.commit}:{}),...explicit};
    if(w.parent_workspace_id){
     const parent=(await pool.query<ExecutionWorkspaceRow>('SELECT * FROM execution_workspaces WHERE id=$1 AND space_id=$2',[w.parent_workspace_id,spaceId])).rows[0];
     if(!parent||parent.project_id!==w.project_id||parent.execution_host_id!==w.execution_host_id||parent.workspace_location_id!==w.workspace_location_id)throw new Error('native_parent_target_mismatch');
@@ -218,6 +218,11 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
     await assertOperationGrant(pool,await runActor(pool,live),request.action_id??'workspace.change.complete');
     await assertWorkspaceContributorsReadable(pool,spaceId,request.user_id,changeId);
    if(await workspacePublicationNeedsReview(pool,{spaceId,changeSetId:changeId,requesterId:request.user_id,repairRunId:null,instructionRunId:run.id}))throw new Error('workspace_egress_review_required');
+    if(request.saved_replay_id){
+     if(binding.change_set_id===changeId||m.detail_json.background_merge_run_id!==run.id)throw new Error('workspace_publish_basis_unavailable');
+     if(request.action==='prepare'&&(!explicit||explicit.submitted_commit!==m.source_commit||explicit.submitted_base!==m.base_commit))
+      throw new Error('workspace_publish_basis_unavailable');
+    }
     dispatched=true;
     return hosts.requestTaskBranch(w.execution_host_id,'workspace_integration',frame);
    };

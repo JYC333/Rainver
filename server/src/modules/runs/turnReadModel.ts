@@ -1,5 +1,5 @@
 import { runModelSelection } from "./runModelSelection.js";
-import { TurnOutputRefSchema, type RunTurn } from "@rainver/protocol";
+import { TurnOutputRefSchema, runNotice, type RunTurn } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { actionPreviewsForViewerChecked, loadProjectChatActionPreviews, sharedActionPreviews } from "../agents/projectChatActionPreviews.js";
 import { sharedHostConnectionRegistry } from "../hosts/connectionRegistry.js";
@@ -88,7 +88,7 @@ export async function loadRunTurn(
   // Observe chat completion before freezing the log watermark and reading the message:
   // a finalization committed during a long first replay is picked up on the next poll.
   const log = await eventCursor.read(db, input.spaceId, row.id, row.host_task_thread_id);
-  const reply = await loadReply(db, input.spaceId, input.runId);
+  const reply = await loadReply(db, input.spaceId, input.runId, row.error_code);
   const projection = log.snapshot(reply?.content, reply?.outputRef);
 
   const statusState = chatReplyPending(row.status, row.error_code, chatCompleted, Boolean(row.is_chat_turn))
@@ -149,6 +149,7 @@ export async function loadRunTurn(
     risk_level: preview.risk_level ?? null,
     scope: preview.scope ?? null,
     decidable_by_user_id: preview.decidable_by_user_id ?? null,
+    ...(preview.owner_view ? { owner_view: true as const } : {}),
   })));
 
   // Which output links a reader can open, decided before any click.
@@ -278,16 +279,19 @@ export async function loadChatCompletion(
  * stream and is never persisted there. What survives is the assistant message
  * the Run finalized into, which is this Run's reply by `messages.run_id`.
  */
-async function loadReply(db: Queryable, spaceId: string, runId: string): Promise<{ content: string; outputRef?: string } | null> {
-  const result = await db.query<{ content: string; output_ref: unknown }>(
-    `SELECT content, metadata_json->>'output_ref' AS output_ref FROM messages
+async function loadReply(db: Queryable, spaceId: string, runId: string, errorCode: string | null): Promise<{ content?: string; outputRef?: string } | null> {
+  const result = await db.query<{ content: string; metadata_json: Record<string, unknown> | null }>(
+    `SELECT content, metadata_json FROM messages
       WHERE space_id = $1 AND run_id = $2 AND role = 'assistant'
       LIMIT 1`,
     [spaceId, runId],
   );
   const row = result.rows[0];
   if (!row) return null;
-  const ref = TurnOutputRefSchema.safeParse(row.output_ref);
+  // The server's own failure or pause text is a record, not something the Agent said:
+  // the turn states it through its diagnostic and what it is blocked on.
+  if (runNotice({ role: "assistant", content: row.content, metadata_json: row.metadata_json }, errorCode)) return {};
+  const ref = TurnOutputRefSchema.safeParse(row.metadata_json?.output_ref);
   return { content: row.content, outputRef: ref.success ? ref.data : undefined };
 }
 

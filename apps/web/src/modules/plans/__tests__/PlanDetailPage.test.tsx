@@ -49,3 +49,16 @@ it('clears the previous account’s plan and rechecks access in the same space',
     userId = 'user-1'
   }
 })
+
+it('says what an unfinished step needs without execution or binding names', async () => {
+  const node = { id: 'n', node_key: 'a', node_kind: 'task', status: 'blocked', risk_level: 'low', description: null, approval_proposal_id: null, capability_id: null }
+  vi.mocked(plansApi.get).mockResolvedValueOnce({ id: 'p1', name: 'Example plan', status: 'active', source_task_id: 't1', current_version: {
+    version: 1, status: 'approved', definition_json: {}, budget_json: {}, nodes: [
+      { ...node, id: 'n1', title: 'First', blocked_reason: 'Node Run failed' },
+      { ...node, id: 'n2', title: 'Second', blocked_reason: 'input_binding_unresolved:report:missing' },
+    ] } } as never)
+  render(planRoute())
+  expect(await screen.findByText('This step did not finish. Open the source task to see what is needed.')).toBeVisible()
+  expect(screen.getByText('This step could not start: it needs a result that an earlier step did not produce.')).toBeVisible()
+  expect(screen.queryByText(/Node Run|input_binding/)).not.toBeInTheDocument()
+})

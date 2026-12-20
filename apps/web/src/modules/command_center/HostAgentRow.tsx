@@ -1,8 +1,10 @@
 import { useAppTranslation } from '../../i18n'
 import { useEffect, useRef, useState } from 'react'
 import HostRuntimeVersions from './HostRuntimeVersions'
-import { hasManagedUpdate, hasStableUpdate } from './runtimeVersions'
+import { hasManagedUpdate, hasStableUpdate, installationVersion } from './runtimeVersions'
 import RuntimeAccountLink from './RuntimeAccountLink'
+import { newAgentWithRuntimePath } from './hostLinks'
+import { SpaceLink } from '../../core/spaceNav'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '../../components/ui/dialog'
 import { CircleArrowUp, Loader2 } from 'lucide-react'
 import { ANTIGRAVITY_OWN_UPDATE_RUNTIME, isOwnCliUpdateRuntimeKey } from '@rainver/protocol'
@@ -23,20 +25,10 @@ export type HostAgentLoginTarget =
   | { kind: 'cli' }
   | { kind: 'logout' }
 
-/** Version probes often repeat the CLI name; the row already names the Agent. */
-function versionLabel(version: string | null): string {
-  if (!version) return 'unknown version'
-  const numeric = version.match(/\bv?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?\b/)?.[0]
-  return numeric?.replace(/^v/, '') ?? version
-}
-
-
 function installationVersionLabel(entry: RuntimeInstallation, adapter: HostRuntimeDefinitionOption): string {
-  if (entry.id === 'own') return `own · ${versionLabel(entry.version)}`
-  if (entry.runtime_version) return `managed · ${versionLabel(entry.runtime_version)}`
-  return adapter.reports_managed_cli_version
-    ? 'managed · CLI version unavailable'
-    : `managed · ${versionLabel(entry.version)}`
+  const version = installationVersion(entry, adapter)
+  const unknown = entry.id !== 'own' && adapter.reports_managed_cli_version ? 'CLI version unavailable' : 'unknown version'
+  return `${entry.id === 'own' ? 'own' : 'managed'} · ${version ?? unknown}`
 }
 
 function authMethodLabel(method: RuntimeAuthMethod, loggedIn: boolean | null): string {
@@ -142,7 +134,10 @@ export default function HostAgentRow({
           // CLI login or a logout command, both of which leave `authMethods`
           // empty. A copy signed in only by its advertised Agent Auth has
           // nothing to log out of here.
-          const canLogout = (entry.logged_in === true || (multiAccount && accounts.length > 0)) && authMethods.length === 0
+          // A copy that stores accounts with its own sessions cannot say
+          // whether it holds one, so removing one stays possible.
+          const unshareable = entry.login_unshareable === true
+          const canLogout = (entry.logged_in === true || unshareable || (multiAccount && accounts.length > 0)) && authMethods.length === 0
           const badge = (
             <Badge variant={!providerSummary && !multiAccount && entry.logged_in === false ? 'warning' : 'secondary'}>
               {installationVersionLabel(entry, adapter)}
@@ -152,7 +147,7 @@ export default function HostAgentRow({
           return <span key={entry.id} ref={entry.id === targetInstallation ? targetRef : undefined} tabIndex={entry.id === targetInstallation ? -1 : undefined}
             data-runtime-installation={entry.id} data-recovery-target={entry.id === targetInstallation || undefined}
             className="flex min-w-0 flex-wrap items-center gap-1 rounded-md data-[recovery-target=true]:ring-2 data-[recovery-target=true]:ring-primary data-[recovery-target=true]:ring-offset-2 data-[recovery-target=true]:ring-offset-background">
-              {multiAccount || providerSummary ? (
+              {multiAccount || providerSummary || unshareable ? (
                 <Popover>
                   <PopoverTrigger asChild><button type="button" className="inline-flex">{badge}</button></PopoverTrigger>
                   <PopoverContent align="start" className="w-64" aria-label={t('management_ui.host_catalog.provider_details')}>
@@ -161,6 +156,7 @@ export default function HostAgentRow({
                         {[...providers].sort().map(provider => <li key={provider}>{provider}</li>)}
                       </ul>
                     )}
+                    {unshareable && <p className="text-muted-foreground">{t('management_ui.host_catalog.login_unshareable')}</p>}
                     {multiAccount && (accounts.length === 0 ? (
                       <p>{t('management_ui.host_catalog.no_cli_accounts')}</p>
                     ) : (
@@ -260,16 +256,24 @@ export default function HostAgentRow({
                 <Button
                   size="sm"
                   variant="ghost"
-                  aria-label={`${multiAccount ? 'Remove account from' : 'Log out'} ${entry.id} of ${adapter.display_name} on ${host.name}`}
+                  aria-label={`${multiAccount || unshareable ? 'Remove account from' : 'Log out'} ${entry.id} of ${adapter.display_name} on ${host.name}`}
                   disabled={host.status !== 'online'}
                   onClick={() => onLogin(entry.id, { kind: 'logout' })}
                 >
-                  {multiAccount ? 'Remove account' : 'Log out'}
+                  {multiAccount || unshareable ? 'Remove account' : 'Log out'}
                 </Button>
               )}
               {manageable && entry.id !== 'own' && <HostRuntimeVersions
                 name={adapter.display_name} host={host.name} current={nativeCli ? entry.runtime_version ?? null : entry.version} previous={nativeCli && !host.capabilities_json?.managed_cli_updates ? null : entry.rollback_version}
                 busy={installBusy.has(`${adapter.runtime_key}:rollback`)} online={host.status==='online'} onRollback={onRollback}/>}
+              {adapter.remote_eligible !== false && (
+                <Button asChild size="sm" variant="outline">
+                  <SpaceLink to={newAgentWithRuntimePath({ host_id: host.id, runtime_key: adapter.runtime_key, installation: entry.id })}
+                    aria-label={t('new_agent.from_host_aria', { installation: entry.id, runtime: adapter.display_name, host: host.name })}>
+                    {t('new_agent.from_host')}
+                  </SpaceLink>
+                </Button>
+              )}
               {manageable && entry.id !== 'own' && !(host.kind === 'server' && adapter.runtime_key === 'opencode') && (
                 <Button
                   size="sm"

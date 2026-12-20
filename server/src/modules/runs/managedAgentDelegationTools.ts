@@ -1,3 +1,6 @@
+import { excerpt, resultBudget } from "../agentGroups/handoffBudget.js";
+import { hasScopedPrompt, scopedRunHasNotes, scopedToolRelease, SCOPED_NOTE_WITHHELD } from "../agents/scopedNoteContext.js";
+import { withQueryableTransaction } from "../routeUtils/common.js";
 import type {
   CanonicalToolCall,
   CanonicalToolDefinition,
@@ -34,6 +37,7 @@ interface AgentDelegationToolBinding {
   toolDefinitions: CanonicalToolDefinition[];
   service: Pick<AgentGroupRunService, "spawnChildRun"> & Partial<Pick<AgentGroupRunService, "preflightSpawnChildRunPolicy" | "spawnChildRunAuthorized">>;
   pool: Pool | null;
+  config: ServerConfig;
   control?: RoomRunControl;
 }
 
@@ -59,6 +63,7 @@ export async function resolveAgentDelegationToolBinding(
   return {
     targets,
     service,
+    config,
     control: new RoomRunControl(config, () => pool()),
     pool: sharedPool ?? null,
     toolDefinitions: [
@@ -110,6 +115,10 @@ function agentDelegateToolDefinition(targets: readonly AgentDelegationTarget[]):
             ...(schema.properties as Record<string, Record<string, unknown>>).review,
             description: "For a read-only code review, pass {} for an independent review or previous_run_id for this reviewer's completed Run in the same task. A follow-up may resume its session after server verification.",
           },
+          continuation: {
+            ...(schema.properties as Record<string, Record<string, unknown>>).continuation,
+            description: "For the same write task, pass previous_run_id. Only this coordinator Run can resume the session. A later turn in the same open workspace batch can receive authorized saved progress.",
+          },
           reason: {
             type: "string",
             minLength: 1,
@@ -144,7 +153,7 @@ function agentWaitForResultsToolDefinition(
     description: [
       "Pause this room agent run until other room agent runs finish, or read their completed results if they are already done.",
       "Use scope=current_turn when the same user message addressed multiple agents and your instruction depends on the other addressed agents' outputs.",
-      "Use scope=own_delegations after you create agent.delegate calls and need those child results before replying.",
+      "Use scope=own_delegations after delegating. It returns new results once. To reread one use scope=run_ids with its exact id.",
       "Use scope=run_ids only when you already have explicit run ids from prior tool results or audit context.",
       "If any dependency is still queued or running, the server pauses this run and resumes the same run after every dependency is terminal.",
       `Available room members and capabilities: ${targets.length ? targets.map(targetLabel).join("; ") : "no other active room members"}`,
@@ -396,21 +405,38 @@ async function runAgentWaitForResultsToolCall(
       };
     }
     if (waitState.status === "ready") {
-      const completed = (await Promise.all(dependsOnRunIds.map((runId) =>
-        runs.getAgentRun(run.space_id, runId),
-      ))).filter((dependency): dependency is NonNullable<typeof dependency> => Boolean(dependency));
+      const incremental = params.scope === "own_delegations";
+      const seen = new Set(incremental ? waitState.delivered_run_ids : []);
+      const unread = dependsOnRunIds.filter(id => !seen.has(id));
+      const completed = (await Promise.all(unread.map(id => runs.getAgentRun(run.space_id, id))))
+        .filter((dependency): dependency is NonNullable<typeof dependency> => Boolean(dependency));
+      const released = await waitResults(binding, run, completed);
+      const claimed = incremental ? await runs.claimReadyResults(run.space_id, run.id,
+        released.filter(row => row.result !== SCOPED_NOTE_WITHHELD).map(row => String(row.run_id))) : null;
+      const results = released.filter(row => !claimed || row.result === SCOPED_NOTE_WITHHELD || claimed.has(String(row.run_id)));
+      if (incremental) {
+        const budget = resultBudget(results.length);
+        for (const row of results) {
+          if (typeof row.prompt === "string") row.prompt = excerpt(row.prompt, budget.task);
+          if (typeof row.result === "string" && row.result !== SCOPED_NOTE_WITHHELD) row.result = excerpt(row.result, budget.report);
+        }
+      }
+      const omitted = incremental ? dependsOnRunIds.length - unread.length + released.length - results.length : 0;
       return {
         modelResult: {
           ok: true,
           tool: call.name,
           status: "ready",
-          results: completed.map(waitResultForRun),
+          results,
+          ...(omitted ? { already_delivered: omitted, reread: "Use scope=run_ids to request an earlier result by id." } : {}),
         },
         summary: {
           tool_name: call.name,
           ok: true,
           status: "ready",
           scope: params.scope,
+          omitted_results: omitted,
+          returned_results: results.length,
           depends_on_run_ids: dependsOnRunIds,
         },
       };
@@ -442,16 +468,17 @@ async function runAgentWaitForResultsToolCall(
       const status = statusByRunId.get(runId);
       return status === undefined || !isHardTerminalRunStatus(status);
     });
-    const readyDependencyRunIds = dependencies
+    // A durable park delivers the whole new batch at wake. Sending the
+    // terminal subset here too used to replay it on both sides of the wait.
+    const readyDependencyRunIds = params.scope === "own_delegations" ? [] : dependencies
       .filter((dependency) => isHardTerminalRunStatus(statusByRunId.get(dependency.id) ?? dependency.status))
       .map((dependency) => dependency.id);
     const readyRuns = await Promise.all(readyDependencyRunIds.map((runId) =>
       runs.getAgentRun(run.space_id, runId),
     ));
-    const currentReadyResults = readyRuns
+    const currentReadyResults = await waitResults(binding,run,readyRuns
       .filter((dependency): dependency is AgentRunRecord =>
-        dependency !== null && isHardTerminalRunStatus(dependency.status))
-      .map(waitResultForRun);
+        dependency !== null && isHardTerminalRunStatus(dependency.status)));
 
     return {
       modelResult: {
@@ -461,7 +488,7 @@ async function runAgentWaitForResultsToolCall(
         scope: params.scope,
         reason: params.reason,
         resume_instruction: params.resume_instruction,
-        depends_on_run_ids: dependsOnRunIds,
+        depends_on_run_ids: params.scope === "own_delegations" ? pendingRunIds : dependsOnRunIds,
         pending_run_ids: pendingRunIds,
         ready_results: currentReadyResults,
       },
@@ -617,6 +644,24 @@ async function dependencyRunIdsForWait(input: {
   if (!parentMessageId) return [];
   const message = await input.groups.getMessage(input.run.space_id, parentMessageId);
   return stringArrayValue(recordValue(message?.metadata_json).recipient_run_ids);
+}
+
+async function waitResults(binding: AgentDelegationToolBinding, receiver: AgentRunRecord, completed: AgentRunRecord[]) {
+  const results: Record<string,unknown>[] = [];
+  for (const run of completed) {
+    const result = waitResultForRun(run);
+    if (typeof result.prompt === "string" && hasScopedPrompt(result.prompt)) result.prompt = null;
+    if (binding.pool && await scopedRunHasNotes(binding.pool,run.space_id,run.id)) {
+      const released = await withQueryableTransaction(binding.pool, tx =>
+        scopedToolRelease(tx,receiver,[run.id],binding.config,{record:true}));
+      if (!released) {
+        result.prompt = null;
+        result.result = SCOPED_NOTE_WITHHELD;
+      }
+    }
+    results.push(result);
+  }
+  return results;
 }
 
 function waitResultForRun(run: AgentRunRecord): Record<string, unknown> {

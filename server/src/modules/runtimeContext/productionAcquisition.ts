@@ -1,3 +1,4 @@
+import { readTransferMessage } from '../rooms/transferMessage.js';
 import { projectBriefContextText } from "../projects/briefConversationProjection.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import { retrievalProjectsByItem, type RetrievalProjectRef } from "./retrievalProjects.js";
@@ -8,7 +9,7 @@ import type {
   SemanticCheckpoint,
 } from "@rainver/protocol";
 import * as protocol from "@rainver/protocol";
-import { instructionInRunRequest } from "./runRequest.js";
+import { instructionInRunRequest, runRequestText } from "./runRequest.js";
 import { projectSummaryPublication } from "../retrieval/releaseClosure.js";
 import { createHash } from "node:crypto";
 import { hostThreadDispatchInputs } from "../hosts/threadDispatchInputs.js";
@@ -54,6 +55,7 @@ import { ContextWindowReconciliationRepository } from "./reconciliationRepositor
 import { contextItemText, normalizeContextItem } from "./itemNormalizer.js";
 import {
   RuntimeContextAcquisitionComposition,
+  type RuntimeContextAcquisitionDiagnosticSink,
   type RuntimeContextAuthorityPort,
   type RuntimeContextAuthoritySnapshot,
   type RuntimeContextChannelProvider,
@@ -182,6 +184,7 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     request: RuntimeContextPlanningRequest,
     authority: RuntimeContextAuthoritySnapshot,
     mode: "preview" | "execution",
+    diagnostics?: RuntimeContextAcquisitionDiagnosticSink,
   ): Promise<ContextItem[]> {
     const run = await loadInvocationRun(this.db, this.context, request);
     if (!run) throw new Error("Runtime Context root task disappeared during acquisition");
@@ -236,6 +239,14 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
       },
     })];
     if (request.turn.current_message_ref.type === "message" && isRoomConversation(run.model_override_json)) {
+      if ("reference" in current && current.reference) {
+        items.push(normalizeOwned({
+          authority, request,
+          sourceRef: { type: "room_quoted_history", id: request.turn.current_message_ref.id },
+          selection: "required", semanticRole: "reference_data", trust: "external_untrusted",
+          text: current.reference,
+        }));
+      }
       if (run.prompt?.trim()) {
         items.push(normalizeOwned({
           authority, request,
@@ -279,7 +290,19 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
       }));
     }
     // Canonical bounded method execution supplies its own approved instruction, not an Agent persona.
-    if ((await import('../prompts/index.js')).isReadingMethodExecutor(run)) return items;
+    if ((await import('../prompts/index.js')).isReadingMethodExecutor(run)) {
+      if (diagnostics) {
+        diagnostics.projectContext = {
+          project_id: authority.projectId,
+          standing_mode: "not_applicable",
+          project_instruction: { status: "omitted", reason: "reading_method_executor", ref: null },
+          project_brief: { status: "omitted", reason: "reading_method_executor", ref: null },
+          agent_instruction: { status: "omitted", reason: "reading_method_executor", ref: null },
+          room_identity: { status: "omitted", reason: "reading_method_executor" },
+        };
+      }
+      return items;
+    }
     // Standing items: what a vendor session holds for its whole life — the
     // Agent's instruction, the Project's Instruction and Brief, the Skills
     // bound to it, the Room identity block. Sent into a fresh session, and
@@ -302,13 +325,18 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     // A retained Project's Agent instruction stays out of another Project's
     // execution, judged on the snapshot's Project exactly as the Delivery
     // gate re-checks it (`authorizeAgentVersionInstruction`).
-    if (run.system_prompt?.trim() && !await usesIsolatedAgentContext(
-      this.db, request.identity.spaceId, authority.controlSnapshot.agent_id, authority.controlSnapshot.project_id,
-    )) {
+    const isolatedAgent = run.system_prompt?.trim()
+      ? await usesIsolatedAgentContext(
+          this.db, request.identity.spaceId, authority.controlSnapshot.agent_id, authority.controlSnapshot.project_id,
+        )
+      : false;
+    let agentInstructionRef: { type: string; id: string } | null = null;
+    if (run.system_prompt?.trim() && !isolatedAgent) {
       if (!run.agent_version_id) throw new Error("Agent instruction has no authoritative version");
+      agentInstructionRef = { type: "agent_version", id: run.agent_version_id };
       standing.push(normalizeOwned({
         authority, request,
-        sourceRef: { type: "agent_version", id: run.agent_version_id },
+        sourceRef: agentInstructionRef,
         selection: "required", semanticRole: "delegated_instruction", trust: "system_approved",
         text: run.system_prompt,
       }));
@@ -316,23 +344,51 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     // The execution snapshot is the authority on whether the Project
     // Instruction and Brief may reach this Run; a Work Context Setup only
     // pins which versions they are.
-    if (project.instruction && authority.controlSnapshot.project_instruction_ref) standing.push(normalizeOwned({
-      authority, request,
-      sourceRef: { type: "project_instruction_version", id: String(project.instruction.id), version: String(project.instruction.version) },
-      selection: "required", semanticRole: "delegated_instruction", trust: "system_approved",
-      text: String(project.instruction.instruction_text ?? ""),
-      conflictKey: "project_instruction",
-    }));
-    if (project.brief && authority.controlSnapshot.project_brief_ref
-      && (await releasedBriefIds(this.db, request, authority, [String(project.brief.id)])).size) standing.push(normalizeOwned({
-      authority, request,
-      sourceRef: { type: "project_brief_version", id: String(project.brief.id), version: String(project.brief.version) },
-      selection: "required", semanticRole: "reference_data", trust: "domain_approved",
-      // The model needs the Project's meaning, not its persistence/audit
-      // envelope. Keep ids, version state, timestamps and reviewer identities
-      // in server-owned provenance only; never serialize them into prompt text.
-      text: projectBriefContextText(project.brief),
-    }));
+    let projectInstructionRef: { type: string; id: string; version?: string | null } | null = null;
+    if (project.instruction && authority.controlSnapshot.project_instruction_ref) {
+      projectInstructionRef = {
+        type: "project_instruction_version",
+        id: String(project.instruction.id),
+        version: String(project.instruction.version),
+      };
+      standing.push(normalizeOwned({
+        authority, request,
+        sourceRef: projectInstructionRef,
+        selection: "required", semanticRole: "delegated_instruction", trust: "system_approved",
+        text: String(project.instruction.instruction_text ?? ""),
+        conflictKey: "project_instruction",
+      }));
+    }
+    let projectBriefRef: { type: string; id: string; version?: string | null } | null = null;
+    let projectBriefOmitReason = !authority.projectId
+      ? "no_project"
+      : !authority.controlSnapshot.project_brief_ref
+        ? "not_configured"
+        : "unavailable_or_withheld";
+    if (project.brief && authority.controlSnapshot.project_brief_ref) {
+      if ((await releasedBriefIds(this.db, request, authority, [String(project.brief.id)])).size) {
+        projectBriefRef = {
+          type: "project_brief_version",
+          id: String(project.brief.id),
+          version: String(project.brief.version),
+        };
+        standing.push(normalizeOwned({
+          authority, request,
+          sourceRef: projectBriefRef,
+          selection: "required", semanticRole: "reference_data", trust: "domain_approved",
+          // The model needs the Project's meaning, not its persistence/audit
+          // envelope. Keep ids, version state, timestamps and reviewer identities
+          // in server-owned provenance only; never serialize them into prompt text.
+          text: projectBriefContextText(project.brief),
+        }));
+      } else {
+        projectBriefOmitReason = "unavailable_or_withheld";
+      }
+    } else if (authority.projectId && authority.controlSnapshot.project_brief_ref
+      && project.excludedReferences.some((ref) =>
+        ref.type === "project_brief_version" && ref.id === authority.controlSnapshot.project_brief_ref?.id)) {
+      projectBriefOmitReason = "excluded_by_setup";
+    }
     // Role system resources: the Data Pack is standing reference data (sent
     // again when its version changes, otherwise referenced by version on every
     // turn); the Skill is per-turn like a selection, so the Host materializes
@@ -376,6 +432,42 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     // supplies an autonomous Skill. The renderer sends the original once.
     const perTurnSkills = [...skillItems, ...roleResources.skills];
     const held = await this.standingAlreadyHeld(run, standing, mode);
+    if (diagnostics) {
+      const standingMode = standing.length === 0
+        ? "not_applicable"
+        : held
+          ? "held_in_resumed_session"
+          : "sent";
+      const projectInstructionOmitReason = !authority.projectId
+        ? "no_project"
+        : !authority.controlSnapshot.project_instruction_ref
+          ? "not_configured"
+          : "disabled_or_unpublished";
+      diagnostics.projectContext = {
+        project_id: authority.projectId,
+        standing_mode: standingMode,
+        project_instruction: projectInstructionRef
+          ? (held
+              ? { status: "omitted", reason: "held_in_resumed_session", ref: projectInstructionRef }
+              : { status: "included", reason: "included", ref: projectInstructionRef })
+          : { status: "omitted", reason: projectInstructionOmitReason, ref: null },
+        project_brief: projectBriefRef
+          ? (held
+              ? { status: "omitted", reason: "held_in_resumed_session", ref: projectBriefRef }
+              : { status: "included", reason: "included", ref: projectBriefRef })
+          : { status: "omitted", reason: projectBriefOmitReason, ref: null },
+        agent_instruction: agentInstructionRef
+          ? (held
+              ? { status: "omitted", reason: "held_in_resumed_session", ref: agentInstructionRef }
+              : { status: "included", reason: "included", ref: agentInstructionRef })
+          : { status: "omitted", reason: isolatedAgent ? "isolated_cross_project_agent" : "not_configured", ref: null },
+        room_identity: roomIdentity
+          ? (held
+              ? { status: "omitted", reason: "held_in_resumed_session" }
+              : { status: "included", reason: "included" })
+          : { status: "omitted", reason: "not_applicable" },
+      };
+    }
     // Every turn records the Data Pack version it relies on: the full pack when
     // standing items are sent, its version reference when the resumed session
     // already holds them, and a notice for a declared pack that is unavailable.
@@ -604,11 +696,11 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
 export async function loadAuthorizedCurrentContextMessage(
   db: Queryable,
   input: { messageId: string; spaceId: string; sessionId: string; userId: string; runId: string },
-): Promise<{ content: string; role: string; created_at: unknown; linked_run_id: string | null } | undefined> {
+): Promise<{ reference?: string | null; content: string; role: string; created_at: unknown; linked_run_id: string | null } | undefined> {
   // A direct chat message is linked to the Run it started and to every
   // retry of that turn (`retry_run_ids`, appended by the retry route).
-  return (await db.query<{ content: string; role: string; created_at: unknown; linked_run_id: string | null }>(
-    `SELECT message.content, message.role, message.created_at,
+  const row = (await db.query<{ shared_from: string | null; content: string; role: string; created_at: unknown; linked_run_id: string | null }>(
+    `SELECT message.metadata_json->>'shared_from' AS shared_from, message.content, message.role, message.created_at,
             CASE WHEN COALESCE(message.metadata_json->'retry_run_ids', '[]'::jsonb) ? $5::text
                  THEN $5::text ELSE message.run_id END AS linked_run_id
        FROM messages message
@@ -634,6 +726,10 @@ export async function loadAuthorizedCurrentContextMessage(
       FOR SHARE OF message`,
     [input.messageId, input.spaceId, input.sessionId, input.userId, input.runId],
   )).rows[0];
+  if (!row) return undefined;
+  const { shared_from, ...message } = row;
+  return shared_from === "private_assistant_excerpt"
+    ? { ...message, ...readTransferMessage(message.content) } : message;
 }
 
 export { projectBriefConversationProjection } from "../projects/briefConversationProjection.js";
@@ -641,7 +737,12 @@ export { projectBriefConversationProjection } from "../projects/briefConversatio
 class PgExplicitProvider implements RuntimeContextChannelProvider {
   constructor(private readonly db: Pool) {}
 
-  async acquire(request: RuntimeContextPlanningRequest, authority: RuntimeContextAuthoritySnapshot): Promise<ContextItem[]> {
+  async acquire(
+    request: RuntimeContextPlanningRequest,
+    authority: RuntimeContextAuthoritySnapshot,
+    _mode?: "preview" | "execution",
+    diagnostics?: RuntimeContextAcquisitionDiagnosticSink,
+  ): Promise<ContextItem[]> {
     const setupRefs = await this.db.query<{ pinned_refs_json: unknown; excluded_refs_json: unknown }>(
       `SELECT pinned_refs_json, excluded_refs_json FROM work_context_setups
         WHERE id=$1 AND space_id=$2 AND version=$3 AND user_id=$4`,
@@ -656,10 +757,11 @@ class PgExplicitProvider implements RuntimeContextChannelProvider {
     // The approved Brief and Instruction are already direct required inputs.
     // A Setup may also retain them in pinned_refs; acquiring them twice would
     // duplicate reference data or manufacture a mandatory instruction conflict.
-    const pinned = refs(setupRefs.rows[0]?.pinned_refs_json)
+    const rawPinned = refs(setupRefs.rows[0]?.pinned_refs_json);
+    const pinned = rawPinned
       .filter((ref) => !directRefKeys.has(refKey(ref)) && !excludedKeys.has(refKey(ref)));
     const oneOff = request.turn.one_off_refs.filter((ref) => !excludedKeys.has(refKey(ref)));
-    assertExplicitControls(authority, refs(setupRefs.rows[0]?.pinned_refs_json), request.turn.one_off_refs);
+    assertExplicitControls(authority, rawPinned, request.turn.one_off_refs);
     // References were checked when pinned or attached; one the person has
     // since lost is left out here and the rest of the context continues.
     const resolved = await resolveExplicitReferences(
@@ -672,7 +774,7 @@ class PgExplicitProvider implements RuntimeContextChannelProvider {
     const explicit = [...pinned, ...oneOff];
     const releasedBriefs = await releasedBriefIds(this.db, request, authority,
       explicit.filter((ref, index) => ref.type === "project_brief_version" && resolved[index]).map((ref) => ref.id));
-    return resolved.flatMap((value, index) => {
+    const items = resolved.flatMap((value, index) => {
       const ref = explicit[index]!;
       if (!value || (ref.type === "project_brief_version" && !releasedBriefs.has(ref.id))) return [];
       const instruction = ref.type === "project_instruction_version";
@@ -690,6 +792,17 @@ class PgExplicitProvider implements RuntimeContextChannelProvider {
         sensitivity: "normal",
       });
     });
+    if (diagnostics) {
+      const excludedOrDuplicate = (rawPinned.length - pinned.length) + (request.turn.one_off_refs.length - oneOff.length);
+      diagnostics.explicitReferences = {
+        pinned_requested_count: rawPinned.length,
+        one_off_requested_count: request.turn.one_off_refs.length,
+        included_count: items.length,
+        omitted_excluded_or_duplicate_count: excludedOrDuplicate,
+        omitted_unavailable_count: Math.max(0, explicit.length - items.length),
+      };
+    }
+    return items;
   }
 }
 
@@ -727,17 +840,28 @@ class PgCheckpointContinuityProvider implements RuntimeContextChannelProvider {
   async acquire(
     request: RuntimeContextPlanningRequest,
     authority: RuntimeContextAuthoritySnapshot,
+    _mode?: "preview" | "execution",
+    diagnostics?: RuntimeContextAcquisitionDiagnosticSink,
   ): Promise<ContextItem[]> {
     const run = await loadInvocationRun(this.db, this.context, request);
-    if (!run?.session_id) return [];
+    if (!run?.session_id) {
+      if (diagnostics) diagnostics.continuity = { status: "skipped", reason: "no_session" };
+      return [];
+    }
     // An ACP Run's vendor session holds the conversation, and a fresh session
     // opens from the prompt the Room layer builds (`modules/hosts.md`); the
     // ledger and checkpoints are the record, never a replay into the prompt
     // (ADR 0014 §11). Continuity items are for bounded provider work only.
-    if (isVendorCliAdapter(run.runtime_key)) return [];
+    if (isVendorCliAdapter(run.runtime_key)) {
+      if (diagnostics) diagnostics.continuity = { status: "skipped", reason: "vendor_cli_session_managed" };
+      return [];
+    }
     // A session summary turn resumes the session that already holds the
     // conversation; a window read now would end in the person's pending turn.
-    if (record(record(run.model_override_json).chat_turn).kind === "handoff") return [];
+    if (record(record(run.model_override_json).chat_turn).kind === "handoff") {
+      if (diagnostics) diagnostics.continuity = { status: "skipped", reason: "handoff_turn" };
+      return [];
+    }
     const session = await this.sessions.getConversationForBackendSelection(
       request.identity.spaceId,
       request.identity.userId,
@@ -758,7 +882,8 @@ class PgCheckpointContinuityProvider implements RuntimeContextChannelProvider {
             request.turn.work_context_scope_id,
           );
           if (session.room_id) {
-            return { ...await loadRoomContinuityForRunRequest(this.db, { spaceId: request.identity.spaceId, sessionId: session.id }), checkpoint };
+            const tail = await loadRoomContinuityForRunRequest(this.db,{spaceId:request.identity.spaceId,sessionId:session.id});
+            return {...tail,checkpoint:tail.withheld ? null : checkpoint};
           }
           // The personal Assistant's replies drawn from account or search content stay out (`withholdPersonalRecent`).
           return withholdPersonalRecent(this.db, { spaceId: request.identity.spaceId, sessionId: session.id }, {
@@ -778,12 +903,16 @@ class PgCheckpointContinuityProvider implements RuntimeContextChannelProvider {
       : syntheticRunRequestMessage(run, request);
     if (!current) throw new Error("Current conversation message is unavailable for continuity planning");
     const continuity = renderCheckpointContinuity(messages, current, checkpoint, bounded.room_conversation);
-    if (!continuity) return [];
+    if (!continuity) {
+      if (diagnostics) diagnostics.continuity = { status: "empty", reason: "no_prior_messages" };
+      return [];
+    }
     const replayed = new Set(continuity.messageRefs.map((ref) => ref.id));
     const references = messages.filter((message) => replayed.has(message.id) && isBriefingReference(message));
     if (references.length) {
       await assertBriefingReferencesDeliverable(this.db, request.identity.spaceId, references, await runDestination(this.db, request.identity.spaceId, run));
     }
+    if (diagnostics) diagnostics.continuity = { status: "included", reason: "included" };
     return [normalizeOwned({
       authority,
       request,
@@ -869,13 +998,28 @@ function renderSemanticCheckpoint(checkpoint: SemanticCheckpoint): string {
 export class PgRetrievalIntentProvider implements RuntimeContextRetrievalIntentPort {
   constructor(private readonly db: Pool) {}
 
-  async resolve(request: RuntimeContextPlanningRequest, authority: RuntimeContextAuthoritySnapshot, channelMode?: "preview" | "execution") {
+  async resolve(
+    request: RuntimeContextPlanningRequest,
+    authority: RuntimeContextAuthoritySnapshot,
+    channelMode?: "preview" | "execution",
+    diagnostics?: RuntimeContextAcquisitionDiagnosticSink,
+  ) {
     const setup = await loadSetup(this.db, request);
     const preferences = record(setup.retrieval_preferences_json);
     const scope = authority.controlSnapshot.readable_scope;
-    if (!workContextRetrievalSwitchedOn(setup.scope_kind, preferences) || !scope.retrieval_enabled) return null;
+    if (!workContextRetrievalSwitchedOn(setup.scope_kind, preferences)) {
+      if (diagnostics) diagnostics.retrievalSkipReason = "retrieval_switch_off";
+      return null;
+    }
+    if (!scope.retrieval_enabled) {
+      if (diagnostics) diagnostics.retrievalSkipReason = "policy_disabled";
+      return null;
+    }
     const query = request.turn.retrieval_intent?.trim();
-    if (!query) return null;
+    if (!query) {
+      if (diagnostics) diagnostics.retrievalSkipReason = "no_retrieval_intent";
+      return null;
+    }
     const preferredDomains = Array.isArray(preferences.preferred_domains)
       ? preferences.preferred_domains.filter((value): value is string => typeof value === "string")
       : undefined;
@@ -1135,10 +1279,6 @@ function syntheticRunRequestMessage(
     metadata_json: null,
     created_at: new Date(0).toISOString(),
   };
-}
-
-function runRequestText(run: { prompt: string | null; instruction: string | null }): string {
-  return run.prompt?.trim() ? run.prompt : run.instruction ?? "";
 }
 
 export function isRoomConversation(value: unknown): boolean {

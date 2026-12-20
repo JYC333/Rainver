@@ -442,11 +442,10 @@ describe('Finance ledger package (Plan 7)', () => {
       expect(read.httpStatus, JSON.stringify(read.body)).toBe(200);
       expect(JSON.stringify(read.body)).toContain('Tesco');
       expect((await db.pool.query('SELECT data_class FROM agent_data_read_logs WHERE run_id=$1', [runId])).rows.map(r => r.data_class)).toEqual(expect.arrayContaining(['personal', 'sensitive']));
-      // After a sensitive read the Run makes no outward write, a posting Proposal included (ADR 0030 §7).
+      // Having read the ledger, the same Run still drafts a posting the person decides.
       const draft = (await ok(txn(book, '2026-07-05', [[checkingId, '-1.00'], [foodId, '1.00']]))).directive;
-      expect((await agentCall(runId, 'directive.propose_post', {book_id: book, directive_id: draft.id})).body).toMatchObject({ok: false});
-      expect((await db.pool.query("SELECT audit_code FROM policy_decision_records WHERE run_id=$1 AND action=$2", [runId, op('directive.propose_post')])).rows).toEqual([{audit_code: 'sensitive_plugin_read_egress_blocked'}]);
-      expect((await db.pool.query("SELECT count(*)::int AS n FROM proposals WHERE proposal_type='plugin.finance_ledger.directive.post' AND space_id=$1", [space])).rows[0].n).toBe(0);
+      expect((await agentCall(runId, 'directive.propose_post', {book_id: book, directive_id: draft.id})).httpStatus).toBe(202);
+      expect((await db.pool.query("SELECT count(*)::int AS n FROM proposals WHERE proposal_type='plugin.finance_ledger.directive.post' AND space_id=$1", [space])).rows[0].n).toBe(1);
     });
   });
 });

@@ -194,3 +194,66 @@ test('a tab that missed a switch and then switches itself reloads as the current
     assert.equal(reported, false)
   } finally { await context.close() }
 })
+
+for (const [locale, theme, width, failure] of [['zh-CN', 'dark', 390, 502], ['en', 'light', 1280, 401]]) {
+  test(`session recovery keeps the original URL and retries without login ${locale}/${theme}`, async () => {
+    const context = await browser.newContext({ viewport: { width, height: 800 }, serviceWorkers: 'block' })
+    try {
+      const page = await context.newPage()
+      page.setDefaultTimeout(10_000)
+      await page.addInitScript(({ locale, theme }) => {
+        localStorage.setItem('rainver:locale', locale)
+        localStorage.setItem('rainver:theme', theme)
+      }, { locale, theme })
+      const state = browserState()
+      await fixtures(page, state)
+      const url = `${baseUrl}/spaces/${space}/command-center?view=test#original`
+      const visited = []
+      page.on('framenavigated', frame => { if (frame === page.mainFrame()) visited.push(frame.url()) })
+      let failing = true
+      await page.route('**/api/v1/me', route => failing
+        ? route.fulfill({ status: failure, contentType: 'text/html', body: '<h1>Gateway unavailable</h1>' })
+        : route.fallback())
+      await page.goto(url)
+      await page.locator('[data-session-recovery]').waitFor()
+      assert.equal(page.url(), url)
+      assert.equal(await page.locator('input[type=password]').count(), 0)
+      assert.equal(state.requests.filter(entry => entry.path === '/hosts').length, 0)
+      await capture(page, `recovery-${locale}-${theme}`)
+      failing = false
+      if (width === 390) await page.getByRole('button', { name: '立即重试' }).click()
+      await page.getByTitle('Ada Lovelace', { exact: true }).waitFor()
+      assert.equal(page.url(), url)
+      assert.ok(!visited.some(target => new URL(target).pathname === '/login'))
+      assert.equal(state.logouts, 0)
+    } finally { await context.close() }
+  })
+}
+
+test('one background 401 checks identity before either tab signs out', async () => {
+  const context = await browser.newContext({ serviceWorkers: 'block' })
+  try {
+    const state = browserState()
+    const page = await context.newPage(), other = await context.newPage()
+    const url = `${baseUrl}/spaces/${space}/command-center`
+    for (const tab of [page, other]) {
+      tab.setDefaultTimeout(10_000)
+      await fixtures(tab, state)
+      await tab.goto(url)
+      await tab.getByTitle('Ada Lovelace', { exact: true }).waitFor()
+    }
+    const reconnect = () => page.evaluate(() => window.dispatchEvent(new Event('online')))
+    const stream = '**/api/v1/me/agent-attention/stream'
+    await page.route(stream, route => route.fulfill({ status: 401, body: 'proxy' }), { times: 1 })
+    const verified = page.waitForResponse(r => r.url().endsWith('/api/v1/me') && r.status() === 200)
+    await reconnect()
+    await verified
+    await page.waitForResponse(r => r.url().endsWith('/agent-attention/stream') && r.status() === 200, { timeout: 20_000 })
+    for (const tab of [page, other]) assert.equal(tab.url(), url)
+    await page.route('**/api/v1/me', route => route.fulfill({ status: 401, json: { code: 'authentication_required' } }))
+    await page.route(stream, route => route.fulfill({ status: 401, json: { detail: 'Authentication required' } }))
+    await reconnect()
+    await Promise.all([page, other].map(tab => tab.waitForURL('**/login')))
+    assert.equal(state.logouts, 0)
+  } finally { await context.close() }
+})

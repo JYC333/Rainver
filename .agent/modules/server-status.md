@@ -28,7 +28,7 @@ Implemented:
 | `database` | `SELECT 1` | reachable | — | unreachable |
 | `scheduler` | worst per-task health | all tasks healthy | some task `failing` | some task `stalled`, or background services not running |
 | `jobs_worker` | live worker id in this process | running | not running, nothing queued (or depth unreadable) | not running while jobs are pending |
-| `jobs_queue` | instance-wide pending/running counts | counted | depth unreadable | pending work with no worker |
+| `jobs_queue` | instance-wide pending/running counts | depth readable and either a worker is running or no jobs are pending | depth unreadable | pending work with no worker |
 
 The authorized status endpoint reads queue counts directly from PostgreSQL,
 even when no Worker is present. Pending counts include jobs whose scheduled
@@ -133,4 +133,4 @@ omitted, not reported as `ok` or `error`.
 - `server/src/config.ts` — settings and diagnostics
 
 ## Related Modules
-- [product-shell.md](product-shell.md) — the shell has no status bar
+- [product-shell.md](product-shell.md)

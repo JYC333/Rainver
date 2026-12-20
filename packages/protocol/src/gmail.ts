@@ -1,4 +1,5 @@
 import {z} from 'zod';
+import {ScheduleSpecSchema} from './schedules.js';
 
 /**
  * Personal read-only Gmail connection contracts (`.agent/modules/sources.md`, "Personal Gmail connections").
@@ -15,7 +16,36 @@ export const GmailConnectionStatusSchema=z.enum(['active','reauth_required','dis
  * authority only; the person revokes Rainver's access on this Google Account page.
  */
 export const GMAIL_MANUAL_REVOCATION_URL='https://myaccount.google.com/connections' as const;
-export const GmailErrorClassSchema=z.enum(['transient','invalid_grant','scope','uncertain']);
+export const GmailErrorClassSchema=z.enum(['transient','invalid_grant','scope','uncertain','configuration']);
+
+/**
+ * One entry of a connection's fault history, for its owner only (`gmailConnectionFaults.ts`). Kept after it ends: a later
+ * success, a reconnect, a restart or an update closes it with the time and the way it ended. Repeats of an open fault
+ * count `occurrences` instead of adding entries. Codes and counts only.
+ *
+ * - `authorization_revoked`: Google refused the stored authorization (`invalid_grant`): the credential was removed.
+ * - `scope_changed`: Google's answer no longer carried exactly read-only Gmail access: the credential was removed.
+ * - `configuration_unavailable`: this instance could not use its Google OAuth client or decrypt the stored credential.
+ *   The credential is kept; the instance's operator restores the configuration or key.
+ * - `transient`: Google was unavailable or the answer was lost; retried by itself.
+ *
+ * `next_step` is what to do now, judged when read: `none` (it ended and nothing is owed), `wait` (retried by itself),
+ * `operator`, `reconnect`, or `new_card` (reconnected, but application updates it ended need a new confirmation card).
+ */
+export const GmailConnectionFaultClassSchema=z.enum(['authorization_revoked','scope_changed','configuration_unavailable','transient']);
+export const GmailConnectionFaultSchema=z.object({
+  fault_class:GmailConnectionFaultClassSchema,code:z.string().regex(/^gmail_[a-z_]{1,58}$/),source:z.enum(['token_refresh','mailbox_check']),
+  first_at:z.string().datetime({offset:true}),last_at:z.string().datetime({offset:true}),occurrences:z.number().int().min(1),
+  /** What it stopped or ended, counted when it happened. */
+  impact:z.object({
+    credential_removed:z.boolean(),active_monitors:z.number().int().min(0),application_updates_ended:z.number().int().min(0),
+    digests_ended:z.number().int().min(0),read_consents_ended:z.number().int().min(0),
+  }).strict(),
+  resolved_at:z.string().datetime({offset:true}).nullable(),resolution:z.enum(['automatic','reconnected','disconnected']).nullable(),
+  next_step:z.enum(['none','wait','operator','reconnect','new_card']),
+}).strict();
+export type GmailConnectionFault=z.infer<typeof GmailConnectionFaultSchema>;
+export const GMAIL_CONNECTION_FAULTS_SHOWN=20;
 
 /**
  * One owner consent: an Agent may read this mailbox on request in the owner's
@@ -47,6 +77,10 @@ export const GmailConnectionSchema=z.object({
     delegation_id:id,project_id:id,project_name:z.string().max(512).nullable(),grantee_name:z.string().max(200),query_scope:z.string().max(200).nullable(),
     read_count:z.number().int().min(0),last_used_at:z.string().datetime({offset:true}).nullable(),created_at:z.string().datetime({offset:true}),
   }).strict()).max(200).optional(),
+  /** The owner's fault history of this connection, newest first; present in their own connection list. */
+  faults:z.array(GmailConnectionFaultSchema).max(GMAIL_CONNECTION_FAULTS_SHOWN).optional(),
+  /** Application updates of this connection that a Google refusal ended and that no new card replaced: reconnecting does not restart them. */
+  application_updates_need_new_card:z.number().int().min(0).optional(),
   updated_at:z.string().datetime({offset:true}),
 }).strict();
 
@@ -214,19 +248,61 @@ export const GmailMonitorSchema=z.object({
   created_at:iso,updated_at:iso,
 }).strict();
 export type GmailMonitor=z.infer<typeof GmailMonitorSchema>;
-/** Content-free sync status of one connection; `push` is whether a current Gmail watch backs the schedule. */
+/**
+ * How a mailbox is being watched now, judged when it is read and never from a stored flag: `realtime` only while pushes
+ * provably arrive and the last check is current; `scheduled` finds new mail at the next check; `starting` has not finished
+ * its first check; `catching_up` works through a backlog; `delayed` has missed its checks or keeps failing; `stopped`
+ * needs the owner to reconnect Google; `off` has nothing that needs new mail.
+ */
+export const GmailMonitoringModeSchema=z.enum(['off','starting','realtime','scheduled','catching_up','delayed','stopped']);
+export type GmailMonitoringMode=z.infer<typeof GmailMonitoringModeSchema>;
+/**
+ * Whether Google's pushes reach this server. `confirmed` needs a push received since the last `users.watch`, which Google
+ * answers with one; a watch alone is `starting`, then `unconfirmed`.
+ */
+export const GmailPushStateSchema=z.enum(['not_configured','starting','confirmed','unconfirmed','renewal_failed','expired']);
+/** Content-free sync status of one connection, for its owner only: push and check times follow their mail. */
 export const GmailMailboxSyncStatusSchema=z.object({
-  connection_id:id,state:z.enum(['baseline','ok','recovering']),push:z.enum(['not_configured','active','inactive']),
-  last_success_at:iso.nullable(),next_check_at:iso.nullable(),recovery_partial:z.boolean(),
-  last_error_code:z.string().regex(/^gmail_[a-z_]{1,58}$/).nullable(),
+  connection_id:id,state:z.enum(['baseline','ok','recovering']),mode:GmailMonitoringModeSchema,push:GmailPushStateSchema,
+  /** When the last push was received, and until when the current watch lasts. */
+  last_push_at:iso.nullable(),push_expires_at:iso.nullable(),
+  last_success_at:iso.nullable(),last_attempt_at:iso.nullable(),next_check_at:iso.nullable(),
+  /** The usual check interval, or null while none can be promised: checks fail, are overdue, wait (the two below) or are owed after such a wait. */
+  check_interval_seconds:z.number().int().min(1).nullable(),
+  /** Checks and pushes wait longer than usual to leave the day's request quota for new mail. */
+  quota_paced:z.boolean(),
+  /** Google asked this account to wait and that time has not passed, so no check starts before `next_check_at`. */
+  cooling_down:z.boolean(),failure_count:z.number().int().min(0),recovery_partial:z.boolean(),
+  last_error_code:z.string().regex(/^gmail_[a-z_]{1,58}$/).nullable(),push_error_code:z.string().regex(/^gmail_[a-z_]{1,58}$/).nullable(),
+  /**
+   * Application updates of this mailbox that a Google refusal ended and no new card replaced. Reconnecting does not restart
+   * them, so a reconnected mailbox can be `off` and still owe its owner a new card: `off` is then not "nothing to do".
+   */
+  application_updates_need_new_card:z.number().int().min(0),
+  /**
+   * Nothing monitoring this mailbox asks for the frequent check: its only rules are application updates with a daily
+   * catch-up. New mail is then found when a push arrives (about hourly while push is not confirmed, as the push is set up
+   * again) and at their daily checks; `check_interval_seconds` is null.
+   */
+  daily_only:z.literal(true).optional(),
 }).strict();
 export type GmailMailboxSyncStatus=z.infer<typeof GmailMailboxSyncStatusSchema>;
 /** One recent match: the Gmail message id and its link, never subject, sender or text. */
 export const GmailMonitorMatchSchema=z.object({monitor_id:id,google_message_id:GmailGoogleIdSchema,gmail_url:gmailUrl,matched_at:iso}).strict();
-/** `GET /api/v1/sources/gmail/monitors`: the caller's own monitors, sync status and recent matches in the active Space. */
+/**
+ * One of the caller's own pending monitor cards, wherever it was drafted: what it watches and on which mailbox (null
+ * until one is chosen). `chooses_mailbox`: its mailbox is chosen on its conversation card, which is where it is
+ * accepted (it can still be declined anywhere). The generic Proposal list carries no payload, so these are read here.
+ */
+export const GmailMonitorDraftSchema=z.object({
+  id,created_at:iso,connection_id:id.nullable(),purpose:z.string().max(280),criteria:GmailMonitorCriteriaSchema,chooses_mailbox:z.boolean(),
+}).strict();
+export type GmailMonitorDraft=z.infer<typeof GmailMonitorDraftSchema>;
+/** `GET /api/v1/sources/gmail/monitors`: the caller's own monitors, pending monitor cards, sync status and recent matches in the active Space. */
 export const GmailMonitorListSchema=z.object({
   push_configured:z.boolean(),monitors:z.array(GmailMonitorSchema).max(1000),sync:z.array(GmailMailboxSyncStatusSchema).max(100),
   recent_matches:z.array(GmailMonitorMatchSchema).max(50),
+  drafts:z.array(GmailMonitorDraftSchema).max(50),
 }).strict();
 export type GmailMonitorList=z.infer<typeof GmailMonitorListSchema>;
 export const GmailMonitorSetStatusInputSchema=z.object({monitor_id:id,status:GmailMonitorStatusSchema}).strict();
@@ -235,22 +311,60 @@ export const GmailMonitorDeleteInputSchema=z.object({monitor_id:id}).strict();
 export const GmailMonitorDeleteOutputSchema=z.object({monitor_id:id,space_id:id,deleted:z.literal(true)}).strict();
 /**
  * `source.gmail.monitor.propose` (Agent tool): drafts a monitor from what the
- * person asked for. Only in the person's own turn with an owner-only
- * audience; the result is a private proposal the owner accepts or declines.
+ * person asked for. Only in the mailbox owner's own turn: their private
+ * conversation, or a conversation of a Project (their private one, a Room or the
+ * mainline) whose readers all work in it. The result is a private proposal only
+ * the owner sees and decides, in place.
  */
 export const GmailMonitorProposeInputSchema=z.object({
+  personal_reminder:z.boolean().optional().describe("Set true only for an explicit request for a private Inbox reminder on the instructing person's own mailbox. Never infer this from general Project mail monitoring, schedules or backfill."),
   purpose:z.string().trim().min(1).max(280).describe('One sentence, in the person\'s words, of what to watch for and why.'),
   from_any:z.array(monitorAddress).max(10).optional().describe('Sender addresses (a@b.example) or domains (@b.example); any one matches.'),
   subject_any:z.array(monitorPhrase).max(10).optional().describe('Subject phrases, case-insensitive; any one matches.'),
-  label_any:z.array(monitorLabel).max(5).optional().describe('Gmail label ids such as INBOX, IMPORTANT, CATEGORY_UPDATES; any one matches.'),
-  mailbox_email:z.string().trim().toLowerCase().max(320).optional().describe('Only when the person has several Gmail connections: which mailbox.'),
+  label_any:z.array(monitorLabel).max(5).optional().describe('Gmail label ids; any one matches. For every new inbox message pass ["INBOX"] alone; also IMPORTANT, CATEGORY_UPDATES.'),
+  mailbox_email:z.string().trim().toLowerCase().max(320).optional().describe('Only in a conversation only the person reads, when they have several Gmail connections: which mailbox. Where others read, omit it: the owner chooses on the card.'),
+  create_new:z.boolean().optional().describe('true only when the person explicitly asks for another, separate monitor even if they already have one with the same fields (ADR 0039 §3). Omitted: an identical monitor of theirs is kept or resumed instead of a second one.'),
 }).strict();
 export type GmailMonitorProposeInput=z.infer<typeof GmailMonitorProposeInputSchema>;
-/** The `gmail_monitor_create` proposal payload; only the owner may accept it. */
+/** At most this many of the owner's mailboxes a card offers to choose from (also the per-Space connection list's own scale). */
+export const GMAIL_MONITOR_MAILBOX_CHOICES_MAX=20;
+/**
+ * The `gmail_monitor_create` proposal payload; only the owner may accept it. A card drafted where others read the
+ * conversation names no mailbox to the Agent, whatever the owner has: it always carries `mailbox_choices` (the owner's
+ * active connections when drafted — none, one or several; a mailbox chosen later, also one connected after the card
+ * was drafted, is added when chosen) and the mailbox is chosen and accepted on the card itself, naming the card
+ * revision it showed (`source.gmail.monitor.select_mailbox`). With exactly one connection it is preselected; with none
+ * the owner connects one from the card and then chooses it. `existing_monitor_id`/`existing_monitor_status`: the
+ * owner's identical monitor on the chosen mailbox as the card describes it; acceptance resumes a paused one only when
+ * the card said so.
+ */
 export const GmailMonitorProposalPayloadSchema=z.object({
   proposal_type:z.literal('gmail_monitor_create'),action_id:z.literal('source.gmail.monitor.propose'),
-  connection_id:id,purpose:z.string().min(1).max(280),criteria:GmailMonitorCriteriaSchema,target_project_id:id.nullable(),
+  connection_id:id.nullable(),purpose:z.string().min(1).max(280),criteria:GmailMonitorCriteriaSchema,target_project_id:id.nullable(),
+  mailbox_email:z.string().max(320).nullable().optional(),
+  mailbox_choices:z.array(id).max(GMAIL_MONITOR_MAILBOX_CHOICES_MAX).optional(),
+  shared_conversation:z.boolean().optional(),
+  existing_monitor_id:id.nullable().optional(),existing_monitor_status:GmailMonitorStatusSchema.nullable().optional(),
+  /** Asked for explicitly: accepting adds a separate monitor even next to an identical one (never reuses or resumes it). */
+  create_new:z.boolean().optional(),
 }).passthrough();
+export type GmailMonitorProposalPayload=z.infer<typeof GmailMonitorProposalPayloadSchema>;
+/** The owner's mailbox choice on their own pending monitor card (`source.gmail.monitor.mailbox_options` / `.select_mailbox`). */
+export const GmailMonitorMailboxOptionsInputSchema=z.object({proposal_id:id}).strict();
+export const GmailMonitorSelectMailboxInputSchema=z.object({proposal_id:id,connection_id:id}).strict();
+export const GmailMonitorMailboxOptionsOutputSchema=z.object({
+  proposal_id:id,
+  /**
+   * Whether the card asks for a choice at all (false: a card drafted with its mailbox fixed). `choices` are the owner's
+   * mailboxes in this Space now (one connected after the card was drafted included), and any the card offered that is
+   * no longer active; none available means the owner connects one first.
+   */
+  applies:z.boolean(),
+  choices:z.array(z.object({connection_id:id,mailbox_email:z.string().max(320),available:z.boolean(),selected:z.boolean()}).strict()).max(GMAIL_MONITOR_MAILBOX_CHOICES_MAX),
+  summary:z.string().max(4000).nullable(),
+  card_revision:z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+export type GmailMonitorMailboxOptions=z.infer<typeof GmailMonitorMailboxOptionsOutputSchema>;
 
 /**
  * `source.gmail.mail.read` (Agent tool, ADR 0032, ADR 0033 §6): the owner's
@@ -330,17 +444,40 @@ export const GmailDigestPurposeSchema=z.enum(['daily_digest','rule_digest','appl
 export const gmailDigestPurpose=(kind:GmailDigestKind)=>kind==='daily'?'daily_digest' as const:kind==='rule'?'rule_digest' as const:'application_update' as const;
 const localTime=z.string().regex(/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/);
 const timeZone=z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9_+\-/]+$/);
+/** A summary on any time rule instead of one daily time: exactly what the owner asked, never rounded to a preset. */
+const summaryScheduleInput=ScheduleSpecSchema.describe('Instead of local_time/time_zone: any time rule for the summary exactly as the owner asked (every N minutes or hours with any N such as 17, several times a day, weekdays, month days, nth weekdays, cron lists, a start or end, or one delivery at a later time) in their IANA time zone. Each summary covers the mail since the previous one; a slot reached while one still runs waits for it.');
 /** `source.gmail.digest.propose` (Agent tool): only in the mailbox owner's own turn of a Project conversation whose readers all read the Project. */
 const digestMailbox = z.string().trim().toLowerCase().max(320).optional().describe('Only when the person has several Gmail connections: which mailbox.');
+/**
+ * Which task a Gmail card is about (ADR 0039 §3): a mailbox and Project may hold several independent digests or
+ * automations of one kind, also identical ones. `digest_id` changes exactly that one (or sets up again one that ended
+ * and owes a new card); `create_new` adds another one beside those that exist. With neither while one exists, the tool
+ * lists them and asks which is meant — it never picks one.
+ */
+export const gmailTaskTarget = {
+  digest_id:id.optional().describe('Only to change one existing task, or set up again one that ended and asks for a new card: its id, copied from monitoring.status.list or this tool\'s candidates. Never composed.'),
+  create_new:z.literal(true).optional().describe('The person asked for another one beside the existing ones (also an identical one). Never together with digest_id.'),
+};
 export const GmailDigestProposeInputSchema=z.discriminatedUnion('kind', [
   z.object({
     kind:z.literal('daily'),
-    local_time:localTime.describe('Delivery time, 24-hour HH:MM, in time_zone.'),
-    time_zone:timeZone.describe('IANA time zone of the owner.'),
+    local_time:localTime.optional().describe('Delivery time once a day, 24-hour HH:MM, in time_zone. Give this with time_zone, or schedule instead.'),
+    time_zone:timeZone.optional().describe('IANA time zone of the owner (with local_time).'),
+    schedule:summaryScheduleInput.optional(),
     mailbox_email:digestMailbox,
+    ...gmailTaskTarget,
   }).strict(),
-  z.object({kind:z.literal('rule'), mailbox_email:digestMailbox}).strict(),
+  z.object({kind:z.literal('rule'), mailbox_email:digestMailbox, ...gmailTaskTarget}).strict(),
 ]);
+/** One existing task a Gmail card could be about, listed when a request does not say which (ADR 0039 §3). Content-free. */
+export const GmailTaskCandidateSchema=z.object({
+  digest_id:id,kind:GmailDigestKindSchema,status:z.enum(['active','paused','ended']),
+  /** What tells it apart: its schedule, where it delivers (this conversation or another), and when it was set up. */
+  schedule_description:z.string().max(400),here:z.boolean(),created_at:z.string(),
+  /** Ended and still owing its owner a new card: `digest_id` sets it up again. */
+  needs_new_card:z.boolean().optional(),
+}).strict();
+export type GmailTaskCandidate=z.infer<typeof GmailTaskCandidateSchema>;
 export type GmailDigestProposeInput=z.infer<typeof GmailDigestProposeInputSchema>;
 
 /**
@@ -352,7 +489,7 @@ export type GmailDigestProposeInput=z.infer<typeof GmailDigestProposeInputSchema
  * - `submission_received`: the institution confirms it received the submitted application;
  * - `deadline`: a deadline the message announces or moves, on the application's deadline of that kind.
  */
-export const GMAIL_APPLICATION_UPDATE_EFFECTS=['under_review','interview','waitlisted','offer','rejected','submission_received','deadline','contact'] as const;
+export const GMAIL_APPLICATION_UPDATE_EFFECTS=['under_review','interview','waitlisted','offer','rejected','submission_received','deadline','contact','item_progress'] as const;
 export const GmailApplicationUpdateEffectSchema=z.enum(GMAIL_APPLICATION_UPDATE_EFFECTS);
 export type GmailApplicationUpdateEffect=z.infer<typeof GmailApplicationUpdateEffectSchema>;
 /** The action an automation Run records one fact with; only that Run may call it (ADR 0034). */
@@ -390,6 +527,7 @@ export const GmailDigestRuntimeBindingSchema=z.object({
   conversation_launch:z.literal(true).optional(),
   sent_from:iso.optional(),
   project_contacts:z.literal(true).optional(),
+  correspondence_progress:z.literal(true).optional(),
 }).strict();
 export type GmailDigestRuntimeBinding=z.infer<typeof GmailDigestRuntimeBindingSchema>;
 /**
@@ -397,10 +535,36 @@ export type GmailDigestRuntimeBinding=z.infer<typeof GmailDigestRuntimeBindingSc
  * application-update automation for this Project. Only in the mailbox owner's own turn of a
  * conversation of the Project whose only reader is the owner; the owner confirms the one card.
  */
+/**
+ * How an application automation looks for mail its new-mail trigger missed (`fallback_check`): `frequent` is the default
+ * mailbox check every few minutes; `daily` replaces it, for this automation, with one catch-up check a day at `local_time`
+ * in `time_zone`. New mail still starts processing as soon as Google's push reports it. Changing it is one owner card,
+ * effective on acceptance; the automation keeps running unchanged until then (never pause it first).
+ */
+export const GmailApplicationFallbackCheckSchema=z.discriminatedUnion('mode',[
+  z.object({mode:z.literal('daily'),local_time:localTime.describe('Time of the daily catch-up check, 24-hour HH:MM, in time_zone.'),time_zone:timeZone.describe('IANA time zone of the owner, e.g. Asia/Shanghai.')}).strict(),
+  z.object({mode:z.literal('frequent')}).strict(),
+  z.object({mode:z.literal('schedule'),schedule:ScheduleSpecSchema.describe('Any time rule for the catch-up check: an interval (every N minutes, anchored), several times a day, chosen weekdays or month days, nth weekdays, cron lists, a start or end, or one check at a later time, in an IANA time zone. After its last check none follows until a new card.')}).strict(),
+]);
+export type GmailApplicationFallbackCheck=z.infer<typeof GmailApplicationFallbackCheckSchema>;
+/** What one daily catch-up check covers at most (server `GMAIL_SYNC_LIMITS`): more mail, or an older gap, is reported as partial. */
+export const GMAIL_APPLICATION_CATCH_UP_LIMITS=Object.freeze({messagesPerCheck:500,maxDays:7});
+/** An automation's confirmed daily catch-up check (null: the default frequent checks). */
+export const GmailApplicationDailyCheckSchema=z.object({local_time:localTime,time_zone:timeZone}).strict();
+/** An automation's confirmed catch-up check: daily at a time, or any recurring time rule (`ScheduleSpec`). */
+export const GmailApplicationCheckSchema=z.union([GmailApplicationDailyCheckSchema,z.object({schedule:ScheduleSpecSchema}).strict()]);
+export type GmailApplicationCheck=z.infer<typeof GmailApplicationCheckSchema>;
+const applicationChanges = {
+  fallback_check:GmailApplicationFallbackCheckSchema.optional().describe("Only when the owner asks to change how often missed mail is looked for: {mode:'daily',local_time,time_zone} replaces the check every few minutes with one catch-up check a day for this automation; {mode:'schedule',schedule} uses any time rule the owner names (also one check at a later time) (e.g. every 2 hours, 08:00 and 18:30 on weekdays, the last day of the month), exactly as asked, never rounded to a preset; {mode:'frequent'} restores the default. Alone (without effects, change_execution or add_sent) it changes only that schedule of the existing automation, keeping its permission, facts, Agent and model, results destination and paused or active state. The current automation keeps running until the owner accepts; never pause it first. Omit to keep the current schedule."),
+  change_execution:z.literal(true).optional().describe("Open the Agent and model picker even for a matching rule. Omit effects to retain the current grant."),
+  add_sent:z.literal(true).optional().describe("Only when requested, add sent mail to an existing inbox-only rule. Changing effects or execution preserves mail coverage."),
+};
 export const GmailApplicationUpdatesProposeInputSchema=z.object({
+  ...applicationChanges,
+  ...gmailTaskTarget,
   backfill_read_mail:z.literal(true).optional().describe("Include the owner's Gmail pages prepared for application backfill in this launch on the confirmation card."),
   effects:z.array(GmailApplicationUpdateEffectSchema).min(1).max(GMAIL_APPLICATION_UPDATE_EFFECTS.length).optional()
-    .describe('Which external facts may be recorded automatically; omit for all of them. Decisions of the person are never included.'),
+    .describe('Which external facts may be recorded automatically; item_progress must be explicitly requested on a new rule to create, complete and reopen corresponding shared Project Tasks. Omit to retain a current grant’s effects, or use standard facts on a new grant. Decisions of the person are never included.'),
   mailbox_email:digestMailbox,
 }).strict();
 export type GmailApplicationUpdatesProposeInput=z.infer<typeof GmailApplicationUpdatesProposeInputSchema>;
@@ -419,15 +583,22 @@ export const GmailDigestProposalPayloadSchema=z.object({
   proposal_type:z.literal('gmail_digest_create'),action_id:z.enum(['source.gmail.digest.propose','source.gmail.application_updates.propose']),
   kind:GmailDigestKindSchema,connection_id:id,connection_generation:z.number().int().min(1),mailbox_email:z.string().max(320),
   project_id:id,session_id:id,agent_id:id,local_time:localTime.nullable(),time_zone:timeZone.nullable(),
+  /** Application updates: a catch-up check on any recurring time rule instead of a daily time (`local_time` and `time_zone` then null). */
+  catch_up_schedule:ScheduleSpecSchema.nullable().optional(),
+  /** Daily summaries: delivered on any recurring time rule instead of a daily time (`local_time` then null, `time_zone` the rule's). */
+  delivery_schedule:ScheduleSpecSchema.nullable().optional(),
   /** The delivery conversation is a Room or the Project mainline (every member reads the digest); absent on earlier cards. */
   shared_conversation:z.boolean().optional(),
   /** Application updates only: include newly sent messages in the private report. */
   include_sent:z.literal(true).optional(),
   /** New contacts and correspondence on shared applications are visible to Project members. */
   project_contacts:z.literal(true).optional(),
+  correspondence_progress:z.literal(true).optional(),
   /** Reconfirming a failed application automation can check recent mail under its still-live consent. */
   recover_failed_delivery:z.literal(true).optional(),
-  backfill:z.object({read_ids:z.array(id).min(1).max(500),message_count:z.number().int().min(1).max(500)}).strict().optional(),
+  backfill:z.object({recheck:z.literal(true).optional(),read_ids:z.array(id).min(1).max(500),message_count:z.number().int().min(1).max(500)}).strict().optional(),
+  /** A replacement using omitted effects must still hold the same consent at acceptance. */
+  inherited_effects_grant_id:id.optional(),
   /** Application updates only: the facts it may record. */
   effects:z.array(GmailApplicationUpdateEffectSchema).min(1).nullable().optional(),
   /** The Agent and model it runs on: application updates (ADR 0034) and every digest card since ADR 0035 §3. */
@@ -448,6 +619,12 @@ export const GmailDigestProposalPayloadSchema=z.object({
    */
   replaces_digest_id:id.nullable().optional(),
   /**
+   * A card that sets up again an ended rule of this mailbox, Project and kind that still owes its owner a new card
+   * (ADR 0039 §3): acceptance creates a new digest and records it as that rule's replacement, which ends the ended
+   * rule's "new card needed" state. Never with `replaces_digest_id`; refused once another card replaced it.
+   */
+  rebuilds_digest_id:id.optional(),
+  /**
    * The version of that digest the card was drafted against, frozen with it: the accepted card in force then
    * (`proposal_id`) and its daily time (changed without a card by `.set_time`). Acceptance locks the digest and
    * refuses (409 `gmail_digest_changed`) when either differs — another card changed it first, so this one, drafted
@@ -455,6 +632,25 @@ export const GmailDigestProposalPayloadSchema=z.object({
    */
   replaces_proposal_id:id.nullable().optional(),
   replaces_local_time:localTime.nullable().optional(),
+  /** Daily summaries: the time rule of that digest as drafted against (null: its daily time); compared as `replaces_local_time`. */
+  replaces_delivery_schedule:ScheduleSpecSchema.nullable().optional(),
+  /**
+   * Application updates: the daily catch-up check of the automation this card changes, as drafted against (null: frequent
+   * checks). Acceptance refuses (409 `gmail_digest_changed`) when it differs, so an older card never undoes a newer schedule.
+   */
+  replaces_fallback_check:GmailApplicationCheckSchema.nullable().optional(),
+  /**
+   * Application updates: the automation's schedule revision the card was drafted against (it moves with every accepted
+   * card that sets the schedule). Acceptance refuses (409 `gmail_digest_changed`) when it moved, so a card drafted before
+   * a change is never applied, also once the same schedule is set again. Required with `replaces_fallback_check`.
+   */
+  replaces_schedule_revision:z.number().int().min(0).optional(),
+  /**
+   * Application updates: the card changes only when the existing automation looks for missed mail (its `local_time` and
+   * `time_zone`). Acceptance keeps its consent, facts, Agent and model, results destination, coverage and active or paused
+   * state, and asks for no Agent and model choice.
+   */
+  schedule_only:z.literal(true).optional(),
   /** A part of a combined card (`gmail_setup`): the line the card shows for it, so the card can be redrawn when its execution is chosen (ADR 0036). */
   card_summary:z.string().max(4000).optional(),
 }).passthrough();
@@ -467,6 +663,18 @@ export function gmailDigestPayloadConsistent(value:GmailDigestProposalPayload):b
   const application=value.kind==='application';
   // An application card may be drafted before any Agent and model can run it (ADR 0036): its binding is then null
   // until the owner chooses one on the card, and acceptance refuses it while none is chosen.
+  if (value.correspondence_progress && (!application || !value.project_contacts || !value.effects?.includes("contact"))) return false;
+  // An automation's daily catch-up check names both its time and time zone, or neither (frequent checks).
+  if (application && (value.local_time==null)!==(value.time_zone==null)) return false;
+  // A catch-up check on a time rule belongs to application updates and replaces the daily time.
+  if (value.catch_up_schedule!=null && (!application || value.local_time!=null)) return false;
+  // A summary on a time rule replaces its daily time; the rule's zone is its time zone.
+  if (value.delivery_schedule!=null && (value.kind!=='daily' || value.local_time!=null || value.time_zone!==(value.delivery_schedule as {timezone?:string}).timezone)) return false;
+  if (value.replaces_delivery_schedule!=null && value.kind!=='daily') return false;
+  if (value.replaces_fallback_check!==undefined && !application) return false;
+  if ((value.replaces_schedule_revision!==undefined) !== (value.replaces_fallback_check!==undefined)) return false;
+  if (value.schedule_only && (!application || !value.replaces_digest_id || value.backfill || value.recover_failed_delivery)) return false;
+  if (value.rebuilds_digest_id && value.replaces_digest_id) return false;
   return (!value.backfill || application) && application===(value.action_id==='source.gmail.application_updates.propose')&&application===!!value.effects?.length
     &&(value.shared_conversation===true)===!!value.audience
     &&!!value.replaces_digest_id===!!value.replaces_proposal_id
@@ -480,11 +688,12 @@ export function gmailDigestPayloadConsistent(value:GmailDigestProposalPayload):b
  */
 export const GmailSetupProposeInputSchema=z.object({
   read:z.literal(true).optional().describe('Let Agents read and search this mailbox on request in every conversation of this Project.'),
-  daily_digest:z.object({local_time:localTime.describe('Delivery time, 24-hour HH:MM, in time_zone.'),time_zone:timeZone.describe('IANA time zone of the owner.')}).strict().optional()
-    .describe('A daily summary of the inbox, delivered into this conversation.'),
-  rule_digest:z.literal(true).optional().describe('A summary whenever the owner\'s Gmail monitors match new mail, delivered into this conversation.'),
-  application_updates:z.object({effects:z.array(GmailApplicationUpdateEffectSchema).min(1).max(GMAIL_APPLICATION_UPDATE_EFFECTS.length).optional()}).strict().optional()
-    .describe('Automatic application updates from new inbox mail; effects narrows the facts it may record.'),
+  daily_digest:z.object({local_time:localTime.optional().describe('Delivery time once a day, 24-hour HH:MM, in time_zone.'),time_zone:timeZone.optional().describe('IANA time zone of the owner (with local_time).'),
+    schedule:summaryScheduleInput.optional(),...gmailTaskTarget}).strict().optional()
+    .describe('A scheduled summary of the inbox, delivered into this conversation: local_time and time_zone for once a day, or schedule for any other time rule.'),
+  rule_digest:z.union([z.literal(true),z.object(gmailTaskTarget).strict()]).optional().describe('A summary whenever the owner\'s Gmail monitors match new mail, delivered into this conversation (true, or {digest_id} / {create_new} to say which).'),
+  application_updates:z.object({...applicationChanges,...gmailTaskTarget,effects:z.array(GmailApplicationUpdateEffectSchema).min(1).max(GMAIL_APPLICATION_UPDATE_EFFECTS.length).optional()}).strict().optional()
+    .describe('New rules cover inbox and sent mail. Existing rules keep coverage unless add_sent is requested; omit effects to keep the current grant’s facts. New grants exclude item_progress unless explicitly requested.'),
   mailbox_email:digestMailbox,
 }).strict().refine((value)=>!!(value.read||value.daily_digest||value.rule_digest||value.application_updates),{message:'Name at least one of read, daily_digest, rule_digest or application_updates.'});
 export type GmailSetupProposeInput=z.infer<typeof GmailSetupProposeInputSchema>;
@@ -514,13 +723,18 @@ export const GmailDelegationProposeInputSchema=z.union([z.object({
   member:z.string().trim().min(1).max(320).describe('The Project member to let read: their name or email address as the owner said it.'),
   query_scope:delegationScope.describe('Gmail search words every read of that member is confined to, for example label:applications or from:@uni.example. Ask the owner; never widen it.'),
   mailbox_email:digestMailbox,
-}).strict(), z.object({project_wide:z.literal(true), mailbox_email:digestMailbox}).strict()]);
+}).strict(), z.object({project_wide:z.literal(true), mailbox_email:digestMailbox,
+  include_application_updates:z.boolean().optional().describe('Only when the owner explicitly asks to also let Project editors create and recover shared Gmail application updates. For automation alone use project.resource_grant.propose.'),
+  include_future_members:z.boolean().optional().describe('Only when the owner explicitly says people who join the Project later may read too. Otherwise the grant covers the people who read the Project now; joining never widens it (ADR 0039 §2).'),
+}).strict()]);
 export type GmailDelegationProposeInput=z.infer<typeof GmailDelegationProposeInputSchema>;
 export const GmailDelegationProposalPayloadSchema=z.object({
   proposal_type:z.literal('gmail_read_delegation'),action_id:z.literal('source.gmail.delegation.propose'),
   connection_id:id,connection_generation:z.number().int().min(1),mailbox_email:z.string().max(320),project_id:id,session_id:id,
   grantee_user_id:id.nullable(),grantee_name:z.string().max(200),query_scope:delegationScope.nullable(),
   project_audience_hash:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  include_future_members:z.boolean().optional(),
+  include_application_updates:z.literal(true).optional(),
 }).strict();
 export type GmailDelegationProposalPayload=z.infer<typeof GmailDelegationProposalPayloadSchema>;
 export const GmailDelegationSchema=z.object({
@@ -574,6 +788,18 @@ export type GmailPrivateCheckProposalPayload=z.infer<typeof GmailPrivateCheckPro
 export const GmailDigestStatusSchema=z.enum(['active','paused','ended']);
 export const GmailDigestDeliveryStatusSchema=z.enum(['running','delivered','failed']);
 const gmailCode=z.string().regex(/^gmail_[a-z_]{1,58}$/);
+/**
+ * The owner's own view of an automation's daily catch-up check: the next slot, the last one that finished, how many missed
+ * messages it added, and whether it is running or reached its bound (`partial`: older or more mail than one check covers).
+ */
+export const GmailApplicationCatchUpSchema=z.object({
+  local_time:localTime.optional(),time_zone:timeZone.optional(),
+  /** A check on a time rule instead of a daily time, and its plain description. */
+  schedule:ScheduleSpecSchema.optional(),description:z.string().max(400).optional(),
+  next_at:iso.nullable(),last_at:iso.nullable(),last_found:z.number().int().min(0),
+  running:z.boolean(),partial:z.boolean(),
+}).strict();
+export type GmailApplicationCatchUp=z.infer<typeof GmailApplicationCatchUpSchema>;
 const gmailItemReason=z.enum(['ambiguous_application','no_matching_application','unclear_fact','conflict']);
 export const GMAIL_APPLICATION_REVIEW_PAGE_SIZE=20;
 const gmailApplicationReviewItem=z.object({
@@ -588,6 +814,16 @@ export const GmailDigestSchema=z.object({
   /** Application updates: messages waiting, kept for the owner's review, and given up after repeated failures. */
   mail_items:z.object({pending:z.number().int().min(0),review:z.number().int().min(0),failed:z.number().int().min(0)}).strict().nullable().optional(),
   mail_recovery:z.enum(['pending','partial']).optional(),
+  /** Application updates with a daily catch-up check (`local_time`, `time_zone`): its state. */
+  catch_up:GmailApplicationCatchUpSchema.optional(),
+  /** Application updates in force: how new mail reaches them now. */
+  monitoring:GmailMailboxSyncStatusSchema.optional(),
+  /**
+   * Application updates that do not follow new mail although their owner still expects it, judged as the owner's notice is:
+   * `paused` for a reason, `stuck` with mail waiting too long, or ended with a lost Google authorization (`new_card`). It
+   * says nothing about the mailbox's own checks, which may go on for other rules.
+   */
+  attention:z.enum(['paused','stuck','new_card']).optional(),
   /** Content-free indication that the caller can open pending review messages. */
   review_available:z.boolean().optional(),
   /** Mailbox-owner-only review pointers, newest first. No sender, subject or message text. */
@@ -596,7 +832,11 @@ export const GmailDigestSchema=z.object({
   room_id:id.nullable().optional(),
   /** Application updates enabled in a Room or the mainline (ADR 0035 §1): that conversation, where structured results are posted. */
   notice_room_id:id.nullable().optional(),
-  local_time:localTime.nullable(),time_zone:timeZone.nullable(),status:GmailDigestStatusSchema,
+  local_time:localTime.nullable(),time_zone:timeZone.nullable(),
+  /** Application updates checking for missed mail on a time rule instead of a daily time. */
+  catch_up_schedule:ScheduleSpecSchema.nullable().optional(),status:GmailDigestStatusSchema,
+  /** Summaries delivered on a time rule instead of a daily time (`time_zone` is the rule's). */
+  delivery_schedule:ScheduleSpecSchema.nullable().optional(),
   /** Start of the mail the next daily window covers, or since when rule matches count. */
   covered_until:iso,next_run_at:iso.nullable(),retry_at:iso.nullable(),
   last_delivered_at:iso.nullable(),failure_count:z.number().int().min(0),last_error_code:gmailCode.nullable(),
@@ -651,6 +891,23 @@ export type GmailDigestReadOutput=z.infer<typeof GmailDigestReadOutputSchema>;
  */
 export const GmailApplicationMailItemStatusSchema=z.enum(['pending','done','review','failed']);
 /**
+ * How new mail reaches one shared application automation, as any reader of the Project may know it. No time, count or
+ * reason that would follow the owner's mail: only the mode (a backlog reads as `scheduled`), the usual check interval
+ * (null while none can be promised) and who has to act.
+ */
+export const GmailSharedMonitoringSchema=z.object({
+  mode:z.enum(['paused','starting','realtime','scheduled','delayed']),check_interval_seconds:z.number().int().min(1).nullable(),
+  action:z.enum(['none','wait','owner']),
+  /**
+   * The automation looks for missed mail once a day at this local time instead of every few minutes: its confirmed setting,
+   * not a check time. `check_interval_seconds` is then null unless another rule keeps the mailbox's frequent checks.
+   */
+  daily_check:GmailApplicationDailyCheckSchema.optional(),
+  /** The same for a check on any other recurring time rule (every N minutes, times on weekdays, month days, cron lists). */
+  scheduled_check:ScheduleSpecSchema.optional(),
+}).strict();
+export type GmailSharedMonitoring=z.infer<typeof GmailSharedMonitoringSchema>;
+/**
  * One shared application automation as every reader of its Project sees it (ADR 0034 §8): a rule enabled from a Room or
  * the mainline of this Project whose consent is still live. Content-free — no mailbox address, message counts,
  * per-message outcomes or ledger. `can_pause`/`can_resume` are the caller's: a Project editor pauses an active rule or
@@ -664,33 +921,62 @@ export const GmailProjectApplicationAutomationSchema=z.object({
   /** The latest round: its outcome and code only. */
   last_run:z.object({status:z.enum(['running','delivered','failed']),finished_at:iso.nullable(),error_code:gmailCode.nullable()}).strict().nullable(),
   last_error_code:gmailCode.nullable(),retry_at:iso.nullable(),failure_count:z.number().int().min(0),
+  monitoring:GmailSharedMonitoringSchema,
   can_pause:z.boolean(),can_resume:z.boolean(),
 }).strict();
 export type GmailProjectApplicationAutomation=z.infer<typeof GmailProjectApplicationAutomationSchema>;
+/**
+ * A shared automation of this Project that stopped for good because its Gmail permission ended — Google refused the
+ * mailbox (`gmail_reauth_required`) or the consent ended (`gmail_digest_consent_ended`) — within the last 30 days and
+ * that no later rule of the same owner replaced. Every reader of the Project sees only that it ended, whose it was and
+ * what its owner has to do: `owner_reconnect` while Google's refusal stands, `owner_new_card` once the mailbox is
+ * connected again (reconnecting does not restart it), `stopped` when the owner ended the permission themselves or lost
+ * access to the Project (nothing is owed). No time, mailbox address, count or effect. Nobody but its owner can restart
+ * it, and only on a new card.
+ */
+export const GmailProjectEndedApplicationAutomationSchema=z.object({
+  digest_id:id,owner_user_id:id,owner_name:z.string().max(200).nullable(),mine:z.boolean(),status:z.literal('ended'),
+  reason:z.enum(['gmail_reauth_required','gmail_digest_consent_ended']),action:z.enum(['owner_reconnect','owner_new_card','stopped']),
+}).strict();
+export type GmailProjectEndedApplicationAutomation=z.infer<typeof GmailProjectEndedApplicationAutomationSchema>;
 export const GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX=50;
 export const GmailProjectApplicationUpdatesListInputSchema=z.object({project_id:id}).strict();
 export const GmailProjectApplicationUpdatesListOutputSchema=z.object({
   automations:z.array(GmailProjectApplicationAutomationSchema).max(GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX),
+  ended:z.array(GmailProjectEndedApplicationAutomationSchema).max(GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX),
 }).strict();
 export type GmailProjectApplicationUpdatesList=z.infer<typeof GmailProjectApplicationUpdatesListOutputSchema>;
 export const GmailProjectApplicationUpdatesSetStatusInputSchema=z.object({project_id:id,digest_id:id,status:z.enum(['active','paused'])}).strict();
 export const GmailProjectApplicationUpdatesSetStatusOutputSchema=z.object({digest_id:id,project_id:id,status:z.enum(['active','paused'])}).strict();
+/**
+ * A Project editor changes only how one shared application rule of this Project looks for missed mail (ADR 0039 §2–3):
+ * within the mailbox owner's live Project consent, applied at once without a card, as the editor (audited as them). Push,
+ * the rule's permission, facts, Agent and model, destination, pause and every other rule stay; nothing is read.
+ */
+export const GmailProjectApplicationUpdatesSetScheduleInputSchema=z.object({project_id:id,digest_id:id,fallback_check:GmailApplicationFallbackCheckSchema}).strict();
+export const GmailProjectApplicationUpdatesSetScheduleOutputSchema=z.object({digest_id:id,project_id:id,status:z.enum(['active','paused']),changed:z.boolean(),description:z.string().max(400)}).strict();
 export const GmailApplicationUpdatesListInputSchema=z.object({backfill_proposal_id:id.optional().describe("In the mailbox owner’s private Project conversation, return the per-message outcomes for this accepted backfill card.")}).strict();
+const mailProcessingResult=z.enum(["recorded","replayed","unchanged","no_update","incomplete","conflict","not_eligible"]).optional();
 export const GmailApplicationUpdatesListOutputSchema=z.object({
   backfill:z.object({proposal_id:id,items:z.array(z.object({
     message_id:GmailGoogleIdSchema,status:z.enum(['pending','done','review','failed','unavailable']),reason:z.string().max(64).nullable(),
-    shared_facts_posted:z.number().int().nonnegative(),
+    result:mailProcessingResult,shared_facts_posted:z.number().int().nonnegative(),
   }).strict()).max(500)}).strict().optional(),
   automations:z.array(z.object({
     digest_id:id,status:GmailDigestStatusSchema,mailbox_email:z.string().max(320).optional(),effects:z.array(GmailApplicationUpdateEffectSchema),
     agent_name:z.string().max(200),model_label:z.string().max(300),covered_until:iso,last_delivered_at:iso.nullable(),
     last_error_code:gmailCode.nullable(),retry_at:iso.nullable().optional(),failure_count:z.number().int().min(0),
+    /** How new mail reaches it now; `source.gmail.monitoring.status` says more. */
+    monitoring:GmailSharedMonitoringSchema.nullable(),
     /** Where its structured results are posted: only the owner's private conversation, or also a shared one (ADR 0035 §1). */
     results_to:z.enum(['private','shared']),
+    /** Its daily catch-up check, where only the owner reads (`monitoring.daily_check` says the setting anywhere). */
+    catch_up:GmailApplicationCatchUpSchema.optional(),
     /** Per-message outcomes are the owner's mail: answered only in a conversation only the owner reads. */
     mail_items:z.object({pending:z.number().int().min(0),review:z.number().int().min(0),failed:z.number().int().min(0)}).strict().optional(),
     recent:z.array(z.object({
       message_id:GmailGoogleIdSchema,gmail_url:z.string().url().max(300),received_at:iso,status:GmailApplicationMailItemStatusSchema,
+      result:mailProcessingResult,
       reason:gmailItemReason.nullable(),candidate_application_ids:z.array(id).max(5),
     }).strict()).max(20).optional(),
   }).strict()).max(10),
@@ -698,10 +984,63 @@ export const GmailApplicationUpdatesListOutputSchema=z.object({
   project_automations:z.array(GmailProjectApplicationAutomationSchema).max(GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX).optional(),
 }).strict();
 export type GmailApplicationUpdatesListOutput=z.infer<typeof GmailApplicationUpdatesListOutputSchema>;
+/**
+ * `source.gmail.monitoring.status`: whether Gmail monitoring works and how soon it finds new mail. Reads no mail and needs
+ * no permission to. `mailboxes` only where nobody but the mailbox owner reads the conversation; a shared conversation and
+ * other members' automations carry `GmailSharedMonitoringSchema` alone.
+ */
+export const GmailMonitoringStatusInputSchema=z.object({}).strict();
+const applicationUpdateHealth=z.object({
+  digest_id:id,project_name:z.string().max(512).optional(),owner_name:z.string().max(200).nullable().optional(),
+  status:GmailDigestStatusSchema,results_to:z.enum(['private','shared']),monitoring:GmailSharedMonitoringSchema.nullable(),
+  /**
+   * Why an ended rule ended: `authorization_lost` (Google refused the mailbox; its owner reconnects and confirms a new
+   * card — owed), `stopped` (its owner ended it, disconnected, turned Agent reads off, withdrew the permission or lost the
+   * Project; nothing is owed) or `replaced` (a later card of the owner took its place). Absent while it is not ended.
+   */
+  ended_cause:z.enum(['authorization_lost','stopped','replaced']).optional(),
+  can_recover:z.literal(true).optional(),
+  processing:z.boolean(),last_completed_at:iso.nullable(),failure_count:z.number().int().min(0),last_error_code:gmailCode.nullable(),retry_at:iso.nullable(),
+  /** The owner's alone: messages waiting, and their mailbox. */
+  waiting_messages:z.number().int().min(0).optional(),mailbox_email:z.string().max(320).optional(),
+  /** The owner's alone: its daily catch-up check. */
+  catch_up:GmailApplicationCatchUpSchema.optional(),
+  explanation:z.string().max(600),
+}).strict();
+export const GMAIL_MONITORING_STATUS_SECTIONS=['mailboxes','application_updates','project_automations'] as const;
+const monitoringStatusResult=z.object({
+  ok:z.literal(true),checked_at:iso,
+  mailboxes:z.array(GmailMailboxSyncStatusSchema.omit({connection_id:true,state:true}).extend({
+    /**
+     * False for a connection nothing checks for new mail now — never set up to be (read only on demand or for summaries),
+     * or monitored once with no active monitor or application update left: `mode` is `off`, `push` null and no next check
+     * or interval is given (a once-monitored one keeps its last check times as history), while `last_error_code` (its
+     * connection state first, then its open configuration or temporary fault) and `faults` still say whether its
+     * authorization works.
+     */
+    monitored:z.boolean(),push:GmailPushStateSchema.nullable(),
+    mailbox_email:z.string().max(320),active_monitors:z.number().int().min(0),paused_monitors:z.number().int().min(0),
+    active_application_updates:z.number().int().min(0),explanation:z.string().max(1200),
+    /** The connection's recent faults, open ones first (owner only): kept after recovery, so a past stop stays explainable. */
+    faults:z.array(GmailConnectionFaultSchema).max(5),
+  }).strict()).max(20).optional(),
+  application_updates:z.array(applicationUpdateHealth).max(20),
+  /** Other members' shared automations of this Project, live ones first, then ended ones: together at most this many. */
+  project_automations:z.array(applicationUpdateHealth).max(GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX),
+  /** Sections that had more entries than they list: more exist (`monitoring.status.list` pages through them). */
+  truncated:z.array(z.enum(GMAIL_MONITORING_STATUS_SECTIONS)),
+  next_step:z.string().max(2000),
+}).strict();
+export const GmailMonitoringStatusOutputSchema=z.object({
+  modelResult:z.discriminatedUnion('ok',[monitoringStatusResult,
+    z.object({ok:z.literal(false),error:z.literal('gmail_monitoring_own_turn_required'),message:z.string()}).strict()]),
+  summary:z.object({tool_name:z.literal('source.gmail.monitoring.status'),ok:z.boolean(),error:z.literal('gmail_monitoring_own_turn_required').optional(),owner_view:z.literal(true).optional()}).strict(),
+}).strict();
+export type GmailMonitoringStatusResult=z.infer<typeof monitoringStatusResult>;
 /** `active` resumes a shared automation paused by hand (Project editors); a private one resumes only on a new card. `ended` is the owner's alone. */
-export const GmailApplicationUpdatesSetStatusInputSchema=z.object({digest_id:id,status:z.enum(['paused','ended','active'])}).strict();
+export const GmailApplicationUpdatesSetStatusInputSchema=z.object({digest_id:id,status:z.enum(['paused','ended','active']).describe('Only when the person asks to pause, end or resume. Never pause to change a setting such as how often missed mail is checked: draft the change with source.gmail.application_updates.propose; the automation keeps running until its owner accepts it.')}).strict();
 export const GmailApplicationUpdatesFlagInputSchema=z.object({
-  message_id:GmailGoogleIdSchema,reason:gmailItemReason,
+  message_id:GmailGoogleIdSchema,reason:gmailItemReason.or(z.literal("no_update")),
   candidate_application_ids:z.array(id).max(5).optional().describe('Applications the message might concern, when it could be more than one.'),
 }).strict();
 export type GmailApplicationUpdatesFlagInput=z.infer<typeof GmailApplicationUpdatesFlagInputSchema>;
@@ -828,6 +1167,7 @@ export const GMAIL_OPERATION_SCHEMAS={
   'source.gmail.application_updates.select_execution':{input:GmailApplicationExecutionSelectInputSchema,output:GmailApplicationExecutionOptionsOutputSchema},
   'source.gmail.application_updates.project_list':{input:GmailProjectApplicationUpdatesListInputSchema,output:GmailProjectApplicationUpdatesListOutputSchema},
   'source.gmail.application_updates.project_set_status':{input:GmailProjectApplicationUpdatesSetStatusInputSchema,output:GmailProjectApplicationUpdatesSetStatusOutputSchema},
+  'source.gmail.application_updates.project_set_schedule':{input:GmailProjectApplicationUpdatesSetScheduleInputSchema,output:GmailProjectApplicationUpdatesSetScheduleOutputSchema},
   'source.gmail.digest.set_time':{input:GmailDigestSetTimeInputSchema,output:GmailDigestSetStatusOutputSchema},
   'source.gmail.digest.end':{input:GmailDigestEndInputSchema,output:GmailDigestEndOutputSchema},
   'source.gmail.connection.set_agent_read':{input:GmailConnectionSetAgentReadInputSchema,output:GmailConnectionSetAgentReadOutputSchema},
@@ -839,4 +1179,6 @@ export const GMAIL_OPERATION_SCHEMAS={
   'source.gmail.selection.remove':{input:GmailSelectionRemoveInputSchema,output:GmailSelectionRemoveOutputSchema},
   'source.gmail.monitor.set_status':{input:GmailMonitorSetStatusInputSchema,output:GmailMonitorSetStatusOutputSchema},
   'source.gmail.monitor.delete':{input:GmailMonitorDeleteInputSchema,output:GmailMonitorDeleteOutputSchema},
+  'source.gmail.monitor.mailbox_options':{input:GmailMonitorMailboxOptionsInputSchema,output:GmailMonitorMailboxOptionsOutputSchema},
+  'source.gmail.monitor.select_mailbox':{input:GmailMonitorSelectMailboxInputSchema,output:GmailMonitorMailboxOptionsOutputSchema},
 } as const;

@@ -1,7 +1,7 @@
 import {SourceGoalPreviewResult} from '../SourceGoalPreviewResult'
 import {clearSessionResidue} from '../../../lib/sessionResidue'
 import i18n from '../../../i18n'
-import {act,render,screen,fireEvent,waitFor,within} from '@testing-library/react'
+import {act,cleanup,render,screen,fireEvent,waitFor,within} from '@testing-library/react'
 import {MemoryRouter,Routes,Route,useLocation} from 'react-router-dom'
 import {it,expect,vi,beforeEach,afterEach} from 'vitest'
 import {SourceGoalBudgetSchema,type ReadingItem,type SourceGoalDetail,type SourceGoalFollowState} from '@rainver/protocol'
@@ -130,6 +130,17 @@ it('manages a topic: pause, slower checks, excluded words and deletion keep read
  expect(screen.queryByRole('button',{name:/faster|more often/i})).not.toBeInTheDocument()
  fireEvent.click(screen.getByRole('button',{name:'Delete goal'}));fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button',{name:'Delete goal'}));await waitFor(()=>expect(sourceGoalsApi.action).toHaveBeenCalledWith('g','delete',{},{spaceId:'s'}));expect(await screen.findByTestId('where')).toHaveTextContent('/spaces/s/library/reading/goals')
 })
+it('lets a slowed topic check again as often as its owner confirmed, never faster, and shows a rule set in a conversation',async()=>{
+ const d=detail();d.goal.budget_json={...d.goal.budget_json,interval_seconds:259200};vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);show()
+ await screen.findByRole('heading',{name:'Follow robotics'})
+ // The confirmed daily rate comes back without a new confirmation; nothing faster than it is offered.
+ fireEvent.click(screen.getByRole('button',{name:'Apply'}));await waitFor(()=>expect(sourceGoalsApi.feedback).toHaveBeenCalledWith('g',expect.objectContaining({kind:'schedule',schedule:{kind:'interval',every_minutes:1440}}),{spaceId:'s'}))
+ expect(screen.queryByRole('option',{name:/12 h|6 h|hours/i})).not.toBeInTheDocument()
+ cleanup();vi.mocked(sourceGoalsApi.feedback).mockClear()
+ const r=detail();r.goal.compatibility_json={schedule:{kind:'calendar',times:['09:00'],weekdays:[1,2,3,4,5],timezone:'Europe/Berlin'}};vi.mocked(sourceGoalsApi.read).mockResolvedValue(r);show()
+ expect(await screen.findByTestId('topic-rule')).toHaveTextContent(/Collects on: .*09:00.*Europe\/Berlin.*never more often than you confirmed/)
+ fireEvent.click(screen.getByRole('button',{name:'Apply'}));await waitFor(()=>expect(sourceGoalsApi.feedback).toHaveBeenCalledWith('g',expect.objectContaining({kind:'schedule',schedule:{kind:'interval',every_minutes:1440}}),{spaceId:'s'}))
+})
 it('resumes a paused topic explicitly and explains its readable history',async()=>{
  const d=detail();d.goal.status='paused';d.goal.follow_state=following({intent:'paused',phase:'stopped'});vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);vi.mocked(informationDigestsApi.reading).mockResolvedValue({items:[],total:0,next_cursor:null});show();expect(await screen.findByText('This topic is paused. Collected material stays readable.')).toBeInTheDocument();fireEvent.click(screen.getByRole('button',{name:'Resume'}));await waitFor(()=>expect(sourceGoalsApi.action).toHaveBeenCalledWith('g','resume',{version_id:'v'},{spaceId:'s'}))
 })
@@ -184,7 +195,7 @@ it('reads a running trial through the topic poll even with planning tools open',
 
 it('keeps an optional trial and adjustment conversation without a Start action or duplicate collection progress',async()=>{
  const d=detail();d.native_runs=[{id:'latest',status:'queued',phase:'queued',version_id:'v'},{id:'old',status:'failed',phase:'failed',version_id:'v'}] as never;vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced()
- expect(within(screen.getByRole('dialog')).getByText('Robotics plan',{selector:'p'})).toBeInTheDocument();expect(screen.getByText('Actual sample')).toBeInTheDocument();expect(screen.queryByText(/Search progress:/)).not.toBeInTheDocument();expect(screen.getAllByRole('link',{name:'Execution details'})).toHaveLength(1);expect(screen.getByRole('link',{name:'Execution details'})).toHaveAttribute('href','/spaces/s/runs/latest')
+ expect(within(screen.getByRole('dialog')).getByText('Robotics plan',{selector:'p'})).toBeInTheDocument();expect(screen.getByText('Actual sample')).toBeInTheDocument();expect(screen.queryByText(/Search progress:/)).not.toBeInTheDocument();expect(document.querySelector('a[href*="/runs"]')).toBeNull()
  expect(screen.queryAllByRole('button',{name:'Start following'})).toHaveLength(0)
  fireEvent.click(screen.getByRole('button',{name:'Try this plan'}));await waitFor(()=>expect(sourceGoalsApi.action).toHaveBeenCalledWith('g','preview',{version_id:'v'},{spaceId:'s'}));expect(sourceGoalsApi.message).not.toHaveBeenCalled()
  fireEvent.click(screen.getByRole('button',{name:'Too broad'}));expect(screen.getByRole('textbox',{name:'Goal message'})).toHaveValue('Please narrow this goal to the most relevant updates.');fireEvent.click(screen.getByRole('button',{name:'Send goal'}));await waitFor(()=>expect(sourceGoalsApi.message).toHaveBeenCalledWith('g','Please narrow this goal to the most relevant updates.',expect.any(String),{spaceId:'s'},{search_path:'api'}))
@@ -289,8 +300,8 @@ it.each([['recover-key',false],['another-key',true]] as const)('withdraws an iso
  }
  expect(sourceGoalsApi.message).toHaveBeenCalledTimes(1)
 })
-it.each([[429,'source_goal_exploration_budget_exhausted','This planning round or account budget is exhausted.'],[409,'source_goal_run_in_progress','A planning run is still in progress.'],[409,'source_goal_stopped','This goal has stopped or is no longer accessible.']])('gives actionable guidance for %s/%s',async(status,code,expected)=>{vi.mocked(sourceGoalsApi.message).mockRejectedValue({status,code});show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();fireEvent.change(screen.getByRole('textbox',{name:'Goal message'}),{target:{value:'Refine robotics'}});fireEvent.click(screen.getByRole('button',{name:'Send goal'}));await waitFor(()=>expect(screen.getByRole('alert')).toHaveTextContent(String(expected)))})
-it('shows actual failed planning and its time-limit reason',async()=>{const d=detail();d.goal.execution={run_id:'failed-run',status:'failed',phase:'failed',last_action:'source.goal.write_version',pending_approvals:0,failure_reason:'time_limit',updated_at:'2026-10-27T14:30:00Z'};vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();expect(screen.getByText('Planning failed. The goal and conversation are saved.')).toBeInTheDocument();expect(screen.getByText('The planning run reached its time limit. No completed plan was published.')).toBeInTheDocument()})
+it.each([[429,'source_goal_exploration_budget_exhausted','This planning round or account budget is exhausted.'],[409,'source_goal_run_in_progress','Planning is still in progress.'],[409,'source_goal_stopped','This goal has stopped or is no longer accessible.']])('gives actionable guidance for %s/%s',async(status,code,expected)=>{vi.mocked(sourceGoalsApi.message).mockRejectedValue({status,code});show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();fireEvent.change(screen.getByRole('textbox',{name:'Goal message'}),{target:{value:'Refine robotics'}});fireEvent.click(screen.getByRole('button',{name:'Send goal'}));await waitFor(()=>expect(screen.getByRole('alert')).toHaveTextContent(String(expected)))})
+it('shows actual failed planning and its time-limit reason',async()=>{const d=detail();d.goal.execution={run_id:'failed-run',status:'failed',phase:'failed',last_action:'source.goal.write_version',pending_approvals:0,failure_reason:'time_limit',updated_at:'2026-10-27T14:30:00Z'};vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();expect(screen.getByText('Planning failed. The goal and conversation are saved.')).toBeInTheDocument();expect(screen.getByText('Planning reached its time limit. No completed plan was published.')).toBeInTheDocument()})
 it('keeps the stream across Run success until the canonical reply arrives',async()=>{
  const working=detail();working.messages=[{id:'human',role:'user',content:'Refine robotics',run_id:'reply-run'}];working.agent_runs=[{id:'reply-run',status:'running',chat_completed:false}];working.goal.execution={run_id:'reply-run',status:'running',phase:'working',last_action:null,failure_reason:null,pending_approvals:0,updated_at:'2026-10-27T15:00:00Z'}
  let finish!:()=>void;vi.mocked(runsApi.streamTurn).mockImplementation(()=>new Promise<void>(resolve=>{finish=resolve}));vi.mocked(sourceGoalsApi.read).mockResolvedValue(working);show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();await screen.findByText('Agent is working on this goal');await waitFor(()=>expect(runsApi.streamTurn).toHaveBeenCalledTimes(1));expect(screen.getByRole('button',{name:'Send goal'})).toBeDisabled()
@@ -429,7 +440,7 @@ it('keeps manual edits while switching between the two adjustment modes',async()
 it('shows recent collection audits without exposing redacted Source content or identifiers',async()=>{
  const d=detail();d.runs=[{id:'audit-internal',binding_id:'b',status:'succeeded',started_at:'2026-10-28T10:00:00Z',result_json:{goal_items_new:4,native_run_id:'collection-run'}},{id:'audit-hidden',binding_id:'missing',status:'failed',started_at:'2026-10-28T09:00:00Z',result_json:{goal_items_new:99,native_run_id:'hidden-run'}}];d.native_runs=[{id:'collection-run',status:'succeeded',version_id:'v'},{id:'hidden-run',status:'failed',version_id:'v'}];vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);show();
  const region=(await screen.findByRole('heading',{name:'Recent checks'})).closest('section')!;expect(within(region).getByText('4 new materials')).toBeInTheDocument();expect(within(region).queryByText('99 new materials')).not.toBeInTheDocument();expect(within(region).queryByText('audit-internal')).not.toBeInTheDocument();
- fireEvent.click(within(region).getByText('Execution details'));expect(within(region).getByRole('link',{name:'Open execution details'})).toHaveAttribute('href','/spaces/s/runs/collection-run');expect(within(region).queryByRole('link',{name:/hidden-run/})).not.toBeInTheDocument();
+ expect(within(region).queryByText('Execution details')).not.toBeInTheDocument();expect(region.querySelector('a[href*="/runs"]')).toBeNull();
 });
 it('restores an unsent discussion draft after closing and reopening adjustments',async()=>{
  show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();
@@ -554,7 +565,7 @@ it('treats silence as uncertain activity and never stops a long collection autom
 it('clears live collection details after a refused stream and does not subscribe to withheld collections',async()=>{
  vi.mocked(sourceGoalsApi.read).mockResolvedValue(collectingDetail());
  vi.mocked(runsApi.streamTurn).mockImplementation(async(_id,options)=>{options.onTurn(collectionTurn([{type:'text',index:0,text:'Private collection status'}]));throw new ApiRequestError('Revoked',403)});
- const first=show();expect(await screen.findByText('You no longer have access to this run’s activity.')).toBeVisible();expect(screen.queryByText('Private collection status')).not.toBeInTheDocument();first.unmount();
+ const first=show();expect(await screen.findByText('You no longer have access to this activity.')).toBeVisible();expect(screen.queryByText('Private collection status')).not.toBeInTheDocument();first.unmount();
  vi.mocked(runsApi.streamTurn).mockClear();const withheld=collectingDetail();withheld.bindings=[{id:'b',goal_id:'g',source_connection_id:'c',status:'collecting',revision:1,unavailable:true,collection_error:'source_unavailable'}];
  // Keep the synthetic audit's Run ID so the unavailable binding must prevent subscription.
  vi.mocked(sourceGoalsApi.read).mockResolvedValue(withheld);
@@ -600,4 +611,108 @@ it('updates preview timestamps when the interface language changes',async()=>{
   view.unmount()
   await i18n.changeLanguage('en')
  }
+})
+
+it('explains a Channel topic in its own terms: held paused, a refused slot checked again, its Source as the one source',async()=>{
+ const channelTopic=(state:Partial<SourceGoalFollowState>):SourceGoalDetail=>{
+  const d=detail()
+  d.goal={...d.goal,display:{version_id:null,title:'arXiv — Monitor',summary:null},agent_id:null as never,runtime_profile_id:null as never,current_version_id:null,active_version_id:null,follow_json:null,
+   follow_state:following({collector:'channel',sources:[{binding_id:'ch',source_connection_id:'c',status:'active',health:'ok',error:null,failures:0,last_success_at:null,retry_at:null,retryable:false,attention:null,resolvable_by:null}],
+    results:results({important_total:0,unjudged_total:2,last_outcome:'no_new',last_new_items:0}),...state})}
+  return {...d,versions:[],previews:[],bindings:[]}
+ }
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({intent:'paused',phase:'stopped',blocked_reason:'legacy_schedule_paused'}))
+ show()
+ expect(await screen.findByText('Its earlier schedule had been stopped while the Source stayed on, so it stays paused until you resume it.')).toBeInTheDocument()
+ expect(screen.getByText('Collected by its Source’s own connector, on the Source’s schedule')).toBeInTheDocument()
+ expect(screen.getByRole('link',{name:'Open source details'})).toHaveAttribute('href',expect.stringContaining('/sources/c'))
+ cleanup()
+
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({phase:'blocked',health:'failing',blocked_reason:'source_goal_source_inactive',sources:[{binding_id:'ch',source_connection_id:'c',status:'active',health:'failing',error:'source_goal_source_inactive',failures:0,last_success_at:null,retry_at:null,retryable:false,attention:null,resolvable_by:null}]}))
+ show()
+ expect(await screen.findByText('The Source is paused or removed, so nothing is collected until it is active again.')).toBeInTheDocument()
+ expect(screen.queryByText(/Nothing was retried automatically/)).not.toBeInTheDocument()
+ // No goal-binding notice (Agent settings, permission) is borrowed for the Channel's own source row.
+ expect(screen.queryByText(/Agent/)).not.toBeInTheDocument()
+ cleanup()
+
+ await i18n.changeLanguage('zh-CN')
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({phase:'waiting_for_permission',health:'needs_permission',blocked_reason:'source_authority_revoked'}))
+ show()
+ expect(await screen.findByText('最近一次计划检查未执行：你已不能在这里采集此来源（空间、项目或来源权限有变化）。下次计划时间会再次检查。')).toBeInTheDocument()
+})
+
+it('REPORTED: a Channel topic shows its real last check and what it actually collects, never a made-up direction or request',async()=>{
+ const d=detail()
+ d.goal={...d.goal,display:{version_id:null,title:'arXiv — Monitor',summary:null},intent_json:{intent:'arXiv — Monitor',includes:[],excludes:[]},compatibility_json:{collector:'channel',channel_label:'arXiv — Monitor',original_intent_known:false,scheduler_owner:'legacy'},
+  agent_id:null as never,runtime_profile_id:null as never,current_version_id:null,active_version_id:null,follow_json:null,
+  follow_state:following({collector:'channel',sources:[{binding_id:'ch',source_connection_id:'c',status:'active',health:'ok',error:null,failures:0,last_success_at:'2026-10-29T01:10:00Z',retry_at:null,retryable:false,attention:null,resolvable_by:null}],
+   results:results({last_outcome:'no_new',last_new_items:0,last_checked_at:'2026-10-29T01:10:00Z'})})}
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue({...d,versions:[],previews:[],bindings:[]})
+ show()
+ const status=await screen.findByRole('region',{name:'Status'})
+ expect(within(status).getByText('Last check found nothing new')).toBeInTheDocument()
+ expect(screen.queryByText('No check finished yet')).not.toBeInTheDocument()
+ const direction=screen.getByRole('region',{name:'Current direction'})
+ expect(within(direction).getByText(/keeps everything its Source monitor “arXiv — Monitor” collects/)).toBeInTheDocument()
+ expect(within(direction).queryByText('The effective direction is not available yet.')).not.toBeInTheDocument()
+ expect(screen.queryByText('Original request')).not.toBeInTheDocument()
+})
+
+it('REPORTED: a Channel topic lists its Source’s latest check as it is and offers no feedback the server refuses without a follow',async()=>{
+ const channelTopic=(outcome:Partial<SourceGoalFollowState['results']>,state:Partial<SourceGoalFollowState>={}):SourceGoalDetail=>{
+  const d=detail()
+  d.goal={...d.goal,display:{version_id:null,title:'arXiv — Monitor',summary:null},intent_json:{intent:'arXiv — Monitor',includes:[],excludes:[]},compatibility_json:{collector:'channel',channel_label:'arXiv — Monitor',original_intent_known:false,scheduler_owner:'legacy'},
+   agent_id:null as never,runtime_profile_id:null as never,current_version_id:null,active_version_id:null,follow_json:null,
+   follow_state:following({collector:'channel',sources:[{binding_id:'ch',source_connection_id:'c',status:'active',health:'ok',error:null,failures:0,last_success_at:'2026-10-29T01:10:00Z',retry_at:null,retryable:false,attention:null,resolvable_by:null}],results:results({important_total:0,unjudged_total:2,...outcome}),...state})}
+  return {...d,versions:[],previews:[],bindings:[],runs:[]}
+ }
+ const checks=()=>screen.getByRole('region',{name:'Latest check'})
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({last_outcome:'no_new',last_new_items:0,last_checked_at:'2026-10-29T01:10:00Z'}))
+ show()
+ await screen.findByRole('region',{name:'Latest check'})
+ expect(within(checks()).getByText('Last check found nothing new')).toBeInTheDocument()
+ expect(within(checks()).getByText('Succeeded')).toBeInTheDocument()
+ expect(screen.queryByText('No collection check has been recorded yet.')).not.toBeInTheDocument()
+ expect(screen.queryByRole('region',{name:'Recent checks'})).not.toBeInTheDocument()
+ const manage=screen.getByRole('region',{name:'Manage'})
+ expect(within(manage).queryByRole('textbox',{name:'Exclude a word'})).not.toBeInTheDocument()
+ expect(within(manage).queryByRole('combobox')).not.toBeInTheDocument()
+ expect(within(manage).queryByRole('button',{name:'Apply'})).not.toBeInTheDocument()
+ expect(within(manage).getByRole('link',{name:'Change in Source settings'})).toHaveAttribute('href',expect.stringContaining('/sources/c'))
+ // Pause/resume and Check now stay: they are the Channel topic's own actions.
+ expect(within(manage).getByRole('button',{name:'Pause'})).toBeEnabled()
+ expect(screen.getByRole('button',{name:'Check now'})).toBeEnabled()
+ expect(sourceGoalsApi.feedback).not.toHaveBeenCalled()
+ cleanup()
+
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({last_outcome:'failed',last_new_items:null,last_checked_at:'2026-10-30T01:10:00Z',last_success_at:'2026-10-29T01:10:00Z'},{health:'failing'}))
+ show()
+ await screen.findByRole('region',{name:'Latest check'})
+ expect(within(checks()).getByText('Last check failed')).toBeInTheDocument()
+ expect(within(checks()).getByText('Failed')).toBeInTheDocument()
+ expect(within(checks()).getByText(/Last successful check:/)).toBeInTheDocument()
+ cleanup()
+
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({last_outcome:'new_items',last_new_items:3,last_checked_at:'2026-10-30T01:10:00Z'}))
+ show()
+ await screen.findByRole('region',{name:'Latest check'})
+ expect(within(checks()).getByText('3 new in the last check')).toBeInTheDocument()
+ cleanup()
+
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(channelTopic({last_outcome:'never',last_new_items:null,last_checked_at:null,last_success_at:null}))
+ show()
+ await screen.findByRole('region',{name:'Latest check'})
+ expect(within(checks()).getByText('No check by its Source has finished yet.')).toBeInTheDocument()
+ expect(within(checks()).queryByText('Succeeded')).not.toBeInTheDocument()
+ cleanup()
+
+ // A topic a confirmed plan now runs is an ordinary topic again: its own audits and feedback.
+ const plan=detail()
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(plan)
+ show()
+ await screen.findByRole('heading',{name:'Follow robotics'})
+ expect(screen.getByRole('region',{name:'Recent checks'})).toBeInTheDocument()
+ expect(screen.getByRole('textbox',{name:'Exclude a word'})).toBeInTheDocument()
+ expect(screen.queryByRole('link',{name:'Change in Source settings'})).not.toBeInTheDocument()
 })

@@ -1,4 +1,5 @@
 import type React from 'react'
+import { useAppTranslation } from '../../../i18n'
 import type { ConversationExecutionSummary, RoomConversation as RoomConversationRecord } from '../../../types/api'
 import { ConversationSurface } from '../../conversation/ConversationSurface'
 import { ConversationExecutionPreflight } from '../../conversation/ConversationExecutionPreflight'
@@ -38,6 +39,7 @@ export interface ProjectSidecarConversationProps {
 }
 
 export default function ProjectSidecarConversation(props: ProjectSidecarConversationProps) {
+  const { t } = useAppTranslation()
   const { executionSummary } = props
   return (
     <ConversationSurface
@@ -76,7 +78,7 @@ export default function ProjectSidecarConversation(props: ProjectSidecarConversa
       focusRefs={props.focusRefs}
       onConversationUpdated={props.onConversationUpdated}
       onReadError={props.onReadError}
-      emptyHint="Ask the Agent about what you are looking at — it already knows which Task that is."
+      emptyHint={t('collab_ui.sidecar.empty')}
     />
   )
 }

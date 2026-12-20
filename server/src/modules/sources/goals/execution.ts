@@ -3,6 +3,7 @@ import {preflightGoalSource} from './preflight.js';
 import {queueNativeSearch} from './nativeSearch.js';
 import {trustedSearchMetadataOrigins} from './validation.js';
 import {goalResponseDiagnostic} from './diagnostics.js';
+import {requireApprovedRecipe} from './recipeApproval.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -29,6 +30,7 @@ export class SourceGoalExecutor implements GoalExecutionPort {
   if(spec.implementation.kind==='agent_search'){signal.throwIfAborted();if(offlineFixture||inspectOnly)throw new Error('source_native_inspect_refused');return queueNativeSearch(this.db,this.config,identity,g,spec,cursor);}
   const c=await preflightGoalSource(this.db,this.config,identity,g,spec);if(g.execution_authority && goalSourceFingerprint(c)!==g.execution_authority)throw new Error('source_authority_revoked');const settings=await new PgCustomSourceHandlerRepository(this.db,this.config).getEffectiveSettings(identity);
   if(!settings.runner.runner_enabled)throw new Error('source_runner_disabled');
+  if(spec.implementation.kind==='recipe')await requireApprovedRecipe(this.db,c.id,spec.implementation.recipe);
   const version=await this.db.query(`SELECT policy_envelope_json FROM source_recipe_versions WHERE id=$1 AND source_connection_id=$2 AND status='active' UNION ALL SELECT policy_envelope_json FROM source_handler_versions WHERE id=$3 AND source_connection_id=$2 AND status='active'`,[c.active_recipe_version_id,c.id,c.active_handler_version_id]);
   const connector=sourceConnectorRegistry.get(c.connector_key);
   if(c.connector_key==='brave_web_search_api'&&!c.credential_id)throw new Error('source_credential_unavailable');
@@ -57,6 +59,7 @@ export class SourceGoalExecutor implements GoalExecutionPort {
    if(['paused','deleted'].includes(current.status))throw new Error('source_authority_revoked');
    const live=await preflightGoalSource(this.db,this.config,identity,{...current,execution_search_path:g.execution_search_path},spec);
    if(goalSourceFingerprint(live)!==goalSourceFingerprint(c))throw new Error('source_authority_revoked');
+   if(spec.implementation.kind==='recipe')await requireApprovedRecipe(this.db,c.id,spec.implementation.recipe);
   };
   const broker=createSourceRequestBroker(this.db,{
    scopeId:`goal:${g.id}:${c.id}:${g.revision}`,quotaGroup:sourceQuotaGroup(`${c.owner_user_id}:${c.provider_connector_id}`,'account'),

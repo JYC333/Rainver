@@ -87,6 +87,26 @@ afterEach(async () => {
   __setAuthIdentityForTests(null);
   await app?.close();
 });
+
+it('receipts exact ordinary child revisions without identifying independently owned Project roots', async () => {
+  const identity = { spaceId: space, userId: owner };
+  const parent = await repo.createNoteCollection(identity, { name: 'Parent' });
+  const child = await repo.createNoteCollection(identity, { name: 'Child', parent_id: parent.id });
+  const projectRoot = await repo.ensureProjectNotesCollection(identity, project);
+  await db.pool.query('UPDATE note_collections SET parent_id=$1 WHERE id=$2', [parent.id, projectRoot.id]);
+  const input = { collection_id: parent.id, expect_updated_at: parent.updated_at };
+  const key = randomUUID();
+  const deleted = await call('knowledge.collection.delete', input, key);
+  expect(deleted.statusCode, deleted.body).toBe(200);
+  const folders = await repo.listNoteCollections(identity);
+  const movedChild = folders.find(row => row.id === child.id)!;
+  expect(movedChild.parent_id).toBeNull();
+  expect(folders.find(row => row.id === projectRoot.id)?.parent_id).toBeNull();
+  expect(deleted.json().data.reparented).toEqual([{ id: child.id, before: child.updated_at, after: movedChild.updated_at }]);
+  expect(movedChild.updated_at).not.toBe(child.updated_at);
+  expect((await call('knowledge.collection.delete', input, key)).json()).toEqual(deleted.json());
+});
+
 it('creates roots in Personal, Project drafts shared, and existing parent children in request Space; cross-transport replay has no body', async () => {
   for (const body of [{
     title: 'Root',
@@ -684,4 +704,25 @@ it('preserves the canonical collection same-parent ordering permission without g
   const reparent = await call('knowledge.note.tree.reorder', {kind: 'collections', updates: [{id: child.id, parent_id: sibling.id, sort_order: 14}]});
   expect(reparent.statusCode, reparent.body).toBe(404);
   expect((await db.pool.query('SELECT parent_id,sort_order FROM note_collections WHERE id=$1', [child.id])).rows).toEqual([{parent_id: owning.id, sort_order: 13}]);
+});
+
+it('fences offline folder writes with the displayed timestamp and replays the original receipt', async () => {
+  __setAuthIdentityForTests({ spaceId: personal, userId: owner });
+  const created = await call('knowledge.collection.create', { name: 'Folder revision' });
+  expect(created.statusCode, created.body).toBe(201);
+  const first = created.json().data;
+  expect(first.updated_at).toBeTruthy();
+  const key = randomUUID();
+  const rename = { collection_id: first.id, changes: { name: 'Another device' }, expect_updated_at: first.updated_at };
+  const applied = await call('knowledge.collection.update', rename, key);
+  expect(applied.statusCode, applied.body).toBe(200);
+  const newer = applied.json().data;
+  expect(newer.updated_at).not.toBe(first.updated_at);
+  const stale = { ...rename, changes: { name: 'Stale edit' } };
+  expect((await call('knowledge.collection.update', stale)).statusCode).toBe(409);
+  expect((await call('knowledge.collection.delete', { collection_id: first.id, expect_updated_at: first.updated_at })).statusCode).toBe(409);
+  expect((await call('knowledge.collection.update', rename, key)).json().data).toEqual(newer);
+  expect((await repo.listNoteCollections({ spaceId: personal, userId: owner })).find(row => row.id === first.id)?.name)
+    .toBe('Another device');
+  expect((await call('knowledge.collection.delete', { collection_id: first.id, expect_updated_at: newer.updated_at })).statusCode).toBe(200);
 });

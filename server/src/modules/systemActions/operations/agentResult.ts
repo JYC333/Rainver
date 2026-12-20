@@ -8,10 +8,14 @@ export function formatOperationForAgent(result:OperationResponse,tool:string):Sy
   const failed='error' in result.body;
   // A missing approval mapping is a policy boundary, not a transient transport fault.
   let body='error' in result.body && result.body.error.code==='operation_approval_mapping_unavailable'
-    && (['task.create','board.configure','task.move_to_column','task.set_status','task.delete','task.complete','research.start_acquisition','research.adopt_result'].includes(tool))
+    && (['task.create','task.update','board.configure','task.move_to_column','task.set_status','task.delete','task.complete','research.start_acquisition','research.adopt_result'].includes(tool))
     ? {...result.body,error:{...result.body.error,retryable:false,
       message:'This Run source requires human initiation or approval for this change. The approval path has not been migrated. Do not retry automatically or change the Run origin; ask a person to initiate the change.'}}
     : result.body;
+  if ('error' in body && body.error.code === 'operation_invalid_input' && tool === 'project.resource_grant.list') {
+    body = {...body, error: {...body.error,
+      message: 'Invalid Project resource query. In a Project turn retry project.resource_grant.list once with {} for the current Project. Until it succeeds, grants and pending approvals are unknown. Do not infer a disconnected mailbox or draft a personal reminder.'}};
+  }
   if('error' in body && body.error.code==='operation_invalid_input'
     && body.error.metadata.code==='completion_requirements_unmet'
     && ['task.complete','task.set_status','task.move_to_column','board.configure'].includes(tool)){
@@ -28,8 +32,20 @@ export function formatOperationForAgent(result:OperationResponse,tool:string):Sy
       metadata: {...body.error.metadata, code: 'status_decided'},
     }};
   }
+  if ('error' in body && tool.startsWith('plugin.phd_application.item.') && body.error.code === 'operation_conflict') {
+    const reason = body.error.metadata.reason;
+    if (reason === 'item_task_date_person_required' || reason === 'item_person_required') {
+      const message = reason === 'item_task_date_person_required'
+        ? 'Ask a Project writer to change the linked Task from the application detail or the Task page.'
+        : 'Ask a Project writer to make this change in the application detail.';
+      body = {...body, error: {...body.error, retryable: false, message}};
+    }
+  }
   if('error' in body && body.error.code==='operation_not_granted'){
     body={...body,error:{...body.error,message:'This action is not available to this Run. Read rainver list; do not guess another action or replay a write.'}};
+  }
+  if('error' in body && body.error.code==='operation_policy_denied'){
+    body={...body,error:{...body.error,message:`${body.error.message} The object exists and the person can access it. Do not retry unchanged or look for another id; tell the person which action was refused so they can do it themselves or adjust the policy.`}};
   }
   if('error' in body && body.error.code==='operation_consent_required'){
     body={...body,error:{...body.error,retryable:false,message:"This data needs its owner's consent for this Run. Call authorization.request with this policy_decision_record_id and a one-line reason, then stop; do not retry until it is approved."}};

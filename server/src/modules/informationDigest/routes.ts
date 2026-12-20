@@ -33,6 +33,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       try {
         return reply.send(await new ReadingService(dbPool(context.config)).list(
           identity, parseBody(ReadingQuerySchema, query(request)), params(request).projectId,
+          // The signed-in person's own page: their private Project links are theirs to see.
+          { privateLinks: true },
         ));
       } catch (error) { return sendRouteError(reply, error); }
     });

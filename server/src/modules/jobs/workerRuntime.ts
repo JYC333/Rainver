@@ -1,3 +1,5 @@
+import { registerInformationAlertDispatch } from "../informationCenter/alerts/dispatch.js";
+import { registerPersonalRelease } from "../agents/personalConversationQueue.js";
 import { DEVELOPMENT_VERIFICATION_JOB } from "@rainver/protocol";
 import { registerProjectNotificationDelivery } from "../notifications/projectDelivery.js";
 import {registerResearchEvaluationJob} from '../research/evaluationJob.js';
@@ -131,6 +133,7 @@ export function buildJobHandlerRegistry(
 ): JobHandlerRegistry {
   const registry = new JobHandlerRegistry();
   registerProjectNotificationDelivery(registry, config);
+  registerInformationAlertDispatch(registry, config);
   registerSourceGoalJob(registry,config);
   registerGmailMailboxSyncJob(registry,config);
   registerProjectReadingJobs(registry,config);
@@ -174,6 +177,7 @@ export function buildJobHandlerRegistry(
   registerRoomDelegationCompletionRetryHandler(registry, config);
   registerRoomDiscussionAdvanceRetryHandler(registry, config);
   registerRoomQueuedMessageReleaseHandler(registry, config);
+  registerPersonalRelease(registry, config);
   registerRoomAgentWorkspaceRestoreHandler(registry, config);
   registerRunLiveInputDeliveryHandler(registry, config);
   registerAgentGroupResumeWakeHandler(registry, config);

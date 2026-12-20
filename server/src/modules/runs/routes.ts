@@ -11,7 +11,7 @@ import { bodyWithheld } from "../access/contentAccessTypes.js";
 import { authorizeRunCommand } from "./runCommandAuthority.js";
 import type { RunOrchestrationService } from "./orchestrationService.js";
 import { buildRunOrchestration } from "./orchestrationFactory.js";
-import { InvocationSnapshotService } from "../runtimeContext/index.js";
+import { readAuthorizedRunTraceBundle } from "../runtimeContext/index.js";
 import { loadRunTurn } from "./turnReadModel.js";
 import { liveInputChannel } from "./liveInput.js";
 import { liveInputDeliveryState } from "./liveInputService.js";
@@ -211,22 +211,29 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const result = await visibleRun(context, request, reply);
     if (!result) return reply;
     const { repository, run, identity } = result;
-    const [steps, events, artifacts, proposals, children, invocationSnapshots, finalization] = await Promise.all([
+    const [rawSteps, rawEvents, artifacts, proposals, children, finalization] = await Promise.all([
       repository.listRunSteps(run.space_id, run.id),
       repository.listRunEvents(run.space_id, run.id),
       traceArtifacts(context, run, identity.userId),
       repository.listProposalSummaries(run.space_id, run.id, identity.userId),
       repository.listChildRuns(run.space_id, run.id, identity.userId),
-      new InvocationSnapshotService(dbPool(context.config))
-        .listSafeForInvocation(run.space_id, run.id),
       repository.getLatestRunFinalization(run.space_id, run.id),
     ]);
+    const { steps, events, invocationSnapshots, contextTrace } = await readAuthorizedRunTraceBundle(
+      dbPool(context.config), identity, run, {
+        steps: rawSteps,
+        events: rawEvents,
+        visibleArtifactIds: new Set(artifacts.map((item) => String(item.id))),
+        visibleProposalIds: new Set(proposals.map((item) => item.id)),
+      },
+    );
     return reply.send({
       run: await runToOutWithProvider(repository, run),
       agent: null,
       agent_version: null,
       model_provider: null,
       invocation_snapshots: invocationSnapshots,
+      context_trace: contextTrace,
       steps: steps.map((step) => runStepToOut(step, run.effective_access_level)),
       events: events.map((event) => runEventToOut(event, run.effective_access_level)),
       artifacts,

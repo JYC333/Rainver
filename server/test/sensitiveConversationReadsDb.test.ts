@@ -14,7 +14,6 @@ import {
 
 const UNRESOLVED_PLUGIN_READ = { plugin_id: UNRESOLVED_SENSITIVE_READ.pluginId, data_class: "sensitive", owner_user_id: null };
 import { PgRunRepository } from "../src/modules/runs/repository.js";
-import { sensitiveTaintEgressContext } from "../src/modules/plugins/egress.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { RoomService } from "../src/modules/rooms/service.js";
 import { purgeExpiredRoomConversations } from "../src/modules/rooms/conversationTrash.js";
@@ -345,9 +344,7 @@ describe("sensitiveConversationReads", () => {
 });
 
 describe("one malformed-taint rule for the current Run and its conversation", () => {
-  const outward = { id: "task.create", side_effects: "durable" } as const;
-
-  it("keeps outward-write, Memory and merge protection for any unparsable top-level taint, and leaves a Run with none untainted", async () => {
+  it("keeps Memory, audience and merge protection for any unparsable top-level taint, and leaves a Run with none untainted", async () => {
     for (const stored of ["null", "[]", "\"core:gmail\"", "7", JSON.stringify({ schema_version: 2, narrowest_visibility: "private" }),
       JSON.stringify({ schema_version: 1, narrowest_visibility: "public", plugin_reads: [] })]) {
       const session = await conversation();
@@ -357,7 +354,6 @@ describe("one malformed-taint rule for the current Run and its conversation", ()
       expect(current?.narrowest_visibility, stored).toBe("private");
       expect(hasSensitivePluginRead(current), stored).toBe(true);
       expect(hasProjectBoundRead(current, ["core:gmail"]), stored).toBe(true);
-      expect((await sensitiveTaintEgressContext(db.pool, space, id, outward)).sensitive_plugin_read_taint, stored).toBe(true);
       // The conversation aggregate answers the same Run as incomplete, so a later Run inherits an unknown-owner read.
       const found = await sensitiveConversationReads(db.pool, space, session);
       expect(found.complete, stored).toBe(false);
@@ -375,7 +371,6 @@ describe("one malformed-taint rule for the current Run and its conversation", ()
     const plain = await run(clean, owner, []);
     await db.pool.query(`UPDATE runs SET has_context_taint=false, context_taint_json=NULL WHERE id=$1`, [plain]);
     expect(await readRunContextTaint(db.pool, space, plain)).toBeNull();
-    expect((await sensitiveTaintEgressContext(db.pool, space, plain, outward)).sensitive_plugin_read_taint).toBe(false);
     expect(await sensitiveConversationReads(db.pool, space, clean)).toEqual({ reads: [], complete: true });
     await persistRunContextTaint(db.pool, { runId: plain, spaceId: space, instructingUserId: owner, runVisibility: "space_shared", items: [] });
     expect((await db.pool.query(`SELECT has_context_taint FROM runs WHERE id=$1`, [plain])).rows[0].has_context_taint).toBe(false);
@@ -610,7 +605,7 @@ describe("Room references out of a conversation", () => {
     const [, said] = await seedConversationMessages(db.pool, { space, session: malformed, messages: [broken, { id: randomUUID(), role: "user", content: "Anything.", userId: owner }] });
     expect(await sensitiveConversationReads(db.pool, space, malformed)).toEqual({ reads: [], complete: true });
     expect(await conversationSourceFacts(db.pool, space, malformed)).toMatchObject({ complete: false });
-    // A new Run there inherits an unknown-owner read, so outward writes stay refused.
+    // A new Run there inherits an unknown-owner read.
     expect((await conversationInheritance(db.pool, space, malformed)).reads).toEqual([UNRESOLVED_SENSITIVE_READ]);
     // And it is not copied on.
     const target = await conversation();
@@ -663,11 +658,9 @@ describe("Room references out of a conversation", () => {
       expect(await sensitiveConversationReads(db.pool, space, session), session).toEqual({ reads: [], complete: true });
       expect(await conversationSourceFacts(db.pool, space, session), session).toMatchObject({ complete: false });
       expect((await conversationInheritance(db.pool, space, session)).reads, session).toEqual([UNRESOLVED_SENSITIVE_READ]);
-      // A later Run there inherits an unknown-owner read, so Gmail-derived Project writes stay refused.
+      // A later Run there inherits an unknown-owner read.
       const joined = await later(session);
       expect((await readRunContextTaint(db.pool, space, joined))?.plugin_reads, session).toEqual([UNRESOLVED_PLUGIN_READ]);
-      expect(await sensitiveTaintEgressContext(db.pool, space, joined, { id: "task.create", side_effects: "durable" }), session)
-        .toEqual({ sensitive_plugin_read_taint: true, outward_action: true });
     }
     // An old reads list is answered by the source too: purged, it is incomplete as well.
     const oldReads = await conversation();

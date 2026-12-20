@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ApiRequestError } from '../../api/transport'
 import { clearTabResidue } from '../../lib/sessionResidue'
+import type { WorkflowExecutionSummary } from '../../types/api'
 import userEvent from '@testing-library/user-event'
 
 const { automationsApiMock, agentsApiMock, evolutionApiMock, projectsApiMock } = vi.hoisted(() => ({
@@ -125,7 +126,11 @@ describe('AutomationsPage', () => {
     }), expect.any(String), { spaceId: 'space-1' }))
   })
 
-  it('keeps a workflow root-run link inside the current Space', async () => {
+  it.each([
+    { status: 'running', pendingCount: 1 },
+    { status: 'failed', pendingCount: 0 },
+    { status: 'cancelled', pendingCount: 1 },
+  ])('shows pending nodes and a Space-scoped source-work link for a $status execution', async ({ status, pendingCount }) => {
     automationsApiMock.list.mockResolvedValue([{
       id: 'automation-1',
       space_id: 'space-1',
@@ -148,15 +153,17 @@ describe('AutomationsPage', () => {
       workflow_execution_id: 'exec-1',
       automation_id: 'automation-1',
       workflow_version_id: 'version-1',
-      status: 'completed',
+      status,
       trigger_type: 'manual',
       root_run_id: 'run-99',
+      input_json: {},
+      resolution_trace_json: ['explicit_override:version-1'],
       created_at: '2026-09-01T00:00:00.000Z',
-      updated_at: '2026-09-01T00:00:00.000Z',
+      started_at: '2026-09-01T00:00:00.000Z',
+      ended_at: status === 'running' ? null : '2026-09-01T00:01:00.000Z',
       node_count: 2,
-      completed_node_count: 2,
-      waiting_node_count: 0,
-    }])
+      pending_node_count: pendingCount,
+    } satisfies WorkflowExecutionSummary])
     agentsApiMock.list.mockResolvedValue([{ id: 'agent-1', name: 'Agent One' }])
     projectsApiMock.list.mockResolvedValue({ items: [] })
     evolutionApiMock.assets.mockResolvedValue([])
@@ -167,8 +174,10 @@ describe('AutomationsPage', () => {
       </MemoryRouter>,
     )
 
-    const link = await screen.findByRole('link', { name: 'root run' })
+    const link = await screen.findByRole('link', { name: 'View source work' })
     expect(link).toHaveAttribute('href', '/spaces/space-1/runs/run-99')
+    expect(screen.getByText(`${pendingCount} of 2 nodes pending`)).toBeVisible()
+    expect(screen.getByText(status)).toBeVisible()
   })
 
   it('runs an automation on its own configured prompt, not one this person supplied', async () => {
@@ -333,9 +342,10 @@ describe('automation card actions', () => {
   })
 
   it.each([
+    // A Project Agent task or Workflow is managed by every Project writer; other targets stay their owner's.
     ['member', 'agent_run', false, true],
-    ['member', 'workflow', false, false],
-    ['member', 'workflow', true, false],
+    ['member', 'workflow', false, true],
+    ['member', 'workflow', true, true],
     ['member', 'information_digest', false, false],
     ['member', 'information_digest', true, true],
     ['admin', 'workflow', false, true],
@@ -345,7 +355,36 @@ describe('automation card actions', () => {
     openCard({ owner_user_id: own ? 'user-1' : 'other', project_id: 'project', config_json: { target_type: target } })
     await screen.findByText(row.name)
     expect(!!screen.queryByRole('button', { name: 'Run now' })).toBe(allowed)
-    expect(!!screen.queryByRole('button', { name: 'Pause' })).toBe((own && allowed) || role !== 'member')
+    expect(!!screen.queryByRole('button', { name: 'Pause' })).toBe(allowed)
+  })
+
+  it('shows a shared Project automation as read-only to a person who does not manage it, and who it runs as', async () => {
+    openCard({
+      owner_user_id: 'other', created_by_user_id: 'other', project_id: 'project', trigger_type: 'schedule',
+      manager_user_ids: ['other'], current_user_can_manage: false,
+      config_json: { target_type: 'agent_run', prompt: 'Shared', schedule: { kind: 'calendar', times: ['09:00'], timezone: 'UTC' } },
+    })
+    await screen.findByText(row.name)
+    const collaboration = screen.getByTestId('automation-collaboration')
+    expect(collaboration).toHaveTextContent('Managed by 1 chosen Project members')
+    expect(collaboration).toHaveTextContent('Created by another member')
+    expect(collaboration).toHaveTextContent("Scheduled runs use another member's access.")
+    expect(collaboration).toHaveTextContent('You can view this Project automation.')
+    for (const name of ['Run now', 'Pause', 'Resume', 'Archive']) {
+      expect(screen.queryByRole('button', { name })).toBeNull()
+    }
+  })
+
+  it('lets a Project writer manage a shared automation another member created', async () => {
+    openCard({
+      owner_user_id: 'other', created_by_user_id: 'other', project_id: 'project', current_user_can_manage: true,
+      config_json: { target_type: 'agent_run', prompt: 'Shared' },
+    })
+    await screen.findByText(row.name)
+    expect(screen.getByTestId('automation-collaboration')).toHaveTextContent('Every Project writer can manage it')
+    for (const name of ['Run now', 'Pause', 'Archive']) {
+      expect(screen.getByRole('button', { name })).toBeEnabled()
+    }
   })
 
   it.each([
@@ -414,14 +453,16 @@ describe('automation card actions', () => {
     expect(screen.queryByRole('combobox', { name: 'Project binding' })).toBeNull()
   })
 
-  it.each(['active', 'paused'])('shows a Space admin’s own %s operations-only row without promising writes', async status => {
+  it.each(['active', 'paused'])('offers a Space admin only the stop controls on their own %s operations-only row', async status => {
     spaceRole = 'admin'
     openCard({ status, access: 'ops', name: null, project_id: 'project' })
     expect(await screen.findByText('Your automation')).toBeVisible()
     expect(screen.getByText('Automation details are restricted.')).toBeVisible()
-    expect(screen.queryByText(/you can pause or archive/i)).toBeNull()
     expect(screen.queryByText("Another member's automation")).toBeNull()
-    for (const name of ['Run now', 'Pause', 'Resume', 'Archive']) {
+    // Without Project read access they no longer manage it: they may stop it, never run, resume or rebind it.
+    expect(!!screen.queryByRole('button', { name: 'Pause' })).toBe(status === 'active')
+    expect(screen.getByRole('button', { name: 'Archive' })).toBeEnabled()
+    for (const name of ['Run now', 'Resume']) {
       expect(screen.queryByRole('button', { name })).toBeNull()
     }
     expect(screen.queryByRole('combobox', { name: 'Project binding' })).toBeNull()

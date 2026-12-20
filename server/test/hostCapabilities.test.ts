@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { hostInstallationAuthMethods, hostInstallationCliLoginAvailable, hostInstallationOptions, normalizeHostCapabilities } from '../src/modules/hosts/capabilities.js'
+import { serverOpenCodeProvisioningStatus } from '../src/modules/hosts/serverOpenCodeProvisioner.js'
 
 describe('host capability normalization', () => {
   it.each(['linux', 'darwin'] as const)('preserves the actual %s daemon workspace offer for conversation admission', async platform => {
@@ -59,6 +60,24 @@ describe('host capability normalization', () => {
       runtimes: ['codex'], versions: { codex: '1.0' },
       options: { codex: { models: [], current_model: 'old' } },
     }).installations).toEqual({})
+  })
+
+  it('keeps the marker of a login no Agent session can use, and only a literal true', () => {
+    const report = (login_unshareable: unknown) => normalizeHostCapabilities({
+      runtimes: [], versions: {}, installations: { opencode: [{ id: 'own', version: '2.5.1', logged_in: null, options: null, login_unshareable }] },
+    }).installations.opencode![0]!
+    expect(report(true)).toMatchObject({ logged_in: null, login_unshareable: true })
+    expect(report('yes')).not.toHaveProperty('login_unshareable')
+    expect(report(undefined)).not.toHaveProperty('login_unshareable')
+  })
+
+  it.each([['2.5.1', true], ['1.18.31', undefined]] as const)('reports on the Server Runtime status whether %s keeps its account from Agents', (version, login_unshareable) => {
+    const status = serverOpenCodeProvisioningStatus('host-1', {
+      state: 'ready', desired_version: version, installed_version: version, error: null, attempts: 1,
+    } as Parameters<typeof serverOpenCodeProvisioningStatus>[1], {
+      runtimes: [], versions: {}, installations: { opencode: [{ id: `managed:${version}`, version, logged_in: null, options: null, login_unshareable }] },
+    })
+    expect(status.native_account.login_unshareable).toBe(login_unshareable)
   })
 
   it('preserves ACP authentication methods and the separate managed CLI fallback', () => {

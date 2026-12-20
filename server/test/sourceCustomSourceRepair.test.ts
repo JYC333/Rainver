@@ -171,7 +171,8 @@ describe("CustomSourceRepairService.repairHandler commit barrier", () => {
     const admin=await adminSession(db.pool,config!,SPACE_A),holder=await db.pool.connect();let done=false,disabled=false;
     let repairing:ReturnType<CustomSourceRepairService['repairHandler']>|undefined,disabling:ReturnType<typeof admin.disable>|undefined;
     try{
-      await holder.query('BEGIN');await holder.query('LOCK TABLE scheduler_tasks IN SHARE MODE');
+      await holder.query('BEGIN');// Barrier late in the repair transaction (the activated Channel's row write), after the users lock.
+      await holder.query('LOCK TABLE source_channels IN SHARE MODE');
       const pid=Number((await holder.query('SELECT pg_backend_pid() pid')).rows[0].pid);
       repairing=repairService!.repairHandler(IDENTITY,connectionId,{fixture_html:FIXTURE_HTML}).finally(()=>{done=true;});
       await waitForBlockedBy(db.pool,pid,{settled:()=>done});expect(done).toBe(false);

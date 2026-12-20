@@ -5,6 +5,9 @@ import {prepareThemeOriginals} from './themePreparation.js';
 import {latestBusinessTime,validBusinessTime,safeBusinessCursor} from './watermark.js';
 import {preflightGoalSource} from './preflight.js';
 import {associateGoalItems} from './goalItems.js';
+import {retainCollectedItems,retainSafely} from '../../informationCenter/library/intake.js';
+import {queueCollectionAlertsSafely} from '../../informationCenter/alerts/queue.js';
+import {queueGoalFollowUpExtraction} from './followUpExtraction.js';
 import {applyTopicJudgment} from './topicJudgment.js';
 import {BASELINE_MAX_PAGES,upstreamContinuation,canEnrichGoalItem} from './selection.js';
 import {trustedSearchMetadataOrigins} from './validation.js';
@@ -55,6 +58,10 @@ export async function materializeGoalBatch(db:Pool,config:ServerConfig,g:GoalRow
   // belong to this goal's result; record membership for both in this transaction.
   const keep=new Set(output.items.map(i=>i.external_id)),keepUris=new Set(output.items.map(i=>i.source_uri));
   const memberIds:string[]=[...new Set<string>([...result.itemIds,...(run.memberItemIds??[]),...known.rows.filter(r=>keep.has(r.source_external_id)||r.source_uri!=null&&keepUris.has(r.source_uri)).map(r=>r.id)])];const insertedIds=await associateGoalItems(tx,{spaceId:g.space_id,goalId:g.id,versionId:goal.active_version_id!,bindingId:b.id,connectionId:live.id,goalRunId:runId,itemIds:memberIds});
+  // The Source's capture policy queues the body extraction, as a Channel scan does (followUpExtraction.ts).
+  await queueGoalFollowUpExtraction(tx,g,b,live.id,runId,memberIds);
+  // The owner's Information Library keeps public originals of personal follows; it never fails this collection.
+  await retainSafely(tx,t=>retainCollectedItems(t,{spaceId:g.space_id,itemIds:memberIds}));
   // Topic delivery and judgment are recorded with the membership, items and
   // cursor in this transaction; the binding's pre-update state defines baseline.
   // The first-collection window stays open across bounded batches until its
@@ -64,6 +71,9 @@ export async function materializeGoalBatch(db:Pool,config:ServerConfig,g:GoalRow
   const baseline=history||(windowState==='open'||windowState===undefined&&!b.last_success_at);
   const deliveredChanges=await applyTopicJudgment(tx,{spaceId:g.space_id,goalId:g.id,goalRunId:runId,bindingId:b.id,versionId:goal.active_version_id!,insertedIds,memberIds,baseline,previousWatermark:typeof b.cursor_json.watermark==='string'?b.cursor_json.watermark:null,includes:g.intent_json.includes??[],rules:(goal as {follow_json?:{rules?:{excluded_origins?:string[];excluded_terms?:string[]}}|null}).follow_json?.rules,signals:run.topicSignals});
   const newItems=insertedIds.length;
+  // Information Center alerts (explicit rules first, then proactive urgency) are queued with this collection; never
+  // for a backfill/history read or the first-collection baseline, and never failing the collection (alerts/queue.ts).
+  if(!history&&!baseline)await queueCollectionAlertsSafely(tx,{spaceId:g.space_id,goalId:g.id,goalRunId:runId,insertedIds,signals:run.topicSignals});
   // One private, clearable pointer per Following, never one notice per Run/item.
   // Replays and unchanged checks do not re-surface a handled notification.
   if(!history&&(newItems>0||deliveredChanges>0))await new OperationalAlertService(tx).emit({

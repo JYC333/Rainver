@@ -21,7 +21,7 @@ afterEach(async () => {
  * `maintenance-pending` and stop on exit 10; only `start.sh --maintenance`,
  * which stops the old Server first, passes `--allow-maintenance`.
  */
-describe("crossing migration 0024 from a running release", () => {
+describe("crossing maintenance migrations from the release before 0024", () => {
   it("is refused to the default update and applied only by the offline path", async (ctx) => {
     if (!db.available) return ctx.skip();
     root = mkdtempSync(join(tmpdir(), "rainver-0024-"));
@@ -34,9 +34,9 @@ describe("crossing migration 0024 from a running release", () => {
 
     const rows = await status(db.pool, chainDir);
     expect(pendingMaintenance(rows).map((row) => `${row.version}_${row.name}`))
-      .toEqual(["0024_research_assistant_and_workspace_workflows"]);
+      .toEqual(["0024_research_assistant_and_workspace_workflows", "0025_information_notes_and_automation"]);
 
-    // `start.sh --maintenance` then applies it (migrate.sh --allow-maintenance runs `up`).
+    // `start.sh --maintenance` then applies them (migrate.sh --allow-maintenance runs `up`).
     await migrate(db.pool, chainDir);
     expect(pendingMaintenance(await status(db.pool, chainDir))).toEqual([]);
   }, 120_000);

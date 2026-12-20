@@ -65,7 +65,7 @@ function DeltaOverview({ brief, generating, onRegenerate }: {
               )}
               {content.gap_changes.length > 0 && (
                 <section>
-                  <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-amber-600">
+                  <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-warning">
                     <CircleDot className="size-3" />Gap changes
                   </p>
                   {content.gap_changes.map(item => (
@@ -78,7 +78,7 @@ function DeltaOverview({ brief, generating, onRegenerate }: {
               )}
               {content.reinforced_positions.length > 0 && (
                 <section>
-                  <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-emerald-600">
+                  <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-success">
                     <CheckCircle2 className="size-3" />Reinforced
                   </p>
                   {content.reinforced_positions.map(item => (
@@ -287,7 +287,7 @@ function CandidateCard({ candidate, threads, otherCandidates, onDecide, onOpenTh
             ))}
           </div>
         )
-        : <p className="mt-2 text-xs text-amber-600">No concrete position change was proposed, so this cannot be accepted as-is.</p>}
+        : <p className="mt-2 text-xs text-warning">No concrete position change was proposed, so this cannot be accepted as-is.</p>}
 
       {signals && signals.length > 0 && (
         <div className="mt-2 space-y-0.5">

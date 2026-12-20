@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {AgentRuntimeProfileCreateBodySchema,AgentRuntimeProfileUpdateBodySchema,SpaceAgentRuntimeDefaultWriteSchema} from './agents.js';
+import {AgentInitialRuntimeSchema,AgentRuntimeProfileCreateBodySchema,AgentRuntimeProfileUpdateBodySchema,SpaceAgentRuntimeDefaultWriteSchema} from './agents.js';
 import {ChatTurnAcceptedSchema,ChatTurnRequestSchema,ConversationRetryRequestSchema,ConversationRetryResponseSchema,ConversationSessionConfigSaveSchema} from './memorySessions.js';
 
 const id=z.string().trim().min(1).max(36);
@@ -38,15 +38,27 @@ const conversationSettings=ConversationSessionConfigSaveSchema.extend({
  ...agent,
  allow_quota_auto_continue:z.boolean().optional(),
 }).partial({runtime_profile_id:true,session_config:true}).strict().refine(body=>
- body.allow_quota_auto_continue===undefined
+ body.model_source!==undefined
+  ? body.runtime_profile_id!==undefined && body.session_config===undefined && body.adopt_backend===undefined && body.allow_quota_model_switch===undefined && body.allow_quota_auto_continue===undefined
+  : body.adopt_backend!==undefined
+  ? body.runtime_profile_id!==undefined && body.session_config===undefined && body.allow_quota_model_switch===undefined && body.allow_quota_auto_continue===undefined
+  : body.allow_quota_auto_continue===undefined
   ? body.runtime_profile_id!==undefined && body.session_config!==undefined
   : body.runtime_profile_id===undefined && body.session_config===undefined && body.allow_quota_model_switch===undefined,
- {message:'Save either runtime configuration or the conversation auto-continue preference'});
+ {message:'Save one of: runtime configuration, a confirmed backend switch, a confirmed model-source switch, or the conversation auto-continue preference'});
+
+/**
+ * `runtime`: the person's own choice. Otherwise the Space's default decides, and
+ * `expected_default_runtime` is the default they were shown: the creation is
+ * refused (409) when it changed or its runtime is not installed. Without either,
+ * as before, an Agent may be bound to a Server runtime still being installed.
+ */
+const initialRuntime={runtime:AgentInitialRuntimeSchema.optional(),expected_default_runtime:AgentInitialRuntimeSchema.optional()};
 
 export const AGENT_OPERATION_SCHEMAS={
- 'agent.create':{input:z.object({project_id:id.nullable().optional(),name:z.string(),role_instruction:text,capabilities_json:z.array(z.unknown()).nullable().optional(),tool_permissions_json:record,...definition}).strict(),output:AgentReceiptSchema},
- 'agent.role.instantiate':{input:z.object({role_id:z.string().trim().min(1).max(128),role_version_id:z.string().nullable().optional(),project_id:id.nullable().optional(),name:z.string().nullable().optional(),...definition}).strict(),output:AgentReceiptSchema},
- 'agent.update':{input:z.object({...agent,name:z.string().optional(),role_instruction:text,status:z.string().optional(),...definition}).strict(),output:AgentReceiptSchema.extend({created_version_id:id.optional()}).strict()},
+ 'agent.create':{input:z.object({project_id:id.nullable().optional(),name:z.string(),role_instruction:text,capabilities_json:z.array(z.unknown()).nullable().optional(),tool_permissions_json:record,...initialRuntime,...definition}).strict(),output:AgentReceiptSchema},
+ 'agent.role.instantiate':{input:z.object({role_id:z.string().trim().min(1).max(128),role_version_id:z.string().nullable().optional(),project_id:id.nullable().optional(),name:z.string().nullable().optional(),...initialRuntime,...definition}).strict(),output:AgentReceiptSchema},
+ 'agent.update':{input:z.object({...agent,note_grant:z.object({mode:z.enum(['off','read','write']),folder_id:id.nullable(),revision:z.number().int().nonnegative()}).strict().optional(),name:z.string().optional(),role_instruction:text,status:z.string().optional(),...definition}).strict(),output:AgentReceiptSchema.extend({created_version_id:id.optional()}).strict()},
  /** `expected_current_version_id`: the version this edit was built on, checked on the locked Agent row (409 when it moved). */
  'agent.config.update':{input:z.object({...agent,name:z.string().nullable().optional(),expected_current_version_id:id.optional(),system_resources:AgentSystemResourcesSchema.optional(),...definition}).strict(),output:AgentDefinitionReceiptSchema},
  'agent.version.restore':{input:z.object({...agent,version_id:id}).strict(),output:AgentDefinitionReceiptSchema.extend({version_id:id}).strict()},

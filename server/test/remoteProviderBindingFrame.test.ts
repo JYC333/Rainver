@@ -323,9 +323,11 @@ describe("remote provider binding frame", () => {
       claude_compatible_base_url: "https://api.minimaxi.com/anthropic",
       openai_compatible_base_url: "https://api.minimaxi.com/v1",
     };
-    for (const [providerType, npm, route, upstream] of [
-      ["minimax", "@ai-sdk/anthropic", "anthropic", urls.claude_compatible_base_url],
-      ["openai", "@ai-sdk/openai-compatible", "openai", urls.openai_compatible_base_url],
+    // An official MiniMax Anthropic URL selects OpenCode's built-in provider of its region (no `npm`);
+    // the same URLs recorded as another vendor keep the custom provider.
+    for (const [providerType, providerId, npm, route, upstream] of [
+      ["minimax", "minimax-cn", undefined, "anthropic", urls.claude_compatible_base_url],
+      ["openai", "rainver_provider", "@ai-sdk/openai-compatible", "openai", urls.openai_compatible_base_url],
     ] as const) {
       const leases = new ProviderProxyLeaseRegistry();
       const binding = await bind({
@@ -337,9 +339,10 @@ describe("remote provider binding frame", () => {
       try {
         const file = (binding.frame.files ?? []).find((entry) => entry.relative_path === "opencode.json");
         const document = JSON.parse(file!.contents) as Record<string, any>;
-        const provider = document.provider.rainver_provider;
+        const provider = document.provider[providerId];
         expect(provider.npm).toBe(npm);
-        expect(document.model).toBe("rainver_provider/MiniMax-M3");
+        expect(document.model).toBe(`${providerId}/MiniMax-M3`);
+        expect(binding.runtime_model).toBe(document.model);
         // The lease OpenCode is pointed at is one the proxy accepts on that
         // route, and it forwards to the upstream of the same protocol.
         const leaseId = new URL(provider.options.baseURL).pathname.split("/")[2]!;
@@ -349,6 +352,68 @@ describe("remote provider binding frame", () => {
       } finally {
         binding.revoke();
       }
+    }
+  });
+
+  it("runs an official MiniMax connection on OpenCode's built-in provider of the same region, through its own lease", async () => {
+    setProviderProxyBaseUrlForProcess("http://server:8021", null);
+    for (const [origin, providerId] of [["https://api.minimax.cn", "minimax-cn"], ["https://api.minimax.io", "minimax"]] as const) {
+      const leases = new ProviderProxyLeaseRegistry();
+      const upstream = `${origin}/anthropic`;
+      const binding = await bind({
+        runtimeKey: "opencode",
+        model: "MiniMax-M4",
+        provider: {
+          id: "prov-1", name: "Any display name", provider_type: "minimax",
+          claude_compatible_base_url: upstream, openai_compatible_base_url: `${origin}/v1`, available_models: ["MiniMax-M4", "MiniMax-M2.7"],
+        },
+        leaseRegistry: leases,
+      });
+      try {
+        const file = (binding.frame.files ?? []).find((entry) => entry.relative_path === "opencode.json");
+        const document = JSON.parse(file!.contents) as Record<string, any>;
+        // Config, ACP selection and the trial's attributed model all name the same thing.
+        expect(document.model).toBe(`${providerId}/MiniMax-M4`);
+        expect(binding.runtime_model).toBe(`${providerId}/MiniMax-M4`);
+        expect(binding.used_model).toBe("MiniMax-M4");
+        expect(document.enabled_providers).toEqual([providerId]);
+        expect(Object.keys(document.provider)).toEqual([providerId]);
+        const provider = document.provider[providerId];
+        expect(provider.npm).toBeUndefined();
+        // Only the lease: the upstream it forwards to is the connection's own URL of that region.
+        const leaseId = new URL(provider.options.baseURL).pathname.split("/")[2]!;
+        expect(provider.options.baseURL).toMatch(new RegExp(`/anthropic/${leaseId}/v1$`));
+        expect(leases.resolve(leaseId, provider.options.apiKey)).toMatchObject({ route: "anthropic", upstream_base_url: upstream });
+        expect(file!.contents).not.toContain(origin);
+      } finally {
+        binding.revoke();
+      }
+    }
+  });
+
+  it("accepts a conversation's choice saved under the built-in provider id, and keeps the connection's model list authoritative", async () => {
+    setProviderProxyBaseUrlForProcess("http://server:8021", null);
+    const provider = {
+      id: "prov-1", name: "MiniMax", provider_type: "minimax",
+      claude_compatible_base_url: "https://api.minimax.cn/anthropic", available_models: ["MiniMax-M4", "MiniMax-M2.7"],
+    };
+    const chosen = (value: string) => ({ session_id: "session-1", model_override_json: { acp_session_config: [{ id: "model", category: "model", value }] } });
+    for (const value of ["minimax-cn/MiniMax-M2.7", "rainver_provider/MiniMax-M2.7"]) {
+      const leases = new ProviderProxyLeaseRegistry();
+      const binding = await bind({ runtimeKey: "opencode", model: "MiniMax-M4", provider, leaseRegistry: leases, run: chosen(value) });
+      try {
+        expect(binding.used_model).toBe("MiniMax-M2.7");
+        expect(binding.runtime_model).toBe("minimax-cn/MiniMax-M2.7");
+      } finally {
+        binding.revoke();
+      }
+    }
+    // Another region's id, or a built-in catalog model this connection does not offer, is refused before a lease.
+    for (const value of ["minimax/MiniMax-M2.7", "minimax-cn/MiniMax-M3.1-Flash"]) {
+      const leases = new ProviderProxyLeaseRegistry();
+      await expect(bind({ runtimeKey: "opencode", model: "MiniMax-M4", provider, leaseRegistry: leases, run: chosen(value) }))
+        .rejects.toBeInstanceOf(RemoteProviderBindingError);
+      expect(leases.size()).toBe(0);
     }
   });
 

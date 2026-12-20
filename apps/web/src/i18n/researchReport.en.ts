@@ -1,7 +1,6 @@
 export const researchReportEn = {
   research_checkpoint: {
     usage: 'Processing usage',
-    runs: 'Agent runs: {{completed}} completed / {{total}} total',
     input_tokens: 'Input tokens: {{value}}',
     output_tokens: 'Output tokens: {{value}}',
     cost: 'Estimated cost: {{value}}',
@@ -24,9 +23,8 @@ export const researchReportEn = {
     awaiting_review_notice: 'This report is ready to read and awaiting idea review.',
     return_to_review: 'Return to idea review',
     advanced: 'Advanced',
-    synthesis_run: 'Synthesis run',
     export: '{{kind}} export',
-    run_integrity: 'Run integrity check',
+    run_integrity: 'Check integrity',
     checking_integrity: 'Checking…',
     integrity_done: 'Integrity check completed',
     contents: 'Contents',

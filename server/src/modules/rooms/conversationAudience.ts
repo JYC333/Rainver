@@ -15,9 +15,9 @@ import { roomAudience } from "./threadReferences.js";
  * is — and a member who leaves the Room loses a frozen conversation with the
  * Room, because every read ANDs the Room's own gate.
  *
- * Callers hold the Room lock (`FOR UPDATE` / `FOR NO KEY UPDATE`) that every
- * conversation creation and send takes, so no conversation or message can
- * slip between the snapshot and the membership change.
+ * Callers hold a Room writer lock (`FOR UPDATE` / `FOR NO KEY UPDATE`) that
+ * conflicts with creation and with ordinary sends (`FOR SHARE`), so no
+ * conversation or message can slip between the snapshot and membership change.
  */
 export async function freezeConversationAudiences(
   db: Queryable,

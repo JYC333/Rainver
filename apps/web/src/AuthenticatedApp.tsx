@@ -14,6 +14,8 @@ import { standaloneOperationPlugins } from './modules/plugins/manifestCatalog'
 // precache the Shell, the module registry, plugin manifests or their strings.
 
 const KeyboardShortcutsPage = lazy(() => import('./modules/settings/KeyboardShortcutsPage'))
+const NotesWorkbench = lazy(() => import('./modules/knowledge/NotesWorkbench'))
+const LegacyMyNotesRedirect = lazy(() => import('./modules/knowledge/NotesWorkbench').then(m => ({ default: m.LegacyMyNotesRedirect })))
 const HomePage = lazy(() => import('./modules/home/HomePage'))
 const StandaloneProjects = lazy(() => import('./modules/plugins/PluginStandaloneEntry').then(m => ({ default: m.StandaloneProjects })))
 const StandaloneWorkspace = lazy(() => import('./modules/plugins/PluginStandaloneEntry').then(m => ({ default: m.StandaloneWorkspace })))
@@ -51,6 +53,8 @@ export default function AuthenticatedApp() {
           <Route path="home" element={<SuspensePage><HomePage /></SuspensePage>} />
 
           {TOP_LEVEL_MODULES.map(moduleRoute)}
+          <Route path="my-notes" element={<SuspensePage><LegacyMyNotesRedirect /></SuspensePage>} />
+          <Route path="knowledge/notes" element={<SuspensePage><NotesWorkbench /></SuspensePage>} />
           <Route path="settings/shortcuts" element={<SuspensePage><KeyboardShortcutsPage /></SuspensePage>} />
           <Route path="settings/security" element={<SecurityPage />} />
           {/* Return links generated before Gmail moved to Connectors. */}
@@ -60,6 +64,8 @@ export default function AuthenticatedApp() {
             {/* ADR 0016 D11: the control center is the default home for a Space. */}
             <Route index element={<Navigate to="command-center" replace />} />
             {SPACE_MODULES.map(moduleRoute)}
+            {/* Evolution of a named Space: a workflow saved from that Space's work opens there. */}
+            {TOP_LEVEL_MODULES.filter(m => m.id === 'evolution').map(moduleRoute)}
           </Route>
 
           <Route path="*" element={<Navigate to="/home" replace />} />

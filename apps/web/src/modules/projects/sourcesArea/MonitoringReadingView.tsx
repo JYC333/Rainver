@@ -1,7 +1,8 @@
 import { formatDateTime } from '../../../i18n/format'
+import { scheduleRuleText } from '../../../i18n/scheduleRuleText'
 import { readingHref } from '../../library/readingLinks'
 import type { ProjectMonitoringState } from '@rainver/protocol'
-import { ArrowUpRight, BookOpen, RefreshCw, Sparkles } from 'lucide-react'
+import { ArrowUpRight, BookOpen, Pause, Play, RefreshCw, Sparkles } from 'lucide-react'
 import { useParams } from 'react-router-dom'
 import { useAppTranslation } from '../../../i18n'
 import { SpaceLink } from '../../../core/spaceNav'
@@ -10,15 +11,21 @@ import { Button } from '../../../components/ui/button'
 import { Badge } from '../../../components/ui/badge'
 import { Card } from '../../../components/ui/card'
 import { projectMonitoringApi } from '../../../api/client'
+import { Select } from '../../../components/ui/select'
+import { useState } from 'react'
+
+const FREQUENCIES = ['60', '120', '240', '720', '1440']
 
 /** Reading presentation over the existing monitoring state; owns no acquisition or permission logic. */
-export function MonitoringReadingView({ state, busy, action, more, paging = false, pageFailed = false }: {
+export function MonitoringReadingView({ state, busy, action, more, paging = false, pageFailed = false, select }: {
   state: ProjectMonitoringState
   busy: boolean
   action: (fn: () => Promise<unknown>) => Promise<void>
   more: () => Promise<void>
   paging?: boolean
   pageFailed?: boolean
+  /** Shows another of the Project's monitorings (ADR 0039 §3). */
+  select?: (monitoringId: string) => void
 }) {
   const { projectId = '' } = useParams()
   const { t } = useAppTranslation()
@@ -26,7 +33,25 @@ export function MonitoringReadingView({ state, busy, action, more, paging = fals
   const active = state.active
   const run = state.latest_run
   const items = state.candidates
+  const schedule = state.schedule
+  // A timing change drafted while a configuration runs: shown with the rule that keeps running until it is accepted.
+  const proposed = active ? schedule?.proposed ?? null : null
   const settingsHref = `/projects/${projectId}/sources?tab=settings`
+  // Every action below addresses the monitoring shown; the Project's others are untouched.
+  const monitoringId = state.monitoring_id ?? null
+  const monitorings = state.monitorings ?? []
+  // Any Project editor retimes a monitoring that already collects automatically, in place (ADR 0039 §1); the server
+  // keeps the approved Source, scope and limits and refuses anything wider.
+  const [frequency, setFrequency] = useState<string>('')
+  const retimable = !!active?.config.schedule && state.can_write && !proposed && state.owner_request?.action !== 'retime'
+  const currentEvery = schedule?.rule?.kind === 'interval' ? String(schedule.rule.every_minutes) : ''
+  const chosen = frequency || (FREQUENCIES.includes(currentEvery) ? currentEvery : FREQUENCIES[0]!)
+  function retime() {
+    const current = active?.config.schedule
+    if (!active || !current) return
+    const { collection_time: _c, stop_time: _s, ...kept } = current
+    void action(() => projectMonitoringApi.details(projectId, { expected_version_id: active.id, schedule: { ...kept, collection: { kind: 'interval', every_minutes: Number(chosen) } } }, monitoringId))
+  }
   if (!active && !state.draft) return (
     <Card className="mx-auto max-w-2xl space-y-4 p-8 md:p-12">
       <Sparkles className="size-8 text-primary" />
@@ -36,20 +61,48 @@ export function MonitoringReadingView({ state, busy, action, more, paging = fals
     </Card>
   )
   return <div className="space-y-5">
+    {monitorings.length > 1 && select && <div className="space-y-1" data-testid="monitoring-choice">
+      <p className="text-xs text-muted-foreground">{text('chooseMonitoring')}</p>
+      <Select size="sm" ariaLabel={text('chooseMonitoring')} disabled={busy} value={monitoringId ?? monitorings[0]!.id} onChange={select} wrapLabels
+        options={monitorings.map((entry, index) => ({ value: entry.id, label: t(`monitoring.${entry.status === 'paused' ? 'monitoringOptionPaused' : entry.status === 'awaiting_confirmation' ? 'monitoringOptionPending' : 'monitoringOption'}`, { index: index + 1, objective: entry.objective ?? '' }) }))} />
+      <p className="text-xs text-muted-foreground break-words">{t('monitoring.monitoringCount', { count: monitorings.length })}</p>
+    </div>}
     <div className="flex flex-wrap items-start justify-between gap-4 rounded-lg bg-muted/35 p-4">
       <div className="min-w-0 space-y-1">
         <p className="text-xs text-muted-foreground">{text('following')}</p>
         <p className="font-medium break-words">{(active ?? state.draft)?.config.objective}</p>
-        <p className="text-xs text-muted-foreground">{active ? text(state.paused ? 'paused' : active.config.schedule ? 'dailyFollowing' : 'manualOnly') : text('awaitingConfirmation')}</p>
+        <p className="text-xs text-muted-foreground">{active ? text(state.paused ? 'paused' : active.config.schedule?.collection ? 'scheduledFollowing' : active.config.schedule ? 'dailyFollowing' : 'manualOnly') : text('awaitingConfirmation')}</p>
+        {active && schedule?.rule && <p className="text-xs text-muted-foreground break-words" data-testid="monitoring-rule">
+          {t('monitoring.collectsOn', { rule: scheduleRuleText(schedule.rule, t), digest: schedule.digest_time ?? '' })}
+          {!state.paused && (schedule.next_run_at ? ` · ${t('monitoring.nextCollection', { at: formatDateTime(schedule.next_run_at) })}` : ` · ${text('ruleEnded')}`)}
+        </p>}
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {active && state.can_write && <Button size="sm" variant="outline" disabled={busy || state.paused || run?.status === 'active' && !state.can_reconcile} onClick={() => void action(() => state.can_reconcile ? projectMonitoringApi.reconcile(projectId) : projectMonitoringApi.run(projectId, active, active.config.schedule || run ? 'check' : 'initial'))}>
+        {active && state.can_write && <Button size="sm" variant="outline" disabled={busy || state.paused || run?.status === 'active' && !state.can_reconcile} onClick={() => void action(() => state.can_reconcile ? projectMonitoringApi.reconcile(projectId, monitoringId) : projectMonitoringApi.run(projectId, active, active.config.schedule || run ? 'check' : 'initial'))}>
           <RefreshCw className="size-3.5" />{text(state.can_reconcile ? 'recover' : 'checkUpdates')}
+        </Button>}
+        {active && state.can_write && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void action(() => projectMonitoringApi.paused(projectId, active.id, !state.paused, monitoringId))}>
+          {state.paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}{text(state.paused ? 'resumeMonitoring' : 'pauseMonitoring')}
         </Button>}
       </div>
     </div>
-    {(run?.progress.reason || state.draft) && <div role="status" className="rounded-lg border border-border px-4 py-3 text-sm text-muted-foreground">
-      {state.draft ? text('awaitingConfirmation') : text(String(run?.progress.reason))}
+    {retimable && <div className="flex flex-wrap items-end gap-2" data-testid="monitoring-frequency">
+      <div className="min-w-0 flex-1 space-y-1">
+        <p className="text-xs text-muted-foreground">{text('collectionFrequency')}</p>
+        <Select size="sm" ariaLabel={text('collectionFrequency')} disabled={busy} value={chosen} onChange={setFrequency}
+          options={FREQUENCIES.map(minutes => ({ value: minutes, label: t(`monitoring.frequencyOption.${minutes}`) }))} />
+        <p className="text-xs text-muted-foreground break-words">{text('frequencyHint')}</p>
+      </div>
+      <Button size="sm" variant="outline" disabled={busy || chosen === currentEvery} onClick={retime}>{text('frequencyApply')}</Button>
+    </div>}
+    {state.owner_request && <div role="status" className="rounded-lg border border-border px-4 py-3 text-sm text-muted-foreground break-words" data-testid="monitoring-owner-request">
+      {t(`monitoring.sourceOwnerRequest.${state.owner_request.action}`)}
+    </div>}
+    {(proposed || run?.progress.reason || state.draft) && <div role="status" className="rounded-lg border border-border px-4 py-3 text-sm text-muted-foreground break-words" data-testid="monitoring-pending">
+      {proposed ? (proposed.rule
+        ? t('monitoring.changeAwaiting', { rule: scheduleRuleText(proposed.rule, t), digest: proposed.digest_time ?? '' })
+        : text('changeAwaitingManual'))
+        : state.draft ? text('awaitingConfirmation') : text(String(run?.progress.reason))}
     </div>}
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h2 className="flex items-center gap-2 font-semibold"><Sparkles className="size-4 text-primary" />{text('allCandidates')}</h2>

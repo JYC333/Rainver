@@ -77,7 +77,21 @@ Boards and tasks are scoped by **space** and optionally a **Project** (and Proje
 
 ## Execution boundary
 
-`POST /api/v1/tasks/{id}/runs` (the core `task.run.create` command, explicit Idempotency-Key) creates a **queued** `Run` (plus its initial attempt) through the runs repository inside one transaction with the `max_runs` admission lock, inserts a `task_runs` row (canonical, always role `primary` for a person's Run; role and parent Run are server-owned), enqueues its Agent Job, and may move the task to `in_progress`. The Job becomes eligible at `scheduled_at` when provided. Built-in and paired Host Task dispatch accept live execution. They refuse `dry_run` with HTTP 422 because Task worktrees and tools support persistent changes. Older queued Task previews finish with `task_dry_run_unsupported` before dispatch. The runtime adapter runs after the worker claims the Job. Running the same Task again always creates a new Run and a new `task_runs` row; a terminal Run is never reopened by user request.
+`POST /api/v1/tasks/{id}/runs` (the core `task.run.create` command, explicit Idempotency-Key) creates a **queued** `Run` (plus its initial attempt) through the runs repository inside one transaction with the `max_runs` admission lock, inserts a `task_runs` row (canonical, always role `primary` for a person's Run; role and parent Run are server-owned), enqueues its Agent Job, and may move the task to `in_progress`. The Job becomes eligible at `scheduled_at` when provided. Built-in and paired Host Task dispatch accept live execution. They refuse `dry_run` with HTTP 422 because Task worktrees and tools support persistent changes. Older queued Task previews finish with `task_dry_run_unsupported` before dispatch. The runtime adapter runs after the worker claims the Job.
+
+The response is HTTP 201 with `run_id`, `task_id`, and `status` under
+`data`. Replay still requires full access to the current Task and write
+authority on its active Project, if any. A hidden or deleted Task can return
+HTTP 404, and Project archive can return HTTP 409. These earlier gate failures
+occur before replay or recording an execution outcome.
+
+Once current gates and the operation version and request fingerprint checks
+pass, the same key replays the retained outcome. A successful receipt reports
+the Run status at admission and creates no additional Run, TaskRun, or Job,
+even if the Task has since become `done` or `cancelled`. A business refusal
+recorded during execution replays with its original HTTP status and error details.
+A separate execution uses a new key and, if admitted, creates a new Run and
+TaskRun. Any prior terminal Run keeps its own lifecycle.
 
 When a Task has a Project Folder, its selected or active Workspace Location
 determines the execution directory. The Agent Profile selects the CLI installation
@@ -291,8 +305,15 @@ content/counts) and columns_revision. The browser then reads the full Board
 through its existing authorized GET. The Board's column editors retain the revision
 from the start of the edit. Creating in a lane sends the selected key and revision
 as `board_column`, including for virtual columns. After a committed configuration
-or card change, the page coalesces its read with pending Board refreshes. A
-failed read offers a read-only retry and preserves a committed optimistic move.
+or card change, the page coalesces its read with pending Board refreshes. The page
+shows **Board unavailable** if the initial read fails with no Board to display,
+or if a subsequent current read returns HTTP 401, 403, or 404 and clears the
+Board. If a read fails while the page is still waiting for the first successful
+read after a save, it shows **Changes saved. The latest view could not be
+loaded.** with **Retry refresh**. If that failure clears the Board, both notices
+can appear together. If the Board remains visible, it preserves a committed
+optimistic move. **Retry refresh** only rereads the Board, and a successful read
+clears the saved-change notice.
 Task Detail also closes the contract editor on receipt and retries its detail
 read independently. Move returns task_id, project_id, status
 and nullable column_id. Both commands recheck live Project writer authority;
@@ -391,7 +412,7 @@ messages; anything else is an internal error, never reflected.
 | Command | URL | Who | Locks (after the key) | Notes |
 |---|---|---|---|---|
 | `task.create` | `POST /tasks` and the Agent tool | person; Agent Run | Project → turn fan-out (Agent), or the Task write closure (person: Projects incl. read-through → Folder → people → Agents → Board → parent) | A person's create is placed by the core's access owner (ADR 0013 decision 3): a Project create needs an active-Project writer in that Project's Space; without a Project the Task is private in the person's Personal Space, also when sent from a shared Space (receipt and replay are keyed and re-authorized in that placed Space; a Project of another Space is not reachable). An Agent keeps its Run's Space and Project. The canonical writer refuses a final placed status of Done/Cancelled on every path (explicit status, raw `column_id`, `board_column`, Agent batch, inquiry link, internal producers). `source_*`, visibility and Run provenance are server-owned. |
-| `task.update` | `PATCH /tasks/:id` and the Agent tool | person; Agent Run (title/description only, own Run Project) | the Task write closure: current, target and read-through Projects (sorted) → Folder → people → Agents → edited Task + parent ancestry (id order) | contract fields only; status, placement, deletion, completion timestamps and block reason use their named commands; a reparent may not make a Task its own ancestor (422); a Project move keeps no Folder of the old Project (409 until cleared or reselected) |
+| `task.update` | `PATCH /tasks/:id` and the Agent tool | person; Agent Run (title/description only, own Run Project), with a host-only due date projection for an explicitly authorized linked [application item](../decisions/0034-gmail-application-updates.md#5a-explicit-project-item-approval) | the Task write closure: current, target and read-through Projects (sorted) → Folder → people → Agents → edited Task + parent ancestry (id order) | contract fields only; status, placement, deletion, completion timestamps and block reason use their named commands; a reparent may not make a Task its own ancestor (422); a Project move keeps no Folder of the old Project (409 until cleared or reselected) |
 | `task.evaluation.record` | `POST /tasks/:id/evaluations` | person | Project → Task | recommendation is `accept`/`review`/`retry`/`needs_evidence`; Run and Artifacts must be linked and readable |
 | `task.plan.request` | `POST /tasks/:id/plan-requests` (202) | person | Project → Task | source Tasks only |
 | `task.run.create` | `POST /tasks/:id/runs` (201) | person | Project → Task → Location/thread → Run | Run owner repository; Job intent in the same transaction |

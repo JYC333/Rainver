@@ -9,18 +9,18 @@ import type { OperationRegistration } from '../systemActions/operations/types.js
 import { operationPluginEnabled, lockOperationPluginScope } from './operationEnablement.js';
 import { hidden, OperationError, OperationRefusal } from '../systemActions/operations/errors.js';
 import { phdSearchNotices } from './phdSearchNotices.js';
-import { configurePhdSearchSchedule, controlPhdSearchSchedule, phdSearchReadiness, readPhdSearchSchedule, scheduledPhdSearchSave, SEARCH_SAVE } from './phdSearchSchedule.js';
+import { requestOfficialCheck, configurePhdSearchSchedule, controlPhdSearchSchedule, listPhdSearchSchedules, phdSearchReadiness, readPhdSearchSchedule, scheduledPhdSearchSave, SEARCH_SAVE } from './phdSearchSchedule.js';
 import { pluginHostWrite, withPluginDb } from './operationDb.js';
 import type { Queryable } from '../routeUtils/common.js';
 import { registerOperationDescriptors } from './registry.js';
 import { applicationProjectContactReads, perReaderRead, pluginDataFacts, runScenario, sharedAudience, UNKNOWN_AUDIENCE } from './dataAccess.js';
-import { pluginCorePorts } from './corePorts.js';
+import { pluginCorePorts, mailItemPort } from './corePorts.js';
 import { APPLICATION_DRAFT_PREVIEW, assertOutputWithinClass, attachReleaseFacts, isApplicationDraftAction, readReleaseFacts, releasePluginResult, type PluginReference } from './releaseGate.js';
 import { canonical } from '../systemActions/operations/repository.js';
 import { assertPluginProjectAudience, assertPluginProjectTarget } from './projectBindings.js';
 import { assertProjectReadableLocked, canReadProject, canWriteProject, lockAgentProjectBeforeActor } from '../projects/access.js';
 import { notifyProjectChanged } from '../projects/liveUpdates.js';
-import { suppressApplicationHistory } from './egress.js';
+import { suppressApplicationHistory } from './applicationHistoryPrivacy.js';
 import { applicationProjectQueries, releaseApplicationReads } from './applicationReadRelease.js';
 const packages = new WeakMap<ServerConfig, readonly RainverPlugin[]>();
 export function operationPackages(config?: ServerConfig) {
@@ -153,7 +153,10 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
           ...plugin,
           operationManifest: m
         }, actor.space_id, actor.on_behalf_of_user_id!, o.kind === 'command', config);
-        if (m.project_binding) await assertPluginProjectTarget(db, m, actor, projectOf(input), o.kind);
+        // The only mutation here is of the signed-in reader's own delivery preference.
+        const personalPreference = o.id === 'plugin.phd_application.reminder.update' && actor.principal.kind === 'user';
+        if (m.project_binding) await assertPluginProjectTarget(db, m, actor, projectOf(input),
+          personalPreference ? 'query' : o.kind, {lockBinding: personalPreference});
         // An external fact from Gmail is recorded only by the owner's application-update automation Run,
         // for a message it was given and read (ADR 0034); a person or any other Run never reaches it.
         if (o.id === GMAIL_APPLICATION_FACT_ACTION) {
@@ -199,6 +202,7 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
         if (o.side_effects === 'proposal') throw new OperationError('operation_approval_mapping_unavailable', 503);
         const references: PluginReference[] = [];
         const bound = m.project_binding && projectOf(input) ? {project_id: projectOf(input)!} : {};
+        const changedApplications = new Map<string,string|null>();
         const slot = o.id === SEARCH_SAVE ? await scheduledPhdSearchSave(db, actor, bound.project_id!, (input as {criteria: string[]}).criteria) : null;
         if (slot?.batchId) throw new OperationRefusal(409, 'plugins', 'This round already has a saved batch', {reason: 'opportunity_search_already_saved'});
         // The fact admission above holds this delivery's active rule locked through the write.
@@ -215,17 +219,22 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
           const raw = await withPluginDb(db, m.id, viewer, pdb => executors.get(o.id)!(executionInput, {
             settings,
             ...(o.id === SEARCH_SAVE ? {
-              phdSearchNotices: phdSearchNotices(pdb, config, viewer, bound.project_id!, !!slot),
+              phdWatchUrls: slot?.watchUrls,
+              phdSearchNotices: {
+                ...phdSearchNotices(pdb, config, viewer, bound.project_id!, !!slot),
+                investigate: (application,item) => { changedApplications.set(application,item); },
+              },
               originalEvidence: refs => pluginHostWrite(pdb, host => runOriginalEvidence(host, config, viewer, bound.project_id!, refs)),
             } : {}),
             ...(m.id === 'phd_application' && o.id.startsWith('plugin.phd_application.opportunity_schedule.') && bound.project_id ? {
               phdSearchSchedule: {
                 readiness: () => pluginHostWrite(pdb, host => phdSearchReadiness(host, config, viewer, bound.project_id!)),
-                read: () => pluginHostWrite(pdb, host => readPhdSearchSchedule(host, bound.project_id!, viewer.on_behalf_of_user_id!)),
-                configure: (selection, expectedRevision) => pluginHostWrite(pdb, host =>
-                  configurePhdSearchSchedule(host, viewer, bound.project_id!, selection, expectedRevision, config)),
-                control: (action, revision) => pluginHostWrite(pdb, host =>
-                  controlPhdSearchSchedule(host, viewer, bound.project_id!, action, revision, config)),
+                list: () => pluginHostWrite(pdb, host => listPhdSearchSchedules(host, bound.project_id!, viewer.on_behalf_of_user_id!, viewer.space_id)),
+                read: target => pluginHostWrite(pdb, host => readPhdSearchSchedule(host, bound.project_id!, viewer.on_behalf_of_user_id!, viewer.space_id, target)),
+                configure: (selection, expectedRevision, target) => pluginHostWrite(pdb, host =>
+                  configurePhdSearchSchedule(host, viewer, bound.project_id!, selection, expectedRevision, config, target)),
+                control: (action, revision, target) => pluginHostWrite(pdb, host =>
+                  controlPhdSearchSchedule(host, viewer, bound.project_id!, action, revision, config, target)),
               },
             } : {}),
             jobs: background?.intents(pdb, {
@@ -233,6 +242,7 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
               userId: viewer.on_behalf_of_user_id!
             }),
             db: pdb,
+            ...(o.id === GMAIL_APPLICATION_FACT_ACTION ? {syncMailItem: mailItemPort(pdb, config, viewer, input)} : {}),
             ...(projectContacts ? {gmailProjectContacts: true} : {}),
             ...(suppressHistory ? {suppressApplicationHistory: suppressHistory} : {}),
             ...(applicationRead ? {applicationRead} : {}),
@@ -306,14 +316,48 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
           const saved = raw as {batch_id: string; created: number; coverage_gaps: number; outcome: string};
           await slot.finish(saved.batch_id, saved.created, saved.coverage_gaps, saved.outcome, config);
         }
-        if (m.id === 'phd_application' && o.side_effects === 'durable' && bound.project_id) {
+        // Finish the saving slot before advancing it. An investigation never triggers itself.
+        if (!slot?.investigating) for (const [application,item] of changedApplications) {
+          await requestOfficialCheck(db,actor,bound.project_id!,application,item);
+        }
+        if (m.id === 'phd_application' && o.side_effects === 'durable' && bound.project_id && o.id !== 'plugin.phd_application.reminder.update') {
           await notifyProjectChanged(db, actor.space_id, bound.project_id);
         }
         // A fact recorded on an application the Project reads, by an automation enabled from a shared conversation
         // of the Project, is kept (structured, never mail text) for that conversation's notice (ADR 0035 §1).
         if (o.id === GMAIL_APPLICATION_FACT_ACTION) {
           const {recordGmailApplicationSharedResult} = await import('../sources/gmail/gmailApplicationSharedConversation.js');
+          const {recordApplicationDecision} = await import("../sources/gmail/gmailApplicationResults.js");
+          const progress = (input as {effect:{kind:string;subject?:string;stage?:string;direction?:string;progress?:{topics?:string[]}}}).effect;
+          await recordApplicationDecision(db, actor, raw, progress.kind==='item_progress' ? progress.subject : undefined);
           await recordGmailApplicationSharedResult(db, actor, raw);
+          const fact = raw as {reason:string|null;application_id:string;item_id:string|null;program:string;effect:string;outcome:string;replayed:boolean;project_shared:boolean;source_received_at:string};
+          const fresh = fact.project_shared && !fact.replayed && Date.parse(fact.source_received_at)>Date.now()-86400000;
+          if (fresh && fact.outcome==='recorded' && fact.effect==='item_progress' && progress.stage==='requested') {
+            const {sharedApplicationNotice} = await import('./phdSearchNotices.js');
+            await sharedApplicationNotice(db,config,actor.space_id,bound.project_id!,fact.application_id,
+                [fact.item_id,fact.source_received_at,'request'],'Application action requested',fact.program,'phd_application_reminder');
+          }
+          if (fresh && fact.reason==='item_review') {
+            const {OperationalAlertService} = await import('../notifications/operationalAlerts.js');
+            const {phdNoticeKey} = await import('./phdSearchNotices.js');
+            await new OperationalAlertService(db).emit({
+              kind:'phd_application_reminder',spaceId:actor.space_id,projectId:bound.project_id!,userId:actor.on_behalf_of_user_id!,
+              title:'Application follow-up needs review',
+              message:'Task or item changes, ambiguous evidence or an older request prevented automatic updates. Check the linked work.',
+              dedupeKey:phdNoticeKey([actor.on_behalf_of_user_id,fact.application_id,new Date().toISOString().slice(0,10),'review']),resurface:'changed',
+              payload:{application_id:fact.application_id},
+            });
+          }
+          const significant = progress.kind==='contact'
+            ? progress.direction==='inbound' && progress.progress?.topics?.some(topic=>
+              ['supervision_available','formal_application_requested','interview_invitation','funding_guidance'].includes(topic))
+            : progress.kind==='item_progress' ? progress.stage==='requested'
+            : ['status','submission_received','deadline'].includes(progress.kind);
+          if (fresh && significant
+            && (fact.outcome==='recorded' || ['newer_deadline','ambiguous_deadline'].includes(fact.reason ?? ''))) {
+            await requestOfficialCheck(db,actor,bound.project_id!,fact.application_id,fact.item_id);
+          }
         }
         attachReleaseFacts(raw, {v: 1, references, ...bound});
         return raw;

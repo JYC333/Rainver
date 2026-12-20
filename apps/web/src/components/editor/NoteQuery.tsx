@@ -65,8 +65,10 @@ function readQuery(spaceId: string, isCurrent: Scope['isCurrent'], filters: Note
 
 export function NoteQueryPreview({ attrs, sourceCheck }: { attrs: unknown; sourceCheck?: number }) {
   const scope = useContext(NoteBlockReferenceScope)
+  const { t } = useAppTranslation()
   const { data: definition } = NoteQueryDefinitionSchema.safeParse(attrs)
   if (!scope?.hostNoteId || !scope.isCurrent()) return null
+  if (scope.localPreview) return <p className="text-muted-foreground">{t('knowledge_ui.block_reference.unavailable')}</p>
   const key = JSON.stringify([scope.spaceId, scope.hostNoteId,
     definition?.project_id, definition?.collection_id, definition?.status, definition?.q])
   return <QueryResults key={key} scope={scope} definition={definition} sourceCheck={sourceCheck} />
@@ -74,6 +76,8 @@ export function NoteQueryPreview({ attrs, sourceCheck }: { attrs: unknown; sourc
 
 function QueryResults({ scope, definition, sourceCheck }: { scope: Scope; definition?: NoteQueryDefinition; sourceCheck?: number }) {
   const { t } = useAppTranslation()
+  const [display, setDisplay] = useState<'table' | 'list'>()
+  useEffect(() => setDisplay(undefined), [definition?.view])
   const [result, setResult] = useState<NoteQueryResult | null>()
   const refreshRef = useRef<(() => void) | undefined>(undefined)
   const embedded = sourceCheck !== undefined
@@ -136,15 +140,25 @@ function QueryResults({ scope, definition, sourceCheck }: { scope: Scope; defini
   if (!scope.isCurrent()) return null
   if (!definition || !result?.items.length) {
     const message = !definition || result === null ? 'unavailable' : result === undefined ? 'loading' : 'empty'
-    return <div role="status" className="text-sm text-muted-foreground">{t(`knowledge_ui.note_query.${message}`)}</div>
+    return <div role="status" className="text-sm text-muted-foreground">{t(`knowledge_ui.note_query.${message}`)}
+      {definition && !embedded && result === null && <Button variant="ghost" size="sm" onClick={() => refreshRef.current?.()}>
+        {t('knowledge_ui.desk.retry')}</Button>}
+    </div>
   }
   const noteLink = (item: NoteQueryResult['items'][number]) => <Link
     className="break-words font-medium text-primary underline underline-offset-2"
     to={spacePath(scope.spaceId, `/knowledge/notes/${encodeURIComponent(item.id)}`)}
   >{item.title}</Link>
 
+  const table = (display ?? definition.view) === 'table'
   return <>
-    {definition.view === 'table' ? (
+    <div className="mb-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+      <span className="truncate">{definition.q} · {result.items.length}{result.has_more && '+'}</span>
+      <Button type="button" variant="ghost" size="sm" onClick={() => setDisplay(table ? 'list' : 'table')}>
+        {t(table ? 'knowledge_ui.desk.list' : 'knowledge_ui.desk.table')}
+      </Button>
+    </div>
+    {table ? (
       <div className="overflow-x-auto">
         <table aria-label={t('knowledge_ui.note_input.query')} className="w-full table-fixed text-left text-sm">
           <thead><tr className="border-b border-border">
@@ -235,7 +249,7 @@ function QueryBlock({ node, updateAttributes, editor }: NodeViewProps) {
   const { t } = useAppTranslation()
   const scope = useContext(NoteBlockReferenceScope)
   const [editing, setEditing] = useState(false)
-  const editable = scope?.hostNoteId && !scope.reading && editor.isEditable && scope.isCurrent()
+  const editable = scope?.hostNoteId && !scope.localPreview && !scope.reading && editor.isEditable && scope.isCurrent()
   return <NodeViewWrapper contentEditable={false} className="my-2 min-w-0 rounded-md border border-border bg-card px-3 py-2">
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
       <span className="text-sm font-medium">{t('knowledge_ui.note_input.query')}</span>

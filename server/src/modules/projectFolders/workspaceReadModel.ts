@@ -48,7 +48,16 @@ export async function readVisibleWorkspaceChanges(db:Queryable,spaceId:string,us
   const n=params.length;
   keyset=` AND (w.created_at,w.id,c.sequence,c.id)<($${n-3}::timestamptz,$${n-2}::varchar,$${n-1}::int,$${n}::varchar)`;
  }
- const rows=(await db.query<{run_status:string;run_agent_id:string|null;page_created:string;sequence:number;[key:string]:unknown}>(`SELECT c.id AS change_set_id,c.originating_run_id,c.revision,c.state,c.summary,c.sequence,w.created_at::text AS page_created,
+ // Fence the cheap scope before recursive contributor checks. Otherwise
+ // PostgreSQL can authorize every batch in the Space before joining its workspace.
+ const scoped=unfinished?`WITH scoped_changes AS MATERIALIZED (
+  SELECT c.* FROM workspace_change_sets c
+  JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id
+  JOIN runs origin ON origin.id=c.originating_run_id AND origin.space_id=c.space_id
+  LEFT JOIN task_merges m ON m.change_set_id=c.id
+  WHERE c.space_id=$1 AND (${filter.where}) AND (${unfinished} OR w.cleanup_state='blocked')${keyset}
+ )`:'';
+ const rows=(await db.query<{run_status:string;run_agent_id:string|null;page_created:string;sequence:number;[key:string]:unknown}>(`${scoped} SELECT c.id AS change_set_id,c.originating_run_id,c.revision,c.state,c.summary,c.sequence,w.created_at::text AS page_created,
   origin.status AS run_status,origin.agent_id AS run_agent_id,
   w.id AS workspace_id,w.generation,w.workspace_location_id,w.parent_workspace_id,w.target_ref,c.base_commit,c.source_commit,
   w.inventory_json AS inventory,w.state AS workspace_state,w.baseline_mode,w.cleanup_state,w.cleanup_json,w.retention_json,w.project_id,m.id AS integration_id,m.revision AS integration_revision,m.status AS integration_status,m.attempt_id,
@@ -68,11 +77,11 @@ export async function readVisibleWorkspaceChanges(db:Queryable,spaceId:string,us
   COALESCE((h.capabilities_json->>'native_workspace_integration')::boolean,false) AS native_integration,
   ${workspaceMergeBlockerSql} AS merge_blocker,
   to_json(c.updated_at)#>>'{}' AS change_updated_at,${unfinished?`NOT ${unfinished}`:'false'} AS cleanup_only
-  FROM workspace_change_sets c
+  FROM ${unfinished?'scoped_changes':'workspace_change_sets'} c
   JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id JOIN hosts h ON h.id=w.execution_host_id
   JOIN runs origin ON origin.id=c.originating_run_id AND origin.space_id=c.space_id
   LEFT JOIN task_merges m ON m.change_set_id=c.id
-  WHERE c.space_id=$1 AND (${filter.where}) AND ${visibleChangeSql(user)}${pending}${keyset}
+  WHERE ${unfinished?'':`c.space_id=$1 AND (${filter.where})${keyset} AND `}${visibleChangeSql(user)}${pending}
   ORDER BY w.created_at DESC,w.id DESC,c.sequence DESC,c.id DESC LIMIT ${limit+1}`,params)).rows;
  const writable=new Map<string,boolean>();
  const entries:VisibleWorkspaceChange[]=[];

@@ -1299,7 +1299,9 @@ test('Reading execution — choose Antigravity or OpenCode API before rerunning,
       await dialog.getByRole('button',{name:zh?'完成':'Done',exact:true}).click()
       await page.getByRole('button',{name:zh?'重新读取整理':'Read again',exact:true}).click()
       await page.getByRole('dialog').getByRole('button',{name:zh?'重新读取':'Read again',exact:true}).click()
-      await page.waitForFunction(()=>document.querySelector('a[href$="/runs/research-run"]'))
+      // Progress stays with the item, with its own stop; no page of one execution.
+      await page.getByRole('button',{name:zh?'取消':'Cancel',exact:true}).waitFor()
+      assert.equal(await page.locator('a[href*="/runs/"]').count(),0)
       assert.deepEqual(fixture.state.prepared,{agent_id:'research-agent',runtime_profile_id:'opencode-api',investigation:true})
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)
     } finally {await page.context().close()}

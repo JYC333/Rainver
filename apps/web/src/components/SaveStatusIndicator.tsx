@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useAppTranslation } from '../i18n'
 import { Check } from 'lucide-react'
 import { Button } from './ui/button'
 import { Spinner } from './ui/spinner'
@@ -14,6 +15,7 @@ const SAVED_VISIBLE_MS = 2000
  * (with a retry) since those need the user's attention.
  */
 export function SaveStatusIndicator({ state, onRetry }: { state: SaveState; onRetry: () => void }) {
+  const { t } = useAppTranslation()
   const [visible, setVisible] = useState(true)
 
   useEffect(() => {
@@ -28,16 +30,16 @@ export function SaveStatusIndicator({ state, onRetry }: { state: SaveState; onRe
   if (state === 'saving') {
     return (
       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-        <Spinner size="sm" /> Saving…
+        <Spinner size="sm" /> {t('core_ui.save_status.saving')}
       </span>
     )
   }
   if (state === 'error') {
     return (
       <span className="inline-flex items-center gap-1 text-destructive">
-        Save failed
+        {t('core_ui.save_status.error')}
         <Button size="sm" variant="ghost" className="h-6 px-1.5 text-destructive hover:text-destructive" onClick={onRetry}>
-          Retry
+          {t('core_ui.save_status.retry')}
         </Button>
       </span>
     )
@@ -45,13 +47,13 @@ export function SaveStatusIndicator({ state, onRetry }: { state: SaveState; onRe
   if (state === 'dirty') {
     return (
       <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-        <span className="size-1.5 rounded-full bg-warning" /> Unsaved
+        <span className="size-1.5 rounded-full bg-warning" /> {t('core_ui.save_status.dirty')}
       </span>
     )
   }
   return (
     <span className="inline-flex items-center gap-1.5 text-success">
-      <Check className="size-3.5" /> Saved
+      <Check className="size-3.5" /> {t('core_ui.save_status.saved')}
     </span>
   )
 }

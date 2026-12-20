@@ -1,7 +1,7 @@
 import {lockGoal} from '../../sources/goals/transaction.js';
 import {projectRoundState} from './roundProjection.js';
 import {queueProjectComposition} from '../composition/service.js';
-import {assertGoalAnalysisManagement,nativeProfileFingerprint} from '../../sources/index.js';
+import {assertGoalAnalysisManagement,nativeProfileFingerprint,goalSourcePreferenceSql} from '../../sources/index.js';
 import type {ThemeGoal} from './types.js';
 import {ProjectThemeAnalysisConsentSchema,PROJECT_THEME_LIMITS} from '@rainver/protocol';
 import type {ServerConfig} from '../../../config.js';
@@ -58,7 +58,7 @@ export async function settleThemeRound(db:Queryable,config:ServerConfig,id:strin
   let pending=0;
   for(const target of round.targets_json)if(!completedIds.has(target.audit_id))pending++;
   if(pending&&Date.parse(String(round.deadline_at))>Date.now())return;
-  const materialPending=(await tx.query<{n:number}>(`SELECT count(DISTINCT e.source_item_id)::integer AS n FROM extraction_jobs e JOIN source_goal_items gi ON gi.source_item_id=e.source_item_id AND gi.space_id=e.space_id WHERE gi.space_id=$1 AND gi.goal_id=$2 AND e.status IN ('pending','running') AND e.job_type IN ('extract_text','snapshot') AND NOT COALESCE(e.metadata_json ? 'deep_project',false)`,[round.space_id,round.goal_id])).rows[0]?.n??0;
+  const materialPending=(await tx.query<{n:number}>(`SELECT count(DISTINCT e.source_item_id)::integer AS n FROM extraction_jobs e JOIN source_goal_items gi ON gi.source_item_id=e.source_item_id AND gi.space_id=e.space_id WHERE gi.space_id=$1 AND gi.goal_id=$2 AND e.status IN ('pending','running') AND e.job_type IN ('extract_text','snapshot') AND NOT COALESCE(e.metadata_json ? 'deep_project',false) AND ${goalSourcePreferenceSql('gi.goal_id','gi.source_connection_id')}<>'excluded'`,[round.space_id,round.goal_id])).rows[0]?.n??0;
   if(materialPending&&Date.parse(String(round.deadline_at))>Date.now())return;
   let failed=0;
   const failureReasons:Record<string,number>={};

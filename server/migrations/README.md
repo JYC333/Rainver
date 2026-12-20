@@ -116,8 +116,7 @@ exact SQL composition tools without a new dependency.
 The replacement for commit `ce19b75a3` combines its 36 core migrations
 (`0024`–`0059`) into `0024_research_assistant_and_workspace_workflows.sql`.
 It preserves the ordered SQL, backfills and offline maintenance requirement.
-The SQL and snapshots through `0023` are unchanged. Append new migrations at
-`0025`.
+The SQL and snapshots through `0023` are unchanged.
 
 Fresh databases use the formal chain. For an installation at `0023`, use the
 maintenance upgrade. For an installation that applied any of the former suffix,
@@ -128,6 +127,29 @@ External installations and retained backups need access to the same archive.
 The bundled `phd_application` plugin consolidates its former `0005` and
 `0006` into `0005_meeting_attendance`. The merged file includes the original
 attendance-column and meeting-backfill steps for the plugin history cutover.
+
+## December 20, 2026 migration consolidation
+
+The server now applies the 42 unpublished steps `0025`–`0066` in
+`0025_information_notes_and_automation.sql`. The bundled PhD Application
+plugin applies its six unpublished steps `0006`–`0011` in
+`0006_application_items_and_follow_up.sql`. Published SQL and snapshots
+through server `0024` and plugin `0005` are unchanged. Append new steps
+at server `0026` and plugin `0007`.
+
+Fresh installs use the formal chains. Use the maintenance upgrade from the
+published server release and the offline plugin installer from plugin `0005`.
+For any already applied development step in either suffix, first rehearse
+the [ADR 0025 offline cutover](../../.agent/decisions/0025-unpublished-migration-squash.md)
+with a verified backup. The managed server archive is
+`56d69b44e8fd0a50740fbda059b1dc43fe56cc589d0acb9bad663c0645b80dfd`.
+Keep the frozen pair available for other instances and their retained backups.
+The plugin archive is `phd_application-0006_application_items_and_follow_up`.
+Plugin conversion reads the original IDs from the bundled SQL.
+
+The existing preparation tool preserves SQL order, backfills, search path
+boundaries, the offline gate and the final Drizzle snapshots. No new
+dependency or database operation is required to prepare these files.
 
 ## Changing the schema
 
@@ -161,6 +183,19 @@ pnpm run schema:generate -- --custom --name enable_pg_trgm
 drizzle-kit only ever sees `--out` relative to `server/`; the script handles
 that, and treats any error text in drizzle-kit's output as a failure because
 drizzle-kit exits 0 on a failed snapshot read.
+
+### Scoped Note receipt compaction in 0025 (former step 0059)
+
+This data migration requires offline maintenance. The old reader expects
+full per-Run proofs in Session metadata. Stop writers through
+`ops/scripts/start.sh --test --build --maintenance` for a test installation,
+or the corresponding [maintenance command](../../.agent/COMMANDS.md) for
+the installed mode. The script takes a pre-migration dump before conversion.
+For each affected Session the migration reconstructs every Run's original
+receipt-to-proof map from the new index and compares it with the input.
+A mismatch aborts the transaction. Messages, original read events, access
+grants and vendor session bindings remain unchanged. Restoring an earlier
+build after conversion requires a matching database backup.
 
 ## Applying
 
@@ -411,6 +446,11 @@ The one-time Applications rename was completed. The cutover release
 (`14aca2f61`) contains the original command and rollback procedure. Fresh
 installations use the PhD Application baseline through normal `up`. The former
 package’s published SQL remains archived in `plugins/retired/applications/`.
+
+For the subsequent replacement of application deadlines with lifecycle items,
+see the [PhD Application item cutover](../../docs/PHD_APPLICATION_ITEM_CUTOVER.md).
+The offline installer applies the new package migrations. Rehearse with an
+isolated dump restore before preparing a live instance.
 
 ## Squashes after 0002
 
@@ -701,6 +741,15 @@ Its former `0033_scope_attention_revisions` step scopes the Attention revisions 
 their current Spaces. Existing revision entries carry forward as global
 entries. A server running the preceding reader can still select its original
 columns during a rolling upgrade.
+
+In consolidated `0025`, former step `0039` covers proposal card placements in the Attention visibility
+vector. Former step `0040` adds an initially empty per-viewer work summary
+table and two optional writer-slot hints. The regular revision still changes
+on every watched transaction. Existing rows start without hints and force
+a full rebuild on an unproven change. A single-Run progress hint may only
+cover columns that cannot affect another Run's authorization, identity or
+shared sources. Keep all new dependencies on the broad invalidation path
+unless those properties are verified. No historical data backfill is required.
 
 When the source queries or their authorization predicates gain a dependency,
 review the associated trigger tables, watched columns and row filters in a

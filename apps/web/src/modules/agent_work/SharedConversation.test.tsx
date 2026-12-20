@@ -88,7 +88,7 @@ describe('workbench shared transcript boundary', () => {
     const controls = await screen.findAllByTestId('conversation-run-controls-run-b')
     if (retry) expect(controls.some(control => within(control).queryByRole('button', { name: 'Retry turn' }))).toBe(true)
     else expect(screen.queryByRole('button', { name: 'Retry turn' })).not.toBeInTheDocument()
-    expect(screen.queryByText(/Only the Run owner/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Only the owner of this work/)).not.toBeInTheDocument()
   })
 })
 

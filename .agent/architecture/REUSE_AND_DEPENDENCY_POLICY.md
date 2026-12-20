@@ -189,6 +189,7 @@ what is installed.
 | Request/response validation and shared DTOs | `zod` | `packages/protocol/src/`, module schemas |
 | Control plane ↔ host daemon WebSocket frames | `zod` discriminated unions in `@rainver/protocol`, parsed once at each end and typed on send — **never rebuilt field by field**. Every host speaks this wire | `packages/protocol/src/hostWire.ts`, `server/src/modules/hosts/{routes,connectionRegistry}.ts`, `packages/host-daemon/src/commands/run.ts` |
 | Database access | `pg` with hand-written SQL, confined to repositories | `server/src/db/`, module `repository.ts` |
+| Personal Note block synchronization | `yjs` | `server/src/modules/knowledge/offlineBody.ts`, Web `knowledge/offline/engine.ts` |
 | Schema authoring | `drizzle-orm` — **declaration only, never a query layer** | `server/src/db/schema/` |
 | Migration artifacts | `drizzle-kit` generate appended to the committed chain | `server/migrations/`, `pnpm run schema:generate -- --name <name>` |
 | Authentication protocol, password/account/session primitives | `better-auth` through the Rainver auth facade; no public catch-all handler | `server/src/modules/auth/`, auth plan |
@@ -204,7 +205,7 @@ what is installed.
 | Scoped settings | `ScopedSettingsStore` + typed descriptors | `server/src/modules/settings/` |
 | Recurring in-process work and its cursor state | `SchedulerRegistry` + `PgSchedulerTaskStore` (`scheduler_tasks`) | `server/src/modules/scheduler/` |
 | Durable async jobs and their retry/attempt semantics | `JobHandlerRegistry` + job worker | `server/src/modules/jobs/` |
-| Cron expressions and next-run computation | `cron-parser`, confined to `schedule.ts`, behind `computeNextRunAt` / `parseSchedule` / `InvalidScheduleError`. Day-of-month and day-of-week combine with OR. A DST spring-forward gap shifts the instant forward by the gap length instead of skipping to the next valid day; that is the accepted behavior for a schedule whose minute falls inside the transition, and a regression test locks it. | `server/src/modules/automations/schedule.ts` |
+| Time rules and next-run computation (`ScheduleSpec`: once, anchored minute interval, calendar times/weekdays/month days/nth weekdays, cron lists, start/end) | One engine, `scheduler/scheduleSpec.ts` (`normalizeScheduleSpec`, `nextScheduleSlot`, `previousScheduleSlot`, `describeScheduleSpec`), with `cron-parser` confined to it; `automations/schedule.ts` (`computeNextRunAt` / `parseSchedule` / `InvalidScheduleError`) is the configuration facade every domain uses, and reads a legacy `{cron,timezone}` as a one-expression cron spec. Calendar rules compile to cron expressions, so day-of-month and day-of-week are never combined (one day selector per rule). Elapsed intervals are anchored instants plus whole steps. A DST spring-forward gap shifts the instant forward by the gap length instead of skipping to the next valid day, a repeated wall time runs once; regression tests lock both. Do not add a second slot calculator in a domain. | `server/src/modules/scheduler/scheduleSpec.ts`, `server/src/modules/automations/schedule.ts` |
 | Verification command word parsing | `shell-quote` through `verificationCommandArgv`; reject shell operators and expansion, keep quoted argv literal, never execute a shell | `server/src/modules/runs/verification/commandArgv.ts` |
 | Proposal-gated writes | proposal applier registry | `server/src/modules/proposals/` |
 | A module-owned read served to more than one entry (a Run tool, a browser route) | `moduleReads` — one typed reader per kind, called through `readAccount` or `readProject`. The scope names the reader identity and the only audience the result may reach. Readers call the owning module's access-checked query; do not add a second selector over the same kinds. A browser GET route the personal Assistant also serves is a person read: the route body becomes one `personReadEntry` registered with `registerPersonReadRoute`, never an in-process HTTP call or a copied query | `server/src/modules/systemActions/moduleReads.ts`, `server/src/modules/systemActions/personReadEntry.ts`, `server/src/modules/systemActions/personReads.ts` |
@@ -229,7 +230,7 @@ what is installed.
 | Managed runtime zip extraction on a Host | `yauzl` streaming to disk, Unix permission bits from the central directory (setuid/setgid/sticky dropped), path-escape refusal, exclusive no-follow file creation, `lstat`-verified parent directories, links created last with relative targets that must resolve inside the destination; no `unzip` dependency on the machine. Tarballs still use `tar` | `packages/host-daemon/src/zipExtract.ts` |
 | PDF text extraction | `unpdf` — confined to the extractor | `server/src/modules/sources/pdfExtract.ts` |
 | YAML | `yaml` | catalog/manifest readers |
-| Date/time | **no library by design** — native `Date`/`Intl`, `timestamptz` in Postgres, timezone-aware helpers in the owning module. Exception: cron next-run computation, which needs real calendar/DST arithmetic and uses `cron-parser` (see the row above) — everything else (storing, comparing, formatting an instant) stays native. | `server/src/modules/automations/schedule.ts` |
+| Date/time | **no library by design** — native `Date`/`Intl`, `timestamptz` in Postgres, timezone-aware helpers in the owning module. Exception: cron next-run computation, which needs real calendar/DST arithmetic and uses `cron-parser` (see the row above) — everything else (storing, comparing, formatting an instant) stays native. | `server/src/modules/scheduler/scheduleSpec.ts` |
 
 ### Runtime / execution-host mechanisms
 
@@ -244,6 +245,7 @@ what is installed.
 | Concern | Canonical mechanism | Where to look |
 |---|---|---|
 | HTTP calls to the backend | the typed API client — never bare `fetch` in a component | `apps/web/src/api/client.ts` |
+| Durable personal Notes on trusted devices | `@sqlite.org/sqlite-wasm` in a dedicated worker, OPFS SAH pool and Web Locks | `apps/web/src/modules/knowledge/offline/sqlite.worker.ts` |
 | Routing | `react-router-dom` + the module registry | `apps/web/src/modules/registry.ts`, `apps/web/src/App.tsx` (public routes), `apps/web/src/AuthenticatedApp.tsx` (signed-in routes) |
 | UI localization | `i18next` + `react-i18next`, initialized once with bundled resources; use `useAppTranslation` in rendered components | `apps/web/src/i18n/` |
 | Module/nav registration | module registry with lazy entry points | `apps/web/src/modules/registry.ts` |

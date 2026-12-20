@@ -1,3 +1,4 @@
+import { channelTopicSql } from "../sources/sourceConnectionScheduler.js";
 import {ProjectSourceMutationError} from './projectSourceMutationError.js';
 import { randomUUID } from "node:crypto";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
@@ -295,9 +296,9 @@ export class ProjectSourceBindingRepository {
               sch.name AS source_name,
               psb.status AS binding_status,
               sc.status AS connection_status,
-              st.status AS scheduler_status,
-              st.next_run_at,
-              st.last_run_at,
+              ctt.status AS scheduler_status,
+              ctt.next_run_at,
+              COALESCE(st.last_run_at, ctt.last_run_at) AS last_run_at,
               ls.completed_at AS last_success_at,
               lf.completed_at AS last_failure_at,
               lf.error_message AS last_error,
@@ -323,6 +324,9 @@ export class ProjectSourceBindingRepository {
            ON st.space_id = psb.space_id
           AND st.task_type = 'source_channel_scan'
           AND st.task_key = psb.source_channel_id
+         LEFT JOIN scheduler_tasks ctt
+           ON ctt.task_type = 'source_goal_tick'
+          AND ctt.task_key = (SELECT g.id FROM source_goals g WHERE g.space_id = psb.space_id AND g.legacy_channel_id = psb.source_channel_id AND ${channelTopicSql("g")} AND g.status <> 'deleted')
          LEFT JOIN last_success ls
            ON ls.space_id = psb.space_id
           AND ls.connection_id = sc.id

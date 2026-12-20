@@ -141,6 +141,27 @@ describe("a registry ACP agent is a runtime adapter everywhere", () => {
     expect(probes.find((probe) => probe.runtime_key === "claude_code")?.own_candidates).toBeUndefined();
   });
 
+  it("gives MiniMax Code different profiles for each Agent and room with the same installation login", () => {
+    const entry = { ...CURSOR, id: "minimax-code", name: "MiniMax Code", version: "0.8.8" };
+    setDynamicRuntimeAdapterSpecs([acpAgentRuntimeAdapterSpec(entry)]);
+    const key = acpAgentRuntimeKey(entry.id);
+    const scope = { agent_id: "one", container_kind: "conversation" as const, container_id: "first" };
+    const binding = buildUnboundRuntimeProfile(key, scope);
+    const env = { MINIMAX_DATA_DIR: ".minimax", MAVIS_DATA_DIR: ".minimax" };
+    expect(key).toBe("acp_minimax_code");
+    expect(binding).toMatchObject({
+      credential_source: "host_login", profile_env: env, env: {}, files: [],
+      login_link: { path_bound_login: "minimax-code-v1" },
+    });
+    expect(acpRuntimeProbes().find(probe => probe.runtime_key === key)).toMatchObject({
+      login: null, state: { env, path_bound_login: "minimax-code-v1" },
+    });
+    expect(new Set([binding.profile_key,
+      buildUnboundRuntimeProfile(key, { ...scope, agent_id: "two" }).profile_key,
+      buildUnboundRuntimeProfile(key, { ...scope, container_id: "second" }).profile_key,
+    ]).size).toBe(3);
+  });
+
   it("isolates a registry agent's state by Agent once its state boundary is known, and fails closed until then", () => {
     // The registry says how to obtain and launch an agent, never where it
     // keeps its state or credential; that comes from the boundary table. With

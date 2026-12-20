@@ -394,6 +394,8 @@ it('never persists forbidden raw samples and rejects semantically unsupported tr
  expect(JSON.stringify((await db.pool.query('SELECT result_json FROM source_goal_previews')).rows)).not.toContain(marker);expect(JSON.stringify((await db.pool.query('SELECT result_json FROM source_goal_previews')).rows)).not.toContain('body_base64');
  const b=(await db.pool.query('SELECT * FROM source_goal_bindings LIMIT 1')).rows[0];expect(b.fixture_json.fixture).toBeUndefined();expect(JSON.stringify(b.fixture_json)).not.toContain(marker);
  await db.pool.query('UPDATE runs SET contract_snapshot_json=$2 WHERE id=$1',[runId,{workflow_input_json:{source_goal:{goal_id:goalId,purpose:'repair',binding_id:b.id}}}]);await expect(new SourceGoalRepairService(db.pool,config,privateExecutor).candidate(identity,goalId,{binding_id:b.id,expected_revision:0,implementation:{kind:'connector'}},runId)).rejects.toThrow('source_repair_validation_insufficient');expect((await db.pool.query("SELECT status,validation_json FROM source_goal_repairs")).rows).toMatchObject([{status:'failed'}]);expect(JSON.stringify((await db.pool.query('SELECT validation_json FROM source_goal_repairs')).rows)).not.toContain(marker);
+ // A refused candidate that stops the Source tells the owner once, with the code only (never the sample).
+ if((await db.pool.query('SELECT status FROM source_goal_bindings WHERE id=$1',[b.id])).rows[0].status==='paused'){const n=(await db.pool.query(`SELECT payload_json FROM activity_records WHERE payload_json->>'pointer_type'='following_source_failed'`)).rows;expect(n.map(r=>r.payload_json.error)).toEqual(['source_repair_validation_insufficient']);expect(JSON.stringify(n)).not.toContain(marker);}
 });
 it.for(['expire','delete','downgrade'] as const)('scrubs every raw sample copy on %s without deleting successful items',async(mode,ctx)=>{
  if(!db.available)return ctx.skip();await allowSamples();await start();await runSourceGoalTick(db.pool,config,goalId,identity.spaceId,executor);const history=(await db.pool.query('SELECT id,title FROM source_items ORDER BY id')).rows;
@@ -1836,9 +1838,10 @@ it('reuses an asynchronous native collection instead of issuing another tick',as
  expect(await requestGoalCheck(db.pool,config,identity,goalId,{expected_version_id:v.id})).toMatchObject({status:'in_progress'});
  expect((await db.pool.query("SELECT count(*)::int n FROM jobs WHERE job_type='source_goal_tick'")).rows[0].n).toBe(0);
 });
-it('manual legacy following checks reuse the original channel scan without transferring its scheduler',async ctx=>{
- if(!db.available)return ctx.skip();const {mapLegacyGoal}=await import('../src/modules/sources/goals/compatibility.js');
- const mapped=await mapLegacyGoal(db.pool,identity,specs[0].source_channel_id!);
+it('manual checks of a Channel topic reuse the original channel scan without transferring its scheduler',async ctx=>{
+ if(!db.available)return ctx.skip();const {syncChannelCollectionSchedule}=await import('../src/modules/sources/sourceConnectionScheduler.js');
+ const channel=specs[0].source_channel_id!;await db.pool.query("UPDATE source_channels SET status='active',fetch_frequency='daily' WHERE id=$1",[channel]);
+ const mapped={goal:{id:(await syncChannelCollectionSchedule(db.pool,channel))!}};expect(mapped.goal.id).toBeTruthy();
  const result=await requestGoalCheck(db.pool,config,identity,mapped.goal.id,{expected_version_id:null});expect(result.status).toBe('queued');
  expect((await requestGoalCheck(db.pool,config,identity,mapped.goal.id,{expected_version_id:null})).status).toBe('in_progress');
  expect((await db.pool.query("SELECT count(*)::int n FROM extraction_jobs WHERE metadata_json->>'source_channel_id'=$1 AND status='pending'",[specs[0].source_channel_id])).rows[0].n).toBe(1);
@@ -2155,7 +2158,12 @@ for(const kind of ['scope','scheduler','source-paused','lease','repair'] as cons
  const {readBindingReconfirmation,confirmBindingSource}=await import('../src/modules/sources/goals/reconfirm.js');
  const view=await readBindingReconfirmation(db.pool,config,identity,goalId,b.id);
  if(kind==='scope')await db.pool.query("UPDATE source_channels SET endpoint_url=endpoint_url||'?changed' WHERE id=$1",[s.source_channel_id]);
- if(kind==='scheduler')await db.pool.query("UPDATE scheduler_tasks SET status='active',next_run_at=now() WHERE task_key=$1 AND task_type='source_channel_scan'",[s.source_channel_id]);
+ if(kind==='scheduler'){
+  // The Channel's scan state row appears with its first scan; a row appearing or becoming due is drift either way.
+  const {recordChannelScanState}=await import('../src/modules/sources/sourceConnectionScheduler.js');
+  await recordChannelScanState(db.pool,{channel:{id:s.source_channel_id!,space_id:identity.spaceId,owner_user_id:identity.userId}});
+  await db.pool.query("UPDATE scheduler_tasks SET status='active',next_run_at=now() WHERE task_key=$1 AND task_type='source_channel_scan'",[s.source_channel_id]);
+ }
  if(kind==='source-paused')await db.pool.query("UPDATE source_connections SET status='paused' WHERE id=$1",[s.source_connection_id]);
  if(kind==='lease')await db.pool.query("UPDATE source_goal_bindings SET lease_token='in-flight' WHERE id=$1",[b.id]);
  if(kind==='repair')await db.pool.query("UPDATE source_goal_bindings SET status='repair_required' WHERE id=$1",[b.id]);
@@ -2356,6 +2364,57 @@ it('a binding lease that expires while materialization waits for the Goal lock c
   expect((await db.pool.query('SELECT id FROM source_goal_items WHERE goal_id=$1',[goalId])).rows).toEqual([]);
   expect((await db.pool.query('SELECT cursor_json FROM source_goal_bindings WHERE id=$1',[b.id])).rows[0].cursor_json).toEqual(b.cursor_json);
  }finally{await holder.query('ROLLBACK').catch(()=>undefined);holder.release();await collecting;await run.cleanup();}
+});
+
+it('lets the planning Agent add an owner-authorized public Source to a running follow at once and leaves any other change for the owner',async ctx=>{
+ if(!db.available)return ctx.skip();const all=[...specs];specs.splice(1);const first=await start();specs.push(all[1]!);
+ await db.pool.query(`UPDATE source_goals SET budget_json=jsonb_set(budget_json,'{agent_attempts}','3') WHERE id=$1`,[goalId]);
+ const active=async()=>(await db.pool.query('SELECT active_version_id,follow_json FROM source_goals WHERE id=$1',[goalId])).rows[0];
+ // Changing a Source it already collects (here, its reason) is not an addition: a draft for the owner.
+ const changed=await service.writeVersion(identity,{goal_id:goalId,expected_revision:1,plan:{...plan(),sources:[{...all[0]!,reason:'reworded'},all[1]!]}},runId);
+ expect(changed).not.toHaveProperty('activated');expect((await active()).active_version_id).toBe(first.v.id);
+ // Keeping every current Source unchanged and adding the owner's own credential-free Source takes effect, with the reason.
+ const added=await service.writeVersion(identity,{goal_id:goalId,expected_revision:2,plan:{...plan(),sources:[all[0]!,{...all[1]!,reason:'Covers industry news'}]}},runId);
+ expect(added).toMatchObject({activated:true,added_source_connection_ids:[all[1]!.source_connection_id]});
+ const now=await active();expect(now.active_version_id).toBe(added.id);
+ expect(now.follow_json.agent_additions).toEqual([expect.objectContaining({source_connection_id:all[1]!.source_connection_id,version_id:added.id,reason:'Covers industry news'})]);
+ expect((await db.pool.query('SELECT source_connection_id,status FROM source_goal_bindings WHERE goal_id=$1 ORDER BY source_connection_id',[goalId])).rows.map(r=>r.status)).toEqual(['active','active']);
+});
+
+it('adds an Agent recipe only as the Source\'s active approved version and frees the daily budget after 24 hours',async ctx=>{
+ if(!db.available)return ctx.skip();const all=[...specs];specs.splice(1);const first=await start();specs.push(all[1]!);
+ await db.pool.query(`UPDATE source_goals SET budget_json=jsonb_set(budget_json,'{agent_attempts}','6') WHERE id=$1`,[goalId]);
+ const active=async()=>(await db.pool.query('SELECT active_version_id,follow_json FROM source_goals WHERE id=$1',[goalId])).rows[0];
+ const approved=(await db.pool.query(`SELECT v.id,v.recipe_json FROM source_connections c JOIN source_recipe_versions v ON v.id=c.active_recipe_version_id WHERE c.id=$1 AND v.status='active'`,[all[1]!.source_connection_id])).rows[0];
+ expect(approved).toBeTruthy();
+ const withRecipe=(recipe:unknown,reason='Recipe source')=>({...plan(),sources:[all[0]!,{...all[1]!,reason,implementation:{kind:'recipe' as const,recipe}}]}) as never;
+ let revision=1;const write=async(p:never)=>{const r=await service.writeVersion(identity,{goal_id:goalId,expected_revision:revision,plan:p},runId);revision++;return r;};
+ // An inline recipe that is not the approved one (edited content) never takes effect: it stays a draft for the owner.
+ const edited={...(approved.recipe_json as Record<string,unknown>),output:{items_var:'not_the_approved_var'}};
+ expect(await write(withRecipe(edited))).not.toHaveProperty('activated');expect((await active()).active_version_id).toBe(first.v.id);
+ // A full budget of additions within the last day refuses; the same entries aged past 24 hours no longer count.
+ const entries=(hoursAgo:number)=>JSON.stringify(Array.from({length:20},()=>({source_connection_id:all[1]!.source_connection_id,version_id:first.v.id,reason:'old',at:new Date(Date.now()-hoursAgo*3600000).toISOString()})));
+ await db.pool.query(`UPDATE source_goals SET follow_json=follow_json||jsonb_build_object('agent_additions',$2::jsonb) WHERE id=$1`,[goalId,entries(2)]);
+ expect(await write(withRecipe(approved.recipe_json))).not.toHaveProperty('activated');
+ await db.pool.query(`UPDATE source_goals SET follow_json=follow_json||jsonb_build_object('agent_additions',$2::jsonb) WHERE id=$1`,[goalId,entries(25)]);
+ // Key order differs from the stored jsonb but the content is the approved version: it takes effect at once.
+ const reordered=Object.fromEntries(Object.entries(approved.recipe_json as Record<string,unknown>).reverse());
+ const added=await write(withRecipe(reordered,'Approved recipe'));
+ expect(added).toMatchObject({activated:true,added_source_connection_ids:[all[1]!.source_connection_id]});
+ // The expired entries were pruned; only today's addition remains.
+ expect((await active()).follow_json.agent_additions).toEqual([expect.objectContaining({source_connection_id:all[1]!.source_connection_id,reason:'Approved recipe'})]);
+});
+
+it('runs a recipe binding only while it is still the Source\'s active approved version, re-checked at execution',async ctx=>{
+ if(!db.available)return ctx.skip();const f=await realExecutorFixture(false,1);const approved=(await db.pool.query('SELECT id,recipe_json FROM source_recipe_versions WHERE source_connection_id=$1 AND status=\'active\'',[specs[0].source_connection_id])).rows[0];
+ specs=[{...specs[0],implementation:{kind:'recipe',recipe:approved.recipe_json}}];service=new SourceGoalService(db.pool,config,f.executor);await start();
+ const g=(await db.pool.query('SELECT * FROM source_goals WHERE id=$1',[goalId])).rows[0];const spec=specs[0]!;
+ const run=await f.executor.execute(identity,g,spec,{},new AbortController().signal);await run.cleanup();
+ // A recipe the plan carries that differs from the approved one is refused before any request.
+ await expect(f.executor.execute(identity,g,{...spec,implementation:{kind:'recipe',recipe:{...(approved.recipe_json as object),output:{items_var:'other'}}}} as never,{},new AbortController().signal)).rejects.toThrow('source_recipe_unapproved');
+ // The approved version disabled after the plan was written stops the same binding.
+ await db.pool.query(`UPDATE source_recipe_versions SET status='disabled' WHERE id=$1`,[approved.id]);
+ await expect(f.executor.execute(identity,g,spec,{},new AbortController().signal)).rejects.toThrow('source_recipe_unapproved');
 });
 
 }

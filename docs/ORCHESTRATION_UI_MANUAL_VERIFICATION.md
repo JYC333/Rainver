@@ -31,13 +31,10 @@ operational space selected in the shell and never requires direct database edits
 
 ## Workflow Automation
 
-1. Open `/automations` and choose **New automation**.
-2. Select **Workflow**, choose a Workflow template and version, enter input JSON,
-   and choose manual or scheduled execution.
-3. Confirm scheduled Workflow automation forces `pin`; manual execution may use
-   `follow`.
-4. Create the Automation, use **Run now**, and confirm a queued Run is created.
-5. Confirm Pause, Resume, and Archive remain available through the Automation card.
+Follow the [fixed Workflow Automation acceptance steps](../.agent/architecture/MANUAL_ACCEPTANCE_TASK_PLAN_WORKFLOW.md#fixed-workflow-automation)
+to verify schedule configuration, timed launch, the pin against a pre-slot
+follow control, the **Run now** receipt and completed fire result, and the
+pending node count and controls on the Automation card.
 
 ## Evaluation and Promotion
 

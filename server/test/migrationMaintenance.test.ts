@@ -51,8 +51,13 @@ describe("maintenance-only migrations", () => {
     // Its former 0033 step rekeys Room scope revisions the previous app still writes with its own key.
     // Its former 0034 step rekeys Host output uploads: the previous Server's upload writers must be stopped,
     // and its daemons (below the 0.4.11 floor) must not replay delivery copies afterwards.
+    // Consolidated 0025 retains four maintenance steps:
+    // 0031 drops the retired relay table still used by the previous Browser connector.
+    // 0049 retires every pre-upgrade user automation task once; the previous Server must not recreate one meanwhile.
+    // 0056 drops the Project monitoring pointer used by the previous release.
+    // 0059 compacts Session receipts that the old reader still expects in full.
     expect(chain.filter((migration) => requiresMaintenance(migration.sql)).map((migration) => migration.version))
-      .toEqual(["0004", "0009", "0010", "0017", "0019", "0020", "0022", "0023", "0024"]);
+      .toEqual(["0004", "0009", "0010", "0017", "0019", "0020", "0022", "0023", "0024", "0025"]);
     expect(chain[0]!.sql).not.toContain("cli_credential_profiles");
     expect(chain[0]!.sql).toContain('CREATE TABLE "auth_accounts"');
     expect(chain[0]!.sql).toContain('CREATE TABLE "registration_intents"');

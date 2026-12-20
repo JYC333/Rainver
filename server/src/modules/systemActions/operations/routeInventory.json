@@ -199,6 +199,18 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/agents/:agentId/runtime-trials",
+    "classification": "transport_exempt",
+    "reason": "Person-triggered trial of a model source, kept in memory only; no product record is written and an Agent must never start one"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/agents/:agentId/runtime-trials/:trialId",
+    "classification": "transport_exempt",
+    "reason": "Stops the caller's own in-memory trial; no product record is changed"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/agents/:agentId/versions/:versionId/restore",
     "classification": "core_entry",
     "reason": "Migrated adapter for agent.version.restore"
@@ -208,6 +220,18 @@
     "path": "/api/v1/agents/default-assistant/settings",
     "classification": "core_entry",
     "reason": "Migrated adapter for agent.assistant_settings.update"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/agents/new/runtime-trials",
+    "classification": "transport_exempt",
+    "reason": "Person-triggered trial of a model source, kept in memory only; no product record is written and an Agent must never start one"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/agents/new/runtime-trials/:trialId",
+    "classification": "transport_exempt",
+    "reason": "Stops the caller's own in-memory trial; no product record is changed"
   },
   {
     "method": "PUT",
@@ -388,12 +412,6 @@
     "path": "/api/v1/boards/:boardId",
     "classification": "core_entry",
     "reason": "Migrated adapter for board.update"
-  },
-  {
-    "method": "POST",
-    "path": "/api/v1/browser-page/exchange",
-    "classification": "transport_exempt",
-    "reason": "Same-origin browser connector pairing and transient relay scoped to the signed-in account"
   },
   {
     "method": "POST",
@@ -1009,6 +1027,18 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/knowledge/notes/offline",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/knowledge/notes/offline/merge-suggestion",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/knowledge/notes/query",
     "classification": "legacy_business",
     "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
@@ -1189,27 +1219,39 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/me/assistant/threads",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for assistant.thread.create"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/assistant/threads/link",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for assistant.thread.link"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/assistant/transfer/preview",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for assistant.transfer.preview"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/assistant/transfer/send",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for assistant.transfer.send"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/me/assistant/turns",
     "classification": "legacy_business",
     "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
   },
   {
-    "method": "DELETE",
+    "method": "POST",
     "path": "/api/v1/me/connectors/browser",
     "classification": "transport_exempt",
-    "reason": "Authenticated account revocation of its browser credential and active tab"
-  },
-  {
-    "method": "POST",
-    "path": "/api/v1/me/connectors/browser/binding",
-    "classification": "transport_exempt",
-    "reason": "Authenticated account pairing issues a one-time credential with no replayable result"
-  },
-  {
-    "method": "POST",
-    "path": "/api/v1/me/connectors/browser/page",
-    "classification": "transport_exempt",
-    "reason": "Authenticated account browser relay with transient commands and page results"
+    "reason": "Authenticated management of personal browser permissions and Host detection"
   },
   {
     "method": "DELETE",
@@ -1278,10 +1320,118 @@
     "reason": "Migrated adapter for capture.file"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/alerts/rules",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.alert.rule.create"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/alerts/rules/:ruleId",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.alert.rule.update"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/alerts/rules/:ruleId/cancel",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.alert.rule.cancel"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/alerts/settings",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.alert.settings.set"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/recommendations/feedback",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.recommendation.feedback"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/recommendations/preferences",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.recommendation.preference.set"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/recommendations/reset",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.recommendation.reset"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/recommendations/shown",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.recommendation.shown"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/relations",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.topic_relation.create"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/relations/:relationId/revoke",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.topic_relation.revoke"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/supplies",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.supply.create"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-center/supplies/:grantId/revoke",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.supply.revoke"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-library/backfill",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.library.backfill"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-library/entries/:entryId/block",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.library.block"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-library/entries/:entryId/unblock",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.library.unblock"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-library/keep",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.library.keep"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/information-library/remove",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for information.library.remove"
+  },
+  {
     "method": "PUT",
     "path": "/api/v1/me/keyboard-shortcuts/voice_record",
     "classification": "legacy_business",
     "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/me/notes/organizer",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for notes.organizer.change"
   },
   {
     "method": "POST",
@@ -2502,6 +2652,30 @@
     "reason": "Migrated adapter for proposal.rollback"
   },
   {
+    "method": "DELETE",
+    "path": "/api/v1/provider-proxy/*",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/provider-proxy/*",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/provider-proxy/*",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/provider-proxy/*",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/providers",
     "classification": "core_entry",
@@ -2578,6 +2752,18 @@
     "path": "/api/v1/providers/from-preset",
     "classification": "core_entry",
     "reason": "Migrated adapter for provider.create_from_preset"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/providers/plan-usage/links/:hostId/:runtimeKey/:installation",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for provider.plan_usage.link.delete"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/providers/plan-usage/links/:hostId/:runtimeKey/:installation",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for provider.plan_usage.link.set"
   },
   {
     "method": "PUT",
@@ -3325,18 +3511,6 @@
   },
   {
     "method": "POST",
-    "path": "/api/v1/sources/goal-setup/compatibility_rollback",
-    "classification": "core_entry",
-    "reason": "Migrated adapter for source.goal.setup.compatibility_rollback"
-  },
-  {
-    "method": "POST",
-    "path": "/api/v1/sources/goal-setup/legacy",
-    "classification": "core_entry",
-    "reason": "Migrated adapter for source.goal.setup.legacy"
-  },
-  {
-    "method": "POST",
     "path": "/api/v1/sources/goal-setup/message",
     "classification": "core_entry",
     "reason": "Migrated adapter for source.goal.setup.message"
@@ -3424,6 +3598,18 @@
     "path": "/api/v1/sources/goals/:goalId/save",
     "classification": "core_entry",
     "reason": "Migrated adapter for source.goal.save"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/sources/goals/:goalId/source-changes/:changeId/undo",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for source.goal.source_preference.undo"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/sources/goals/:goalId/source-preferences",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for source.goal.source_preference.set"
   },
   {
     "method": "POST",

@@ -128,6 +128,75 @@ describe('current Room activity', () => {
     expect(currentRoomActivity(messages, roomTurnGroups(messages, loaded), loaded, delegatedChildren(messages, loaded)).map(run => run.id))
       .toEqual(['nested', 'latest-review', 'current'])
   })
+
+  it('keeps concurrent live runs for the same Agent and unanchored live runs visible', () => {
+    const liveRun = (id: string, agent_id: string, minute: string, status: Run['status'], parent_run_id: string | null = null) =>
+      ({ id, agent_id, status, created_at: `2026-11-26T10:${minute}:00Z`, parent_run_id, delegation_id: parent_run_id && id }) as Run
+    const messages = [request('ask', ['coord'], ['rev-0', 'rev-1', 'rev-2'])]
+    const loaded: Record<string, Run> = {
+      coord: liveRun('coord', 'assistant', '01', 'waiting_for_dependency'),
+      'rev-0': liveRun('rev-0', 'reviewer', '01', 'succeeded', 'coord'),
+      'rev-1': liveRun('rev-1', 'reviewer', '02', 'running', 'coord'),
+      'rev-2': liveRun('rev-2', 'reviewer', '03', 'running', 'coord'),
+    }
+    expect(currentRoomActivity(messages, roomTurnGroups(messages, loaded), loaded, delegatedChildren(messages, loaded)).map(r => r.id))
+      .toEqual(['rev-2', 'rev-1', 'coord'])
+
+    // Stopping the newer run for the same Agent must keep the still-running sibling visible
+    // without reviving either the newly cancelled run or an earlier terminal run.
+    loaded['rev-2'] = { ...loaded['rev-2'], status: 'cancelled' }
+    expect(currentRoomActivity(messages, roomTurnGroups(messages, loaded), loaded, delegatedChildren(messages, loaded)).map(r => r.id))
+      .toEqual(['rev-1', 'coord'])
+
+    // Ending the parent coordinator still keeps its active delegated child visible.
+    loaded.coord = { ...loaded.coord, status: 'cancelled' }
+    expect(currentRoomActivity(messages, roomTurnGroups(messages, loaded), loaded, delegatedChildren(messages, loaded)).map(r => r.id))
+      .toEqual(['rev-1', 'coord'])
+
+    // Earlier turns and retry-superseded waits must not be revived even if still marked waiting.
+    const twoTurnMessages = [
+      request('first', ['old-wait']),
+      {
+        id: 'second',
+        role: 'user',
+        metadata_json: {
+          run_ids: ['superseded-wait'],
+          retry_run_ids: ['current'],
+          retry_superseded_run_ids: ['superseded-wait'],
+          delegated_run_ids: ['old-child'],
+        },
+      } as RoomMessage,
+    ]
+    const twoTurnRuns: Record<string, Run> = {
+      'old-wait': liveRun('old-wait', 'assistant', '00', 'waiting_for_dependency'),
+      'superseded-wait': liveRun('superseded-wait', 'assistant', '01', 'waiting_for_dependency'),
+      'old-child': liveRun('old-child', 'reviewer', '02', 'succeeded', 'superseded-wait'),
+      current: liveRun('current', 'assistant', '03', 'succeeded'),
+    }
+    expect(currentRoomActivity(
+      twoTurnMessages,
+      roomTurnGroups(twoTurnMessages, twoTurnRuns),
+      twoTurnRuns,
+      delegatedChildren(twoTurnMessages, twoTurnRuns),
+    ).map(r => r.id)).toEqual(['current', 'old-child'])
+
+    // Unanchored live runs discovered from active_run_ids stay together instead of collapsing to one.
+    const unanchored = {
+      a: liveRun('a', 'claude', '01', 'running'),
+      b: liveRun('b', 'codex', '02', 'running'),
+    }
+    expect(currentRoomActivity([], [], unanchored, new Set()).map(r => r.id)).toEqual(['b', 'a'])
+
+    // When the newest unanchored root has settled, an older unanchored wait is not revived,
+    // while a still-live delegated child of that settled root stays visible.
+    const settledUnanchored = {
+      'old-wait': liveRun('old-wait', 'assistant', '00', 'waiting_for_dependency'),
+      current: liveRun('current', 'assistant', '01', 'cancelled'),
+      child: liveRun('child', 'reviewer', '02', 'running', 'current'),
+    }
+    expect(currentRoomActivity([], [], settledUnanchored, delegatedChildren([], settledUnanchored)).map(r => r.id))
+      .toEqual(['child', 'current'])
+  })
 })
 
 describe('a Room retry is judged for the whole message', () => {

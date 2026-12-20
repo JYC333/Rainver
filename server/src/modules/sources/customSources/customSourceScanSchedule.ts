@@ -1,7 +1,4 @@
-import { randomUUID } from "node:crypto";
 import type { Queryable } from "../../routeUtils/common.js";
-import { listDueSourceChannelScanTasks } from "../sourceConnectionScheduler.js";
-import { enqueueChannelScanIfDue, type DueChannelScanRow } from "../scanSchedule.js";
 
 const STUCK_RUN_AFTER_SECONDS = 600;
 
@@ -9,8 +6,8 @@ const STUCK_RUN_AFTER_SECONDS = 600;
  * A run stuck at `status='running'` (server crash/restart mid-run, since the
  * sandboxed child process runs outside any DB transaction) would otherwise
  * permanently block its connection from being re-enqueued — the "no
- * in-flight run" dedup check in `enqueueDueCustomSourceHandlerRuns` treats
- * `running` as in-flight forever. Mirrors the generic job queue's
+ * in-flight scan check of the shared scan admission
+ * (`PgSourcesRepository.scanChannel`) treats `running` as in-flight forever. Mirrors the generic job queue's
  * `reclaimStuckJobs` (`server/src/modules/jobs/worker.ts`) at the
  * `source_handler_runs` level.
  */
@@ -45,50 +42,4 @@ export async function reclaimStuckCustomSourceHandlerRuns(
     [now, stuckAfterSeconds],
   );
   return result.rows[0]?.reclaimed ?? 0;
-}
-
-/**
- * The Custom Source (`generated_custom`) implementation of the shared locked
- * Channel scan enqueue (`enqueueChannelScanIfDue`, scanSchedule.ts). Inserts a
- * paired `extraction_jobs` row (reusing the existing `connection_scan`
- * job_type — no CHECK-constraint change) and a `source_handler_runs` row in
- * the same transaction, so product `source_runs` and the Advanced handler-run
- * history stay populated for Custom Source scans and neither row exists
- * without the other. Any extraction job already in flight for the Channel,
- * not only a scan, keeps it from queueing.
- */
-export async function enqueueDueCustomSourceHandlerRuns(
-  db: Queryable,
-  batchLimit = 25,
-): Promise<number> {
-  const now = new Date().toISOString();
-  const tasks = await listDueSourceChannelScanTasks(db, now, batchLimit);
-
-  let enqueued = 0;
-  for (const task of tasks) {
-    const queued = await enqueueChannelScanIfDue<DueChannelScanRow & { active_handler_version_id: string }>(db, task, now, {
-      columns: ["sc.active_handler_version_id"],
-      conditions: `sc.handler_kind = 'generated_custom'
-          AND sc.active_handler_version_id IS NOT NULL
-          AND sc.repair_status <> 'disabled'
-          AND NOT EXISTS (
-            SELECT 1
-              FROM extraction_jobs any_job
-             WHERE any_job.space_id = ch.space_id
-               AND any_job.metadata_json->>'source_channel_id' = ch.id
-               AND any_job.status IN ('pending', 'running')
-          )`,
-      metadata: (row) => ({ created_by: "custom_source_scheduler", source_channel_id: row.channel_id }),
-      afterInsert: async (tx, row, jobId) => {
-        await tx.query(
-          `INSERT INTO source_handler_runs (
-             id, space_id, source_connection_id, handler_version_id, extraction_job_id, status, created_at
-           ) VALUES ($1, $2, $3, $4, $5, 'queued', $6)`,
-          [randomUUID(), row.space_id, row.connection_id, row.active_handler_version_id, jobId, new Date().toISOString()],
-        );
-      },
-    });
-    if (queued) enqueued += 1;
-  }
-  return enqueued;
 }

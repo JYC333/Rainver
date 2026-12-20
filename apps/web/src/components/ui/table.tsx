@@ -15,7 +15,7 @@ export function TableHeader({ className, ...props }: React.HTMLAttributes<HTMLTa
 export function TableBody({ className, ...props }: React.HTMLAttributes<HTMLTableSectionElement>) {
   return (
     <tbody
-      className={cn('[&_tr:last-child]:border-0 [&_tr:hover]:bg-white/[.02]', className)}
+      className={cn('[&_tr:last-child]:border-0 [&_tr:hover]:bg-muted', className)}
       {...props}
     />
   )

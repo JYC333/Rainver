@@ -30,7 +30,7 @@ export async function canRequestDeepReadingCancel(db:Queryable,config:ServerConf
  await assertCurrentActor(db,actor);
  await assertOperationGrant(db,actor,item.definition.id);
  const {input,scope}=await resolveRegisteredInput(item,db,raw,actor);
- const request=await registeredPolicyRequest(db,item,input,actor,scope,{space:actor.space_id,metadata:{}});
+ const request=registeredPolicyRequest(item,input,actor,scope,{space:actor.space_id,metadata:{}});
  const {decision}=computeDecision(await loadActionRegistry(config),request);
  return decision.decision==='allow';
 }

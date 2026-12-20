@@ -89,7 +89,7 @@ export default function PlanExecuteDialog({ open, planId, onOpenChange, onExecut
         instruction: instruction.trim() || undefined,
       }
       await plansApi.execute(planId, body)
-      toast.success('Plan execution queued')
+      toast.success('The plan has started')
       onOpenChange(false)
       await onExecuted()
     } catch (error) {
@@ -104,7 +104,7 @@ export default function PlanExecuteDialog({ open, planId, onOpenChange, onExecut
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Execute plan</DialogTitle>
-          <DialogDescription>Execution creates the server-owned coordinator and ready child runs.</DialogDescription>
+          <DialogDescription>The Agent starts the plan steps that are ready. Follow progress on the source Task.</DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
           <div className="space-y-1.5"><Label>Agent</Label><Select value={agentId} onChange={selectAgent} options={[{ value: '', label: 'Select agent…' }, ...agents.map(agent => ({ value: agent.id, label: agent.name }))]} /></div>

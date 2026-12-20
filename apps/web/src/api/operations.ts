@@ -20,6 +20,15 @@ export async function operationAt<T>(method:'POST'|'PUT'|'PATCH'|'DELETE',path:s
  */
 export const apiTransport = { request, operationAt }
 
+/**
+ * Whether a keyed command may have been carried out although its answer was
+ * lost: the connection broke, the server failed, or an earlier attempt with
+ * this key is still running. Only the same input under the same key settles it.
+ */
+export function commandOutcomeUnknown(error:unknown):boolean{
+  return !(error instanceof ApiRequestError)||error.status>=500||error.code==='idempotency_in_progress'
+}
+
 /** Generic query adapter. Discovery is a real core consumer; no automatic retries. */
 export function queryOperation<Id extends OperationId>(id:Id,input:OperationInput<Id>,options:RequestOptions={}):Promise<OperationOutcome<OperationOutput<Id>>> {
   return request('GET',`/queries/${encodeURIComponent(id)}?input=${encodeURIComponent(JSON.stringify(input))}`,undefined,options)

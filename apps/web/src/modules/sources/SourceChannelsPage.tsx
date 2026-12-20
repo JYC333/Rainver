@@ -445,7 +445,7 @@ function ScopedSourceChannels() {
                         <p className="mt-1 truncate text-sm text-muted-foreground">{sourceQueryText(monitor)}</p>
                         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
                           <span>{monitorKindLabel(monitor)}</span>
-                          <span>{monitorFrequencyLabel(monitor.fetch_frequency)}</span>
+                          <span>{monitorFrequencyLabel(monitor.fetch_frequency, monitor.schedule_rule)}</span>
                           <span>Last scan: {monitorLastScanLabel(monitor.scan_state.last_run_at)}</span>
                         </div>
                       </div>

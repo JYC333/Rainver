@@ -14,12 +14,8 @@ export interface ScheduleEditorValue {
   intervalStorage: IntervalStorage
 }
 
-export const SCHEDULE_CADENCE_OPTIONS = [
-  { value: 'manual', label: 'Manual only' },
-  { value: 'daily', label: 'Daily' },
-  { value: 'interval', label: 'Every N hours' },
-  { value: 'cron', label: 'Custom cron' },
-]
+/** In the order they are offered; named by `schedule_editor.<mode>`. */
+export const SCHEDULE_CADENCES: readonly ScheduleEditorMode[] = ['manual', 'daily', 'interval', 'cron']
 
 export function scheduleEditorFromConfig(value: unknown): ScheduleEditorValue {
   const config = isRecord(value) ? value : {}

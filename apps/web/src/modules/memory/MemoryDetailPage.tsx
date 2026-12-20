@@ -1,3 +1,4 @@
+import { sourceWorkPath } from '../agent_work/workLinks'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { SpaceLink as Link, useSpaceNavigate } from '../../core/spaceNav'
@@ -15,6 +16,7 @@ import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
 import { ScopeBadge } from '../../components/ScopeBadge'
 import { ContentAccessControl } from '../../components/ContentAccessControl'
+import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 
 function val(value: string | number | null | undefined) {
@@ -31,6 +33,7 @@ function Field({ label, value }: { label: string; value: React.ReactNode }) {
 }
 
 export default function MemoryDetailPage() {
+  const { t } = useAppTranslation()
   const { memoryId = '' } = useParams()
   const { activeSpaceId, activeSpaceName } = useSpace()
   const { currentUser } = useAuth()
@@ -287,15 +290,10 @@ export default function MemoryDetailPage() {
                     {version.rationale && (
                       <p className="mt-1 text-xs text-muted-foreground">Why: {version.rationale}</p>
                     )}
-                    {(version.session_id || version.run_id) && (
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        {version.session_id && <>Session <code>{version.session_id.slice(0, 8)}</code> </>}
-                        {version.run_id && (
-                          <Link to={`/runs/${version.run_id}`} className="text-accent-foreground hover:underline">
-                            run {version.run_id.slice(0, 8)}
-                          </Link>
-                        )}
-                      </p>
+                    {version.run_id && (
+                      <Link to={sourceWorkPath(version.run_id)} className="mt-1 inline-block text-xs text-accent-foreground hover:underline">
+                        {t('work_ui.view_source')}
+                      </Link>
                     )}
                     {version.memory.content && version.memory.id !== memory.id && (
                       <p className="mt-1 text-xs text-muted-foreground line-clamp-3">{version.memory.content}</p>

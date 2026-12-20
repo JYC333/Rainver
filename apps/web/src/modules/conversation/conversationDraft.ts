@@ -12,6 +12,8 @@ interface ConversationDraft {
   destination: string
   text: string
   pasted_text?: string
+  literal?: boolean
+  typed_end?: number
   input_parts: ConversationInputPart[]
   route_choice?: ConversationDraftRouteChoice
   edit_id?: string
@@ -53,6 +55,9 @@ export function readConversationDraft(destination: string, storage: Storage | nu
       version: CONVERSATION_DRAFT_VERSION,
       destination,
       text: record.text.trim(),
+      ...(typeof record.literal === 'boolean' && { literal: record.literal }),
+      ...(typeof record.typed_end === 'number' && Number.isInteger(record.typed_end)
+        && record.typed_end >= 0 && record.typed_end <= record.text.trim().length && { typed_end: record.typed_end }),
       ...(pastedText ? { pasted_text: pastedText } : {}),
       input_parts: input.data.input_parts,
       ...(routeChoiceOf(record.route_choice) ? { route_choice: routeChoiceOf(record.route_choice) } : {}),
@@ -83,6 +88,8 @@ export function writeConversationDraft(
       version: CONVERSATION_DRAFT_VERSION,
       destination: draft.destination,
       text: draft.text.trim(),
+      ...(draft.literal !== undefined && { literal: draft.literal }),
+      ...(draft.typed_end !== undefined && { typed_end: draft.typed_end }),
       ...(draft.pasted_text ? { pasted_text: draft.pasted_text } : {}),
       input_parts: input.data.input_parts,
       ...(routeChoiceOf(draft.route_choice) ? { route_choice: draft.route_choice } : {}),

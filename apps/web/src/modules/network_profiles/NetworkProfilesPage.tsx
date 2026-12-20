@@ -150,7 +150,7 @@ function ProfileCard({
           <Button
             size="sm"
             variant="outline"
-            className="text-red-500"
+            className="text-destructive"
             disabled={deleting}
             onClick={async () => {
               setDeleting(true)
